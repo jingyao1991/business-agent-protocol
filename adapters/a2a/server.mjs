@@ -61,23 +61,37 @@
 //
 // Environment:
 //   BAP_BASE_URL       (required) Base URL of the BAP business,
-//                      e.g. http://127.0.0.1:8791 or https://shop.example
+//                      e.g. http://127.0.0.1:8791 or https://shop.example.
+//                      Non-loopback bases must use https, and discovery
+//                      endpoints must be same-origin with the base (see
+//                      resolveEndpoint); auth is never sent cross-origin.
+//   HOST               (optional) Adapter listen host. Default 127.0.0.1
+//                      (loopback only). Set explicitly (e.g. 0.0.0.0) to
+//                      expose the adapter beyond this machine — and set
+//                      A2A_AUTH_TOKEN when you do.
 //   PORT               (optional) Adapter listen port. Default 8795.
+//   A2A_AUTH_TOKEN     (optional) If set, the Agent Card and JSON-RPC
+//                      endpoints require `Authorization: Bearer <token>`
+//                      (/health stays unauthenticated liveness only).
+//                      Strongly recommended with a non-loopback HOST;
+//                      the adapter warns at startup without it. Never logged.
 //   A2A_PUBLIC_URL     (optional) Public base URL of THIS adapter, used in
 //                      the Agent Card's interface URLs. Default
 //                      http://127.0.0.1:<PORT>.
 //   BAP_BEARER_TOKEN   (optional) Authorization: Bearer <token> on BAP
-//                      requests (e.g. a PAP/OAuth session token).
-//                      Never logged.
+//                      requests (e.g. a PAP/OAuth session token), sent
+//                      only to the configured BAP origin. Never logged.
 //   BAP_AGENT_KEY_ID   (optional) key_id for the approval signing key.
 //                      Default "bap-a2a-adapter-1".
 //   BAP_TIMEOUT_MS     (optional) Per-request BAP timeout. Default 15000.
 import { createServer } from "node:http";
-import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, timingSafeEqual, verify } from "node:crypto";
 
 const ADAPTER_NAME = "business-agent-protocol-a2a-adapter";
 const ADAPTER_VERSION = "0.1.0";
+const HOST = process.env.HOST?.trim() || "127.0.0.1";
 const PORT = Number(process.env.PORT ?? 8795);
+const A2A_AUTH_TOKEN = process.env.A2A_AUTH_TOKEN ?? "";
 const BASE_URL = (process.env.BAP_BASE_URL ?? "").replace(/\/$/, "");
 const PUBLIC_URL = (process.env.A2A_PUBLIC_URL ?? `http://127.0.0.1:${PORT}`).replace(/\/$/, "");
 const BEARER_TOKEN = process.env.BAP_BEARER_TOKEN ?? "";
@@ -133,6 +147,32 @@ function signDoc(doc) {
   };
 }
 
+const agentSigningKey = () => ({
+  key_id: agentKeyId, algorithm: "Ed25519", public_key: agentPublicKeyB64Url, status: "active",
+});
+const moneyEqual = (a, b) =>
+  Boolean(a && b && a.amount_minor === b.amount_minor && a.currency === b.currency);
+const paymentPurposeForQuote = (quote) =>
+  quote?.parameters?.payment_plan === "deposit" || quote?.payment?.timing === "deposit_then_balance"
+    ? "deposit"
+    : "full_payment";
+
+/** Signed cancel/dispute ownership body (same adapter key + approver). */
+function signedReceiptAction(action, receiptId, idempotencyKey, approver, reason) {
+  return signDoc({
+    receipt_id: receiptId,
+    idempotency_key: idempotencyKey,
+    action,
+    requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+    nonce: `nonce-${randomUUID()}`,
+    requested_at: new Date().toISOString(),
+    ...(reason ? { reason } : {}),
+    extensions: {
+      "org.businessagentprotocol.reference": { agent_signing_key: agentSigningKey() },
+    },
+  });
+}
+
 /**
  * Verify a business-signed BAP document against discovery signing keys.
  * Live documents (discovery, quote) require an `active` signer; archival
@@ -142,7 +182,7 @@ function signDoc(doc) {
 function verifyBusinessDoc(doc, signingKeys, { archival = false } = {}) {
   const sig = doc?.signature;
   if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
-  const candidates = (signingKeys ?? []).filter((k) => k.key_id === sig.key_id && k.algorithm === "Ed25519");
+  const candidates = (Array.isArray(signingKeys) ? signingKeys : []).filter((k) => k?.key_id === sig.key_id && k?.algorithm === "Ed25519");
   if (candidates.length !== 1) return false;
   const key = candidates[0];
   const status = key.status ?? "active";
@@ -174,33 +214,94 @@ class BapError extends Error {
   }
 }
 
+/** Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1. */
+function isLoopbackHost(hostname) {
+  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
 function requireBaseUrl() {
   if (!BASE_URL) throw new BapError("BAP_BASE_URL environment variable is not set; the adapter does not know which BAP business to bridge.");
+  let base;
   try {
-    return new URL(BASE_URL);
+    base = new URL(BASE_URL);
   } catch {
     throw new BapError(`BAP_BASE_URL is not a valid URL: ${BASE_URL}`);
   }
+  if (base.protocol !== "http:" && base.protocol !== "https:") {
+    throw new BapError(`BAP_BASE_URL must use http or https, not ${base.protocol}`);
+  }
+  if (base.username || base.password) {
+    throw new BapError("BAP_BASE_URL must not contain credentials; use BAP_BEARER_TOKEN instead.");
+  }
+  if (!isLoopbackHost(base.hostname) && base.protocol !== "https:") {
+    throw new BapError(
+      `BAP_BASE_URL must use https for a non-loopback business (got ${base.origin}); ` +
+        "http is only accepted for loopback development bases.",
+    );
+  }
+  return base;
 }
 
 /**
- * Resolve a discovery endpoint URL against the configured base. Discovery
- * documents carry canonical https endpoint URLs; when bridging a local
- * business (localhost base) only the pathname is meaningful, so it is
- * mapped onto the base origin — the same rule the reference client and
- * MCP adapter use. Remote bases use endpoint URLs verbatim.
+ * Resolve a discovery endpoint URL against the configured base, with
+ * endpoint-origin containment: a (signed) discovery document must not be
+ * able to redirect this adapter — or its BAP bearer token — to another
+ * origin.
+ *
+ * - Non-loopback base: the endpoint must be https and same-origin with
+ *   the base (scheme + host + port). Cross-origin, subdomain, other-port,
+ *   http-downgrade, credentialed, and non-http(s) endpoints are refused.
+ *   Relative endpoints resolve against the base and are same-origin.
+ * - Loopback dev exception: discovery documents carry canonical https
+ *   endpoint URLs naming the public host even for a local business, so
+ *   only the pathname+query is taken and the request is rewritten onto
+ *   the configured base origin (same host/port/scheme as BAP_BASE_URL).
+ *   The named host is never contacted.
  */
 function resolveEndpoint(endpointUrl) {
   const base = requireBaseUrl();
-  const endpoint = new URL(endpointUrl, base);
-  const localHosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-  if (localHosts.has(base.hostname)) {
-    return new URL(endpoint.pathname.replace(/\/$/, "") + endpoint.search, base).toString().replace(/\/$/, "");
+  if (typeof endpointUrl !== "string" || endpointUrl.length === 0) {
+    throw new BapError("Discovery endpoint is missing or not a string.");
+  }
+  let endpoint;
+  try {
+    endpoint = new URL(endpointUrl, base);
+  } catch {
+    throw new BapError(`Discovery endpoint is not a valid URL: ${endpointUrl}`);
+  }
+  if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
+    throw new BapError(`Refusing discovery endpoint with non-http(s) scheme: ${endpointUrl}`);
+  }
+  if (endpoint.username || endpoint.password) {
+    throw new BapError(`Refusing credentialed discovery endpoint: ${endpoint.origin}`);
+  }
+  endpoint.hash = "";
+  if (isLoopbackHost(base.hostname)) {
+    const path = endpoint.pathname.replace(/\/$/, "") || "/";
+    return new URL(path + endpoint.search, base.origin).toString().replace(/\/$/, "");
+  }
+  if (endpoint.protocol !== "https:") {
+    throw new BapError(`Refusing non-https discovery endpoint for a non-loopback business: ${endpointUrl}`);
+  }
+  if (endpoint.origin !== base.origin) {
+    throw new BapError(
+      `Refusing cross-origin discovery endpoint ${endpoint.origin}: endpoints must be same-origin with BAP_BASE_URL (${base.origin}).`,
+    );
   }
   return endpoint.toString().replace(/\/$/, "");
 }
 
 async function bapRequest(method, url, body) {
+  // Defense in depth: every BAP request (and therefore the bearer token)
+  // goes to the configured base origin only, whatever URL a caller or a
+  // discovery document produced. Redirects are refused rather than
+  // followed, so a 3xx cannot bounce the token to another origin either.
+  const base = requireBaseUrl();
+  const target = new URL(url);
+  if (target.origin !== base.origin) {
+    throw new BapError(`Refusing cross-origin BAP request to ${target.origin}; only ${base.origin} is allowed and auth is never sent cross-origin.`);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   let res;
@@ -208,6 +309,7 @@ async function bapRequest(method, url, body) {
     res = await fetch(url, {
       method,
       signal: controller.signal,
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         accept: "application/json",
@@ -306,7 +408,11 @@ function agentCard({ discovery, capabilities }) {
     url: `${PUBLIC_URL}/a2a`,
     protocolVersion: "0.3",
     preferredTransport: "JSONRPC",
-    capabilities: { streaming: false, pushNotifications: false, stateTransitionHistory: true },
+    // extendedAgentCard is the 1.0 field; stateTransitionHistory and
+    // supportsAuthenticatedExtendedCard are legacy 0.3 spellings.
+    capabilities: { streaming: false, pushNotifications: false, extendedAgentCard: false, stateTransitionHistory: true },
+    securitySchemes: A2A_AUTH_TOKEN ? { bearerAuth: { type: "http", scheme: "bearer" } } : {},
+    securityRequirements: A2A_AUTH_TOKEN ? [{ bearerAuth: [] }] : [],
     defaultInputModes: ["application/json", "text/plain"],
     defaultOutputModes: ["application/json", "text/plain"],
     skills,
@@ -404,6 +510,7 @@ function newTask(contextId) {
     statusData: undefined,
     quote: null,
     approval: null,
+    approver: null, // approver used at approve time; signs cancel ownership proof
     receipt: null,
     cancellation: null,
     createdAt: new Date().toISOString(),
@@ -421,7 +528,14 @@ function transition(task, state, statusText, statusData) {
   task.history.push({ state, at: task.updatedAt, note: statusText });
 }
 
-function renderTask(task, dialect) {
+const MAX_HISTORY_LENGTH = 100;
+
+function renderTask(task, dialect, { historyLength, includeArtifacts = true } = {}) {
+  const historyLimit =
+    historyLength === undefined || historyLength === null
+      ? null
+      : Math.min(MAX_HISTORY_LENGTH, Math.max(0, Math.floor(historyLength) || 0));
+  const history = historyLimit === 0 ? [] : task.history.slice(-(historyLimit ?? MAX_HISTORY_LENGTH));
   return {
     id: task.id,
     contextId: task.contextId,
@@ -430,8 +544,8 @@ function renderTask(task, dialect) {
       message: agentMessage(task.statusText, task.statusData, dialect, task),
       timestamp: task.updatedAt,
     },
-    artifacts: task.artifacts.map((a) => artifact(a.name, a.description, a.data, dialect, a.text)),
-    history: task.history.map((h) => ({
+    artifacts: includeArtifacts ? task.artifacts.map((a) => artifact(a.name, a.description, a.data, dialect, a.text)) : [],
+    history: history.map((h) => ({
       messageId: randomUUID(),
       role: dialect === "1.0" ? "ROLE_AGENT" : "agent",
       parts: [textPart(`[${h.at}] ${stateName(h.state, dialect)} — ${h.note}`, dialect)],
@@ -502,6 +616,22 @@ function buildApproval(task, payload) {
   }
   const expires_at = payload.expires_at ?? quote.expires_at;
   if (typeof expires_at !== "string" || Number.isNaN(Date.parse(expires_at))) fail('"expires_at" must be an ISO 8601 date-time.');
+  if (expires_at !== quote.expires_at) {
+    fail(`"expires_at" must equal the quote's expires_at (${quote.expires_at}).`);
+  }
+  // Canonical cap: scope.max_amount and the payment amount_cap must
+  // each exactly equal quote.payment.amount_cap.
+  const cap = quote.payment?.amount_cap;
+  if (!cap) fail("Quote carries no payment.amount_cap; refusing to approve without the canonical cap.");
+  if (!moneyEqual(max_amount, cap)) {
+    fail(
+      `scope.max_amount ${max_amount.amount_minor} ${max_amount.currency} must exactly equal ` +
+      `the quote payment amount_cap ${cap.amount_minor} ${cap.currency}.`,
+    );
+  }
+  if (payload.business !== undefined && canonical(payload.business) !== canonical(quote.business)) {
+    fail('"business" does not equal quote.business; refusing to approve a different business.');
+  }
   const approval_method = payload.approval_method ?? "explicit_confirmation";
   if (!["explicit_confirmation", "biometric", "passkey", "delegated_mandate"].includes(approval_method)) {
     fail('"approval_method" is not a recognized approval method.');
@@ -511,20 +641,43 @@ function buildApproval(task, payload) {
     const payment = requireObject(payload, "payment_authorization");
     const paymentHash = requireHash(payment, "commitment_hash");
     if (paymentHash.value !== commitment_hash.value) fail("Payment authorization must be bound to the same commitment_hash as the approval.");
+    const amount_cap = requireMoney(payment, "amount_cap");
+    if (!moneyEqual(amount_cap, cap)) {
+      fail(
+        `payment_authorization.amount_cap ${amount_cap.amount_minor} ${amount_cap.currency} must exactly equal ` +
+        `the quote payment amount_cap ${cap.amount_minor} ${cap.currency}.`,
+      );
+    }
+    const binding = {
+      quote_id: quote.quote_id,
+      business: quote.business,
+      payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      purpose: paymentPurposeForQuote(quote),
+      valid_until: quote.expires_at,
+    };
+    for (const [field, expected] of Object.entries(binding)) {
+      if (payment[field] !== undefined && canonical(payment[field]) !== canonical(expected)) {
+        fail(`payment_authorization.${field} does not match the quote/approver binding; refusing to approve.`);
+      }
+    }
     payment_authorization = {
       authorization_id: requireString(payment, "authorization_id"),
+      ...binding,
       method: requireString(payment, "method"),
       ...(payment.provider ? { provider: payment.provider } : {}),
       token_reference: requireString(payment, "token_reference"),
-      amount_cap: requireMoney(payment, "amount_cap"),
+      amount_cap: cap,
       commitment_hash: paymentHash,
       status: requireString(payment, "status"),
     };
   }
+  task.approver = { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform };
   return signDoc({
+    protocol_version: "0.1",
     approval_id: randomUUID(),
     quote_id: quote.quote_id,
     capability_id: quote.capability_id,
+    business: quote.business,
     commitment_hash,
     approver: { type: approver.type, pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
     approved_at: new Date().toISOString(),
@@ -532,16 +685,14 @@ function buildApproval(task, payload) {
     single_use: true,
     nonce: `nonce-${randomUUID()}`,
     scope: {
-      max_amount,
+      max_amount: cap,
       data_fields_consented: scope.data_fields_consented,
       ...(scope.purpose ? { purpose: scope.purpose } : {}),
     },
     approval_method,
     ...(payment_authorization ? { payment_authorization } : {}),
     extensions: {
-      "org.businessagentprotocol.reference": {
-        agent_signing_key: { key_id: agentKeyId, algorithm: "Ed25519", public_key: agentPublicKeyB64Url, status: "active" },
-      },
+      "org.businessagentprotocol.reference": { agent_signing_key: agentSigningKey() },
     },
   });
 }
@@ -745,11 +896,22 @@ async function cancelTask(task, params) {
           "Confirm the cancellation (and its refund terms in the receipt) with the user first.",
       );
     }
+    const approver =
+      params?.metadata?.approver ?? params?.approver ?? task.approver ?? task.approval?.approver;
+    if (!approver?.pseudonymous_id || !approver?.platform) {
+      fail(
+        "Refusing to cancel without the approver who approved this task: cancel requires a signed " +
+        "ownership proof for the original approver (pass metadata.approver {pseudonymous_id, platform}).",
+      );
+    }
     const { discovery, actionsUrl } = await business();
-    const cancellation = await bapRequest("POST", `${actionsUrl}/cancel`, {
-      receipt_id: task.receipt.receipt_id,
-      idempotency_key: params?.metadata?.idempotency_key ?? `a2a-cancel-${task.id}`,
-    });
+    const cancellation = await bapRequest("POST", `${actionsUrl}/cancel`, signedReceiptAction(
+      "cancel",
+      task.receipt.receipt_id,
+      params?.metadata?.idempotency_key ?? `a2a-cancel-${task.id}`,
+      approver,
+      params?.metadata?.reason ?? params?.reason,
+    ));
     if (!verifyBusinessDoc(cancellation, discovery.signing_keys, { archival: true })) {
       fail("Cancellation receipt signature does not verify against the business signing keys.");
     }
@@ -831,12 +993,16 @@ async function dispatch(method, params, dialect) {
     }
     return dialect === "1.0" ? { task: renderTask(task, dialect) } : renderTask(task, dialect);
   }
+  // GetTask/CancelTask return the bare Task in both dialects; only
+  // SendMessage wraps it ({task: ...} is the 1.0 SendMessageResponse
+  // oneof). Verified against the official @a2a-js/sdk client, which
+  // parses GetTask/CancelTask results directly as Task.
   if (op === "get") {
     const id = params?.id ?? params?.taskId;
     const task = tasks.get(id);
     if (!task) throw new RpcError(-32001, `Task not found: ${String(id)}`);
     await refreshTask(task);
-    return dialect === "1.0" ? { task: renderTask(task, dialect) } : renderTask(task, dialect);
+    return renderTask(task, dialect, { historyLength: params?.historyLength });
   }
   if (op === "cancel") {
     const id = params?.id ?? params?.taskId;
@@ -847,19 +1013,101 @@ async function dispatch(method, params, dialect) {
     } catch (err) {
       throw new RpcError(-32602, err.message, err.body);
     }
-    return dialect === "1.0" ? { task: renderTask(task, dialect) } : renderTask(task, dialect);
+    return renderTask(task, dialect);
   }
-  // list
-  const all = [...tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  return { tasks: all.map((t) => renderTask(t, dialect)) };
+  // list: honor the 1.0 ListTasksRequest filters/pagination, scoped and
+  // capped. Scope: contextId (when given) is an exact-match filter, and
+  // totalSize counts only the filtered scope; reaching this method at
+  // all requires loopback (default bind) or the A2A_AUTH_TOKEN bearer
+  // when one is configured. Invalid filters are errors, never silently
+  // widened to "all tasks". Status arrives as TASK_STATE_* (1.0) or
+  // lowercase-hyphen (0.3). Page size is capped (default 50, max 100),
+  // historyLength is capped in renderTask, and artifacts are omitted
+  // unless includeArtifacts is explicitly true (both dialects).
+  const MAX_LIST_PAGE_SIZE = 100;
+  const DEFAULT_LIST_PAGE_SIZE = 50;
+  if (params?.contextId !== undefined && typeof params.contextId !== "string") {
+    throw new RpcError(-32602, "ListTasks contextId must be a string.");
+  }
+  const wantedState = Object.entries(STATES).find(([, names]) => names.includes(params?.status))?.[0];
+  if (params?.status !== undefined && params.status !== "" && !wantedState) {
+    throw new RpcError(-32602, `ListTasks status is not a recognized task state: ${String(params.status)}`);
+  }
+  if (
+    params?.statusTimestampAfter !== undefined &&
+    params.statusTimestampAfter !== "" &&
+    (typeof params.statusTimestampAfter !== "string" || Number.isNaN(Date.parse(params.statusTimestampAfter)))
+  ) {
+    throw new RpcError(-32602, "ListTasks statusTimestampAfter must be an ISO 8601 date-time.");
+  }
+  if (params?.pageSize !== undefined && (typeof params.pageSize !== "number" || !Number.isFinite(params.pageSize))) {
+    throw new RpcError(-32602, "ListTasks pageSize must be a number.");
+  }
+  let offset = 0;
+  if (params?.pageToken !== undefined && params.pageToken !== "") {
+    if (typeof params.pageToken !== "string" || !/^\d+$/.test(params.pageToken)) {
+      throw new RpcError(-32602, "ListTasks pageToken must be a non-negative integer token from a previous response.");
+    }
+    offset = Number(params.pageToken);
+    if (!Number.isSafeInteger(offset)) throw new RpcError(-32602, "ListTasks pageToken is out of range.");
+  }
+  let filtered = [...tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  if (params?.contextId) filtered = filtered.filter((t) => t.contextId === params.contextId);
+  if (wantedState) filtered = filtered.filter((t) => t.state === wantedState);
+  if (params?.statusTimestampAfter) {
+    filtered = filtered.filter((t) => t.updatedAt >= params.statusTimestampAfter);
+  }
+  const totalSize = filtered.length;
+  const pageSize =
+    params?.pageSize === undefined
+      ? DEFAULT_LIST_PAGE_SIZE
+      : Math.min(MAX_LIST_PAGE_SIZE, Math.max(1, Math.floor(params.pageSize)));
+  const page = filtered.slice(offset, offset + pageSize);
+  return {
+    tasks: page.map((t) =>
+      renderTask(t, dialect, {
+        historyLength: params?.historyLength,
+        includeArtifacts: params?.includeArtifacts === true,
+      }),
+    ),
+    nextPageToken: offset + page.length < totalSize ? String(offset + page.length) : "",
+    pageSize: page.length,
+    totalSize,
+  };
 }
 
 // --- HTTP server ---------------------------------------------------------------
 
-function sendJson(res, status, value) {
+function sendJson(res, status, value, headers = {}) {
   const body = JSON.stringify(value);
-  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body), ...headers });
   res.end(body);
+}
+
+/**
+ * Bearer auth for the adapter itself (A2A_AUTH_TOKEN). When no token is
+ * configured the adapter relies on its loopback-only default bind (or
+ * the operator's explicit HOST choice, warned about at startup). The
+ * comparison is constant-time over digests so token length/content do
+ * not leak through timing.
+ */
+function isAuthorized(req) {
+  if (!A2A_AUTH_TOKEN) return true;
+  const header = String(req.headers.authorization ?? "");
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  if (!match) return false;
+  const presented = createHash("sha256").update(match[1]).digest();
+  const expected = createHash("sha256").update(A2A_AUTH_TOKEN).digest();
+  return timingSafeEqual(presented, expected);
+}
+
+function sendUnauthorized(res) {
+  return sendJson(
+    res,
+    401,
+    { error: "Unauthorized: this A2A adapter requires an Authorization: Bearer <A2A_AUTH_TOKEN> header." },
+    { "www-authenticate": "Bearer" },
+  );
 }
 
 async function readBody(req) {
@@ -877,9 +1125,11 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   try {
     if (req.method === "GET" && url.pathname === "/health") {
-      return sendJson(res, 200, { ok: true, adapter: ADAPTER_NAME, version: ADAPTER_VERSION, bap_base_url: BASE_URL || null });
+      // Unauthenticated liveness only: no business/task details.
+      return sendJson(res, 200, { ok: true, adapter: ADAPTER_NAME, version: ADAPTER_VERSION });
     }
     if (req.method === "GET" && (url.pathname === "/.well-known/agent-card.json" || url.pathname === "/.well-known/agent.json")) {
+      if (!isAuthorized(req)) return sendUnauthorized(res);
       try {
         return sendJson(res, 200, agentCard(await business()));
       } catch (err) {
@@ -887,6 +1137,7 @@ const server = createServer(async (req, res) => {
       }
     }
     if (req.method === "POST" && (url.pathname === "/a2a" || url.pathname === "/")) {
+      if (!isAuthorized(req)) return sendUnauthorized(res);
       let rpc;
       try {
         rpc = JSON.parse(await readBody(req));
@@ -924,9 +1175,17 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
+if (!isLoopbackHost(HOST) && !A2A_AUTH_TOKEN) {
   console.error(
-    `[${ADAPTER_NAME}] A2A adapter on http://127.0.0.1:${PORT} (card: /.well-known/agent-card.json, JSON-RPC: POST /a2a); ` +
-      `bridging BAP business at ${BASE_URL || "(BAP_BASE_URL not set)"}`,
+    `[${ADAPTER_NAME}] WARNING: HOST=${HOST} exposes this adapter beyond loopback with no A2A_AUTH_TOKEN set; ` +
+      "anyone who can reach it can list tasks and drive quote/approve/execute. Set A2A_AUTH_TOKEN (and put TLS in front) before exposing it.",
+  );
+}
+
+server.listen(PORT, HOST, () => {
+  const displayHost = HOST.includes(":") && !HOST.startsWith("[") ? `[${HOST}]` : HOST;
+  console.error(
+    `[${ADAPTER_NAME}] A2A adapter on http://${displayHost}:${PORT} (card: /.well-known/agent-card.json, JSON-RPC: POST /a2a` +
+      `${A2A_AUTH_TOKEN ? ", bearer auth required" : ""}); bridging BAP business at ${BASE_URL || "(BAP_BASE_URL not set)"}`,
   );
 });

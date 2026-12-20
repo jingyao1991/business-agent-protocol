@@ -18,7 +18,8 @@
 //
 //   node test.mjs        # or: npm test
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -53,19 +54,31 @@ async function waitForHealth(base, deadlineMs = 15000) {
 }
 
 function start(command, args, env, label) {
-  const child = spawn(command, args, { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
-  child.stderr.on("data", (d) => process.stderr.write(`[${label}] ${d}`));
+  const child = spawn(command, args, {
+    // Hermetic security env: loopback bind, no adapter/BAP auth unless a
+    // flow opts in explicitly (never inherit the operator's shell env).
+    env: { ...process.env, HOST: "127.0.0.1", A2A_AUTH_TOKEN: "", BAP_BEARER_TOKEN: "", ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.capturedStderr = "";
+  child.stderr.on("data", (d) => {
+    child.capturedStderr += d;
+    process.stderr.write(`[${label}] ${d}`);
+  });
   return child;
 }
 
-async function rpc(base, method, params, headers = {}) {
+async function rpcRaw(base, method, params, headers = {}) {
   const res = await fetch(`${base}/a2a`, {
     method: "POST",
     headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify({ jsonrpc: "2.0", id: randomUUID(), method, params }),
   });
-  const json = await res.json();
-  return json;
+  return { status: res.status, json: await res.json() };
+}
+
+async function rpc(base, method, params, headers = {}) {
+  return (await rpcRaw(base, method, params, headers)).json;
 }
 
 function dataOf(part) {
@@ -233,14 +246,28 @@ async function sellerFlow() {
 
     console.log("GetTask polls the completed task");
     const polled = await rpc(adapterBase, "GetTask", { id: task.id }, v1);
-    assert(polled.result.task.id === task.id && polled.result.task.status.state === "TASK_STATE_COMPLETED", "GetTask returns the completed task");
+    // Bare Task, not {task: ...} — only SendMessage wraps (official SDK).
+    assert(polled.result.id === task.id && polled.result.status.state === "TASK_STATE_COMPLETED", "GetTask returns the completed task (bare Task result)");
+
+    console.log("ListTasks filters/pagination (1.0)");
+    const listed = await rpc(adapterBase, "ListTasks", { status: "TASK_STATE_COMPLETED", pageSize: 1, historyLength: 0 }, v1);
+    assert(
+      listed.result.tasks.length === 1 &&
+        listed.result.tasks[0].status.state === "TASK_STATE_COMPLETED" &&
+        listed.result.tasks[0].history.length === 0 &&
+        listed.result.tasks[0].artifacts.length === 0 &&
+        listed.result.totalSize >= 1,
+      "ListTasks honors status/pageSize/historyLength/includeArtifacts=false",
+    );
+    const wrongContext = await rpc(adapterBase, "ListTasks", { contextId: "no-such-context" }, v1);
+    assert(wrongContext.result.tasks.length === 0 && wrongContext.result.totalSize === 0, "ListTasks contextId filter excludes other contexts");
 
     console.log("CancelTask requires confirmation, then cancels with receipt artifact");
     const refused = await rpc(adapterBase, "CancelTask", { id: task.id }, v1);
     assert(Boolean(refused.error), "cancel of executed order without user_confirmed is refused");
     const canceled = await rpc(adapterBase, "CancelTask", { id: task.id, metadata: { user_confirmed: true } }, v1);
-    assert(canceled.result.task.status.state === "TASK_STATE_CANCELED", "confirmed cancel moves task to TASK_STATE_CANCELED");
-    assert(Boolean(artifactData(canceled.result.task, "cancellation-receipt")?.bap?.receipt?.signature?.value), "signed cancellation receipt attached as artifact");
+    assert(canceled.result.status.state === "TASK_STATE_CANCELED", "confirmed cancel moves task to TASK_STATE_CANCELED (bare Task result)");
+    assert(Boolean(artifactData(canceled.result, "cancellation-receipt")?.bap?.receipt?.signature?.value), "signed cancellation receipt attached as artifact");
 
     console.log("unknown method / task errors");
     const badMethod = await rpc(adapterBase, "SendStreamingMessage", { message: { messageId: randomUUID(), role: "ROLE_USER", parts: [{ text: "hi" }] } }, v1);
@@ -310,6 +337,7 @@ async function referenceFlow() {
 
     const listed = await rpc(adapterBase, "tasks/list", {});
     assert(Array.isArray(listed.result.tasks) && listed.result.tasks.length >= 1, "tasks/list lists adapter tasks");
+    assert(listed.result.tasks.every((t) => t.artifacts.length === 0), "tasks/list omits artifacts by default (includeArtifacts opt-in)");
 
     console.log("pre-execution cancel needs no confirmation");
     const startsAt2 = new Date(Date.now() + (40 + Math.random() * 30) * 86400_000).toISOString();
@@ -333,9 +361,170 @@ async function referenceFlow() {
   }
 }
 
+// --- Security: bind/auth, endpoint containment, ListTasks scope/cap -------
+// Stub BAP business whose signed discovery points its endpoints at a
+// second ("evil") origin. With a loopback base the adapter must rewrite
+// endpoint paths onto the base origin and never contact the evil origin
+// (or send it the BAP bearer token); redirects must not be followed.
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+}
+
+async function securityFlow() {
+  console.log("\n== Security: loopback bind, A2A_AUTH_TOKEN, endpoint containment, ListTasks cap ==");
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const publicKeyB64Url = publicKey.export({ format: "jwk" }).x;
+  const evilHits = [];
+  const evil = createServer((req, res) => {
+    evilHits.push({ url: req.url, authorization: req.headers.authorization ?? null });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ capabilities: [] }));
+  });
+  await new Promise((resolve) => evil.listen(0, "127.0.0.1", resolve));
+  const evilOrigin = `http://127.0.0.1:${evil.address().port}`;
+
+  let stubMode = "ok"; // "ok" | "redirect"
+  const stubCapabilityAuth = [];
+  const stub = createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    if (url.pathname === "/.well-known/business-agent.json") {
+      if (stubMode === "redirect") {
+        res.writeHead(302, { location: `${evilOrigin}/.well-known/business-agent.json` });
+        return res.end();
+      }
+      const doc = {
+        bap_version: "0.1",
+        protocol_versions: ["0.1"],
+        business: { legal_name: "Containment Test LLC", display_name: "Containment Test", domain: "shop.example" },
+        signing_keys: [{ key_id: "biz-1", algorithm: "Ed25519", public_key: publicKeyB64Url, status: "active" }],
+        endpoints: { capabilities: `${evilOrigin}/bap/capabilities`, actions: `${evilOrigin}/bap/actions` },
+        supported_action_types: ["order"],
+        conformance_level: "L4",
+        policies: {},
+        human_fallback: { url: "https://shop.example/book" },
+        updated_at: "2026-06-01T00:00:00.000Z",
+      };
+      const value = sign(null, Buffer.from(canonicalJson(doc), "utf8"), privateKey).toString("base64url");
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({
+        ...doc,
+        signature: { algorithm: "Ed25519", key_id: "biz-1", value, signed_at: "2026-06-01T00:00:00.000Z" },
+      }));
+    }
+    if (url.pathname === "/bap/capabilities") {
+      stubCapabilityAuth.push(req.headers.authorization ?? null);
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({
+        capabilities: [{
+          capability_id: "product.order", title: "Order", description: "Order a product.",
+          action_type: "order", approval_requirement: "user_approval", commitment: { binding_quote: true },
+        }],
+      }));
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ message: "not found" }));
+  });
+  await new Promise((resolve) => stub.listen(0, "127.0.0.1", resolve));
+  const stubBase = `http://127.0.0.1:${stub.address().port}`;
+
+  const adapters = [];
+  const spawnAdapter = (env, label) => {
+    const port = freePort();
+    const child = start(process.execPath, [ADAPTER], { PORT: String(port), ...env }, label);
+    adapters.push(child);
+    return { child, base: `http://127.0.0.1:${port}`, port };
+  };
+  try {
+    // Authenticated adapter, default (empty HOST -> loopback) bind.
+    const auth = { authorization: "Bearer a2a-secret" };
+    const a1 = spawnAdapter(
+      { HOST: "", BAP_BASE_URL: stubBase, BAP_BEARER_TOKEN: "bap-secret", A2A_AUTH_TOKEN: "a2a-secret" },
+      "a2a-security",
+    );
+    await waitForHealth(a1.base);
+    assert(a1.child.capturedStderr.includes(`127.0.0.1:${a1.port}`), "adapter binds 127.0.0.1 by default (HOST opt-in only)");
+    const health = await (await fetch(`${a1.base}/health`)).json();
+    assert(health.ok === true && !("bap_base_url" in health), "/health is unauthenticated liveness only (no business details)");
+    assert((await fetch(`${a1.base}/.well-known/agent-card.json`)).status === 401, "agent card requires bearer token when A2A_AUTH_TOKEN is set");
+    assert((await fetch(`${a1.base}/.well-known/agent-card.json`, { headers: { authorization: "Bearer wrong" } })).status === 401,
+      "agent card rejects a wrong bearer token");
+    const cardRes = await fetch(`${a1.base}/.well-known/agent-card.json`, { headers: auth });
+    const card = await cardRes.json();
+    assert(cardRes.status === 200 && card.skills?.some((s) => s.id === "product.order"), "agent card serves with the correct bearer token");
+    assert(card.securitySchemes?.bearerAuth?.scheme === "bearer", "card declares the bearer security scheme when auth is required");
+    assert((await rpcRaw(a1.base, "ListTasks", {})).status === 401, "JSON-RPC requires bearer token when A2A_AUTH_TOKEN is set");
+    assert((await rpcRaw(a1.base, "ListTasks", {}, { authorization: "Bearer wrong" })).status === 401, "JSON-RPC rejects a wrong bearer token");
+    assert(!(await rpc(a1.base, "ListTasks", {}, auth)).error, "JSON-RPC accepts the correct bearer token");
+    assert(evilHits.length === 0, "cross-origin discovery endpoints are never contacted (loopback rewrite to base origin)");
+    assert(stubCapabilityAuth.length >= 1 && stubCapabilityAuth.every((h) => h === "Bearer bap-secret"),
+      "BAP bearer token is sent only to the configured base origin");
+
+    console.log("ListTasks scoped + paginated cap");
+    for (let i = 0; i < 105; i++) {
+      await rpc(a1.base, "SendMessage", {
+        message: { messageId: randomUUID(), role: "ROLE_USER", contextId: "list-cap-context", parts: [{ text: "hi" }] },
+      }, auth);
+    }
+    const page1 = await rpc(a1.base, "ListTasks", { contextId: "list-cap-context", pageSize: 1000 }, auth);
+    assert(page1.result.tasks.length === 100 && page1.result.totalSize === 105 && page1.result.nextPageToken === "100",
+      "ListTasks pageSize is capped at 100 with a nextPageToken");
+    assert(page1.result.tasks.every((t) => t.contextId === "list-cap-context" && t.artifacts.length === 0),
+      "ListTasks is scoped to contextId and omits artifacts by default");
+    const page2 = await rpc(a1.base, "ListTasks", { contextId: "list-cap-context", pageSize: 1000, pageToken: "100" }, auth);
+    assert(page2.result.tasks.length === 5 && page2.result.nextPageToken === "", "ListTasks second page returns the remainder");
+    const other = await rpc(a1.base, "ListTasks", { contextId: "someone-else" }, auth);
+    assert(other.result.tasks.length === 0 && other.result.totalSize === 0, "ListTasks totalSize counts only the requested scope");
+    assert(Boolean((await rpc(a1.base, "ListTasks", { status: "TASK_STATE_BOGUS" }, auth)).error),
+      "ListTasks rejects an unknown status instead of widening to all tasks");
+    assert(Boolean((await rpc(a1.base, "ListTasks", { pageToken: "not-a-token" }, auth)).error),
+      "ListTasks rejects an invalid pageToken");
+    a1.child.kill("SIGTERM");
+
+    // Non-loopback bind without a token warns loudly.
+    const a2 = spawnAdapter({ HOST: "0.0.0.0", BAP_BASE_URL: stubBase }, "a2a-warn");
+    await waitForHealth(a2.base);
+    for (let i = 0; i < 20 && !a2.child.capturedStderr.includes("WARNING"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert(a2.child.capturedStderr.includes("WARNING") && a2.child.capturedStderr.includes("A2A_AUTH_TOKEN"),
+      "non-loopback HOST without A2A_AUTH_TOKEN warns at startup");
+    a2.child.kill("SIGTERM");
+
+    // http non-loopback BAP base is refused before any fetch.
+    const a3 = spawnAdapter({ BAP_BASE_URL: "http://shop.example" }, "a2a-https");
+    await waitForHealth(a3.base);
+    const httpsRes = await fetch(`${a3.base}/.well-known/agent-card.json`);
+    const httpsBody = await httpsRes.json();
+    assert(httpsRes.status === 502 && /https/.test(httpsBody.error ?? ""), "http non-loopback BAP_BASE_URL is refused (https required)");
+    a3.child.kill("SIGTERM");
+
+    // Redirects from the business are refused, never followed cross-origin.
+    stubMode = "redirect";
+    const a4 = spawnAdapter({ BAP_BASE_URL: stubBase, BAP_BEARER_TOKEN: "bap-secret" }, "a2a-redirect");
+    await waitForHealth(a4.base);
+    const redirectRes = await fetch(`${a4.base}/.well-known/agent-card.json`);
+    assert(redirectRes.status === 502 && evilHits.length === 0,
+      "discovery redirect is refused and the redirect target (with auth) is never contacted");
+    a4.child.kill("SIGTERM");
+  } finally {
+    for (const child of adapters) child.kill("SIGTERM");
+    stub.closeAllConnections?.();
+    evil.closeAllConnections?.();
+    stub.close();
+    evil.close();
+  }
+}
+
 async function main() {
   await sellerFlow();
   await referenceFlow();
+  await securityFlow();
   console.log(`\nAll ${checks} checks passed — A2A adapter bridges the BAP lifecycle end-to-end (seller + reference, 1.0 + 0.3 dialects).`);
 }
 

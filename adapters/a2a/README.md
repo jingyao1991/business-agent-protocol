@@ -51,7 +51,7 @@ node test.mjs        # or: npm test
 | `GET /.well-known/agent-card.json` | Agent Card generated from BAP discovery + capabilities (cached 30s). |
 | `GET /.well-known/agent.json` | Legacy A2A 0.3 alias for the same card. |
 | `POST /a2a` | JSON-RPC 2.0 endpoint (also `POST /`). |
-| `GET /health` | Liveness + which BAP business is bridged. |
+| `GET /health` | Unauthenticated liveness only (no business/task details). |
 
 JSON-RPC methods — A2A 1.0 names, with 0.3 aliases accepted:
 
@@ -60,14 +60,16 @@ JSON-RPC methods — A2A 1.0 names, with 0.3 aliases accepted:
 | `SendMessage` | `message/send` | Start a task (quote/search) or continue one (`message.taskId`: approve/execute). |
 | `GetTask` | `tasks/get` | Poll a task; refreshes BAP status when a receipt exists. |
 | `CancelTask` | `tasks/cancel` | Cancel; post-execution requires `metadata.user_confirmed: true`. |
-| `ListTasks` | `tasks/list` | Tasks known to this adapter process. |
+| `ListTasks` | `tasks/list` | Tasks known to this adapter process, scoped by the exact-match `contextId` filter when given (`totalSize` counts only that scope); 1.0 `status`/`statusTimestampAfter` filters honored, invalid filters rejected rather than widened. Pagination is capped (`pageSize` default 50, max 100; `historyLength` max 100) and artifacts are omitted unless `includeArtifacts: true`. |
 
 Dialect is chosen per request: `A2A-Version: 1.0` / `0.3` header if
 present, else the method name (`message/send` → 0.3 shapes:
 `input-required`, `kind`-tagged parts; `SendMessage` → 1.0 shapes:
 `TASK_STATE_INPUT_REQUIRED`, `ROLE_USER`, `{text}`/`{data}` parts).
-1.0 results wrap the task as `{task: {...}}`; 0.3 returns the task
-directly, per each generation's convention.
+Only 1.0 `SendMessage` wraps the task as `{task: {...}}` (the
+`SendMessageResponse` oneof); `GetTask`/`CancelTask` return the bare
+Task in both dialects — verified against the official SDK client,
+which parses those results directly as `Task`.
 
 ## Message convention
 
@@ -177,6 +179,21 @@ that fails verification fails the task instead of being passed through as
 trustworthy. An unverifiable discovery document is refused outright
 (card endpoint returns 502).
 
+Endpoint-origin containment: `BAP_BASE_URL` must use https unless it is
+a loopback development base, and discovery endpoints must be https and
+same-origin with the base — cross-origin, subdomain, other-port, and
+http-downgrade endpoints are refused even when validly signed. Against
+a loopback base, canonical endpoint pathnames are rewritten onto the
+base origin (same host/port) and the named public host is never
+contacted. The BAP bearer token is sent only to the configured base
+origin, and redirects are refused rather than followed.
+
+The adapter binds `127.0.0.1` by default; set `HOST` explicitly to
+expose it further. With `A2A_AUTH_TOKEN` set, the Agent Card and
+JSON-RPC endpoints require that bearer token (`/health` stays
+unauthenticated liveness). Binding a non-loopback `HOST` without
+`A2A_AUTH_TOKEN` prints a startup warning.
+
 ## Agent Card generation
 
 Skills are generated 1:1 from BAP capabilities (`id` = `capability_id`,
@@ -206,11 +223,13 @@ input-required multi-turn, text/data parts, artifacts, history.
   the adapter verifies. Signing the card with the business key (or a
   delegated adapter key) is future work.
 - Authenticated extended card (`GetExtendedAgentCard`) —
-  `supportsAuthenticatedExtendedCard: false`.
+  `capabilities.extendedAgentCard: false` (legacy
+  `supportsAuthenticatedExtendedCard: false` also on the card).
 - gRPC and HTTP+JSON bindings — JSON-RPC only.
-- A2A security schemes / OAuth on the adapter endpoint itself — put the
-  adapter behind your own auth/TLS; `BAP_BEARER_TOKEN` only authenticates
-  the adapter *to the business*.
+- OAuth on the adapter endpoint itself — a static bearer token
+  (`A2A_AUTH_TOKEN`, declared on the card when set) is supported; put
+  TLS in front for anything beyond loopback. `BAP_BEARER_TOKEN` only
+  authenticates the adapter *to the business*.
 - Durable tasks — in-memory per process, like the other adapters; a
   restart loses task records (the BAP receipt remains fetchable from the
   business by `receipt_id`).
@@ -220,16 +239,29 @@ input-required multi-turn, text/data parts, artifacts, history.
 Also note the versioning reality: A2A 1.0 (2026) renamed methods
 (`message/send` → `SendMessage`), states (`input-required` →
 `TASK_STATE_INPUT_REQUIRED`), roles, and part shapes vs 0.3. This
-adapter speaks both dialects and picks per request, but it has not been
-run against the official A2A conformance suite or SDKs — treat wire
-compatibility as best-effort until it has.
+adapter speaks both dialects and picks per request.
+
+**Official SDK interop (2026-12-20):** driven end-to-end with the
+official `@a2a-js/sdk` 1.3.0 client — 1.0 transport and the SDK's
+v0.3 compat transport — through quote → input-required → refused
+approval → approve+execute → receipt → get/list/cancel, all passing
+(`interop-sdk.mjs` in this directory reproduces it; needs the SDK
+installed separately, adapter stays zero-dependency). The run
+exposed and fixed three wire bugs: `GetTask`/`CancelTask` result
+wrapping, ignored `ListTasks` filters/pagination, and missing 1.0
+card fields. It has **not** been run against the official A2A
+conformance suite — SDK client interop is not certification. See
+[`docs/CONFORMANCE-BY-BINDING.md`](../../docs/CONFORMANCE-BY-BINDING.md)
+§3/§7.
 
 ## Environment
 
 | Variable | Meaning |
 |---|---|
-| `BAP_BASE_URL` | Required. Base URL of the BAP business, e.g. `http://127.0.0.1:8791` or `https://shop.example`. Discovery is read from `/.well-known/business-agent.json`; localhost bases map canonical endpoint pathnames onto the local origin (same rule as the reference client). |
+| `BAP_BASE_URL` | Required. Base URL of the BAP business, e.g. `http://127.0.0.1:8791` or `https://shop.example` (https required for non-loopback; discovery endpoints must be same-origin, loopback bases rewrite canonical endpoint pathnames onto the base origin). Discovery is read from `/.well-known/business-agent.json`. |
+| `HOST` | Adapter listen host. Default `127.0.0.1` (loopback only); set explicitly (e.g. `0.0.0.0`) to expose beyond this machine. |
 | `PORT` | Adapter listen port. Default `8795`. |
+| `A2A_AUTH_TOKEN` | Optional. If set, Agent Card + JSON-RPC require `Authorization: Bearer <token>`. Warned about at startup if `HOST` is non-loopback and this is unset. Never logged. |
 | `A2A_PUBLIC_URL` | Public base URL of this adapter for card interface URLs. Default `http://127.0.0.1:<PORT>`. Set this in production. |
 | `BAP_BEARER_TOKEN` | Optional bearer token sent on BAP requests (e.g. PAP/OAuth session). Never logged. |
 | `BAP_AGENT_KEY_ID` | `key_id` for the approval signing key. Default `bap-a2a-adapter-1`. |
