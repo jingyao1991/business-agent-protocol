@@ -306,3 +306,17 @@ these survive local law is a review item, not an assumption.
 7. Data-protection roles, retention vs. evidence-retention conflict.
 8. Accessibility and discrimination law for approval surfaces and
    abuse-escalation criteria.
+
+## 11. Implementation note (Draft 0.1)
+
+`payments/mock-provider.mjs` is the reference enforcement of §§1–2 and
+§5: cap bound to one `commitment_hash`, single-use authorization,
+idempotent capture, refund state machine with partial refunds, and
+evidence-bundle assembly that verifies the hash chain before emitting
+(a broken chain is `bap.dispute.evidence_incomplete` with a per-check
+report). Proven by `conformance/payment-hardening.mjs` in CI. Wire
+error codes are `bap.payment.<code>` / `bap.dispute.<code>`; §9 lists
+the suffixes. Amounts on the wire are integer minor units
+(`common.schema.json` `money`), superseding the decimal-string
+illustration in §1. Mandates/AP2 (§3) and real rails remain
+unimplemented; the mock moves no money.
