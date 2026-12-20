@@ -1,9 +1,25 @@
 // Reference Business Agent Protocol business server.
 // Example business: an appointment/reservation studio ("Northwind Studio").
-// Zero dependencies: Node.js builtins only. State is in-memory by design —
-// this demonstrates protocol semantics, not production storage.
+// Zero dependencies: Node.js builtins only.
 //
 //   node src/server.ts            # listens on PORT (default 8787)
+//
+// State: in-memory by default. Set BAP_STATE_FILE=/path/to/state.jsonl to
+// enable durable state: an append-only JSONL transaction log (parent
+// directories are created, file mode 0600 — it contains the signing key).
+// Every state mutation (quote issued, approval recorded, execution,
+// cancellation) is appended as one JSON line and fsynced BEFORE the
+// in-memory state changes and before the success response, so a failed
+// append is a 500 with no state change. On startup the log is replayed,
+// rebuilding quotes, approvals/nonces, executions, receipts, idempotency
+// keys, booked slots, cancellations, and lifecycle events. The first
+// record is a meta record holding the signing key (PKCS8 PEM) and key_id,
+// so a restart reuses the same key and earlier discovery/receipt
+// signatures keep verifying (an explicitly configured BAP_KEY_FILE /
+// BAP_PRIVATE_KEY_PEM still wins for the active signer and supersedes the
+// meta record). A torn final line (partial JSON, no trailing newline, as
+// from a crash mid-append) is truncated and ignored on startup; a corrupt
+// complete line fails startup loudly rather than serving partial state.
 //
 // Every object on the wire is shaped exactly by the normative JSON Schemas
 // in schemas/ (discovery, capability, quote, approval, receipt,
@@ -25,23 +41,38 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  fsyncSync,
+  fstatSync,
+  ftruncateSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  writeSync,
+} from "node:fs";
+import { dirname, resolve } from "node:path";
+import {
   PROTOCOL_VERSION,
   CAPABILITY_ID,
   BUSINESS_DOMAIN,
   BUSINESS_LEGAL_NAME,
   PUBLIC_ORIGIN,
   generateKeyPair,
-  signingKey,
+  loadKeySet,
+  publicSigningKeys,
+  exportPrivateKeyPem,
+  keyPairFromPrivateKeyPem,
   commitmentHash,
   sha256Hash,
   hashesEqual,
   signDoc,
   verifyDoc,
 } from "./protocol.ts";
-import type { ErrorCategory, Hash, Money, Signature } from "./protocol.ts";
+import type { ErrorCategory, Hash, KeyPair, Money, Signature } from "./protocol.ts";
 
 const PORT = Number(process.env.PORT ?? 8787);
-const key = generateKeyPair(process.env.BAP_KEY_ID ?? "northwind-2026-1");
 // BAP_QUOTE_TTL_MS is a test hook (conformance/adversarial.mjs spawns a
 // short-TTL instance to exercise quote expiry); default 5 minutes.
 const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 5 * 60 * 1000) || 5 * 60 * 1000);
@@ -70,6 +101,369 @@ const bookedSlots = new Set<string>(); // `${service_id}@${starts_at}`
 const cancellations = new Map<string, Doc>(); // receipt_id -> cancellation receipt
 const eventsByReceipt = new Map<string, Doc[]>(); // receipt_id -> lifecycle events
 let eventSequence = 0;
+
+// --- Durable state: append-only JSONL transaction log (BAP_STATE_FILE) ---
+// One record per state mutation. Handlers build the full record (signed
+// docs and lifecycle events included), commit() appends + fsyncs it, and
+// only then applyRecord() mutates the in-memory maps above — so a failed
+// append surfaces as a 500 with no state change, and the success response
+// is never sent for a mutation that is not durable. Startup replay runs
+// the same applyRecord() over the log, rebuilding every map. Handlers are
+// synchronous after the request body is read, so check -> append -> apply
+// cannot interleave with another request.
+type StateRecord =
+  | { type: "meta"; version: 1; key_id: string; private_key_pem: string; created_at: string }
+  | { type: "quote_issued"; quote: Doc }
+  | { type: "approval_recorded"; approval: Doc }
+  | {
+      type: "execution_completed";
+      receipt: Doc;
+      idempotency_key: string;
+      payload_hash: string;
+      slot: string;
+      events: Doc[];
+    }
+  | { type: "cancellation_completed"; receipt_id: string; cancellation: Doc; slot: string; event: Doc };
+
+const isRecordObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+function recordField(record: Record<string, unknown>, field: string, where: string): string {
+  const value = record[field];
+  if (typeof value !== "string" || !value) throw new Error(`${where}: record field "${field}" must be a non-empty string`);
+  return value;
+}
+
+function recordDoc(record: Record<string, unknown>, field: string, where: string): Doc {
+  const value = record[field];
+  if (!isRecordObject(value)) throw new Error(`${where}: record field "${field}" must be an object`);
+  return value as Doc;
+}
+
+function applyEvent(event: Doc, receiptId: string, where: string): void {
+  if (typeof event.event_id !== "string" || !event.event_id) {
+    throw new Error(`${where}: lifecycle event is missing event_id`);
+  }
+  if (event.sequence !== eventSequence) {
+    throw new Error(`${where}: lifecycle event sequence ${String(event.sequence)} != expected ${eventSequence}`);
+  }
+  eventSequence++;
+  const prior = eventsByReceipt.get(receiptId) ?? [];
+  prior.push(event);
+  eventsByReceipt.set(receiptId, prior);
+}
+
+/** Apply one transaction record to the in-memory state (live commit + replay). */
+function applyRecord(raw: unknown, where: string): void {
+  if (!isRecordObject(raw)) throw new Error(`${where}: state record must be a JSON object`);
+  switch (raw.type) {
+    case "meta":
+      return; // signing key only; handled during startup, no map state
+    case "quote_issued": {
+      const quote = recordDoc(raw, "quote", where);
+      const quoteId = recordField(quote, "quote_id", where);
+      if (quotes.has(quoteId)) throw new Error(`${where}: duplicate quote_id ${quoteId}`);
+      quotes.set(quoteId, quote);
+      return;
+    }
+    case "approval_recorded": {
+      const approval = recordDoc(raw, "approval", where);
+      const approvalId = recordField(approval, "approval_id", where);
+      const quoteId = recordField(approval, "quote_id", where);
+      const nonce = recordField(approval, "nonce", where);
+      if (!quotes.has(quoteId)) throw new Error(`${where}: approval for unknown quote_id ${quoteId}`);
+      if (approvals.has(approvalId) || approvalNonces.has(nonce) || approvalByQuote.has(quoteId)) {
+        throw new Error(`${where}: duplicate approval ${approvalId} (id, nonce, or quote already recorded)`);
+      }
+      approvals.set(approvalId, approval);
+      approvalNonces.add(nonce);
+      approvalByQuote.set(quoteId, approvalId);
+      return;
+    }
+    case "execution_completed": {
+      const receipt = recordDoc(raw, "receipt", where);
+      const receiptId = recordField(receipt, "receipt_id", where);
+      const quoteId = recordField(receipt, "quote_id", where);
+      const approvalId = recordField(receipt, "approval_id", where);
+      const idempotencyKey = recordField(raw, "idempotency_key", where);
+      const payloadHash = recordField(raw, "payload_hash", where);
+      const slot = recordField(raw, "slot", where);
+      if (!Array.isArray(raw.events) || raw.events.some((e) => !isRecordObject(e))) {
+        throw new Error(`${where}: execution record events must be an array of objects`);
+      }
+      // Validate event sequences up front so apply cannot fail half-way.
+      (raw.events as Doc[]).forEach((event, i) => {
+        if (typeof event.event_id !== "string" || !event.event_id || event.sequence !== eventSequence + i) {
+          throw new Error(`${where}: lifecycle event sequence ${String(event.sequence)} != expected ${eventSequence + i}`);
+        }
+      });
+      if (!quotes.has(quoteId) || !approvals.has(approvalId)) {
+        throw new Error(`${where}: execution for unknown quote/approval (${quoteId}/${approvalId})`);
+      }
+      if (receipts.has(receiptId) || executedQuotes.has(quoteId) || consumedApprovals.has(approvalId) ||
+          idempotency.has(idempotencyKey) || bookedSlots.has(slot)) {
+        throw new Error(`${where}: duplicate execution (receipt, quote, approval, idempotency key, or slot)`);
+      }
+      bookedSlots.add(slot);
+      executedQuotes.add(quoteId);
+      consumedApprovals.add(approvalId);
+      receipts.set(receiptId, receipt);
+      idempotency.set(idempotencyKey, { payload_hash: payloadHash, receipt_id: receiptId });
+      for (const event of raw.events as Doc[]) applyEvent(event, receiptId, where);
+      return;
+    }
+    case "cancellation_completed": {
+      const receiptId = recordField(raw, "receipt_id", where);
+      const cancellation = recordDoc(raw, "cancellation", where);
+      const cancellationId = recordField(cancellation, "receipt_id", where);
+      const slot = recordField(raw, "slot", where);
+      const event = recordDoc(raw, "event", where);
+      if (typeof event.event_id !== "string" || !event.event_id || event.sequence !== eventSequence) {
+        throw new Error(`${where}: lifecycle event sequence ${String(event.sequence)} != expected ${eventSequence}`);
+      }
+      if (!receipts.has(receiptId)) throw new Error(`${where}: cancellation for unknown receipt_id ${receiptId}`);
+      if (cancellations.has(receiptId) || receipts.has(cancellationId)) {
+        throw new Error(`${where}: duplicate cancellation for receipt_id ${receiptId}`);
+      }
+      bookedSlots.delete(slot);
+      cancellations.set(receiptId, cancellation);
+      receipts.set(cancellationId, cancellation);
+      applyEvent(event, receiptId, where);
+      return;
+    }
+    default:
+      throw new Error(`${where}: unknown state record type ${JSON.stringify(raw.type)}`);
+  }
+}
+
+interface StateStore {
+  append(record: StateRecord): void;
+}
+
+let stateStore: StateStore | null = null;
+
+/**
+ * Persist-then-apply one mutation. With no BAP_STATE_FILE this is just the
+ * apply (the original in-memory behavior). A failed append throws before
+ * any in-memory change, which the router maps to a 500.
+ */
+function commit(record: StateRecord): void {
+  stateStore?.append(record);
+  applyRecord(record, "live transaction");
+}
+
+function metaRecord(key: KeyPair): StateRecord {
+  return {
+    type: "meta",
+    version: 1,
+    key_id: key.key_id,
+    private_key_pem: exportPrivateKeyPem(key),
+    created_at: new Date().toISOString(),
+  };
+}
+
+function parseMetaKey(record: Record<string, unknown>, where: string): KeyPair {
+  if (record.version !== 1) throw new Error(`${where}: unsupported meta record version ${JSON.stringify(record.version)}`);
+  const keyId = recordField(record, "key_id", where);
+  const pem = recordField(record, "private_key_pem", where);
+  try {
+    return keyPairFromPrivateKeyPem(keyId, pem);
+  } catch (err) {
+    throw new Error(`${where}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Open (creating parent dirs and the 0600 file if needed), repair a torn
+ * final line, and replay the log into the in-memory maps. Returns the
+ * store plus the signing key from the latest meta record, if any.
+ * Throws on any corrupt complete line: serving partial state silently
+ * would break single-use/idempotency guarantees, so startup fails loudly.
+ */
+function openStateStore(file: string): { store: StateStore; metaKey: KeyPair | null } {
+  const path = resolve(file);
+  mkdirSync(dirname(path), { recursive: true });
+  const existed = existsSync(path);
+  const fd = openSync(path, "a+", 0o600);
+  let broken = false;
+  const store: StateStore = {
+    append(record: StateRecord): void {
+      if (broken) throw new Error(`state file ${path} is unwritable after a failed append; restart required`);
+      const line = Buffer.from(JSON.stringify(record) + "\n", "utf8");
+      const start = fstatSync(fd).size;
+      try {
+        let written = 0;
+        while (written < line.length) {
+          const n = writeSync(fd, line, written, line.length - written, null);
+          if (n <= 0) throw new Error(`short write to state file ${path}`);
+          written += n;
+        }
+        fsyncSync(fd);
+      } catch (err) {
+        // Roll back any partial bytes so the next append does not turn
+        // them into a corrupt non-final line; if even that fails, refuse
+        // further mutations rather than corrupt the log.
+        try {
+          ftruncateSync(fd, start);
+          fsyncSync(fd);
+        } catch {
+          broken = true;
+        }
+        throw err;
+      }
+    },
+  };
+  try {
+    fchmodSync(fd, 0o600); // the log holds the signing key; tighten pre-existing files too
+    if (!existed) {
+      // Make the file's creation itself durable (best effort).
+      try {
+        const dirFd = openSync(dirname(path), "r");
+        try {
+          fsyncSync(dirFd);
+        } finally {
+          closeSync(dirFd);
+        }
+      } catch { /* directory fsync unsupported on some filesystems */ }
+    }
+    const size = fstatSync(fd).size;
+    let content = Buffer.alloc(size);
+    let read = 0;
+    while (read < size) {
+      const n = readSync(fd, content, read, size - read, read);
+      if (n <= 0) throw new Error(`short read from state file ${path}`);
+      read += n;
+    }
+    let needsNewline = false;
+    if (size > 0 && content[size - 1] !== 0x0a) {
+      const lastNewline = content.lastIndexOf(0x0a);
+      const tail = content.subarray(lastNewline + 1).toString("utf8");
+      let tailIsComplete = true;
+      try {
+        JSON.parse(tail);
+      } catch {
+        tailIsComplete = false;
+      }
+      if (tailIsComplete) {
+        // Complete record whose trailing newline never landed; keep it and
+        // normalize below so the next append starts on its own line.
+        needsNewline = true;
+      } else {
+        // Torn final line (crash mid-append): truncate it away before any
+        // new append can make it a corrupt non-final line.
+        console.error(`[reference] truncating torn final line (${size - lastNewline - 1} bytes) in state file ${path}`);
+        ftruncateSync(fd, lastNewline + 1);
+        fsyncSync(fd);
+        content = content.subarray(0, lastNewline + 1);
+      }
+    }
+    const lines = content.toString("utf8").split("\n");
+    if (lines[lines.length - 1] === "") lines.pop();
+    let metaKey: KeyPair | null = null;
+    lines.forEach((line, index) => {
+      const where = `state file ${path} line ${index + 1}`;
+      let record: unknown;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        throw new Error(`${where}: corrupt JSON line; refusing to start with partial state`);
+      }
+      if (!isRecordObject(record)) throw new Error(`${where}: state record must be a JSON object`);
+      if (index === 0 && record.type !== "meta") {
+        throw new Error(`${where}: first state record must be the meta (signing key) record`);
+      }
+      if (record.type === "meta") metaKey = parseMetaKey(record, where); // later meta supersedes (key rotation)
+      applyRecord(record, where);
+    });
+    if (needsNewline) {
+      writeSync(fd, "\n", null, "utf8");
+      fsyncSync(fd);
+    }
+    return { store, metaKey };
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
+}
+
+/**
+ * Resolve the signing key set, replaying durable state first when
+ * BAP_STATE_FILE is set. Precedence: an explicitly configured key
+ * (BAP_KEY_FILE / BAP_PRIVATE_KEY_PEM) is the active signer and supersedes
+ * the state file's meta record; otherwise the meta record's key is reused
+ * across restarts, and on first creation a fresh key is generated and
+ * persisted in the meta record before serving.
+ */
+function initKeySet(): { keys: KeyPair[]; active: KeyPair } {
+  const keyId = process.env.BAP_KEY_ID ?? "northwind-2026-1";
+  const stateFile = process.env.BAP_STATE_FILE || undefined;
+  if (!stateFile) {
+    return loadKeySet({ file: process.env.BAP_KEY_FILE, privateKeyPem: process.env.BAP_PRIVATE_KEY_PEM, keyId, label: "reference" });
+  }
+  const opened = openStateStore(stateFile);
+  stateStore = opened.store;
+  const metaKey = opened.metaKey;
+  if (process.env.BAP_KEY_FILE || process.env.BAP_PRIVATE_KEY_PEM) {
+    const configured = loadKeySet({ file: process.env.BAP_KEY_FILE, privateKeyPem: process.env.BAP_PRIVATE_KEY_PEM, keyId, label: "reference" });
+    const clash = metaKey && configured.keys.find((k) => k.key_id === metaKey.key_id && k.public_key !== metaKey.public_key);
+    if (clash) {
+      throw new Error(`signing key ${metaKey.key_id} in state file ${resolve(stateFile)} differs from the configured key with the same key_id`);
+    }
+    if (!metaKey || metaKey.key_id !== configured.active.key_id || metaKey.public_key !== configured.active.public_key) {
+      stateStore.append(metaRecord(configured.active));
+    }
+    const keys = [...configured.keys];
+    if (metaKey && !keys.some((k) => k.key_id === metaKey.key_id)) {
+      // Keep the previous signer discoverable (public only) so receipts it
+      // signed still verify after rotation.
+      keys.push({ ...metaKey, privateKey: null, status: "retiring" });
+    }
+    return { keys, active: configured.active };
+  }
+  if (metaKey) {
+    if (process.env.BAP_KEY_ID && process.env.BAP_KEY_ID !== metaKey.key_id) {
+      console.error(`[reference] BAP_KEY_ID=${process.env.BAP_KEY_ID} ignored; reusing signing key ${metaKey.key_id} from state file ${resolve(stateFile)}`);
+    }
+    return { keys: [metaKey], active: metaKey };
+  }
+  const generated = generateKeyPair(keyId);
+  stateStore.append(metaRecord(generated));
+  console.error(`[reference] generated signing key ${keyId} persisted in state file ${resolve(stateFile)} (0600) — back it up, never commit it`);
+  return { keys: [generated], active: generated };
+}
+
+const keySet = ((): { keys: KeyPair[]; active: KeyPair } => {
+  try {
+    return initKeySet();
+  } catch (err) {
+    console.error(`FATAL: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+})();
+const key = keySet.active;
+
+
+// Extension negotiation (spec/MUST-IGNORE-AND-VERSIONING.md): unknown
+// optional extensions ignored; unknown required extensions refused.
+const SUPPORTED_EXTENSIONS = ["org.businessagentprotocol.reference"];
+function negotiateExtensions(req: IncomingMessage, res: ServerResponse): boolean {
+  res.setHeader("bap-protocol-version", PROTOCOL_VERSION);
+  const raw = req.headers["bap-extensions"];
+  if (!raw) return true;
+  const accepted = [];
+  for (const part of String(raw).split(",")) {
+    const [id, ...params] = part.trim().split(";").map((x) => x.trim());
+    if (!id) continue;
+    if (SUPPORTED_EXTENSIONS.includes(id)) { accepted.push(id); continue; }
+    if (params.includes("required")) {
+      fail(res, 400, "validation", "unsupported_extension",
+        `Required extension ${id} is not supported. Supported: ${SUPPORTED_EXTENSIONS.join(", ")}`);
+      return false;
+    }
+  }
+  if (accepted.length) res.setHeader("bap-extensions-accepted", accepted.join(", "));
+  return true;
+}
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "content-type": "application/json" });
@@ -178,7 +572,10 @@ function validateApproval(body: Record<string, unknown>, quote: Doc): ApprovalPr
   if (approvals.has(body.approval_id) || (typeof body.nonce === "string" && approvalNonces.has(body.nonce))) {
     return problem(409, "consent", "approval_replay", "Approval id/nonce was already recorded; approvals are single-use.");
   }
-  if (approvalByQuote.has(String(quote.quote_id))) {
+  // One live approval per quote; an expired recorded approval may be
+  // superseded (see conformance/faults.mjs clock-skew section).
+  const priorApproval = approvals.get(approvalByQuote.get(String(quote.quote_id)) ?? "");
+  if (priorApproval && Date.parse(String(priorApproval.expires_at)) > Date.now()) {
     return problem(409, "consent", "approval_already_recorded", "This quote already has a recorded approval.");
   }
   if (!hashesEqual(body.commitment_hash, quote.commitment_hash)) {
@@ -204,8 +601,10 @@ function validateApproval(body: Record<string, unknown>, quote: Doc): ApprovalPr
   const now = Date.now();
   const approvedAt = Date.parse(String(body.approved_at ?? ""));
   const expiresAt = Date.parse(String(body.expires_at ?? ""));
-  if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000) {
-    return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time not in the future.");
+  // Symmetric ±5min clock-skew tolerance; backdated approvals rejected.
+  if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000 ||
+      approvedAt < Date.parse(String(quote.issued_at)) - 5 * 60_000) {
+    return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time within clock-skew tolerance of the quote and not in the future.");
   }
   if (Number.isNaN(expiresAt) || expiresAt <= now) {
     return problem(410, "consent", "approval_expired", "Approval has expired.");
@@ -279,7 +678,7 @@ function discoveryDoc(): Doc {
         domain: BUSINESS_DOMAIN,
         service_areas: ["US-CA"],
       },
-      signing_keys: [signingKey(key, "discovery")],
+      signing_keys: publicSigningKeys(keySet.keys, "discovery"),
       endpoints: {
         capabilities: `${PUBLIC_ORIGIN}/bap/capabilities`,
         actions: `${PUBLIC_ORIGIN}/bap/actions`,
@@ -295,6 +694,24 @@ function discoveryDoc(): Doc {
         rate_limits: { requests_per_minute: 60, burst: 10 },
       },
       verification_claims: [{ claim: "domain_control", issuer: BUSINESS_DOMAIN }],
+      scopes_supported: [
+        { id: "bookings.create", change: "write", reversibility: "reversible_with_fee", personal_data: "pseudonymous" },
+        { id: "bookings.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" },
+        { id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" },
+      ],
+      extensions_supported: [{ id: "org.businessagentprotocol.reference", version: "1", required: false }],
+      graceful_gaps: {
+        unsupported: [
+          { action: "walk_in_waitlist", reason: "No live waitlist via agents", alternative: `${PUBLIC_ORIGIN}/book` },
+          { action: "medical_advice", reason: "Cannot give medical advice via agents", alternative: `Email support@${BUSINESS_DOMAIN}` },
+        ],
+        feedback_endpoint: `${PUBLIC_ORIGIN}/bap/feedback`,
+        human_hours: "Mon-Fri 9:00-17:00 PT",
+      },
+      conversation_policy: {
+        ai_disclosure_required: true, human_handoff_available: true,
+        participant: { kind: "ai_agent", role: "business_agent", display_name: "Northwind assistant", disclosure: "AI assistant for Northwind Studio" },
+      },
       human_fallback: {
         url: `${PUBLIC_ORIGIN}/book`,
         support_email: `support@${BUSINESS_DOMAIN}`,
@@ -341,6 +758,7 @@ function capabilities(): unknown {
           cancellation_policy: CANCELLATION_POLICY,
         },
         approval_requirement: "user_approval",
+        scopes: [{ id: "bookings.create", change: "write", reversibility: "reversible_with_fee", personal_data: "pseudonymous" }],
         data_required: DATA_REQUIRED,
         idempotency: { required: true, key_ttl_seconds: 86400 },
         rate_limits: { requests_per_minute: 60, burst: 10 },
@@ -364,32 +782,34 @@ function capabilities(): unknown {
   };
 }
 
-/** Append a signed, hash-chained lifecycle event (schemas/lifecycle-event.schema.json). */
-function recordEvent(
+/**
+ * Build a signed, hash-chained lifecycle event
+ * (schemas/lifecycle-event.schema.json) without recording it: `prior` is
+ * the receipt's existing (or, within one execution, already-built) events
+ * and `sequence` the next global sequence. Recording happens in
+ * applyRecord(), after the transaction record is durable, so a failed
+ * append consumes no sequence and leaves no event behind.
+ */
+function buildEvent(
   eventType: string,
   subject: Record<string, unknown>,
   payload: Record<string, unknown>,
-  receiptId?: string,
+  prior: Doc[],
+  sequence: number,
 ): Doc {
-  const prior = receiptId ? eventsByReceipt.get(receiptId) ?? [] : [];
   const previous = prior[prior.length - 1];
   const unsigned: Record<string, unknown> = {
     event_id: randomUUID(),
     event_type: eventType,
     occurred_at: new Date().toISOString(),
-    sequence: eventSequence++,
+    sequence,
     actor: { type: "business", id: BUSINESS_DOMAIN },
     subject: { ...subject, capability_id: CAPABILITY_ID, business: businessRef },
     previous_event_hash: previous ? (previous.event_hash as Hash) : null,
     payload,
   };
   unsigned.event_hash = sha256Hash(unsigned);
-  const event = signDoc(unsigned, key) as Doc;
-  if (receiptId) {
-    prior.push(event);
-    eventsByReceipt.set(receiptId, prior);
-  }
-  return event;
+  return signDoc(unsigned, key) as Doc;
 }
 
 async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -456,7 +876,7 @@ async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<v
   // the signature then covers the quote (including commitment_hash) minus signature.
   unsignedQuote.commitment_hash = commitmentHash(unsignedQuote);
   const quote = signDoc(unsignedQuote, key) as Doc;
-  quotes.set(String(quote.quote_id), quote);
+  commit({ type: "quote_issued", quote });
   send(res, 200, quote);
 }
 
@@ -491,9 +911,7 @@ async function handleApprove(req: IncomingMessage, res: ServerResponse): Promise
     return fail(res, 403, "consent", "invalid_approval_signature", "Approval signature does not verify against the agent signing key.");
   }
   const approval = body as Doc;
-  approvals.set(String(approval.approval_id), approval);
-  approvalNonces.add(String(approval.nonce));
-  approvalByQuote.set(String(quote.quote_id), String(approval.approval_id));
+  commit({ type: "approval_recorded", approval });
   // Recorded approval is returned as-is: its signature is the approver's and
   // must not be overwritten by the business.
   send(res, 200, approval);
@@ -542,9 +960,6 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
   const parameters = quote.parameters as Record<string, unknown>;
   const slot = `${parameters.service_id}@${parameters.starts_at}`;
   if (bookedSlots.has(slot)) return fail(res, 409, "capacity", "slot_unavailable", "That slot was booked after the quote was issued.");
-  bookedSlots.add(slot);
-  executedQuotes.add(String(quote.quote_id));
-  consumedApprovals.add(String(approval.approval_id));
 
   const receiptId = randomUUID();
   const bookingReference = `NW-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -588,12 +1003,16 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
     },
     key,
   ) as Doc;
-  receipts.set(receiptId, receipt);
-  idempotency.set(idempotencyKey, { payload_hash: payloadHash, receipt_id: receiptId });
-  recordEvent("quote.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { price }, receiptId);
-  recordEvent("approval.recorded", { quote_id: quote.quote_id, receipt_id: receiptId }, { approval_id: approval.approval_id }, receiptId);
-  recordEvent("execution.completed", { quote_id: quote.quote_id, receipt_id: receiptId }, { status: "completed" }, receiptId);
-  recordEvent("receipt.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { receipt_id: receiptId, status: "completed" }, receiptId);
+  const subject = { quote_id: quote.quote_id, receipt_id: receiptId };
+  const events: Doc[] = [];
+  events.push(buildEvent("quote.issued", subject, { price }, events, eventSequence + events.length));
+  events.push(buildEvent("approval.recorded", subject, { approval_id: approval.approval_id }, events, eventSequence + events.length));
+  events.push(buildEvent("execution.completed", subject, { status: "completed" }, events, eventSequence + events.length));
+  events.push(buildEvent("receipt.issued", subject, { receipt_id: receiptId, status: "completed" }, events, eventSequence + events.length));
+  // One transaction record for the whole execution: slot booking,
+  // single-use consumption, receipt, idempotency, and events land together
+  // or (on append failure) not at all.
+  commit({ type: "execution_completed", receipt, idempotency_key: idempotencyKey, payload_hash: payloadHash, slot, events });
   send(res, 201, receipt);
 }
 
@@ -611,7 +1030,7 @@ async function handleCancel(req: IncomingMessage, res: ServerResponse): Promise<
   const existing = cancellations.get(String(receipt.receipt_id));
   if (existing) return send(res, 200, existing);
   const details = ((receipt.outcome as Record<string, unknown>)?.details ?? {}) as Record<string, unknown>;
-  bookedSlots.delete(`${details.service_id}@${details.starts_at}`);
+  const slot = `${details.service_id}@${details.starts_at}`;
   const executedAt = new Date();
   const cancellation = signDoc(
     {
@@ -639,14 +1058,14 @@ async function handleCancel(req: IncomingMessage, res: ServerResponse): Promise<
     },
     key,
   ) as Doc;
-  cancellations.set(String(receipt.receipt_id), cancellation);
-  receipts.set(String(cancellation.receipt_id), cancellation);
-  recordEvent(
+  const event = buildEvent(
     "cancellation.completed",
     { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
     { cancellation_receipt_id: cancellation.receipt_id, status: "cancelled" },
-    String(receipt.receipt_id),
+    eventsByReceipt.get(String(receipt.receipt_id)) ?? [],
+    eventSequence,
   );
+  commit({ type: "cancellation_completed", receipt_id: String(receipt.receipt_id), cancellation, slot, event });
   send(res, 201, cancellation);
 }
 
@@ -704,6 +1123,25 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
   });
 }
 
+async function handleSupport(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const body = await readJson(req);
+  const message = typeof body.message === "string" ? body.message.trim() : "";
+  if (!message || message.length > 4000) return fail(res, 400, "validation", "invalid_message", "message is required (max 4000 chars).");
+  const wantsHuman = /\b(human|person|allergy|medical|complaint)\b/i.test(message);
+  send(res, 201, {
+    ticket_id: `ticket_${randomUUID().slice(0, 8)}`,
+    status: wantsHuman ? "pending_human" : "open",
+    message: wantsHuman
+      ? "I'm an AI assistant for Northwind Studio and I've handed this to a human on the team. Conversation can't change a booking — changes go through a new quote you approve."
+      : "I'm an AI assistant for Northwind Studio; a human can join this thread on request. Conversation can't change a booking — changes go through a new quote you approve.",
+    participant: { kind: "ai_agent", role: "business_agent", display_name: "Northwind assistant", disclosure: "AI assistant for Northwind Studio" },
+    handoff: wantsHuman
+      ? { state: "requested", from_kind: "ai_agent", to_kind: "human", reason: "User request or sensitive topic", human_fallback_url: `${PUBLIC_ORIGIN}/book` }
+      : { state: "offered", from_kind: "ai_agent", to_kind: "human", human_fallback_url: `${PUBLIC_ORIGIN}/book` },
+    human_fallback: { url: `${PUBLIC_ORIGIN}/book`, email: `support@${BUSINESS_DOMAIN}` },
+  });
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const route = `${req.method} ${url.pathname}`;
@@ -711,6 +1149,7 @@ const server = createServer((req, res) => {
   const statusMatch = url.pathname.match(/^\/bap\/actions\/status\/(.+)$/);
   void (async () => {
     try {
+      if (!negotiateExtensions(req, res)) return;
       if (route === "GET /.well-known/business-agent.json") return send(res, 200, discoveryDoc());
       if (route === "GET /bap/capabilities") return send(res, 200, capabilities());
       if (route === "GET /health") return send(res, 200, { ok: true });
@@ -719,6 +1158,7 @@ const server = createServer((req, res) => {
       if (route === "POST /bap/actions/execute") return await handleExecute(req, res);
       if (route === "POST /bap/actions/cancel") return await handleCancel(req, res);
       if (route === "POST /bap/actions/dispute") return await handleDispute(req, res);
+      if (route === "POST /bap/actions/support") return await handleSupport(req, res);
       if (req.method === "GET" && receiptMatch) {
         const receipt = receipts.get(decodeURIComponent(receiptMatch[1]));
         if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
@@ -744,6 +1184,6 @@ const server = createServer((req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`BAP reference business (Northwind Studio) listening on http://127.0.0.1:${PORT}`);
+  console.log(`BAP reference business (Northwind Studio) listening on http://127.0.0.1:${(server.address() as {port:number}).port}`);
   console.log(`Discovery: http://127.0.0.1:${PORT}/.well-known/business-agent.json`);
 });
