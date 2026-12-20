@@ -28,6 +28,12 @@ Business publishes https://<domain>/.well-known/business-agent.json containing:
 - supported action types and vertical profiles
 - human fallback URL and support channels
 Discovery document is signed; key rotation via well-known key set.
+Discovery also declares `scopes_supported` (SCOPES.md),
+`extensions_supported` and `graceful_gaps` — what the business will
+not do via agents, alternatives, and a feedback endpoint — plus a
+`conversation_policy` (AI disclosure, human handoff). Unknown
+fields/types/events are must-ignore except price/consent/safety
+material (MUST-IGNORE-AND-VERSIONING.md).
 
 ## 4. Identity and trust
 - Business identity anchored in domain control + signing key; optional registry
@@ -70,6 +76,9 @@ Business advertises typed capabilities, each with:
 Optional BA channel for advice, negotiation within declared bounds, and support.
 Conversation cannot expand consent: any commitment still goes through
 Quote -> Approve -> Execute. Humans may join; transcript is auditable.
+Every participant is disclosed as human or ai_agent
+(support-message.schema.json); handoff AI<->human is a first-class
+disclosed state, never a silent substitution.
 
 ## 9. Payments
 - Payment authorization is separate from action approval but bound to the
@@ -90,7 +99,8 @@ Quote -> Approve -> Execute. Humans may join; transcript is auditable.
 - Businesses may declare agent-conduct policies; violations are auditable.
 
 ## 12. Versioning and conformance
-- Semantic protocol versions; capability-level versioning; deprecation windows.
+- Semantic protocol versions; capability-level versioning; deprecation windows
+  (MUST-IGNORE-AND-VERSIONING.md, mirroring the MCP lifecycle).
 - Conformance levels: L1 discoverable, L2 quotable, L3 transactable,
   L4 full lifecycle (modify/cancel/dispute/support).
 - Public test suite and reference implementations for PA and Business sides.
