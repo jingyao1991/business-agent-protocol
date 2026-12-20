@@ -54,6 +54,7 @@ hoarding, quote farming).
 | **Inventory abuse** — agents hoarding holds/reservations, no-show farming | Rate limits, proof of user intent for scarce actions, deposits/holds, cancellation terms inside the signed commitment, reputation signals both directions |
 | **Agent spam / DoS against businesses** | Declared rate limits and agent-conduct policies in discovery doc; violations auditable; businesses may require stronger proof-of-intent |
 | **Unknown-outcome execution** — timeout where neither side knows if it executed | Idempotent execute + receipt status queries by idempotency key/receipt ID; "unknown" is a first-class state, never silently retried into a duplicate |
+| **SSRF via callback URLs** — webhook/subscription endpoint pointing at metadata or intranet addresses, DNS rebinding, redirect hops | HTTPS-only public-address guard at registration and before every delivery, IP-pinned connection with hostname certificate verification, redirects never followed, per-endpoint rate limiting (EVENTS §4.1/§5) |
 | **Key compromise** | Key rotation via well-known key set; short-lived session credentials; revocation propagates to sessions and webhooks |
 
 **Out of scope / inherited:** payment-network fraud rules (chargebacks
