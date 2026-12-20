@@ -140,18 +140,24 @@ class Client {
       { capability_id: "product.order", parameters: { items: [{ sku, quantity: 1 }] } });
   }
   buildApproval(quote) {
+    const approver = { type: "user", pseudonymous_id: `load_${randomUUID().slice(0, 8)}`, platform: "load-harness" };
     return agent.signDoc({
       approval_id: randomUUID(), quote_id: quote.quote_id,
-      capability_id: quote.capability_id, commitment_hash: clone(quote.commitment_hash),
-      approver: { type: "user", pseudonymous_id: `load_${randomUUID().slice(0, 8)}`, platform: "load-harness" },
+      capability_id: quote.capability_id, business: clone(quote.business),
+      commitment_hash: clone(quote.commitment_hash),
+      approver,
       approved_at: new Date().toISOString(), expires_at: quote.expires_at,
       single_use: true, nonce: `nonce-${randomUUID()}`,
-      scope: { max_amount: clone(quote.price), data_fields_consented: ["user.pseudonymous_id"], purpose: "load test" },
+      scope: { max_amount: clone(quote.payment.amount_cap), data_fields_consented: ["user.pseudonymous_id"], purpose: "load test" },
       approval_method: "explicit_confirmation",
       payment_authorization: {
-        authorization_id: `auth_${randomUUID()}`, method: "card_wallet",
-        provider: "load-harness", token_reference: "tok_load_test_only",
-        amount_cap: clone(quote.price), commitment_hash: clone(quote.commitment_hash),
+        authorization_id: `auth_${randomUUID()}`,
+        quote_id: quote.quote_id, business: clone(quote.business),
+        payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+        purpose: quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment",
+        valid_until: quote.expires_at,
+        method: "card_wallet", provider: "load-harness", token_reference: "tok_load_test_only",
+        amount_cap: clone(quote.payment.amount_cap), commitment_hash: clone(quote.commitment_hash),
         status: "authorized",
       },
       extensions: { "org.businessagentprotocol.reference": {

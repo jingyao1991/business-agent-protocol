@@ -133,14 +133,45 @@ function check(level, name, pass, detail = "") {
   results.push({ level, name, pass: Boolean(pass), detail });
   return Boolean(pass);
 }
+const MAX_RESPONSE_BYTES = 1024 * 1024;
 async function call(method, path, body) {
-  const res = await fetch(base + path, {
-    method,
-    headers: { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  // Redirects are never followed: the registry runs this validator against
+  // submitted domains, so a 3xx hop to another origin (internal service,
+  // other tenant) would be SSRF by proxy. A redirect is a failed check.
+  // Bodies are byte-capped and calls time out for the same reason.
+  let res;
+  try {
+    res = await fetch(base + path, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch { return { status: 0, ok: false, json: null }; }
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    return { status: res.status, ok: false, json: null };
+  }
+  const chunks = [];
+  let total = 0;
+  try {
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > MAX_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => {});
+          return { status: res.status, ok: false, json: null };
+        }
+        chunks.push(value);
+      }
+    }
+  } catch { return { status: res.status, ok: false, json: null }; }
   let json = null;
-  try { json = await res.json(); } catch { /* non-JSON body */ }
+  try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON body */ }
   return { status: res.status, ok: res.ok, json };
 }
 // Schema-shaped error object, unwrapped: {code:"bap.<category>.<code>", ...}
@@ -208,24 +239,45 @@ async function main() {
   // Approval bound to the exact commitment hash (agent-signed, schema-shaped).
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const agentPublicKey = publicKey.export({ format: "jwk" }).x;
+  // One stable approver: cancel/dispute sign the ownership proof for
+  // the same approver/key as the approval.
+  const approver = { type: "user", pseudonymous_id: `validator_${randomUUID().slice(0, 8)}`, platform: "conformance-validator" };
+  const receiptAction = (action, receiptId, key, extra = {}) => signDoc({
+    receipt_id: receiptId, idempotency_key: key, action,
+    requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+    nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(),
+    ...extra,
+    extensions: {
+      "org.businessagentprotocol.reference": {
+        agent_signing_key: { key_id: "validator-1", algorithm: "Ed25519", public_key: agentPublicKey, status: "active" },
+      },
+    },
+  }, "validator-1", privateKey);
   const makeApproval = (hash) => signDoc({
     approval_id: randomUUID(),
     quote_id: quote.quote_id,
     capability_id: cap.capability_id,
+    business: quote.business,
     commitment_hash: hash,
-    approver: { type: "user", pseudonymous_id: `validator_${randomUUID().slice(0, 8)}`, platform: "conformance-validator" },
+    approver,
     approved_at: new Date().toISOString(),
     expires_at: quote.expires_at,
     single_use: true,
     nonce: `nonce-${randomUUID()}`,
-    scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id"], purpose: "conformance check" },
+    scope: { max_amount: quote.payment.amount_cap, data_fields_consented: ["user.pseudonymous_id"], purpose: "conformance check" },
     approval_method: "explicit_confirmation",
     payment_authorization: {
       authorization_id: `auth_${randomUUID()}`,
+      quote_id: quote.quote_id,
+      business: quote.business,
+      payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      purpose: quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+        ? "deposit" : "full_payment",
+      valid_until: quote.expires_at,
       method: "card_wallet",
       provider: "conformance-validator",
       token_reference: "tok_validator_test_only",
-      amount_cap: quote.price,
+      amount_cap: quote.payment.amount_cap,
       commitment_hash: hash,
       status: "authorized",
     },
@@ -299,7 +351,9 @@ async function main() {
     typeof eventReplay.json?.retention?.event_retention_days === "number",
     `${replayEvents.length} events replayed`);
   const dispute = actionsPath && receipt.receipt_id
-    ? await call("POST", `${actionsPath}/dispute`, { receipt_id: receipt.receipt_id, reason: "charged_incorrectly", description: "conformance check" })
+    ? await call("POST", `${actionsPath}/dispute`,
+        receiptAction("dispute", receipt.receipt_id, `validator_dispute_${randomUUID()}`,
+          { reason: "charged_incorrectly", description: "conformance check" }))
     : { json: null };
   const evidence = dispute.json?.evidence ?? {};
   check("L4", "dispute returns evidence bundle (discovery hash + signed quote/approval/receipt)",
@@ -307,7 +361,7 @@ async function main() {
     hashesEqual(evidence.quote?.commitment_hash, quote.commitment_hash) && verifyBusinessDoc(signingKeys, evidence.quote ?? {}, "archival") &&
     hashesEqual(evidence.approval?.commitment_hash, quote.commitment_hash) &&
     evidence.receipt?.receipt_id === receipt.receipt_id && verifyBusinessDoc(signingKeys, evidence.receipt ?? {}, "archival"));
-  const cancelBody = { receipt_id: receipt.receipt_id, idempotency_key: `validator_cancel_${randomUUID()}` };
+  const cancelBody = receiptAction("cancel", receipt.receipt_id, `validator_cancel_${randomUUID()}`);
   const cancel = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
   check("L4", "cancel issues signed cancellation receipt",
     cancel.ok && cancel.json?.status === "cancelled" && verifyBusinessDoc(signingKeys, cancel.json ?? {}, "archival"));

@@ -4,7 +4,16 @@
     "bap-adversarial": "./adversarial.mjs",
     "bap-faults": "./faults.mjs",
     "bap-load": "./load.mjs",
-    "bap-event-subscriptions": "./event-subscriptions.mjs"
+    "bap-event-subscriptions": "./event-subscriptions.mjs",
+    "bap-grants": "./grants.mjs",
+    "bap-cycle2-global-rules": "./cycle2-global-rules.mjs",
+    "bap-cycle3-authority": "./cycle3-authority.mjs",
+    "bap-cycle4-consistency": "./cycle4-consistency.mjs",
+    "bap-cycle4-wire-versioning": "./cycle4-wire-versioning.mjs",
+    "bap-cycle4-inbound": "./cycle4-inbound.mjs",
+    "bap-cycle5-openapi": "./cycle5-openapi.mjs",
+    "bap-cycle5-events": "./cycle5-events.mjs",
+    "bap-cycle5-compaction": "./cycle5-compaction.mjs"
   },
   "description": "Zero-dependency conformance validator (L1-L4), adversarial robustness harness, and fault-injection harness for the Business Agent Protocol.",
   "engines": {
@@ -20,6 +29,15 @@
     "adversarial": "node adversarial.mjs --self-test",
     "faults": "node faults.mjs",
     "load": "node load.mjs",
-    "event-subscriptions": "node event-subscriptions.mjs"
+    "event-subscriptions": "node event-subscriptions.mjs",
+    "grants": "node grants.mjs",
+    "cycle2-global-rules": "node cycle2-global-rules.mjs",
+    "cycle3-authority": "node cycle3-authority.mjs",
+    "cycle4-consistency": "node cycle4-consistency.mjs",
+    "cycle4-wire-versioning": "node cycle4-wire-versioning.mjs",
+    "cycle4-inbound": "node cycle4-inbound.mjs",
+    "cycle5-openapi": "node cycle5-openapi.mjs",
+    "cycle5-events": "node cycle5-events.mjs",
+    "cycle5-compaction": "node cycle5-compaction.mjs"
   }
 }

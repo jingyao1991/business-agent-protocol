@@ -217,25 +217,32 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
     if (!r.ok) throw new Error(`quote failed: ${r.status} ${JSON.stringify(r.json)}`);
     return r.json;
   }
+  const paymentPurpose = (quote) =>
+    quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+      ? "deposit" : "full_payment";
   function buildApproval(quote, mutate, signer = agent) {
     const approval = {
       approval_id: randomUUID(),
       quote_id: quote.quote_id,
       capability_id: cap.capability_id,
+      business: clone(quote.business),
       commitment_hash: clone(quote.commitment_hash),
       approver: clone(approver),
       approved_at: new Date().toISOString(),
       expires_at: quote.expires_at,
       single_use: true,
       nonce: `nonce-${randomUUID()}`,
-      scope: { max_amount: clone(quote.price), data_fields_consented: ["user.pseudonymous_id"], purpose: "adversarial harness" },
+      scope: { max_amount: clone(quote.payment.amount_cap), data_fields_consented: ["user.pseudonymous_id"], purpose: "adversarial harness" },
       approval_method: "explicit_confirmation",
       payment_authorization: {
         authorization_id: `auth_${randomUUID()}`,
+        quote_id: quote.quote_id, business: clone(quote.business),
+        payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+        purpose: paymentPurpose(quote), valid_until: quote.expires_at,
         method: "card_wallet",
         provider: "adversarial-harness",
         token_reference: "tok_adversarial_test_only",
-        amount_cap: clone(quote.price),
+        amount_cap: clone(quote.payment.amount_cap),
         commitment_hash: clone(quote.commitment_hash),
         status: "authorized",
       },
@@ -251,8 +258,22 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   const approve = (approval) => call("POST", `${actionsPath}/approve`, approval);
   const execute = (quote, approval, key = `adv_${randomUUID()}`) =>
     call("POST", `${actionsPath}/execute`, { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: key }).then(noteExecute);
+  // Signed ownership proof: same agent key + approver as the approval.
+  const receiptAction = (action, receiptId, key, signer = agent, extra = {}) =>
+    signer.signDoc({
+      receipt_id: receiptId, idempotency_key: key, action,
+      requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(),
+      ...extra,
+      extensions: { "org.businessagentprotocol.reference": {
+        agent_signing_key: { key_id: signer.key_id, algorithm: "Ed25519", public_key: signer.public_key, status: "active" },
+      } },
+    });
   const cancel = (receiptId, key = `adv_cancel_${randomUUID()}`) =>
-    call("POST", `${actionsPath}/cancel`, { receipt_id: receiptId, idempotency_key: key });
+    call("POST", `${actionsPath}/cancel`, receiptAction("cancel", receiptId, key));
+  const dispute = (receiptId, extra = {}) =>
+    call("POST", `${actionsPath}/dispute`,
+      receiptAction("dispute", receiptId, `adv_dispute_${randomUUID()}`, agent, extra));
   const status = (receiptId) => call("GET", `${actionsPath}/status/${receiptId}`);
 
   // ---- baseline legitimate order ---------------------------------------------
@@ -342,6 +363,26 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
     check("receipt tamper: altered amount fails signature verification", !verifyBusinessDoc(signingKeys, tamperedReceipt, "archival"));
   }
 
+  // ---- slot identity is the instant, not its spelling (reference) -------------
+  if (!isSeller && baselineParams.starts_at) {
+    // Same moment as the booked baseline slot, spelled with a +02:00 offset:
+    // must collide with the booking, not double-book under a different key.
+    const equivalent = new Date(Date.parse(baselineParams.starts_at) + 2 * 3600_000)
+      .toISOString().replace("Z", "+02:00");
+    expectReject("slot: equivalent starts_at instant (offset spelling) is already booked",
+      await call("POST", `${actionsPath}/quote`,
+        { capability_id: cap.capability_id, parameters: { ...baselineParams, starts_at: equivalent } }),
+      "capacity");
+    // A fresh slot quoted in offset spelling is stored normalized to UTC ISO.
+    const freshInstant = Date.now() + 400 * 86400_000;
+    const offsetQuote = await call("POST", `${actionsPath}/quote`,
+      { capability_id: cap.capability_id,
+        parameters: { ...freshParams(), starts_at: new Date(freshInstant + 2 * 3600_000).toISOString().replace("Z", "+02:00") } });
+    check("slot: quote normalizes starts_at to the canonical UTC instant",
+      offsetQuote.ok && offsetQuote.json?.parameters?.starts_at === new Date(freshInstant).toISOString(),
+      offsetQuote.json?.parameters?.starts_at ?? `${offsetQuote.status}`);
+  }
+
   // ---- cancel, cancel-after-cancel, reuse after cancel --------------------------
   const inventoryBeforeCancel = await inventoryOf();
   const c1 = await cancel(receipt1.receipt_id);
@@ -356,6 +397,8 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
       inventoryAfterSecondCancel?.[sku] === inventoryAfterCancel?.[sku],
       `${inventoryBeforeCancel?.[sku]} -> ${inventoryAfterCancel?.[sku]} -> ${inventoryAfterSecondCancel?.[sku]}`);
   }
+  expectReject("cancel: cancelling the cancellation receipt itself is rejected",
+    await cancel(c1.json.receipt_id), "validation");
   expectReject("approval reuse after cancel: executing cancelled order again is rejected",
     await execute(q1, a1), "consent");
   expectReject("cancel: unknown receipt_id is rejected", await cancel(randomUUID()), "validation");
@@ -377,16 +420,20 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
     ["approval: scope max_amount below quote price", (a) => { a.scope.max_amount = { amount_minor: 1, currency: q2.price.currency }; }, "consent"],
     ["approval: scope currency mismatch", (a) => { a.scope.max_amount = { amount_minor: q2.price.amount_minor, currency: "EUR" }; }, "consent"],
     ["approval: payment cap below quote price", (a) => { a.payment_authorization.amount_cap = { amount_minor: 1, currency: q2.price.currency }; }, "payment"],
+    ["approval: payment cap above quote cap", (a) => { a.payment_authorization.amount_cap = { amount_minor: q2.payment.amount_cap.amount_minor + 1, currency: q2.payment.amount_cap.currency }; }, "payment"],
+    ["approval: scope max_amount above quote cap", (a) => { a.scope.max_amount = { amount_minor: q2.payment.amount_cap.amount_minor + 1, currency: q2.payment.amount_cap.currency }; }, "consent"],
+    ["approval: payment business mismatch", (a) => { a.payment_authorization.business = { domain: "evil.example", legal_name: "Evil LLC" }; }, "payment"],
+    ["approval: payment valid_until expired", (a) => { a.payment_authorization.valid_until = new Date(Date.now() - 60_000).toISOString(); }, "payment"],
     ["approval: payment authorization voided", (a) => { a.payment_authorization.status = "voided"; }, "payment"],
     ["approval: payment hash mismatch", (a) => { a.payment_authorization.commitment_hash = { algorithm: "sha-256", value: "1".repeat(64) }; }, "payment"],
     ["approval: missing payment authorization (quote requires payment)", (a) => { delete a.payment_authorization; }, "payment"],
     ["data over-collection: consented fields beyond quote data_required",
       (a) => { a.scope.data_fields_consented = ["user.pseudonymous_id", "user.ssn", "payment.card_number"]; }, "policy"],
-    ["data over-collection: raw identity in approver", (a) => { a.approver = { ...a.approver, email: "victim@example.com", legal_name: "Victim Person" }; }, "policy"],
+    ["data over-collection: raw identity in approver (unknown critical field)", (a) => { a.approver = { ...a.approver, email: "victim@example.com", legal_name: "Victim Person" }; }, "validation"],
     ["data over-collection: raw card number as token_reference",
       (a) => { a.payment_authorization.token_reference = "4111111111111111"; }, "policy"],
-    ["data over-collection: card_number field in payment_authorization",
-      (a) => { a.payment_authorization.card_number = "4111111111111111"; }, "policy"],
+    ["data over-collection: card_number field in payment_authorization (unknown critical field)",
+      (a) => { a.payment_authorization.card_number = "4111111111111111"; }, "validation"],
   ];
   for (const [name, mutate, category] of invalidApprovals) {
     expectReject(name, await approve(buildApproval(q2, mutate)), category);
@@ -406,6 +453,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   expectReject("wrong approver: second approval for same quote by different approver/key is rejected",
     await approve(buildApproval(q2, (a) => {
       a.approver = { type: "user", pseudonymous_id: "attacker_1", platform: "adversarial-harness" };
+      a.payment_authorization.payer = { pseudonymous_id: "attacker_1", platform: "adversarial-harness" };
     }, attacker)), "consent");
   const qOther = await freshQuote();
   outstandingHoldQty += isSeller ? (qOther.parameters.items?.reduce((s, i) => s + i.quantity, 0) ?? 0) : 0;
@@ -414,7 +462,17 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   const e2 = await execute(q2, a2);
   legitimateOrders++;
   check("setup: q2 executes with its own approval", e2.ok && verifyBusinessDoc(signingKeys, e2.json, "archival"));
-  await cancel(e2.json.receipt_id);
+  // Cancel ownership: unsigned and wrong-key proofs must not cancel;
+  // the legitimate signed cancel afterwards proves neither worked.
+  expectReject("cancel: unsigned cancel is rejected",
+    await call("POST", `${actionsPath}/cancel`,
+      { receipt_id: e2.json.receipt_id, idempotency_key: `adv_cancel_${randomUUID()}` }));
+  expectReject("cancel: wrong-key signed cancel is rejected",
+    await call("POST", `${actionsPath}/cancel`,
+      receiptAction("cancel", e2.json.receipt_id, `adv_cancel_${randomUUID()}`, attacker)));
+  const cE2 = await cancel(e2.json.receipt_id);
+  check("cancel: legitimate signed cancel succeeds after ownership attacks",
+    cE2.ok && cE2.json?.status === "cancelled");
 
   // ---- concurrent double execution ----------------------------------------------
   const q3 = await freshQuote();
@@ -460,7 +518,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   expectReject("execute: empty body is rejected",
     await call("POST", `${actionsPath}/execute`, {}).then(noteExecute), "validation");
   expectReject("dispute: unknown receipt is rejected",
-    await call("POST", `${actionsPath}/dispute`, { receipt_id: randomUUID(), reason: "other" }), "validation");
+    await dispute(randomUUID(), { reason: "other" }), "validation");
   expectReject("unknown route is taxonomy 404",
     await call("POST", `${actionsPath}/teleport`, {}), "validation");
   expectReject("prototype pollution attempt in parameters is rejected",
@@ -480,6 +538,9 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
       ["quote params: starts_at in the past", { ...freshParams(), starts_at: new Date(Date.now() - 86400_000).toISOString() }],
       ["quote params: starts_at garbage", { ...freshParams(), starts_at: "next tuesday-ish" }],
       ["quote params: unknown service_id", { ...freshParams(), service_id: "full-body-tattoo" }],
+      ["quote params: service_id is an inherited Object name (constructor)", { ...freshParams(), service_id: "constructor" }],
+      ["quote params: service_id is an inherited Object name (toString)", { ...freshParams(), service_id: "toString" }],
+      ["quote params: service_id is __proto__", { ...freshParams(), service_id: "__proto__" }],
       ["quote params: unknown extra field (data over-collection)", { ...freshParams(), user_ssn: "123-45-6789" }],
     );
   }
@@ -494,6 +555,9 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
       ["quote params: unknown sku", { items: [{ sku: "gold-plated-mug", quantity: 1 }] }],
       ["quote params: empty items", { items: [] }],
       ["quote params: invalid shipping_method", { items: [{ sku: item.sku, quantity: 1 }], shipping_method: "teleport" }],
+      ["quote params: shipping_method is an inherited Object name (constructor)", { items: [{ sku: item.sku, quantity: 1 }], shipping_method: "constructor" }],
+      ["quote params: shipping_method is an inherited Object name (toString)", { items: [{ sku: item.sku, quantity: 1 }], shipping_method: "toString" }],
+      ["quote params: shipping_method is __proto__", { items: [{ sku: item.sku, quantity: 1 }], shipping_method: "__proto__" }],
       ["quote params: invalid payment_plan", { items: [{ sku: item.sku, quantity: 1 }], payment_plan: "barter" }],
       ["quote params: unknown extra field (data over-collection)", { items: [{ sku: item.sku, quantity: 1 }], user_ssn: "123-45-6789" }],
     );
@@ -530,6 +594,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
         // Approval itself is fresh; only the quote has expired.
         a.approved_at = new Date().toISOString();
         a.expires_at = new Date(Date.now() + 60_000).toISOString();
+        a.payment_authorization.valid_until = a.expires_at;
       });
       const approveExpired = await expiryCall("POST", `${actionsPath}/approve`, expiredApproval);
       check("expired quote: approval after quote expiry is rejected (consent)",

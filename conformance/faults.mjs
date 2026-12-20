@@ -106,6 +106,15 @@ function makeSigner(keyId) {
 const agent = makeSigner("faults-agent-1");
 const attacker = makeSigner("faults-attacker-1");
 
+// Approver per approval/receipt, shared across Client instances (one
+// agent key): cancel must sign the ownership proof for the approver
+// who approved that receipt, even when a different Client cancels it.
+const approverByApproval = new Map();
+const approverByReceipt = new Map();
+const paymentPurpose = (quote) =>
+  quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+    ? "deposit" : "full_payment";
+
 // --- generic BAP client for seller-shaped endpoints -------------------------
 class Client {
   constructor(base) { this.base = base.replace(/\/$/, ""); this.businessKey = ""; }
@@ -131,23 +140,28 @@ class Client {
       { capability_id: "product.order", parameters: { items, ...extra } });
   }
   buildApproval(quote, mutate) {
+    const approver = { type: "user", pseudonymous_id: `faults_${randomUUID().slice(0, 8)}`, platform: "faults-harness" };
     const approval = {
       approval_id: randomUUID(),
       quote_id: quote.quote_id,
       capability_id: quote.capability_id,
+      business: clone(quote.business),
       commitment_hash: clone(quote.commitment_hash),
-      approver: { type: "user", pseudonymous_id: `faults_${randomUUID().slice(0, 8)}`, platform: "faults-harness" },
+      approver,
       approved_at: new Date().toISOString(),
       expires_at: quote.expires_at,
       single_use: true,
       nonce: `nonce-${randomUUID()}`,
-      scope: { max_amount: clone(quote.price), data_fields_consented: ["user.pseudonymous_id"], purpose: "fault injection" },
+      scope: { max_amount: clone(quote.payment.amount_cap), data_fields_consented: ["user.pseudonymous_id"], purpose: "fault injection" },
       approval_method: "explicit_confirmation",
       payment_authorization: {
         authorization_id: `auth_${randomUUID()}`,
+        quote_id: quote.quote_id, business: clone(quote.business),
+        payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+        purpose: paymentPurpose(quote), valid_until: quote.expires_at,
         method: "card_wallet", provider: "faults-harness",
         token_reference: "tok_faults_test_only",
-        amount_cap: clone(quote.price),
+        amount_cap: clone(quote.payment.amount_cap),
         commitment_hash: clone(quote.commitment_hash),
         status: "authorized",
       },
@@ -158,15 +172,30 @@ class Client {
       },
     };
     if (mutate) mutate(approval);
+    approverByApproval.set(approval.approval_id, approval.approver);
     return agent.signDoc(approval);
   }
   approve(approval) { return this.call("POST", "/bap/actions/approve", approval); }
-  execute(quote, approval, key = `fault_${randomUUID()}`) {
-    return this.call("POST", "/bap/actions/execute",
+  async execute(quote, approval, key = `fault_${randomUUID()}`) {
+    const r = await this.call("POST", "/bap/actions/execute",
       { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: key });
+    if (r.ok && r.json?.receipt_id) {
+      approverByReceipt.set(r.json.receipt_id,
+        approverByApproval.get(approval.approval_id) ?? approval.approver);
+    }
+    return r;
   }
   cancel(receiptId, key = `fault_cancel_${randomUUID()}`) {
-    return this.call("POST", "/bap/actions/cancel", { receipt_id: receiptId, idempotency_key: key });
+    const approver = approverByReceipt.get(receiptId);
+    if (!approver) throw new Error(`no approver stored for receipt ${receiptId}; cannot sign cancel ownership proof`);
+    return this.call("POST", "/bap/actions/cancel", agent.signDoc({
+      receipt_id: receiptId, idempotency_key: key, action: "cancel",
+      requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(),
+      extensions: { "org.businessagentprotocol.reference": {
+        agent_signing_key: { key_id: agent.key_id, algorithm: "Ed25519", public_key: agent.public_key, status: "active" },
+      } },
+    }));
   }
   async inventory() {
     const r = await this.call("GET", "/api/products");
@@ -453,6 +482,7 @@ async function main() {
     const q = (await direct.quote([{ sku: "oak-trivet", quantity: 1 }])).json;
     const shortApproval = direct.buildApproval(q, (a) => {
       a.expires_at = new Date(Date.now() + 1500).toISOString();
+      a.payment_authorization.valid_until = a.expires_at;
     });
     check("clock skew: short-lived approval recorded", (await direct.approve(shortApproval)).ok);
     await sleep(1800);

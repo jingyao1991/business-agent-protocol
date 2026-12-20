@@ -57,11 +57,27 @@ function verifyDoc(doc, publicKeyB64) {
 // --- agent approval ---------------------------------------------------------
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const agentKey = { key_id: "persistence-test-agent", algorithm: "Ed25519", public_key: publicKey.export({ format: "jwk" }).x, status: "active" };
+const paymentPurpose = (quote) =>
+  quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+    ? "deposit" : "full_payment";
+// Signed cancel/dispute ownership proof (same agent key + approver as approval).
+function receiptAction(action, receiptId, key, extra = {}) {
+  const unsigned = {
+    receipt_id: receiptId, idempotency_key: key, action,
+    requester: { type: "user", pseudonymous_id: "user_persistence_test", platform: "persistence-test" },
+    nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
+    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+  };
+  return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
+    value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
+    signed_at: new Date().toISOString() } };
+}
 function makeApproval(quote) {
   const unsigned = {
     approval_id: randomUUID(),
     quote_id: quote.quote_id,
     capability_id: quote.capability_id,
+    business: quote.business,
     commitment_hash: quote.commitment_hash,
     approver: { type: "user", pseudonymous_id: "user_persistence_test", platform: "persistence-test" },
     approved_at: new Date().toISOString(),
@@ -69,17 +85,20 @@ function makeApproval(quote) {
     single_use: true,
     nonce: `nonce-${randomUUID()}`,
     scope: {
-      max_amount: quote.price,
+      max_amount: quote.payment.amount_cap,
       data_fields_consented: (quote.data_required ?? []).map((d) => d.field),
       purpose: "persistence crash-recovery test",
     },
     approval_method: "explicit_confirmation",
     payment_authorization: {
       authorization_id: `auth_${randomUUID()}`,
+      quote_id: quote.quote_id, business: quote.business,
+      payer: { pseudonymous_id: "user_persistence_test", platform: "persistence-test" },
+      purpose: paymentPurpose(quote), valid_until: quote.expires_at,
       method: "card_wallet",
       provider: "test-wallet",
       token_reference: "tok_test_only",
-      amount_cap: quote.price,
+      amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash,
       status: "authorized",
     },
@@ -212,13 +231,13 @@ async function scenario(cfg) {
 
     // Cancel the first order, crash again: cancellation must persist.
     const cancel = await call(base, "POST", `${prefix}/bap/actions/cancel`,
-      { receipt_id: receipt.receipt_id, idempotency_key: `persist-cancel-${randomUUID()}` });
+      receiptAction("cancel", receipt.receipt_id, `persist-cancel-${randomUUID()}`));
     check("cancel succeeds", cancel.ok && cancel.json.status === "cancelled", cancel.text.slice(0, 200));
     await killHard(srv.proc);
     srv = startServer(cfg.script, stateFile, cfg.env);
     base = await srv.base;
     const cancelReplay = await call(base, "POST", `${prefix}/bap/actions/cancel`,
-      { receipt_id: receipt.receipt_id, idempotency_key: `persist-cancel-${randomUUID()}` });
+      receiptAction("cancel", receipt.receipt_id, `persist-cancel-${randomUUID()}`));
     check("cancel replay returns same cancellation after crash",
       cancelReplay.ok && cancelReplay.json.receipt_id === cancel.json.receipt_id);
     const status2 = await call(base, "GET", `${prefix}/bap/actions/status/${receipt.receipt_id}`);

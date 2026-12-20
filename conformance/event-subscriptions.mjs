@@ -68,22 +68,36 @@ const signWith = (identity, unsigned) => ({
     signed_at: new Date().toISOString(),
   },
 });
+const paymentPurpose = (quote) =>
+  quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+    ? "deposit" : "full_payment";
+// Signed cancel/dispute ownership proof (same identity key + approver as approval).
+const receiptAction = (identity, action, receiptId, key, extra = {}) => signWith(identity, {
+  receipt_id: receiptId, idempotency_key: key, action,
+  requester: { type: "user", pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
+  nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
+  extensions: { "org.businessagentprotocol.reference": { agent_signing_key: identity.agentKey } },
+});
 function makeApproval(identity, quote, capabilityId) {
   return signWith(identity, {
     approval_id: randomUUID(), quote_id: quote.quote_id, capability_id: capabilityId,
-    commitment_hash: quote.commitment_hash,
+    business: quote.business, commitment_hash: quote.commitment_hash,
     approver: { type: "user", pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
     approved_at: new Date().toISOString(), expires_at: quote.expires_at,
     single_use: true, nonce: `nonce-${randomUUID()}`,
     scope: {
-      max_amount: quote.price,
+      max_amount: quote.payment.amount_cap,
       data_fields_consented: (quote.data_required ?? []).map((d) => d.field),
       purpose: "event subscription test",
     },
     approval_method: "explicit_confirmation",
     payment_authorization: {
-      authorization_id: `auth_${randomUUID()}`, method: "card_wallet", provider: "test-wallet",
-      token_reference: "tok_test_only", amount_cap: quote.price,
+      authorization_id: `auth_${randomUUID()}`,
+      quote_id: quote.quote_id, business: quote.business,
+      payer: { pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
+      purpose: paymentPurpose(quote), valid_until: quote.expires_at,
+      method: "card_wallet", provider: "test-wallet",
+      token_reference: "tok_test_only", amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
     extensions: { "org.businessagentprotocol.reference": { agent_signing_key: identity.agentKey } },
@@ -148,6 +162,9 @@ function spawnServer(label, script, env) {
       ...process.env, PORT: "0",
       BAP_EVENT_DELIVERY_RETRY_DELAYS_MS: "40,80",
       BAP_EVENT_CHALLENGE_TIMEOUT_MS: "2000",
+      // Local receiver fixtures are loopback: explicit dev opt-in
+      // (cycle-4 SSRF guard refuses loopback callbacks by default).
+      BAP_ALLOW_LOOPBACK_CALLBACKS: "1",
       BAP_EVENT_DELIVERY_TIMEOUT_MS: "2000",
       ...env,
     },
@@ -217,7 +234,7 @@ async function runSuite(cfg) {
   }
   const cancel = async (receiptId) => {
     const r = await call("POST", "/bap/actions/cancel",
-      { receipt_id: receiptId, idempotency_key: `cancel_${randomUUID()}` });
+      receiptAction(alice, "cancel", receiptId, `cancel_${randomUUID()}`));
     if (!r.ok) throw new Error(`${label} cancel failed: ${JSON.stringify(r.json)}`);
     return r.json;
   };
@@ -233,7 +250,7 @@ async function runSuite(cfg) {
   r = await subscribe(alice, { endpoint: `${recvBase}/good`, scopes: ["events.read", "payments.write"] });
   check(label, "extra scope rejected (wrong scope)",
     r.status === 403 && r.json?.code === "bap.policy.subscription_scope_exceeded");
-  r = await subscribe(alice, { endpoint: `${recvBase}/good`, event_types: ["payment.*"] });
+  r = await subscribe(alice, { endpoint: `${recvBase}/good`, event_types: ["travel.*"] });
   check(label, "ungranted event namespace rejected (wrong scope)",
     r.status === 403 && r.json?.code === "bap.policy.subscription_scope_exceeded");
   const forged = makeSubscription(alice, { endpoint: `${recvBase}/good` });

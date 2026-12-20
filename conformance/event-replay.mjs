@@ -53,19 +53,38 @@ function verifyDoc(doc, publicKeyB64) {
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const agentKey = { key_id: "event-replay-agent", algorithm: "Ed25519",
   public_key: publicKey.export({ format: "jwk" }).x, status: "active" };
+const paymentPurpose = (quote) =>
+  quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+    ? "deposit" : "full_payment";
+// Signed cancel/dispute ownership proof (same agent key + approver as approval).
+function receiptAction(action, receiptId, key, extra = {}) {
+  const unsigned = {
+    receipt_id: receiptId, idempotency_key: key, action,
+    requester: { type: "user", pseudonymous_id: "user_event_replay", platform: "event-replay-harness" },
+    nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
+    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+  };
+  return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
+    value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
+    signed_at: new Date().toISOString() } };
+}
 function makeApproval(quote) {
   const unsigned = {
     approval_id: randomUUID(), quote_id: quote.quote_id, capability_id: quote.capability_id,
-    commitment_hash: quote.commitment_hash,
+    business: quote.business, commitment_hash: quote.commitment_hash,
     approver: { type: "user", pseudonymous_id: "user_event_replay", platform: "event-replay-harness" },
     approved_at: new Date().toISOString(), expires_at: quote.expires_at, single_use: true,
     nonce: `nonce-${randomUUID()}`,
-    scope: { max_amount: quote.price,
+    scope: { max_amount: quote.payment.amount_cap,
       data_fields_consented: (quote.data_required ?? []).map((d) => d.field),
       purpose: "event replay test" },
     approval_method: "explicit_confirmation",
-    payment_authorization: { authorization_id: `auth_${randomUUID()}`, method: "card_wallet",
-      provider: "test-wallet", token_reference: "tok_test_only", amount_cap: quote.price,
+    payment_authorization: { authorization_id: `auth_${randomUUID()}`,
+      quote_id: quote.quote_id, business: quote.business,
+      payer: { pseudonymous_id: "user_event_replay", platform: "event-replay-harness" },
+      purpose: paymentPurpose(quote), valid_until: quote.expires_at,
+      method: "card_wallet", provider: "test-wallet", token_reference: "tok_test_only",
+      amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash, status: "authorized" },
     extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
   };
@@ -198,7 +217,7 @@ async function scenario(cfg) {
 
     for (const [name, path, code] of [
       ["missing query", `${prefix}/bap/events`, "missing_replay_query"],
-      ["bad subject", `${prefix}/bap/events?subject=quote:x`, "invalid_subject"],
+      ["bad subject", `${prefix}/bap/events?subject=travel:x`, "invalid_subject"],
       ["bad since", `${prefix}/bap/events?since=nope`, "invalid_since"],
       ["bad after_sequence", `${subj}&after_sequence=1.5`, "invalid_after_sequence"],
       ["bad limit", `${subj}&limit=0`, "invalid_limit"],
@@ -237,7 +256,7 @@ async function scenario(cfg) {
       sinceFuture.ok && sinceFuture.json.count === 0 && sinceFuture.json.gap.detected === false);
 
     const cancel = await call(base, "POST", `${prefix}/bap/actions/cancel`,
-      { receipt_id: receipt.receipt_id, idempotency_key: `replay-cancel-${randomUUID()}` });
+      receiptAction("cancel", receipt.receipt_id, `replay-cancel-${randomUUID()}`));
     check("cancel succeeds", cancel.ok, cancel.text.slice(0, 160));
     const afterCancel = await call(base, "GET",
       `${subj}&after_sequence=${status.json.last_sequence}`, undefined, AUTH);

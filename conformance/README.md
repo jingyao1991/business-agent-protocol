@@ -178,7 +178,25 @@ regression smoke signal, not a production capacity claim.
 
 A level is achieved only if **every** check at that level and below passes.
 Badges/registry listings should be tied to a fresh validator run and
-expire — claims decay unless re-proven.
+expire — claims decay unless re-proven. Namespace rule (cycle 4):
+`L1`–`L4` are conformance levels only; attestation tiers are `T0`–`T4`
+(TRUST-AND-IDENTITY.md §2), assessed by the PA/registry and never
+self-declared in discovery.
+
+## Cycle-4 consistency harness
+
+`cycle4-consistency.mjs` proves the cross-surface consistency rules:
+canonical L/T ladders in schemas and specs (no namespace collisions, no
+shifted tier ladder), the event envelope spec == schema == emitted
+events on reference/seller/gateway (every emitted event validates
+`lifecycle-event.schema.json`, signature required and verifiable,
+`event_hash` recomputes, hash chain links, global sequence), discovery
+tier/level values canonical, and the single revocation timeline table
+(GRANTS-AND-REVOCATION.md §5.1) referenced everywhere.
+
+```bash
+node cycle4-consistency.mjs   # exit 0 = green (CI)
+```
 
 ## Event-subscription harness
 
@@ -191,4 +209,80 @@ SIGKILL-restart persistence.
 
 ```bash
 node event-subscriptions.mjs   # exit 0 = green (CI)
+```
+
+## Grants + revocation-cascade harness
+
+`grants.mjs` proves GRANTS-AND-REVOCATION.md against reference + seller +
+gateway tenant: signed issuance (unsupported scope, missing spending cap,
+forged signature, nonce replay), list/audit token auth, binding enforcement
+on approval/payment/subscription (scope, data-field, and spending-cap
+exceed including reservations; expired/revoked/unknown grant; wrong
+grantor/key), usage accounting, and the atomic cascade — bound
+subscriptions stopped, pending deliveries cancelled, pending approvals
+invalidated without burning the quote, uncaptured payment authorizations
+voided and permanently refused, signed grant events replayable, audit log
+complete, idempotent re-revoke, SIGKILL-restart persistence.
+
+```bash
+node grants.mjs   # exit 0 = green (CI)
+```
+
+## Cycle-5 OpenAPI-serving harness
+
+`cycle5-openapi.mjs` proves all three servers (reference, seller, gateway
+tenant) serve `GET /bap/openapi.json` live from their actual capabilities
+(gateway: `/brands/:domain/bap/openapi.json`, tenant-scoped) and advertise
+`endpoints.openapi` inside signed discovery: OpenAPI 3.1, base URL =
+public/brand origin, core lifecycle + exactly one operation per discovery
+capability, every `x-bap` `capability_hash` equal to the signed-discovery
+hash, approval semantics preserved, read rate-limit bucket, gateway tenant
+isolation (no cross-tenant name/domain/hash leakage), unknown tenant 404,
+suspended tenant 410 (39 checks).
+
+```bash
+node cycle5-openapi.mjs   # exit 0 = green (CI)
+```
+
+## Cycle-5 reserved-event-types harness
+
+`cycle5-events.mjs` proves the EVENTS §3 emitted/reserved table against
+reference + seller + gateway tenant: `payment.captured` on execute
+(amount charged + `payment_ref`, ordered in status), `quote.expired`
+exactly once on lapse (sweep emission, approver-scoped delivery, quote-
+subject replay, no re-emit on execute-touch or across restarts,
+including lapsing while down), `subscription.cancelled` on delete and
+on grant-revocation cascade (delivered to the owner's other live
+subscriptions, never the ended one; replayable with its management
+token), `business.key_rotated` on the gateway's key rotation (honestly
+absent on reference/seller), no `receipt.status_changed` double-emit
+with cancellation, no fake emission of the still-reserved types, and
+`payment.*`/`subscription.*`/`refund.*` subscribable namespaces.
+
+```bash
+node cycle5-events.mjs   # exit 0 = green (CI)
+```
+
+## Cycle-5 JSONL compaction harness
+
+`cycle5-compaction.mjs` proves snapshot compaction of the
+`BAP_STATE_FILE` JSONL log on all three servers (reference, seller,
+gateway tenant): state built with compaction disabled (grant + bound
+subscription, execute x2, cancel + delivery, redundant subscription
+renewals), SIGKILL, restart with `BAP_STATE_COMPACT_BYTES=1` — startup
+compaction shrinks the log to meta + one checksummed snapshot (gateway:
+snapshot only), `0600`, stale compaction tmp cleaned, signing key
+unchanged; receipt/idempotent replay, approval replay and
+consumed-approval rejection, grant nonce replay, grant/audit/
+subscription/inventory survival; pre-append compaction keeps the tail
+bounded; event sequences continue past the pre-compaction maximum;
+grant-revoke cascade, then a second compaction is idempotent (one
+snapshot, no growth, cascade persists); a corrupt snapshot (checksum
+mismatch) and a torn snapshot both fail startup loudly instead of
+being truncated away; a pre-compaction old-format log still loads and
+replays; and the byte cap still refuses new commitments (429) while a
+safety record (cancel) still appends over the cap (110 checks).
+
+```bash
+node cycle5-compaction.mjs   # exit 0 = green (CI)
 ```

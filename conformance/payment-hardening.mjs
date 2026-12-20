@@ -48,12 +48,17 @@ function makeQuote(price = PRICE) {
 }
 function makeApproval(quote, payAuth) {
   return signDoc({ approval_id: randomUUID(), quote_id: quote.quote_id,
-    capability_id: quote.capability_id, commitment_hash: quote.commitment_hash,
+    capability_id: quote.capability_id, business: quote.business,
+    commitment_hash: quote.commitment_hash,
     approver: { type: "user", pseudonymous_id: "usr_test", platform: "harness" },
     approved_at: new Date().toISOString(), expires_at: quote.expires_at,
     single_use: true, nonce: `nonce-${randomUUID()}`,
-    scope: { max_amount: quote.price, data_fields_consented: [], purpose: "payment hardening test" },
-    approval_method: "explicit_confirmation", payment_authorization: payAuth },
+    scope: { max_amount: quote.payment.amount_cap, data_fields_consented: [], purpose: "payment hardening test" },
+    approval_method: "explicit_confirmation",
+    payment_authorization: { ...payAuth, quote_id: quote.quote_id, business: quote.business,
+      payer: { pseudonymous_id: "usr_test", platform: "harness" },
+      purpose: quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment",
+      valid_until: quote.expires_at, amount_cap: quote.payment.amount_cap } },
     agent.privateKey, "agent-1");
 }
 const makeReceipt = (quote, approval, charged = quote.price) => signDoc({
