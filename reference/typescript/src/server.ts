@@ -8,12 +8,16 @@
 // enable durable state: an append-only JSONL transaction log (parent
 // directories are created, file mode 0600 — it contains the signing key).
 // Every state mutation (quote issued, approval recorded, execution,
-// cancellation) is appended as one JSON line and fsynced BEFORE the
-// in-memory state changes and before the success response, so a failed
-// append is a 500 with no state change. On startup the log is replayed,
-// rebuilding quotes, approvals/nonces, executions, receipts, idempotency
-// keys, booked slots, cancellations, and lifecycle events. The first
-// record is a meta record holding the signing key (PKCS8 PEM) and key_id,
+// cancellation, subscription snapshot, delivery snapshot) is appended as
+// one JSON line and fsynced BEFORE the in-memory state changes and before
+// the success response, so a failed append is a 500 with no state change
+// (delivery snapshots are the one exception: a failed append is logged
+// and delivery proceeds in memory, since execute/cancel already
+// committed). On startup the log is replayed, rebuilding quotes,
+// approvals/nonces, executions, receipts, idempotency keys, booked slots,
+// cancellations, lifecycle events, event subscriptions, and deliveries.
+// The first record is a meta record holding the signing key (PKCS8 PEM)
+// and key_id,
 // so a restart reuses the same key and earlier discovery/receipt
 // signatures keep verifying (an explicitly configured BAP_KEY_FILE /
 // BAP_PRIVATE_KEY_PEM still wins for the active signer and supersedes the
@@ -37,9 +41,16 @@
 //   GET  /bap/actions/status/:receiptId      follow-up status + events  (L4)
 //   POST /bap/actions/cancel                 idempotent cancellation    (L4)
 //   POST /bap/actions/dispute                dispute evidence bundle    (L4)
+//   GET  /bap/events                         event replay (§8)          (L4)
+//   POST /bap/events/subscriptions           PA event subscription (§4) (L4)
+//   GET  /bap/events/subscriptions           list subscriptions         (L4)
+//   POST /bap/events/subscriptions/:id/renew renew (+ re-challenge)     (L4)
+//   DELETE /bap/events/subscriptions/:id     delete subscription        (L4)
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import {
   closeSync,
   existsSync,
@@ -102,6 +113,54 @@ const cancellations = new Map<string, Doc>(); // receipt_id -> cancellation rece
 const eventsByReceipt = new Map<string, Doc[]>(); // receipt_id -> lifecycle events
 let eventSequence = 0;
 
+// --- PA event subscriptions (spec/EVENTS-AND-LIFECYCLE.md §4-§5) ---
+// A subscription is the PA-registered webhook endpoint for lifecycle
+// events. Snapshots are upserted into the state log (subscription_upsert /
+// delivery_upsert) so registrations, management-token hashes, delivery
+// attempts, and dead letters survive restart; in-memory mode keeps the
+// same maps without the log. The management token itself is never stored
+// (only its SHA-256 hash); the optional subscription_secret must be stored
+// to send the BAP-Subscription-Secret header after restart (state file is
+// 0600). "expired" is a computed status (active/challenge_failed/pending
+// past expires_at), never stored.
+type SubscriptionStatus = "pending" | "active" | "challenge_failed" | "deleted";
+interface SubscriptionRecord {
+  subscription_id: string;
+  status: SubscriptionStatus;
+  endpoint: string;
+  event_types: string[];
+  scopes: string[];
+  subject_filter: { receipt_ids: string[] } | null;
+  subscriber: { pseudonymous_id: string; platform: string };
+  expires_at: string;
+  created_at: string;
+  activated_at: string | null;
+  signing_kid: string;
+  management_token_hash: string; // sha256 hex of the one-time-returned token
+  subscription_secret: string | null;
+  nonce: string; // registration replay protection, persisted with the sub
+  agent_key: { algorithm: "Ed25519"; key_id: string; public_key: string };
+}
+type DeliveryStatus = "pending" | "delivered" | "dead_letter";
+interface DeliveryRecord {
+  delivery_id: string;
+  subscription_id: string;
+  event_id: string;
+  event_type: string;
+  receipt_id: string;
+  status: DeliveryStatus;
+  attempts: number;
+  next_attempt_at: string | null;
+  last_error: string | null;
+  event: Doc; // the signed lifecycle event, delivered as-is
+  created_at: string;
+  updated_at: string;
+  delivered_at: string | null;
+}
+const subscriptions = new Map<string, SubscriptionRecord>();
+const deliveries = new Map<string, DeliveryRecord>();
+const deliveryKeys = new Set<string>(); // `${subscription_id}:${event_id}` dedup index
+
 // --- Durable state: append-only JSONL transaction log (BAP_STATE_FILE) ---
 // One record per state mutation. Handlers build the full record (signed
 // docs and lifecycle events included), commit() appends + fsyncs it, and
@@ -123,7 +182,9 @@ type StateRecord =
       slot: string;
       events: Doc[];
     }
-  | { type: "cancellation_completed"; receipt_id: string; cancellation: Doc; slot: string; event: Doc };
+  | { type: "cancellation_completed"; receipt_id: string; cancellation: Doc; slot: string; event: Doc }
+  | { type: "subscription_upsert"; subscription: SubscriptionRecord }
+  | { type: "delivery_upsert"; delivery: DeliveryRecord };
 
 const isRecordObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -229,6 +290,34 @@ function applyRecord(raw: unknown, where: string): void {
       cancellations.set(receiptId, cancellation);
       receipts.set(cancellationId, cancellation);
       applyEvent(event, receiptId, where);
+      return;
+    }
+    case "subscription_upsert": {
+      // Snapshot upsert: registration (pending), activation / challenge
+      // failure, renewal, and the delete tombstone are successive
+      // snapshots of the same subscription_id; the latest wins.
+      const sub = recordDoc(raw, "subscription", where) as unknown as SubscriptionRecord;
+      recordField(sub as unknown as Record<string, unknown>, "subscription_id", where);
+      if (!["pending", "active", "challenge_failed", "deleted"].includes(sub.status) ||
+          typeof sub.endpoint !== "string" || !Array.isArray(sub.event_types) ||
+          !Array.isArray(sub.scopes) || !isRecordObject(sub.subscriber) ||
+          typeof sub.expires_at !== "string" || typeof sub.management_token_hash !== "string" ||
+          typeof sub.nonce !== "string" || !isRecordObject(sub.agent_key)) {
+        throw new Error(`${where}: malformed subscription snapshot`);
+      }
+      subscriptions.set(sub.subscription_id, structuredClone(sub));
+      return;
+    }
+    case "delivery_upsert": {
+      const delivery = recordDoc(raw, "delivery", where) as unknown as DeliveryRecord;
+      recordField(delivery as unknown as Record<string, unknown>, "delivery_id", where);
+      if (typeof delivery.subscription_id !== "string" || typeof delivery.event_id !== "string" ||
+          !["pending", "delivered", "dead_letter"].includes(delivery.status) ||
+          !Number.isInteger(delivery.attempts) || !isRecordObject(delivery.event)) {
+        throw new Error(`${where}: malformed delivery snapshot`);
+      }
+      deliveries.set(delivery.delivery_id, structuredClone(delivery));
+      deliveryKeys.add(`${delivery.subscription_id}:${delivery.event_id}`);
       return;
     }
     default:
@@ -442,6 +531,181 @@ const keySet = ((): { keys: KeyPair[]; active: KeyPair } => {
 })();
 const key = keySet.active;
 
+
+
+// --- Event replay (spec/EVENTS-AND-LIFECYCLE.md §8) -----------------------
+// GET /bap/events?subject=receipt:<id>&after_sequence=N&limit=100
+// GET /bap/events?since=<RFC3339>&limit=100   (cross-subject catch-up)
+// Returns the same signed envelopes as status/webhook delivery, in global
+// sequence order (sequences are global monotonic from 0 in this
+// implementation; per-subject order is the subsequence, hash-chained via
+// previous_event_hash). after_sequence is exclusive. Pagination is by
+// opaque next_cursor bound to the query; pass it back as ?cursor=.
+// Auth/scope (§6.4): event history is personal data. When BAP_EVENTS_TOKEN
+// is set, every replay requires `Authorization: Bearer <token>` plus an
+// `events.read` scope in the BAP-Scopes header. Without a token configured,
+// subject-scoped replay treats the unguessable receipt_id as a capability
+// (same model as status polling), but cross-subject `since` replay fails
+// closed (401) — it would otherwise leak every customer's events.
+// Production deployments bind this to the grant/OAuth session instead.
+// Retention: events older than the window (default 30 days,
+// BAP_EVENT_RETENTION_DAYS; BAP_EVENT_RETENTION_MS overrides for tests)
+// are not returned; the response flags the truncation as a gap so the PA
+// falls back to status polling (§9) instead of assuming completeness.
+const EVENT_RETENTION_DAYS = Math.max(0, Number(process.env.BAP_EVENT_RETENTION_DAYS ?? 30) || 0);
+const EVENT_RETENTION_MS = Math.max(0,
+  Number(process.env.BAP_EVENT_RETENTION_MS ?? EVENT_RETENTION_DAYS * 86400_000) || 0);
+const EVENTS_TOKEN = process.env.BAP_EVENTS_TOKEN || null;
+function replayAuthError(req: IncomingMessage, crossSubject: boolean): [number, string, string, string] | null {
+  const scopes = String(req.headers["bap-scopes"] ?? "").split(/[,\s]+/).filter(Boolean);
+  if (EVENTS_TOKEN) {
+    const presented = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+    const a = createHash("sha256").update(presented).digest();
+    const b = createHash("sha256").update(EVENTS_TOKEN).digest();
+    if (!presented || !timingSafeEqual(a, b)) {
+      return [401, "consent", "event_replay_unauthorized",
+        "Event replay requires Authorization: Bearer <token> (grant-bound in production)."];
+    }
+    if (!scopes.includes("events.read")) {
+      return [403, "consent", "event_replay_scope_required",
+        "Event replay requires the events.read scope (BAP-Scopes header)."];
+    }
+    return null;
+  }
+  if (crossSubject) {
+    return [401, "consent", "event_replay_unauthorized",
+      "Cross-subject event replay requires BAP_EVENTS_TOKEN + events.read scope; " +
+      "subject-scoped replay (subject=receipt:<id>) is available without it."];
+  }
+  return null;
+}
+function handleEventReplay(req: IncomingMessage, res: ServerResponse, url: URL,
+  allEvents: Doc[], receiptExists: (id: string) => boolean): void {
+  const subjectParam = url.searchParams.get("subject");
+  const receiptParam = url.searchParams.get("receipt_id");
+  const sinceParam = url.searchParams.get("since");
+  let receiptId: string | null = null;
+  if (subjectParam) {
+    const m = subjectParam.match(/^receipt:(.+)$/);
+    if (!m) return fail(res, 400, "validation", "invalid_subject",
+      "subject must be receipt:<receipt_id>.");
+    receiptId = m[1];
+  } else if (receiptParam) receiptId = receiptParam;
+  if (!receiptId && !sinceParam) {
+    return fail(res, 400, "validation", "missing_replay_query",
+      "Provide subject=receipt:<id> (optionally after_sequence) or since=<RFC3339>.");
+  }
+  const authError = replayAuthError(req, !receiptId);
+  if (authError) return fail(res, authError[0], authError[1] as ErrorCategory, authError[2], authError[3]);
+  if (receiptId && !receiptExists(receiptId)) {
+    return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
+  }
+  let sinceMs: number | null = null;
+  if (sinceParam) {
+    sinceMs = Date.parse(sinceParam);
+    if (!Number.isFinite(sinceMs)) {
+      return fail(res, 400, "validation", "invalid_since", "since must be an RFC3339 timestamp.");
+    }
+  }
+  let afterSequence = -1;
+  const afterParam = url.searchParams.get("after_sequence");
+  if (afterParam !== null) {
+    if (!/^-?\d+$/.test(afterParam)) {
+      return fail(res, 400, "validation", "invalid_after_sequence",
+        "after_sequence must be an integer (exclusive).");
+    }
+    afterSequence = Number(afterParam);
+  }
+  let limit = 100;
+  const limitParam = url.searchParams.get("limit");
+  if (limitParam !== null) {
+    if (!/^\d+$/.test(limitParam) || Number(limitParam) < 1 || Number(limitParam) > 500) {
+      return fail(res, 400, "validation", "invalid_limit", "limit must be an integer 1-500.");
+    }
+    limit = Number(limitParam);
+  }
+  const fingerprint = receiptId ? `receipt:${receiptId}` : `since:${new Date(sinceMs).toISOString()}`;
+  const cursorParam = url.searchParams.get("cursor");
+  if (cursorParam) {
+    let cursor;
+    try { cursor = JSON.parse(Buffer.from(cursorParam, "base64url").toString("utf8")); }
+    catch { cursor = null; }
+    if (!cursor || cursor.v !== 1 || !Number.isSafeInteger(cursor.after)) {
+      return fail(res, 400, "validation", "invalid_cursor", "cursor is not a valid replay cursor.");
+    }
+    if (cursor.f !== fingerprint) {
+      return fail(res, 400, "validation", "cursor_query_mismatch",
+        "cursor was issued for a different replay query; restart pagination without it.");
+    }
+    afterSequence = Math.max(afterSequence, cursor.after);
+  }
+  const sorted = [...allEvents].sort((x, y) => Number(x.sequence) - Number(y.sequence));
+  const cutoffMs = Date.now() - EVENT_RETENTION_MS;
+  const retained = sorted.filter((e) => Date.parse(String(e.occurred_at)) >= cutoffMs);
+  const earliestAvailable = retained.length ? Number(retained[0].sequence) : null;
+  const latestSequence = sorted.length ? Number(sorted[sorted.length - 1].sequence) : null;
+  const matching = retained.filter((e) =>
+    Number(e.sequence) > afterSequence &&
+    (!receiptId || (e.subject as Record<string, unknown> | undefined)?.receipt_id === receiptId) &&
+    (sinceMs === null || Date.parse(String(e.occurred_at)) >= sinceMs));
+  const page = matching.slice(0, limit);
+  const hasMore = matching.length > page.length;
+  const nextCursor = hasMore
+    ? Buffer.from(JSON.stringify({ v: 1, after: Number(page[page.length - 1].sequence), f: fingerprint }), "utf8")
+        .toString("base64url")
+    : null;
+  // Gap detection: anything the caller asked for that retention has already
+  // dropped. Global-sequence gap (subject sequences are a sparse
+  // subsequence); the per-subject hash chain is the precise check.
+  let gap: Record<string, unknown> = { detected: false };
+  const pruned = sorted.filter((e) =>
+    Number(e.sequence) > afterSequence && Date.parse(String(e.occurred_at)) < cutoffMs &&
+    (!receiptId || (e.subject as Record<string, unknown> | undefined)?.receipt_id === receiptId) &&
+    (sinceMs === null || Date.parse(String(e.occurred_at)) >= sinceMs));
+  if (pruned.length) {
+    gap = { detected: true, reason: "retention_window", scope: "global_sequence",
+      missing_from_sequence: Number(pruned[0].sequence),
+      missing_to_sequence: Number(pruned[pruned.length - 1].sequence),
+      pruned_event_count: pruned.length,
+      retained_from: new Date(cutoffMs).toISOString(),
+      recovery: "Poll status (GET /bap/actions/status/:receiptId) for authoritative state, " +
+        "then resume replay from earliest_available_sequence." };
+  } else if (sinceMs !== null && sinceMs < cutoffMs) {
+    gap = { detected: true, reason: "retention_window", scope: "time",
+      requested_since: new Date(sinceMs).toISOString(),
+      retained_from: new Date(cutoffMs).toISOString(),
+      recovery: "Events before retained_from are no longer replayable; poll status per receipt." };
+  }
+  const chainLinked = page.every((e, i) => i === 0 ||
+    ((e.previous_event_hash as Hash | null)?.value ?? null) === ((page[i - 1].event_hash as Hash | undefined)?.value ?? null) ||
+    // Cross-subject pages interleave subjects; linkage is per subject.
+    (e.subject as Record<string, unknown> | undefined)?.receipt_id !== (page[i - 1].subject as Record<string, unknown> | undefined)?.receipt_id);
+  return send(res, 200, {
+    events: page,
+    count: page.length,
+    has_more: hasMore,
+    next_cursor: nextCursor,
+    query: { subject: receiptId ? `receipt:${receiptId}` : null,
+      since: sinceMs === null ? null : new Date(sinceMs).toISOString(),
+      after_sequence: afterSequence, limit },
+    retention: {
+      event_retention_days: EVENT_RETENTION_DAYS,
+      retained_from: new Date(cutoffMs).toISOString(),
+      earliest_available_sequence: earliestAvailable,
+      latest_sequence: latestSequence,
+    },
+    gap,
+    hash_chain_linked_within_page: chainLinked,
+    dedup: {
+      key: "event_id",
+      also: "(subject.receipt_id, sequence)",
+      guidance: "Replay returns byte-identical signed envelopes; deduplicate on event_id " +
+        "(second line: subject+sequence), apply in sequence order per subject, and treat " +
+        "sequence <= last_applied as already applied. A detected gap means: poll status, " +
+        "mark sequences up to the fetched state applied, then resume replay.",
+    },
+  });
+}
 
 // Extension negotiation (spec/MUST-IGNORE-AND-VERSIONING.md): unknown
 // optional extensions ignored; unknown required extensions refused.
@@ -682,6 +946,8 @@ function discoveryDoc(): Doc {
       endpoints: {
         capabilities: `${PUBLIC_ORIGIN}/bap/capabilities`,
         actions: `${PUBLIC_ORIGIN}/bap/actions`,
+        events: `${PUBLIC_ORIGIN}/bap/events`,
+        webhooks: `${PUBLIC_ORIGIN}/bap/events/subscriptions`,
       },
       supported_action_types: ["reserve", "cancel", "support"],
       vertical_profiles: ["appointments"],
@@ -691,6 +957,7 @@ function discoveryDoc(): Doc {
         agent_conduct_url: `${PUBLIC_ORIGIN}/agent-policy`,
         terms_url: `${PUBLIC_ORIGIN}/terms`,
         retention_days: 90,
+        event_retention_days: EVENT_RETENTION_DAYS,
         rate_limits: { requests_per_minute: 60, burst: 10 },
       },
       verification_claims: [{ claim: "domain_control", issuer: BUSINESS_DOMAIN }],
@@ -698,6 +965,7 @@ function discoveryDoc(): Doc {
         { id: "bookings.create", change: "write", reversibility: "reversible_with_fee", personal_data: "pseudonymous" },
         { id: "bookings.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" },
         { id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" },
+        { id: "events.read", change: "read", reversibility: "fully_reversible", personal_data: "pseudonymous" },
       ],
       extensions_supported: [{ id: "org.businessagentprotocol.reference", version: "1", required: false }],
       graceful_gaps: {
@@ -810,6 +1078,925 @@ function buildEvent(
   };
   unsigned.event_hash = sha256Hash(unsigned);
   return signDoc(unsigned, key) as Doc;
+}
+
+// --- PA event subscriptions (§4) + webhook delivery (§5) ------------------
+// Registration is a signed request (like approvals): the agent signing key
+// rides in extensions["org.businessagentprotocol.reference"]
+// .agent_signing_key and signature verifies over the canonical body minus
+// signature, signed_at within ±5 minutes, nonce replay-rejected. The
+// endpoint is challenge-verified synchronously (signed
+// business.subscription_challenge event, nonce echo) before activation, so
+// events can never be sprayed at a third-party URL. Delivery is
+// at-least-once with persisted attempts/backoff/dead-letter; it never
+// blocks or fails execute/cancel. A subscription only ever receives
+// events for receipts whose approval approver (pseudonymous_id + platform)
+// AND approval agent key match the subscriber + registration key — the
+// grant scoping of §4.1 in this guest-flow reference profile.
+const SUBSCRIPTION_FIELDS = new Set([
+  "endpoint", "event_types", "subject_filter", "scopes", "subscriber",
+  "expires_at", "subscription_secret", "nonce", "signature", "extensions",
+]);
+const SUBSCRIPTION_SCOPES = new Set(["events.read", "receipts.read"]);
+const EVENT_NAMESPACES = new Set([
+  "quote", "approval", "execution", "receipt", "cancellation", "order", "business",
+]);
+const DAY_MS = 86400_000;
+
+function envTimeoutMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+const CHALLENGE_TIMEOUT_MS = envTimeoutMs("BAP_EVENT_CHALLENGE_TIMEOUT_MS", 5000);
+const DELIVERY_TIMEOUT_MS = envTimeoutMs("BAP_EVENT_DELIVERY_TIMEOUT_MS", 10000);
+const DELIVERY_RETRY_DELAYS_MS: number[] = ((): number[] => {
+  const raw = process.env.BAP_EVENT_DELIVERY_RETRY_DELAYS_MS;
+  if (raw === undefined) return [60000, 300000, 1800000, 7200000, 21600000, 86400000, 86400000, 86400000];
+  if (!raw.trim()) return []; // explicitly empty: no retries, first failure dead-letters
+  return raw.split(",").map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n >= 0);
+})();
+
+// Public = globally routable unicast; private/loopback/link-local/CGNAT/
+// documentation/multicast/reserved and IPv6 transition forms are refused.
+// (Same policy as gateway/outbound.mjs; duplicated because the reference
+// server is a single self-contained file.)
+function expandIpv6(ip: string): number[] | null {
+  let text = ip.toLowerCase().split("%")[0];
+  const v4 = text.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    if (isIP(v4[1]) !== 4) return null;
+    const [a, b, c, d] = v4[1].split(".").map(Number);
+    text = text.slice(0, -v4[1].length) +
+      ((a << 8) | b).toString(16) + ":" + ((c << 8) | d).toString(16);
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const parse = (s: string): number[] => (s === "" ? [] : s.split(":").map((g) => parseInt(g, 16)));
+  let groups: number[];
+  if (halves.length === 2) {
+    const left = parse(halves[0]);
+    const right = parse(halves[1]);
+    if (left.length + right.length > 7) return null;
+    groups = [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+  } else {
+    groups = parse(text);
+  }
+  if (groups.length !== 8 || groups.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) return null;
+  return groups;
+}
+function isPublicIp(ip: string): boolean {
+  const version = isIP(ip);
+  if (version === 4) {
+    const [a, b, c] = ip.split(".").map(Number);
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT
+    if (a === 169 && b === 254) return false; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+    if (a === 192 && b === 88 && c === 99) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 198 && (b === 18 || b === 19)) return false;
+    if (a === 198 && b === 51 && c === 100) return false;
+    if (a === 203 && b === 0 && c === 113) return false;
+    if (a >= 224) return false; // multicast + reserved + broadcast
+    return true;
+  }
+  if (version === 6) {
+    const groups = expandIpv6(ip);
+    if (!groups) return false;
+    if ((groups[0] & 0xe000) !== 0x2000) return false; // global unicast 2000::/3 only
+    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return false; // documentation
+    if (groups[0] === 0x2001 && groups[1] === 0x0000) return false; // Teredo
+    if (groups[0] === 0x2001 && (groups[1] & 0xfff0) === 0x0020) return false; // ORCHIDv2
+    if (groups[0] === 0x2002) return false; // 6to4
+    if (groups[0] === 0x3fff && (groups[1] & 0xf000) === 0) return false; // documentation
+    if (groups[0] === 0x5f00) return false; // SRv6 SIDs
+    return true;
+  }
+  return false;
+}
+
+interface EndpointCheck { url: URL; loopback: boolean }
+const invalidEndpoint = (message: string): ApprovalProblem =>
+  problem(400, "validation", "invalid_endpoint", message);
+
+/**
+ * Synchronous endpoint shape checks (§4.1 + SSRF guard): https required,
+ * except http to a loopback endpoint (127.0.0.1 / localhost / ::1 — the
+ * local-development receiver); no credentials, no fragment; private /
+ * reserved IP literals rejected. DNS is checked separately
+ * (validateEndpointDns) after the registration signature verifies, so
+ * unauthenticated requests cannot trigger resolver work.
+ */
+function checkEndpointShape(raw: unknown): { check: EndpointCheck } | { issue: ApprovalProblem } {
+  if (typeof raw !== "string" || !raw || raw.length > 2048) {
+    return { issue: invalidEndpoint("endpoint must be a URL of at most 2048 characters.") };
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { issue: invalidEndpoint("endpoint must be a valid URL.") };
+  }
+  if (url.username || url.password || /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(raw)) {
+    return { issue: invalidEndpoint("endpoint must not embed credentials.") };
+  }
+  if (raw.includes("#")) return { issue: invalidEndpoint("endpoint must not contain a fragment.") };
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return { issue: invalidEndpoint("endpoint must use https (http only for loopback).") };
+  }
+  let host = url.hostname.toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (!host) return { issue: invalidEndpoint("endpoint must contain a host.") };
+  const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
+  if (url.protocol === "http:" && !loopback) {
+    return { issue: invalidEndpoint("endpoint must use https (http only for loopback 127.0.0.1/localhost/::1).") };
+  }
+  if (loopback && url.protocol !== "http:") {
+    return { issue: invalidEndpoint("loopback endpoints are only accepted over http; private/reserved addresses are rejected.") };
+  }
+  if (host.endsWith(".localhost")) {
+    return { issue: invalidEndpoint("endpoint host is not a public DNS name.") };
+  }
+  if (isIP(host) && !loopback && !isPublicIp(host)) {
+    return { issue: invalidEndpoint("endpoint host is a private/reserved IP address.") };
+  }
+  return { check: { url, loopback } };
+}
+
+/**
+ * DNS check: a hostname endpoint must resolve (all A/AAAA answers) to
+ * public addresses only — one private/reserved/loopback answer poisons
+ * the set. Loopback endpoints and IP literals need no lookup.
+ */
+async function validateEndpointDns(check: EndpointCheck): Promise<ApprovalProblem | null> {
+  if (check.loopback) return null;
+  let host = check.url.hostname.toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (isIP(host)) return null; // literal already classified in shape check
+  let addresses: Array<{ address: string }>;
+  try {
+    addresses = await lookup(host, { all: true, verbatim: true });
+  } catch {
+    return invalidEndpoint("endpoint hostname does not resolve.");
+  }
+  if (!addresses.length || addresses.some((a) => !isPublicIp(a.address))) {
+    return invalidEndpoint("endpoint hostname resolves to a private/reserved address.");
+  }
+  return null;
+}
+
+function eventTypePatternIssue(pattern: unknown): ApprovalProblem | null {
+  const malformed = problem(400, "validation", "invalid_event_types",
+    'event_types entries must be "*", "<namespace>.*", or an exact dotted event type.');
+  if (typeof pattern !== "string" || !pattern) return malformed;
+  if (pattern === "*") return null;
+  const wildcard = pattern.match(/^([a-z][a-z0-9_]*)\.\*$/);
+  const exact = pattern.match(/^([a-z][a-z0-9_]*)(\.[a-z][a-z0-9_]*)+$/);
+  const namespace = wildcard?.[1] ?? exact?.[1];
+  if (!namespace) return malformed;
+  if (!EVENT_NAMESPACES.has(namespace)) {
+    return problem(403, "policy", "subscription_scope_exceeded",
+      `event_types namespace "${namespace}" is outside the subscribable scope (wrong scope).`);
+  }
+  return null;
+}
+function eventTypeMatches(patterns: string[], eventType: string): boolean {
+  return patterns.some((p) =>
+    p === "*" || (p.endsWith(".*") ? eventType.startsWith(p.slice(0, -1)) : p === eventType));
+}
+
+/** Approver identity + agent key bound to a receipt's approval, if any. */
+function receiptOwner(receiptId: string): { pseudonymous_id: string; platform: string; public_key: string } | null {
+  const receipt = receipts.get(receiptId);
+  const approval = receipt ? approvals.get(String(receipt.approval_id)) : undefined;
+  if (!approval) return null;
+  const approver = approval.approver as Record<string, unknown> | undefined;
+  const ext = isPlainObject(approval.extensions)
+    ? (approval.extensions["org.businessagentprotocol.reference"] as Record<string, unknown> | undefined)
+    : undefined;
+  const agentKey = isPlainObject(ext?.agent_signing_key) ? ext.agent_signing_key : undefined;
+  if (typeof approver?.pseudonymous_id !== "string" || typeof approver?.platform !== "string" ||
+      typeof agentKey?.public_key !== "string") return null;
+  return {
+    pseudonymous_id: approver.pseudonymous_id,
+    platform: approver.platform,
+    public_key: agentKey.public_key,
+  };
+}
+function subscriptionOwnsReceipt(sub: SubscriptionRecord, receiptId: string): boolean {
+  const owner = receiptOwner(receiptId);
+  return Boolean(owner &&
+    owner.pseudonymous_id === sub.subscriber.pseudonymous_id &&
+    owner.platform === sub.subscriber.platform &&
+    owner.public_key === sub.agent_key.public_key);
+}
+
+function computedStatus(sub: SubscriptionRecord, now = Date.now()): string {
+  if (sub.status !== "deleted" && Date.parse(sub.expires_at) <= now) return "expired";
+  return sub.status;
+}
+function isDeliverable(sub: SubscriptionRecord, now = Date.now()): boolean {
+  return sub.status === "active" && Date.parse(sub.expires_at) > now;
+}
+/** Wire view: never the token hash, subscription secret, or agent key. */
+function publicSubscription(sub: SubscriptionRecord): Record<string, unknown> {
+  const counts = { pending: 0, delivered: 0, dead_letter: 0 };
+  for (const d of deliveries.values()) {
+    if (d.subscription_id === sub.subscription_id) counts[d.status]++;
+  }
+  return {
+    id: sub.subscription_id,
+    subscription_id: sub.subscription_id,
+    status: computedStatus(sub),
+    endpoint: sub.endpoint,
+    event_types: [...sub.event_types],
+    scopes: [...sub.scopes],
+    subject_filter: sub.subject_filter ? { receipt_ids: [...sub.subject_filter.receipt_ids] } : null,
+    subscriber: { ...sub.subscriber },
+    expires_at: sub.expires_at,
+    created_at: sub.created_at,
+    activated_at: sub.activated_at,
+    signing_kid: sub.signing_kid,
+    delivery_counts: counts,
+  };
+}
+
+function bearerToken(req: IncomingMessage): string {
+  const match = String(req.headers.authorization ?? "").match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : "";
+}
+function managementTokenMatches(sub: SubscriptionRecord, presented: string): boolean {
+  if (!presented) return false;
+  const presentedHash = createHash("sha256").update(presented).digest();
+  const storedHash = Buffer.from(sub.management_token_hash, "hex");
+  return storedHash.length === presentedHash.length && timingSafeEqual(presentedHash, storedHash);
+}
+const invalidManagementToken = (res: ServerResponse): void =>
+  fail(res, 403, "policy", "invalid_management_token",
+    "Authorization: Bearer <management_token> for this subscription is required.");
+
+/** Read a response body up to cap bytes; null when it exceeds the cap. */
+async function readBodyCapped(response: Response, cap: number): Promise<string | null> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > cap) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function eventPostHeaders(sub: SubscriptionRecord, event: Doc): Record<string, string> {
+  return {
+    "content-type": "application/json",
+    "bap-event-id": String(event.event_id),
+    "bap-event-type": String(event.event_type),
+    "bap-signature": String((event.signature as Signature | undefined)?.value ?? ""),
+    "bap-subscription-id": sub.subscription_id,
+    ...(sub.subscription_secret ? { "bap-subscription-secret": sub.subscription_secret } : {}),
+  };
+}
+
+/**
+ * Synchronous endpoint-ownership challenge (§4.1): POST a signed
+ * business.subscription_challenge lifecycle-shaped event (sequence 0,
+ * subject {business}, previous_event_hash null — it is not part of any
+ * receipt's hash chain and is never stored/replayed) carrying a fresh
+ * 32-byte challenge_nonce. Activation requires a 2xx JSON body echoing
+ * the nonce exactly ({challenge_nonce} or {nonce}); redirects are not
+ * followed, the response is capped at 16 KiB, and the whole exchange is
+ * time-boxed. Any failure leaves the subscription inactive.
+ */
+async function runSubscriptionChallenge(sub: SubscriptionRecord): Promise<{ ok: boolean; error: string | null }> {
+  const shape = checkEndpointShape(sub.endpoint);
+  if ("issue" in shape) return { ok: false, error: shape.issue.message };
+  const dnsIssue = await validateEndpointDns(shape.check);
+  if (dnsIssue) return { ok: false, error: dnsIssue.message };
+  const challengeNonce = randomBytes(32).toString("base64url");
+  const now = Date.now();
+  const unsigned: Record<string, unknown> = {
+    event_id: randomUUID(),
+    event_type: "business.subscription_challenge",
+    occurred_at: new Date(now).toISOString(),
+    sequence: 0,
+    actor: { type: "business", id: BUSINESS_DOMAIN },
+    subject: { business: businessRef },
+    previous_event_hash: null,
+    payload: {
+      subscription_id: sub.subscription_id,
+      challenge_nonce: challengeNonce,
+      endpoint: sub.endpoint,
+      challenge_expires_at: new Date(now + 5 * 60_000).toISOString(),
+    },
+  };
+  unsigned.event_hash = sha256Hash(unsigned);
+  const event = signDoc(unsigned, key) as Doc;
+  let response: Response;
+  try {
+    response = await fetch(sub.endpoint, {
+      method: "POST",
+      headers: eventPostHeaders(sub, event),
+      body: JSON.stringify(event),
+      redirect: "manual",
+      signal: AbortSignal.timeout(CHALLENGE_TIMEOUT_MS),
+    });
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? `${err.name}: ${err.message}` : "challenge request failed" };
+  }
+  if (response.status < 200 || response.status >= 300) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, error: `challenge endpoint returned HTTP ${response.status}` };
+  }
+  let text: string | null;
+  try {
+    text = await readBodyCapped(response, 16 * 1024);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? `${err.name}: ${err.message}` : "challenge response read failed" };
+  }
+  if (text === null) return { ok: false, error: "challenge response exceeded 16 KiB" };
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return { ok: false, error: "challenge response was not JSON" };
+  }
+  if (!isPlainObject(body) || (body.challenge_nonce !== challengeNonce && body.nonce !== challengeNonce)) {
+    return { ok: false, error: "challenge response did not echo the challenge nonce" };
+  }
+  return { ok: true, error: null };
+}
+
+function subscriptionNonceReplayed(subscriber: { pseudonymous_id: string; platform: string },
+  publicKey: string, nonce: string): boolean {
+  for (const sub of subscriptions.values()) {
+    if (sub.nonce === nonce &&
+        sub.subscriber.pseudonymous_id === subscriber.pseudonymous_id &&
+        sub.subscriber.platform === subscriber.platform &&
+        sub.agent_key.public_key === publicKey) return true;
+  }
+  return false;
+}
+
+async function handleCreateSubscription(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const body = await readJson(req);
+  const reject = (issue: ApprovalProblem): void => fail(res, issue.status, issue.category, issue.code, issue.message);
+  for (const field of Object.keys(body)) {
+    if (!SUBSCRIPTION_FIELDS.has(field)) {
+      return reject(problem(400, "validation", "unknown_field", `Unknown subscription field: ${field}`));
+    }
+  }
+  // Subscriber: pseudonymous identity only, exactly {pseudonymous_id, platform}.
+  const subscriberRaw = body.subscriber;
+  if (isPlainObject(subscriberRaw)) {
+    for (const field of Object.keys(subscriberRaw)) {
+      if (!["pseudonymous_id", "platform"].includes(field)) {
+        return reject(problem(400, "validation", "unknown_field", `Unknown subscription field: subscriber.${field}`));
+      }
+    }
+  }
+  if (!isPlainObject(subscriberRaw) ||
+      typeof subscriberRaw.pseudonymous_id !== "string" || !subscriberRaw.pseudonymous_id ||
+      subscriberRaw.pseudonymous_id.length > 512 ||
+      typeof subscriberRaw.platform !== "string" || !subscriberRaw.platform ||
+      subscriberRaw.platform.length > 512) {
+    return reject(problem(400, "validation", "invalid_subscriber",
+      "subscriber {pseudonymous_id, platform} with non-empty string values is required."));
+  }
+  const subscriber = {
+    pseudonymous_id: subscriberRaw.pseudonymous_id,
+    platform: subscriberRaw.platform,
+  };
+  // Scopes: events.read required; only events.read / receipts.read allowed.
+  const scopes = body.scopes;
+  if (!Array.isArray(scopes) || scopes.some((s) => typeof s !== "string") ||
+      new Set(scopes).size !== scopes.length ||
+      !scopes.includes("events.read") ||
+      scopes.some((s) => !SUBSCRIPTION_SCOPES.has(s as string))) {
+    return reject(problem(403, "policy", "subscription_scope_exceeded",
+      'scopes must be an array including "events.read" and only "events.read"/"receipts.read" (wrong scope).'));
+  }
+  // Event types: non-empty, unique, "*" / "<namespace>.*" / exact dotted.
+  const eventTypes = body.event_types;
+  if (!Array.isArray(eventTypes) || !eventTypes.length ||
+      eventTypes.some((t) => typeof t !== "string") ||
+      new Set(eventTypes).size !== eventTypes.length) {
+    return reject(problem(400, "validation", "invalid_event_types",
+      "event_types must be a non-empty array of unique event type patterns."));
+  }
+  for (const pattern of eventTypes) {
+    const issue = eventTypePatternIssue(pattern);
+    if (issue) return reject(issue);
+  }
+  // Subject filter: optional, only {receipt_ids: [non-empty unique ids]}.
+  let subjectFilter: { receipt_ids: string[] } | null = null;
+  if (body.subject_filter !== undefined) {
+    const filter = body.subject_filter;
+    if (isPlainObject(filter)) {
+      for (const field of Object.keys(filter)) {
+        if (field !== "receipt_ids") {
+          return reject(problem(400, "validation", "unknown_field", `Unknown subscription field: subject_filter.${field}`));
+        }
+      }
+    }
+    if (!isPlainObject(filter) || !Array.isArray(filter.receipt_ids) || !filter.receipt_ids.length ||
+        filter.receipt_ids.some((id) => typeof id !== "string" || !id) ||
+        new Set(filter.receipt_ids).size !== filter.receipt_ids.length) {
+      return reject(problem(400, "validation", "invalid_subject_filter",
+        "subject_filter must be {receipt_ids: [non-empty unique receipt ids]}."));
+    }
+    subjectFilter = { receipt_ids: [...(filter.receipt_ids as string[])] };
+  }
+  const endpointShape = checkEndpointShape(body.endpoint);
+  if ("issue" in endpointShape) return reject(endpointShape.issue);
+  const endpoint = body.endpoint as string;
+  const now = Date.now();
+  let expiresAt: string;
+  if (body.expires_at !== undefined) {
+    const expiresMs = typeof body.expires_at === "string" ? Date.parse(body.expires_at) : NaN;
+    if (!Number.isFinite(expiresMs) || expiresMs <= now || expiresMs > now + 90 * DAY_MS) {
+      return reject(problem(400, "validation", "invalid_expires_at",
+        "expires_at must be a future date-time at most 90 days out."));
+    }
+    expiresAt = body.expires_at as string;
+  } else {
+    expiresAt = new Date(now + 30 * DAY_MS).toISOString();
+  }
+  let subscriptionSecret: string | null = null;
+  if (body.subscription_secret !== undefined) {
+    if (typeof body.subscription_secret !== "string" ||
+        body.subscription_secret.length < 16 || body.subscription_secret.length > 256) {
+      return reject(problem(400, "validation", "invalid_subscription_secret",
+        "subscription_secret must be 16-256 characters."));
+    }
+    subscriptionSecret = body.subscription_secret;
+  }
+  if (typeof body.nonce !== "string" || body.nonce.length < 16 || body.nonce.length > 256) {
+    return reject(problem(400, "consent", "invalid_subscription_signature",
+      "nonce (16-256 chars) is required for replay protection."));
+  }
+  // Signature, like approvals: agent key in the reference extension,
+  // signature over the canonical body minus signature, ±5 minute window.
+  const ext = isPlainObject(body.extensions)
+    ? (body.extensions["org.businessagentprotocol.reference"] as Record<string, unknown> | undefined)
+    : undefined;
+  const agentKeyRaw = isPlainObject(ext?.agent_signing_key) ? ext.agent_signing_key : undefined;
+  const signature = isPlainObject(body.signature) ? body.signature : undefined;
+  const signedAt = typeof signature?.signed_at === "string" ? Date.parse(signature.signed_at) : NaN;
+  if (!agentKeyRaw || agentKeyRaw.algorithm !== "Ed25519" ||
+      typeof agentKeyRaw.key_id !== "string" || !agentKeyRaw.key_id ||
+      typeof agentKeyRaw.public_key !== "string" || !agentKeyRaw.public_key ||
+      !signature || signature.algorithm !== "Ed25519" ||
+      signature.key_id !== agentKeyRaw.key_id ||
+      typeof signature.value !== "string" || !signature.value ||
+      !Number.isFinite(signedAt) || Math.abs(now - signedAt) > 5 * 60_000 ||
+      !verifyDoc(body, agentKeyRaw.public_key)) {
+    return reject(problem(403, "consent", "invalid_subscription_signature",
+      "Subscription signature does not verify against the agent signing key (signed_at must be within ±5 minutes)."));
+  }
+  const agentKey = {
+    algorithm: "Ed25519" as const,
+    key_id: agentKeyRaw.key_id,
+    public_key: agentKeyRaw.public_key,
+  };
+  if (subscriptionNonceReplayed(subscriber, agentKey.public_key, body.nonce)) {
+    return reject(problem(409, "consent", "subscription_replay",
+      "Subscription nonce was already recorded; registrations are replay-protected."));
+  }
+  // Subject ownership (after signature verification, so receipt existence
+  // never leaks to an unauthenticated caller): every filtered receipt
+  // must belong to this subscriber + agent key.
+  if (subjectFilter) {
+    const probe: SubscriptionRecord = {
+      subscription_id: "", status: "pending", endpoint, event_types: [], scopes: [],
+      subject_filter: subjectFilter, subscriber, expires_at: expiresAt,
+      created_at: new Date(now).toISOString(), activated_at: null, signing_kid: key.key_id,
+      management_token_hash: "", subscription_secret: null, nonce: body.nonce, agent_key: agentKey,
+    };
+    if (subjectFilter.receipt_ids.some((receiptId) => !subscriptionOwnsReceipt(probe, receiptId))) {
+      return reject(problem(403, "policy", "subject_not_in_scope",
+        "subject_filter includes a receipt outside this subscriber's scope."));
+    }
+  }
+  const dnsIssue = await validateEndpointDns(endpointShape.check);
+  if (dnsIssue) return reject(dnsIssue);
+  // Re-check replay after the DNS await: a concurrent identical
+  // registration may have committed while this one was resolving. No
+  // await between this check and the pending commit below.
+  if (subscriptionNonceReplayed(subscriber, agentKey.public_key, body.nonce)) {
+    return reject(problem(409, "consent", "subscription_replay",
+      "Subscription nonce was already recorded; registrations are replay-protected."));
+  }
+  const managementToken = randomBytes(32).toString("base64url");
+  const pending: SubscriptionRecord = {
+    subscription_id: `sub_${randomUUID()}`,
+    status: "pending",
+    endpoint,
+    event_types: [...(eventTypes as string[])],
+    scopes: [...(scopes as string[])],
+    subject_filter: subjectFilter,
+    subscriber,
+    expires_at: expiresAt,
+    created_at: new Date().toISOString(),
+    activated_at: null,
+    signing_kid: key.key_id,
+    management_token_hash: createHash("sha256").update(managementToken).digest("hex"),
+    subscription_secret: subscriptionSecret,
+    nonce: body.nonce,
+    agent_key: agentKey,
+  };
+  // Persist pending BEFORE the challenge: a crash mid-challenge leaves a
+  // non-deliverable pending record (nonce burned), never an active sub
+  // whose endpoint ownership was not proven.
+  commit({ type: "subscription_upsert", subscription: pending });
+  const challenge = await runSubscriptionChallenge(pending);
+  const current = subscriptions.get(pending.subscription_id) ?? pending;
+  if (!challenge.ok || current.status === "deleted") {
+    if (current.status !== "deleted") {
+      commit({ type: "subscription_upsert", subscription: { ...current, status: "challenge_failed" } });
+    }
+    // details carries the id + one-time management token so the PA can
+    // renew (re-challenge) or delete the failed subscription; the token
+    // is still returned exactly once, here instead of in a 201.
+    return send(res, 422, {
+      code: "bap.policy.subscription_challenge_failed",
+      category: "policy",
+      message: `Endpoint challenge failed (${challenge.error ?? "subscription deleted during challenge"}); subscription is not active and will not receive events.`,
+      retryable: false,
+      http_status: 422,
+      details: {
+        subscription_id: pending.subscription_id,
+        status: current.status === "deleted" ? "deleted" : "challenge_failed",
+        management_token: managementToken,
+      },
+      correlation_id: `corr_${randomUUID()}`,
+      occurred_at: new Date().toISOString(),
+    });
+  }
+  const active: SubscriptionRecord = {
+    ...current, status: "active", activated_at: new Date().toISOString(), signing_kid: key.key_id,
+  };
+  commit({ type: "subscription_upsert", subscription: active });
+  return send(res, 201, {
+    subscription_id: active.subscription_id,
+    status: "active",
+    endpoint: active.endpoint,
+    event_types: [...active.event_types],
+    scopes: [...active.scopes],
+    subject_filter: active.subject_filter ? { receipt_ids: [...active.subject_filter.receipt_ids] } : null,
+    subscriber: { ...active.subscriber },
+    expires_at: active.expires_at,
+    signing_kid: active.signing_kid,
+    management_token: managementToken,
+  });
+}
+
+function handleListSubscriptions(req: IncomingMessage, res: ServerResponse, url: URL): void {
+  const subscriberId = url.searchParams.get("subscriber_id");
+  const platform = url.searchParams.get("platform");
+  if (!subscriberId || !platform) {
+    return fail(res, 400, "validation", "missing_subscriber",
+      "subscriber_id and platform query parameters are required.");
+  }
+  const presented = bearerToken(req);
+  const mine = [...subscriptions.values()].filter((sub) =>
+    sub.status !== "deleted" &&
+    sub.subscriber.pseudonymous_id === subscriberId &&
+    sub.subscriber.platform === platform);
+  if (!mine.some((sub) => managementTokenMatches(sub, presented))) {
+    return invalidManagementToken(res);
+  }
+  mine.sort((a, b) => a.created_at.localeCompare(b.created_at) ||
+    a.subscription_id.localeCompare(b.subscription_id));
+  return send(res, 200, { subscriptions: mine.map(publicSubscription) });
+}
+
+async function handleRenewSubscription(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
+  let sub = subscriptions.get(id);
+  if (!sub) return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
+  if (!managementTokenMatches(sub, bearerToken(req))) return invalidManagementToken(res);
+  if (sub.status === "deleted") {
+    return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
+  }
+  const body = await readJson(req);
+  // Re-read after the await: a concurrent delete/renew must not be
+  // overwritten by a snapshot taken before the body arrived.
+  sub = subscriptions.get(id);
+  if (!sub || sub.status === "deleted") {
+    return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
+  }
+  for (const field of Object.keys(body)) {
+    if (field !== "expires_at") {
+      return fail(res, 400, "validation", "unknown_field", `Unknown renew field: ${field}`);
+    }
+  }
+  const now = Date.now();
+  const currentExpiryMs = Date.parse(sub.expires_at);
+  const expired = currentExpiryMs <= now;
+  let expiresAt: string;
+  if (body.expires_at !== undefined) {
+    const expiresMs = typeof body.expires_at === "string" ? Date.parse(body.expires_at) : NaN;
+    if (!Number.isFinite(expiresMs) || expiresMs <= now || expiresMs > now + 90 * DAY_MS ||
+        (!expired && expiresMs <= currentExpiryMs)) {
+      return fail(res, 400, "validation", "invalid_expires_at",
+        "expires_at must be future, at most 90 days out, and later than the current expiry (unless already expired).");
+    }
+    expiresAt = body.expires_at as string;
+  } else {
+    expiresAt = new Date(Math.min(now + 90 * DAY_MS, Math.max(now, currentExpiryMs) + 30 * DAY_MS)).toISOString();
+  }
+  if (sub.status === "active" && !expired) {
+    const renewed: SubscriptionRecord = { ...sub, expires_at: expiresAt };
+    commit({ type: "subscription_upsert", subscription: renewed });
+    resumeDeliveriesForSubscription(renewed.subscription_id);
+    return send(res, 200, publicSubscription(renewed));
+  }
+  // Expired / challenge_failed / pending (crash mid-challenge): ownership
+  // must be re-proven before delivery resumes. The new expiry applies
+  // only on success; failure stays inactive with the old expiry.
+  const priorActivatedAt = sub.activated_at;
+  const priorExpiryMs = currentExpiryMs;
+  commit({ type: "subscription_upsert", subscription: { ...sub, status: "pending" } });
+  const challenge = await runSubscriptionChallenge(sub);
+  const current = subscriptions.get(id) ?? sub;
+  if (!challenge.ok || current.status === "deleted") {
+    if (current.status !== "deleted") {
+      commit({ type: "subscription_upsert", subscription: { ...current, status: "challenge_failed" } });
+    }
+    return send(res, 422, {
+      code: "bap.policy.subscription_challenge_failed",
+      category: "policy",
+      message: `Endpoint challenge failed (${challenge.error ?? "subscription deleted during challenge"}); subscription remains inactive.`,
+      retryable: false,
+      http_status: 422,
+      details: {
+        subscription_id: id,
+        status: current.status === "deleted" ? "deleted" : computedStatus({ ...current, status: "challenge_failed" }),
+      },
+      correlation_id: `corr_${randomUUID()}`,
+      occurred_at: new Date().toISOString(),
+    });
+  }
+  const active: SubscriptionRecord = {
+    ...current, status: "active", expires_at: expiresAt,
+    activated_at: new Date().toISOString(), signing_kid: key.key_id,
+  };
+  commit({ type: "subscription_upsert", subscription: active });
+  // Recover any events from the previous active window that never got a
+  // delivery record (crash between execute commit and enqueue), then
+  // resume paused pending deliveries. Events from the inactive gap are
+  // not backfilled.
+  if (priorActivatedAt) {
+    scanMissingDeliveries(active, Date.parse(priorActivatedAt), priorExpiryMs);
+  }
+  resumeDeliveriesForSubscription(active.subscription_id);
+  return send(res, 200, publicSubscription(active));
+}
+
+function handleDeleteSubscription(req: IncomingMessage, res: ServerResponse, id: string): void {
+  const sub = subscriptions.get(id);
+  if (!sub) return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
+  if (!managementTokenMatches(sub, bearerToken(req))) return invalidManagementToken(res);
+  if (sub.status !== "deleted") {
+    commit({ type: "subscription_upsert", subscription: { ...sub, status: "deleted" } });
+    cancelDeliveryTimersForSubscription(id);
+  }
+  return send(res, 200, { subscription_id: id, status: "deleted" });
+}
+
+// --- Webhook delivery (§5): at-least-once, persisted, never blocking -----
+// Each (subscription, event) pair gets a delivery record persisted before
+// the first attempt; outcomes (attempts, next_attempt_at, last_error,
+// delivered/dead_letter) are upserted after every attempt. Retries use
+// BAP_EVENT_DELIVERY_RETRY_DELAYS_MS (default 1m,5m,30m,2h,6h,24h,24h,24h
+// after the initial attempt), honour 429 Retry-After as a floor, and
+// dead-letter when the schedule is exhausted. On startup, pending
+// deliveries resume and events after a subscription's activated_at with
+// no delivery record are enqueued (crash between execute commit and
+// enqueue); pre-activation events are never backfilled.
+const deliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const deliveriesInFlight = new Set<string>();
+
+function commitDelivery(delivery: DeliveryRecord): void {
+  try {
+    commit({ type: "delivery_upsert", delivery });
+  } catch (err) {
+    // Delivery persistence must not fail execute/cancel (the transaction
+    // already committed); keep the record in memory so delivery proceeds
+    // and the startup scan can re-enqueue after a restart.
+    console.error(`[reference] delivery state append failed: ${err instanceof Error ? err.message : String(err)}`);
+    applyRecord({ type: "delivery_upsert", delivery }, "live transaction (unpersisted)");
+  }
+}
+
+function subscriptionMatchesEvent(sub: SubscriptionRecord, event: Doc, receiptId: string): boolean {
+  if (!eventTypeMatches(sub.event_types, String(event.event_type))) return false;
+  if (sub.subject_filter && !sub.subject_filter.receipt_ids.includes(receiptId)) return false;
+  return subscriptionOwnsReceipt(sub, receiptId);
+}
+
+function createDelivery(sub: SubscriptionRecord, event: Doc, receiptId: string): DeliveryRecord | null {
+  const dedupKey = `${sub.subscription_id}:${String(event.event_id)}`;
+  if (deliveryKeys.has(dedupKey)) return null;
+  const now = new Date().toISOString();
+  const delivery: DeliveryRecord = {
+    delivery_id: `del_${randomUUID()}`,
+    subscription_id: sub.subscription_id,
+    event_id: String(event.event_id),
+    event_type: String(event.event_type),
+    receipt_id: receiptId,
+    status: "pending",
+    attempts: 0,
+    next_attempt_at: now,
+    last_error: null,
+    event,
+    created_at: now,
+    updated_at: now,
+    delivered_at: null,
+  };
+  commitDelivery(delivery);
+  return deliveries.get(delivery.delivery_id) ?? delivery;
+}
+
+/**
+ * Enqueue deliveries for freshly committed execution/cancellation
+ * events. Synchronous record creation (persisted), asynchronous attempts
+ * on timers — the execute/cancel response is never blocked on, or failed
+ * by, a subscriber endpoint.
+ */
+function enqueueEventDeliveries(events: Doc[], receiptId: string): void {
+  try {
+    for (const sub of subscriptions.values()) {
+      if (!isDeliverable(sub)) continue;
+      for (const event of events) {
+        if (!subscriptionMatchesEvent(sub, event, receiptId)) continue;
+        const delivery = createDelivery(sub, event, receiptId);
+        if (delivery) scheduleDelivery(delivery.delivery_id, 0);
+      }
+    }
+  } catch (err) {
+    console.error(`[reference] event delivery enqueue failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function scheduleDelivery(deliveryId: string, delayMs?: number): void {
+  const existing = deliveryTimers.get(deliveryId);
+  if (existing) clearTimeout(existing);
+  deliveryTimers.delete(deliveryId);
+  const delivery = deliveries.get(deliveryId);
+  if (!delivery || delivery.status !== "pending") return;
+  const dueMs = delivery.next_attempt_at ? Date.parse(delivery.next_attempt_at) : Date.now();
+  const wait = delayMs ?? Math.max(0, dueMs - Date.now());
+  const timer = setTimeout(() => {
+    deliveryTimers.delete(deliveryId);
+    void attemptDelivery(deliveryId);
+  }, Math.min(wait, 2147483647)); // setTimeout ceiling; attempt re-checks due time
+  timer.unref?.();
+  deliveryTimers.set(deliveryId, timer);
+}
+
+function cancelDeliveryTimersForSubscription(subscriptionId: string): void {
+  for (const delivery of deliveries.values()) {
+    if (delivery.subscription_id !== subscriptionId) continue;
+    const timer = deliveryTimers.get(delivery.delivery_id);
+    if (timer) clearTimeout(timer);
+    deliveryTimers.delete(delivery.delivery_id);
+  }
+}
+
+function resumeDeliveriesForSubscription(subscriptionId: string): void {
+  for (const delivery of deliveries.values()) {
+    if (delivery.subscription_id === subscriptionId && delivery.status === "pending") {
+      scheduleDelivery(delivery.delivery_id);
+    }
+  }
+}
+
+function retryAfterMs(response: Response): number {
+  const raw = response.headers.get("retry-after");
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const dateMs = Date.parse(raw);
+  return Number.isFinite(dateMs) ? Math.max(0, dateMs - Date.now()) : 0;
+}
+
+async function attemptDelivery(deliveryId: string): Promise<void> {
+  if (deliveriesInFlight.has(deliveryId)) return;
+  const delivery = deliveries.get(deliveryId);
+  if (!delivery || delivery.status !== "pending") return;
+  const sub = subscriptions.get(delivery.subscription_id);
+  // Paused, not failed: deleted/expired/challenge_failed subscriptions
+  // keep their pending records; renewal resumes them, deletion never does.
+  if (!sub || !isDeliverable(sub)) return;
+  if (delivery.next_attempt_at && Date.parse(delivery.next_attempt_at) > Date.now() + 250) {
+    scheduleDelivery(deliveryId); // timer fired early (setTimeout ceiling chunk)
+    return;
+  }
+  deliveriesInFlight.add(deliveryId);
+  let failure: string | null = null;
+  let retryAfterFloorMs = 0;
+  try {
+    // Re-validate the endpoint before every attempt: DNS may have moved
+    // to a private address since registration (rebinding).
+    const shape = checkEndpointShape(sub.endpoint);
+    if ("issue" in shape) {
+      failure = shape.issue.message;
+    } else {
+      const dnsIssue = await validateEndpointDns(shape.check);
+      if (dnsIssue) failure = dnsIssue.message;
+    }
+    const currentSub = subscriptions.get(delivery.subscription_id);
+    if (!failure && (!currentSub || !isDeliverable(currentSub))) return; // deleted/expired mid-check
+    if (!failure) {
+      try {
+        const response = await fetch(sub.endpoint, {
+          method: "POST",
+          headers: eventPostHeaders(sub, delivery.event),
+          body: JSON.stringify(delivery.event),
+          redirect: "manual",
+          signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
+        });
+        if (response.status === 429) retryAfterFloorMs = retryAfterMs(response);
+        await response.body?.cancel().catch(() => {}); // body ignored except challenge
+        if (response.status < 200 || response.status >= 300) {
+          failure = `endpoint returned HTTP ${response.status}`;
+        }
+      } catch (err) {
+        failure = err instanceof Error ? `${err.name}: ${err.message}` : "delivery request failed";
+      }
+    }
+  } finally {
+    deliveriesInFlight.delete(deliveryId);
+  }
+  const attempts = delivery.attempts + 1;
+  const now = new Date();
+  if (!failure) {
+    commitDelivery({
+      ...delivery, status: "delivered", attempts, next_attempt_at: null,
+      last_error: null, updated_at: now.toISOString(), delivered_at: now.toISOString(),
+    });
+    return;
+  }
+  const lastError = failure.slice(0, 500);
+  if (attempts > DELIVERY_RETRY_DELAYS_MS.length) {
+    commitDelivery({
+      ...delivery, status: "dead_letter", attempts, next_attempt_at: null,
+      last_error: lastError, updated_at: now.toISOString(),
+    });
+    return;
+  }
+  const delay = Math.max(DELIVERY_RETRY_DELAYS_MS[attempts - 1], retryAfterFloorMs);
+  commitDelivery({
+    ...delivery, status: "pending", attempts,
+    next_attempt_at: new Date(now.getTime() + delay).toISOString(),
+    last_error: lastError, updated_at: now.toISOString(),
+  });
+  scheduleDelivery(deliveryId);
+}
+
+/**
+ * Crash recovery scan: enqueue events in [fromMs, untilMs) matching the
+ * subscription that have no delivery record. Used at startup with
+ * fromMs = activated_at (never backfill pre-activation events) and
+ * untilMs = expires_at (events from an expired gap are not delivered).
+ */
+function scanMissingDeliveries(sub: SubscriptionRecord, fromMs: number, untilMs: number): void {
+  if (sub.status === "deleted" || !Number.isFinite(fromMs)) return;
+  for (const [receiptId, events] of eventsByReceipt) {
+    for (const event of events) {
+      const occurredMs = Date.parse(String(event.occurred_at));
+      if (!(occurredMs >= fromMs && occurredMs < untilMs)) continue;
+      if (!subscriptionMatchesEvent(sub, event, receiptId)) continue;
+      const delivery = createDelivery(sub, event, receiptId);
+      if (delivery && isDeliverable(sub)) scheduleDelivery(delivery.delivery_id, 0);
+    }
+  }
+}
+
+function resumeEventDeliveries(): void {
+  for (const sub of subscriptions.values()) {
+    if (sub.activated_at && sub.status !== "deleted") {
+      scanMissingDeliveries(sub, Date.parse(sub.activated_at), Date.parse(sub.expires_at));
+    }
+  }
+  for (const delivery of deliveries.values()) {
+    if (delivery.status !== "pending") continue;
+    const sub = subscriptions.get(delivery.subscription_id);
+    if (sub && isDeliverable(sub)) scheduleDelivery(delivery.delivery_id);
+  }
 }
 
 async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -1013,6 +2200,7 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
   // single-use consumption, receipt, idempotency, and events land together
   // or (on append failure) not at all.
   commit({ type: "execution_completed", receipt, idempotency_key: idempotencyKey, payload_hash: payloadHash, slot, events });
+  enqueueEventDeliveries(events, receiptId); // async attempts; never blocks/fails execute
   send(res, 201, receipt);
 }
 
@@ -1066,6 +2254,9 @@ async function handleCancel(req: IncomingMessage, res: ServerResponse): Promise<
     eventSequence,
   );
   commit({ type: "cancellation_completed", receipt_id: String(receipt.receipt_id), cancellation, slot, event });
+  // Cancellation event subject is the original receipt (subject_filter and
+  // ownership match against it, not the cancellation receipt).
+  enqueueEventDeliveries([event], String(receipt.receipt_id));
   send(res, 201, cancellation);
 }
 
@@ -1147,11 +2338,15 @@ const server = createServer((req, res) => {
   const route = `${req.method} ${url.pathname}`;
   const receiptMatch = url.pathname.match(/^\/bap\/actions\/receipts\/(.+)$/);
   const statusMatch = url.pathname.match(/^\/bap\/actions\/status\/(.+)$/);
+  const subscriptionRenewMatch = url.pathname.match(/^\/bap\/events\/subscriptions\/([^/]+)\/renew$/);
+  const subscriptionMatch = url.pathname.match(/^\/bap\/events\/subscriptions\/([^/]+)$/);
   void (async () => {
     try {
       if (!negotiateExtensions(req, res)) return;
       if (route === "GET /.well-known/business-agent.json") return send(res, 200, discoveryDoc());
       if (route === "GET /bap/capabilities") return send(res, 200, capabilities());
+      if (route === "GET /bap/events") return handleEventReplay(req, res, url,
+        [...eventsByReceipt.values()].flat(), (id) => receipts.has(id));
       if (route === "GET /health") return send(res, 200, { ok: true });
       if (route === "POST /bap/actions/quote") return await handleQuote(req, res);
       if (route === "POST /bap/actions/approve") return await handleApprove(req, res);
@@ -1159,6 +2354,14 @@ const server = createServer((req, res) => {
       if (route === "POST /bap/actions/cancel") return await handleCancel(req, res);
       if (route === "POST /bap/actions/dispute") return await handleDispute(req, res);
       if (route === "POST /bap/actions/support") return await handleSupport(req, res);
+      if (route === "POST /bap/events/subscriptions") return await handleCreateSubscription(req, res);
+      if (route === "GET /bap/events/subscriptions") return handleListSubscriptions(req, res, url);
+      if (req.method === "POST" && subscriptionRenewMatch) {
+        return await handleRenewSubscription(req, res, decodeURIComponent(subscriptionRenewMatch[1]));
+      }
+      if (req.method === "DELETE" && subscriptionMatch) {
+        return handleDeleteSubscription(req, res, decodeURIComponent(subscriptionMatch[1]));
+      }
       if (req.method === "GET" && receiptMatch) {
         const receipt = receipts.get(decodeURIComponent(receiptMatch[1]));
         if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
@@ -1173,6 +2376,7 @@ const server = createServer((req, res) => {
           status: cancelled ? "cancelled" : receipt.status,
           outcome: receipt.outcome,
           lifecycle_events: eventsByReceipt.get(String(receipt.receipt_id)) ?? [],
+          last_sequence: (eventsByReceipt.get(String(receipt.receipt_id)) ?? []).at(-1)?.sequence ?? null,
         });
       }
       return fail(res, 404, "validation", "unknown_route", `No route for ${route}`);
@@ -1182,6 +2386,10 @@ const server = createServer((req, res) => {
     }
   })();
 });
+
+// Crash recovery for webhook delivery: resume persisted pending
+// deliveries and enqueue post-activation events with no delivery record.
+resumeEventDeliveries();
 
 server.listen(PORT, () => {
   console.log(`BAP reference business (Northwind Studio) listening on http://127.0.0.1:${(server.address() as {port:number}).port}`);
