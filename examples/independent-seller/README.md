@@ -26,8 +26,10 @@ and one inventory**:
 | Personal agents | `POST /bap/actions/approve` | User approval bound to the quote's commitment hash |
 | Personal agents | `POST /bap/actions/execute` | Idempotent order placement, signed receipt |
 | Personal agents | `GET /bap/actions/status/:receiptId` | Fulfillment status + signed lifecycle events + `last_sequence` |
-| Personal agents | `GET /bap/events?subject=receipt:<id>` | Event replay (EVENTS §8): `GET /bap/events?subject=receipt:<id>&after_sequence=N` or `?since=<RFC3339>`, cursor pagination, 30-day retention (`policies.event_retention_days`) with explicit gap reporting and dedup guidance. Set `BAP_EVENTS_TOKEN` to require bearer + `events.read` scope; without it, subject replay uses the receipt-ID capability and cross-subject `since` fails closed. |
-| Personal agents | `POST /bap/events/subscriptions` | PA event subscription (EVENTS §4): signed registration (agent key, `events.read` scope), endpoint ownership challenge, then signed lifecycle webhooks with retry/backoff, 429/Retry-After, dead-lettering and restart resume. `GET` lists, `POST …/:id/renew` extends (re-challenge after expiry), `DELETE …/:id` removes — management via the bearer token returned once at registration. Advertised as `endpoints.webhooks` in discovery. |
+| Personal agents | `GET /bap/events?subject=receipt:<id>` | Event replay (EVENTS §8): `GET /bap/events?subject=receipt:<id>&after_sequence=N`, `?subject=grant:<id>` (grant management token, or events-token auth), or `?since=<RFC3339>` (cross-subject, includes grant lifecycle events), cursor pagination, 30-day retention (`policies.event_retention_days`) with explicit gap reporting and dedup guidance. Set `BAP_EVENTS_TOKEN` to require bearer + `events.read` scope; without it, receipt replay uses the receipt-ID capability and cross-subject `since` fails closed. |
+| Personal agents | `POST /bap/events/subscriptions` | PA event subscription (EVENTS §4): signed registration (agent key, `events.read` scope, optional `grant_id` binding), endpoint ownership challenge, then signed lifecycle webhooks with retry/backoff, 429/Retry-After, dead-lettering and restart resume. `GET` lists, `POST …/:id/renew` extends (re-challenge after expiry, bound grant re-checked), `DELETE …/:id` removes — management via the bearer token returned once at registration. Advertised as `endpoints.webhooks` in discovery. |
+| Personal agents | `POST /bap/grants` | Scoped grant: signed issuance (agent key, like a subscription) of standing consent — scopes (`orders.read/create/cancel`, `messages.send`, `events.read`, `receipts.read`, `payments.authorize`), optional capability restriction, data fields, spending cap (required with `payments.authorize`), purpose, expiry (default 30 days, max 90). Returns the business-signed grant document (with live spent/reserved/remaining usage) plus a management token shown once. `GET /bap/grants?grantor_id=&platform=` lists a grantor's grants with any of their management tokens; `GET /bap/grants/:id/audit` returns the audit trail. Advertised as `endpoints.grants` in discovery. |
+| Personal agents | `POST /bap/grants/:id/revoke` | Revoke a grant (`DELETE /bap/grants/:id` too; optional `{reason}`, idempotent) and cascade: bound subscriptions are deleted, their pending deliveries cancelled, pending bound approvals invalidated, and those approvals' payment authorizations voided — one atomic, audited transaction emitting signed `business.grant_revoked` / `business.grant_cascade_completed` events. Approvals and payment authorizations bind via `grant_id` (both must match) and are validated against the grant's scopes, capabilities, data fields, and spending cap at approve time and re-checked at execute time. |
 | Personal agents | `POST /bap/actions/cancel` | Cancel before shipment, full refund, restock |
 | Personal agents | `POST /bap/actions/support` | `shop.support` — talk to the studio's agent; Maren can join |
 | Personal agents | `POST /bap/actions/dispute` | Evidence bundle (discovery, quote, approval, receipt, events) |
@@ -130,12 +132,43 @@ python3 ../../tools/validate_live.py http://127.0.0.1:8791               # 38/38
   `events.read` scope, optional per-receipt subject filter); the shop
   challenges the endpoint to echo a nonce before activating, and only ever
   delivers events about receipts whose approver + agent key match the
-  subscriber. Endpoints must be HTTPS (http loopback excepted) and must not
-  resolve to private/reserved addresses. Delivery is at-least-once with
+  subscriber. Endpoints must be HTTPS on port 443 with a public hostname
+  and must not resolve to private/reserved/loopback addresses;
+  challenge/delivery sockets are pinned to the validated addresses (no
+  DNS-rebinding TOCTOU, no redirects), loopback http requires the dev
+  opt-in `BAP_ALLOW_LOOPBACK_CALLBACKS=1` (refused in production), and
+  challenges are rate-limited per endpoint and per agent. Inbound
+  requests are token-bucket rate-limited per IP by route class and per
+  agent for signed writes, with live-quote/retained-state caps and TTL
+  eviction, all env-tunable (`BAP_RATE_LIMIT_*`, `BAP_MAX_LIVE_QUOTES*`,
+  `BAP_STATE_MAX_*`, `BAP_*_RETENTION_MS`; see
+  `docs/reviews/cycle-4-track-a.md`). Delivery is at-least-once with
   persisted attempt state; subscriptions expire (≤90 days, renewable) and
   the management token is stored only as a hash. Tune with
   `BAP_EVENT_CHALLENGE_TIMEOUT_MS`, `BAP_EVENT_DELIVERY_TIMEOUT_MS`, and
   `BAP_EVENT_DELIVERY_RETRY_DELAYS_MS` (comma-separated retry delays).
+- **Grants are standing consent with a kill switch.** A user can grant
+  their agent scoped, capped, expiring permission up front (`POST
+  /bap/grants`, signed by the agent key, nonce replay-protected per
+  grantor + agent key) instead of approving from scratch every time:
+  scopes, an optional capability list, the exact data fields that may be
+  released, and a spending cap that bound approvals reserve against and
+  executions spend from (`usage` on the signed grant document shows
+  spent/reserved/remaining). Approvals, payment authorizations, and
+  subscriptions bind to a grant with `grant_id`; anything beyond the
+  grant — capability, required scopes, data fields, cap, another
+  grantor, another agent key — is refused (`grant_scope_exceeded`,
+  `grant_spending_cap_exceeded`, …), and execute/renew/delivery re-check
+  that the grant is still active. Revoking (`POST /bap/grants/:id/revoke`
+  or `DELETE`, management token, idempotent) cascades in one audited
+  transaction: bound subscriptions stop, their pending deliveries are
+  cancelled, pending bound approvals are invalidated (a fresh approval
+  may supersede one on a still-valid quote), and their payment
+  authorizations are voided so they can never be reused. Every step is
+  in `GET /bap/grants/:id/audit` and in the signed, hash-chained
+  `business.grant_issued` / `business.grant_revoked` /
+  `business.grant_cascade_completed` events (replayable via
+  `GET /bap/events?subject=grant:<id>`).
 - **Sold out is a first-class answer.** Quoting more than available —
   counting units held by other live quotes — returns
   `bap.capacity.insufficient_inventory` with the available count, so an
@@ -159,12 +192,27 @@ This example is deliberately small — simulated payment authorization — so
 the protocol semantics stay visible. State is in-memory by default; set
 `BAP_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
 (fsynced transaction per mutation, replayed on startup: quotes/holds,
-approvals/consumed, receipts, orders, idempotency, inventory, events, and
+approvals/consumed, receipts, orders, idempotency, inventory, events,
 event subscriptions/deliveries — pending webhook deliveries resume, and a
 scan re-enqueues post-activation events that have no delivery record —
-survive SIGKILL; torn final line truncated). The file holds the signing
-key (`0600` — protect like a secret). Limits: single process, no
-compaction, whole-log replay, no encryption at rest. Signing keys
+and grants, including each revocation cascade as a single atomic record
+(stopped subscriptions, cancelled deliveries, invalidated approvals,
+voided payment authorizations, audit, grant events); pre-grant state
+files replay unchanged. All of it survives SIGKILL; torn final line
+truncated). The file holds the signing
+key (`0600` — protect like a secret). Compaction: at
+`BAP_STATE_COMPACT_BYTES` (default 16 MiB) or `BAP_STATE_COMPACT_RECORDS`
+tail records (default 10000; `0` disables a trigger), checked before an
+append and on startup, the log is atomically rewritten (0600 tmp + fsync
++ rename + directory fsync) as meta + one checksummed snapshot of the
+full durable state (inventory included); later records append as the
+tail, and snapshot+tail replay equals full-log replay. A crash before
+the rename leaves the old log intact; a torn/corrupt snapshot fails
+startup loudly. The snapshot contains the signing key and subscription
+secrets — the file stays `0600`. Limits: single process (state file must
+be a regular file, not a symlink), whole state held and replayed in
+memory (the snapshot is one large JSON line), no encryption at rest, and
+older binaries cannot read a compacted log. Signing keys
 already persist via `BAP_KEY_FILE` / `BAP_PRIVATE_KEY_PEM` (rotation per
 [`docs/KEY-CUSTODY.md`](../../docs/KEY-CUSTODY.md)); without either, an
 ephemeral dev key is used. Maren's real deployment would: serve HTTPS on

@@ -87,25 +87,44 @@ try {
   // Personal-agent signing key (approval surface simulation).
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const agentKey = { key_id: "test-agent-1", algorithm: "Ed25519", public_key: publicKey.export({ format: "jwk" }).x, status: "active" };
+  const paymentPurpose = (quote) =>
+    quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+      ? "deposit" : "full_payment";
+  // Signed cancel/dispute ownership proof (same agent key + approver as approval).
+  function receiptAction(action, receiptId, key, extra = {}) {
+    const unsigned = {
+      receipt_id: receiptId, idempotency_key: key, action,
+      requester: { type: "user", pseudonymous_id: "user_test_1", platform: "test-agent" },
+      nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
+      extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    };
+    return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
+      value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
+      signed_at: new Date().toISOString() } };
+  }
   function makeApproval(quote, hashOverride) {
     const unsigned = {
       approval_id: randomUUID(),
       quote_id: quote.quote_id,
       capability_id: "product.order",
+      business: quote.business,
       commitment_hash: hashOverride ?? quote.commitment_hash,
       approver: { type: "user", pseudonymous_id: "user_test_1", platform: "test-agent" },
       approved_at: new Date().toISOString(),
       expires_at: quote.expires_at,
       single_use: true,
       nonce: `nonce-${randomUUID()}`,
-      scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id", "shipping.address"], purpose: "test purchase" },
+      scope: { max_amount: quote.payment.amount_cap, data_fields_consented: ["user.pseudonymous_id", "shipping.address"], purpose: "test purchase" },
       approval_method: "explicit_confirmation",
       payment_authorization: {
         authorization_id: `auth_${randomUUID()}`,
+        quote_id: quote.quote_id, business: quote.business,
+        payer: { pseudonymous_id: "user_test_1", platform: "test-agent" },
+        purpose: paymentPurpose(quote), valid_until: quote.expires_at,
         method: "card_wallet",
         provider: "test-wallet",
         token_reference: "tok_test_only",
-        amount_cap: quote.price,
+        amount_cap: quote.payment.amount_cap,
         commitment_hash: hashOverride ?? quote.commitment_hash,
         status: "authorized",
       },
@@ -191,16 +210,17 @@ try {
 
   console.log("Status + support + dispute");
   const status = await call("GET", `/bap/actions/status/${receipt.receipt_id}`);
-  check("status completed/processing with signed events", status.json.status === "completed" && status.json.order_status === "processing" && status.json.lifecycle_events.length === 4 &&
+  check("status completed/processing with signed events", status.json.status === "completed" && status.json.order_status === "processing" && status.json.lifecycle_events.length === 5 &&
     status.json.lifecycle_events.every((e) => verifyDoc(e, businessKey)), status.json.lifecycle_events.map((e) => e.event_type).join(" -> "));
   const support = await call("POST", "/bap/actions/support", { message: "Is the mug dishwasher safe?", receipt_id: receipt.receipt_id, pseudonymous_id: "user_test_1" });
   check("support ticket answered by business agent", support.status === 201 && Boolean(support.json.ticket_id && support.json.reply));
-  const dispute = await call("POST", "/bap/actions/dispute", { receipt_id: receipt.receipt_id, reason: "charged_incorrectly" });
+  const dispute = await call("POST", "/bap/actions/dispute",
+    receiptAction("dispute", receipt.receipt_id, `dispute_${randomUUID()}`, { reason: "charged_incorrectly" }));
   check("dispute evidence bundle", dispute.json.status === "opened" && dispute.json.evidence.quote.commitment_hash.value === quote.commitment_hash.value &&
     verifyDoc(dispute.json.evidence.receipt, businessKey));
 
   console.log("Cancel: full refund, restock, idempotent");
-  const cancelBody = { receipt_id: receipt.receipt_id, idempotency_key: `cancel_${randomUUID()}` };
+  const cancelBody = receiptAction("cancel", receipt.receipt_id, `cancel_${randomUUID()}`);
   const cancel = await call("POST", "/bap/actions/cancel", cancelBody);
   check("cancellation receipt signed, refund = amount charged", cancel.json.status === "cancelled" && verifyDoc(cancel.json, businessKey) &&
     cancel.json.outcome.details.refund.amount_minor === receipt.amount_charged.amount_minor);
@@ -218,7 +238,8 @@ try {
     dep.receipt.amount_charged.amount_minor === 5280 &&
     dep.receipt.outcome.details.balance_due_on_fulfillment.amount_minor === 17600 - 5280 &&
     dep.quote.payment.amount_cap.amount_minor === 17600 && dep.quote.payment.timing === "deposit_then_balance");
-  const depCancel = await call("POST", "/bap/actions/cancel", { receipt_id: dep.receipt.receipt_id, idempotency_key: `cancel_${randomUUID()}` });
+  const depCancel = await call("POST", "/bap/actions/cancel",
+    receiptAction("cancel", dep.receipt.receipt_id, `cancel_${randomUUID()}`));
   check("deposit refunded in full on cancel", depCancel.json.outcome.details.refund.amount_minor === 5280);
 
   console.log("Sold out: last teapot, then capacity error");

@@ -220,24 +220,36 @@ async function main() {
     say("USER → MUSE", "APPROVE (simulated with --yes)");
   }
 
+  // Canonical cap: scope.max_amount and payment amount_cap must each
+  // exactly equal quote.payment.amount_cap.
+  const cap = quote.payment.amount_cap;
+  const approver = { type: "user", pseudonymous_id: `user_${randomUUID().slice(0, 8)}`, platform: "muse-demo" };
   const approval = signDoc({
+    protocol_version: "0.1",
     approval_id: randomUUID(),
     quote_id: quote.quote_id,
     capability_id: orderCap.capability_id,
+    business: quote.business,
     commitment_hash: quote.commitment_hash,
-    approver: { type: "user", pseudonymous_id: `user_${randomUUID().slice(0, 8)}`, platform: "muse-demo" },
+    approver,
     approved_at: new Date().toISOString(),
     expires_at: quote.expires_at,
     single_use: true,
     nonce: `nonce-${randomUUID()}`,
-    scope: { max_amount: price, data_fields_consented: ["user.pseudonymous_id"], purpose: `Buy gift: ${query}` },
+    scope: { max_amount: cap, data_fields_consented: ["user.pseudonymous_id"], purpose: `Buy gift: ${query}` },
     approval_method: "explicit_confirmation",
     payment_authorization: {
       authorization_id: `auth_${randomUUID()}`,
+      quote_id: quote.quote_id,
+      business: quote.business,
+      payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      purpose: quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+        ? "deposit" : "full_payment",
+      valid_until: quote.expires_at,
       method: "card_wallet",
       provider: "demo-test-wallet",
       token_reference: "tok_demo_test_only",
-      amount_cap: quote.payment?.amount_cap ?? price,
+      amount_cap: cap,
       commitment_hash: quote.commitment_hash,
       status: "authorized",
     },
