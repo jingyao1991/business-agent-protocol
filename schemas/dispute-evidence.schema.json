@@ -122,6 +122,15 @@
           "items": {
             "type": "string"
           }
+        },
+        "payment_authorization": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/payment_authorization"
+        },
+        "payment_records": {
+          "type": "array",
+          "items": {
+            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/payment_record"
+          }
         }
       },
       "required": [

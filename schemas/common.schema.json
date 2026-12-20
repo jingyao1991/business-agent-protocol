@@ -322,6 +322,117 @@
       "required": [
         "state"
       ]
+    },
+    "payment_authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Payment authorization bound to one commitment_hash with an amount_cap (spec/PAYMENTS-AND-LIABILITY.md \u00a71.1). Single-use; reuse across quotes/businesses/purposes MUST be rejected. Raw credentials MUST NOT appear \u2014 provider token references only.",
+      "properties": {
+        "authorization_id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "card_wallet",
+            "card",
+            "bank",
+            "invoice",
+            "escrow"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "token_reference": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Opaque provider token reference. MUST NOT be a card number or bank account number."
+        },
+        "amount_cap": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        },
+        "commitment_hash": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "authorized",
+            "captured",
+            "voided",
+            "expired"
+          ]
+        }
+      },
+      "required": [
+        "authorization_id",
+        "method",
+        "token_reference",
+        "amount_cap",
+        "commitment_hash",
+        "status"
+      ]
+    },
+    "payment_record": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Signed record of one money movement (spec/PAYMENTS-AND-LIABILITY.md \u00a71.2).",
+      "properties": {
+        "payment_record_id": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "hold",
+            "capture",
+            "charge",
+            "refund",
+            "release",
+            "void"
+          ]
+        },
+        "authorization_id": {
+          "type": "string"
+        },
+        "receipt_id": {
+          "type": "string"
+        },
+        "commitment_hash": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+        },
+        "amount": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        },
+        "rail_reference": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "settled",
+            "failed",
+            "reversed"
+          ]
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "signature": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+        }
+      },
+      "required": [
+        "payment_record_id",
+        "type",
+        "commitment_hash",
+        "amount",
+        "status",
+        "created_at"
+      ]
     }
   }
 }

@@ -99,54 +99,7 @@
       ]
     },
     "payment_authorization": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "authorization_id": {
-          "type": "string"
-        },
-        "method": {
-          "type": "string",
-          "enum": [
-            "card_wallet",
-            "card",
-            "bank",
-            "invoice",
-            "escrow"
-          ]
-        },
-        "provider": {
-          "type": "string"
-        },
-        "token_reference": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Opaque provider token reference. MUST NOT be a card number or bank account number."
-        },
-        "amount_cap": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
-        },
-        "commitment_hash": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
-        },
-        "status": {
-          "type": "string",
-          "enum": [
-            "authorized",
-            "captured",
-            "voided",
-            "expired"
-          ]
-        }
-      },
-      "required": [
-        "authorization_id",
-        "method",
-        "token_reference",
-        "amount_cap",
-        "commitment_hash",
-        "status"
-      ]
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/payment_authorization"
     },
     "signature": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
