@@ -37,7 +37,17 @@ export function commitmentHashOf(quote) {
 const hashesEqual = (a, b) =>
   a?.algorithm === "sha-256" && b?.algorithm === "sha-256" &&
   typeof a.value === "string" && a.value === b.value;
-const isMoney = (m) => m && Number.isSafeInteger(m.amount_minor) && /^[A-Z]{3}$/.test(m.currency ?? "");
+const isMoney = (m) => m && typeof m === "object" && !Array.isArray(m) &&
+  Object.keys(m).length === 2 && Object.hasOwn(m, "amount_minor") &&
+  Object.hasOwn(m, "currency") && Number.isSafeInteger(m.amount_minor) &&
+  m.amount_minor >= 0 && /^[A-Z]{3}$/.test(m.currency ?? "");
+const moneyEqual = (a, b) => isMoney(a) && isMoney(b) &&
+  a.amount_minor === b.amount_minor && a.currency === b.currency;
+const deepEqual = (a, b) => {
+  try { return canonical(a) === canonical(b); } catch { return false; }
+};
+const PAYMENT_PURPOSES = new Set(["full_payment", "deposit", "hold", "no_show_fee", "subscription"]);
+const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const PAN_SHAPED = /^[0-9][0-9 -]{11,}[0-9]$/;
 
 export class MockPaymentProvider {
@@ -73,8 +83,9 @@ export class MockPaymentProvider {
   }
 
   // §1.1: one authorization = one commitment, cap is the maximum chargeable.
-  authorize({ authorization_id = `auth_${randomUUID()}`, quote_id, commitment_hash, amount_cap,
-              token_reference, method = "card_wallet", provider = "mock", valid_until, purpose = "full-payment" }) {
+  authorize({ authorization_id = `auth_${randomUUID()}`, quote_id, business, payer,
+              commitment_hash, amount_cap, token_reference, method = "card_wallet",
+              provider = "mock", valid_until, purpose = "full_payment" }) {
     if (this.authorizations.has(authorization_id))
       throw new PaymentError("authorization_reused", "Authorization id already exists; one authorization = one commitment.");
     if (!hashesEqual(commitment_hash, commitment_hash) || !/^[a-f0-9]{64}$/.test(commitment_hash?.value ?? ""))
@@ -83,12 +94,45 @@ export class MockPaymentProvider {
       throw new PaymentError("binding_mismatch", "amount_cap must be positive integer minor units with ISO currency.");
     if (typeof token_reference !== "string" || !token_reference || token_reference.length > 256 || PAN_SHAPED.test(token_reference))
       throw new PaymentError("rail_declined", "token_reference must be an opaque provider token, never a raw credential.");
-    const auth = { authorization_id, quote_id, commitment_hash, amount_cap, token_reference,
-      method, provider, purpose, status: "authorized",
-      valid_until: valid_until ?? new Date(this.now().getTime() + 15 * 60_000).toISOString(),
+    // Optional binding fields, validated when present and returned so the
+    // authorization embedded in an approval names its quote/payee/payer.
+    if (quote_id !== undefined &&
+        (typeof quote_id !== "string" ||
+         !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(quote_id)))
+      throw new PaymentError("binding_mismatch", "quote_id must be a UUID when present.");
+    if (business !== undefined &&
+        (!isPlainObject(business) ||
+         Object.keys(business).some((f) => !["domain", "legal_name"].includes(f)) ||
+         typeof business.domain !== "string" || !business.domain ||
+         (business.legal_name !== undefined && typeof business.legal_name !== "string")))
+      throw new PaymentError("binding_mismatch", "business must be {domain, legal_name?} when present.");
+    if (payer !== undefined &&
+        (!isPlainObject(payer) ||
+         Object.keys(payer).some((f) => !["pseudonymous_id", "platform"].includes(f)) ||
+         typeof payer.pseudonymous_id !== "string" || !payer.pseudonymous_id ||
+         (payer.platform !== undefined &&
+           (typeof payer.platform !== "string" || !payer.platform))))
+      throw new PaymentError("binding_mismatch", "payer must be {pseudonymous_id, platform?} when present.");
+    if (!PAYMENT_PURPOSES.has(purpose))
+      throw new PaymentError("binding_mismatch",
+        "purpose must be full_payment|deposit|hold|no_show_fee|subscription.");
+    const validUntilMs = valid_until === undefined
+      ? this.now().getTime() + 15 * 60_000 : Date.parse(valid_until);
+    if (Number.isNaN(validUntilMs))
+      throw new PaymentError("binding_mismatch", "valid_until must be a date-time when present.");
+    if (validUntilMs <= this.now().getTime())
+      throw new PaymentError("authorization_expired", "valid_until is already past.");
+    const auth = { authorization_id, quote_id, business, payer, commitment_hash, amount_cap,
+      token_reference, method, provider, purpose, status: "authorized",
+      valid_until: new Date(validUntilMs).toISOString(),
       captured_minor: 0, refunded_minor: 0, capture_record_id: null };
     this.authorizations.set(authorization_id, auth);
-    return { authorization_id, method, provider, token_reference, amount_cap, commitment_hash, status: "authorized" };
+    return { authorization_id,
+      ...(quote_id !== undefined ? { quote_id } : {}),
+      ...(business !== undefined ? { business } : {}),
+      ...(payer !== undefined ? { payer } : {}),
+      purpose, valid_until: auth.valid_until,
+      method, provider, token_reference, amount_cap, commitment_hash, status: "authorized" };
   }
 
   // §2: capture <= cap, same hash, before expiry, single-use, idempotent.
@@ -180,6 +224,19 @@ export function buildEvidenceBundle({ dispute_id = randomUUID(), reason = "charg
   check("quote_commitment_hash_recomputes", hashesEqual(commitmentHashOf(quote ?? {}), quote?.commitment_hash));
   check("approval_bound_to_quote", hashesEqual(approval?.commitment_hash, quote?.commitment_hash) && approval?.quote_id === quote?.quote_id);
   check("payment_authorization_bound", hashesEqual(payAuth?.commitment_hash, quote?.commitment_hash));
+  // The bundle authorization must be exactly the one embedded in the
+  // approval — no substituting a different authorization as evidence.
+  check("payment_authorization_matches_approval",
+    deepEqual(payAuth, approval?.payment_authorization));
+  // Cap equality: quote payment cap = approval scope cap = payment cap,
+  // in the price currency and covering the price.
+  check("caps_equal", moneyEqual(quote?.payment?.amount_cap, approval?.scope?.max_amount) &&
+    moneyEqual(quote?.payment?.amount_cap, payAuth?.amount_cap) &&
+    isMoney(quote?.price) && quote.payment.amount_cap.currency === quote.price.currency &&
+    quote.payment.amount_cap.amount_minor >= quote.price.amount_minor);
+  check("receipt_payment_authorization_id_matches",
+    receipt?.payment_authorization_id === undefined ||
+    receipt.payment_authorization_id === payAuth?.authorization_id);
   check("receipt_bound_to_quote", hashesEqual(receipt?.commitment_hash, quote?.commitment_hash) && receipt?.quote_id === quote?.quote_id);
   check("charged_within_cap", isMoney(receipt?.amount_charged) && isMoney(payAuth?.amount_cap) &&
     receipt.amount_charged.currency === payAuth.amount_cap.currency &&
