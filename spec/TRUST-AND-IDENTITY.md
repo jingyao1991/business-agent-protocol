@@ -8,20 +8,27 @@ This document defines how a personal agent (PA) decides *who it is talking
 to*, how a business decides *which agent and which pseudonymous user* it is
 talking to, and what happens when keys, claims, or behaviour go bad. It does
 not define a single global registry, a single reputation score, or a
-replacement for OAuth/OIDC, TLS, or PAP sessions. BAP trust is layered:
+replacement for OAuth/OIDC, TLS, or PAP sessions. BAP trust is layered.
+The layers are named, never numbered: the `L1`–`L4` namespace is reserved
+exclusively for **conformance levels** (`conformance_level`,
+DISCOVERY-AND-VERIFICATION.md §6) and the `T0`–`T4` namespace exclusively
+for **attestation tiers** (§2 below). Any other use of an L- or T-code —
+in specs, schemas, discovery documents, badges, or UI copy — is a
+namespace collision and a conformance bug (cycle 4).
 
 ```
-L0  transport        TLS to the domain in the discovery document
-L1  domain control   signed /.well-known/business-agent.json on that domain
-L2  key continuity   signing keys with rotation/revocation history (TOFU+pin)
-L3  attestation      third-party claims (legal entity, licence, insurance…)
-L4  behaviour        receipts, dispute outcomes, conformance re-tests
+transport       TLS to the domain in the discovery document
+domain control  signed /.well-known/business-agent.json on that domain
+key continuity  signing keys with rotation/revocation history (TOFU+pin)
+attestation     third-party claims (legal entity, licence, insurance…)
+behaviour       receipts, dispute outcomes, conformance re-tests
 ```
 
-A PA MUST be able to transact at L1 for low-value, reversible actions, and
-MUST surface the achieved level to the user when policy or value requires
-more (§8). No level above L1 is mandatory for protocol participation; that
-is the anti-gatekeeper property.
+A PA MUST be able to transact at attestation tier T0 (domain control
+only) for low-value, reversible actions, and MUST surface the achieved
+tier to the user when policy or value requires more (§8). No tier above
+T0 is mandatory for protocol participation; that is the anti-gatekeeper
+property.
 
 ## 1. Business identity
 
@@ -58,8 +65,12 @@ is the anti-gatekeeper property.
   are computed over the canonical form of the object with its `signature`
   field removed. The signed object MUST carry
   `signature: {algorithm, key_id, value, signed_at}` where `value` is
-  base64url. `signed_at` MUST be within ±5 minutes of receipt time for
-  live messages; archival verification (§7) uses the recorded `signed_at`
+  base64url. `signed_at` is unauthenticated (inside the removed signature object;
+  see CANONICALIZATION) and advisory only. Freshness and archival
+  validity MUST be judged from the signed body timestamp
+  (`issued_at`/`approved_at`/`executed_at`), within ±5 minutes of
+  receipt time for live messages; archival verification (§7) uses that
+  signed timestamp, never `signed_at` alone
   against key validity windows.
 - Commitment hash: the schema hash object
   `commitment_hash = {"algorithm": "sha-256", "value": <lowercase hex>}`,
@@ -90,12 +101,13 @@ Rules:
   MUST accept signatures from `retired` keys only for objects whose
   `signed_at` precedes `valid_until` (e.g. old receipts in a dispute).
 - **Revocation (unplanned).** On suspected compromise the business MUST
-  publish an updated discovery document marking the key `revoked` with
+  immediately publish an updated discovery document (timeline:
+  GRANTS-AND-REVOCATION.md §5.1) marking the key `revoked` with
   `revoked_at` and `revocation_reason` (`compromise | loss | superseded |
   cessation`), signed by a *different* active key. If no uncompromised key
   exists, revocation is asserted by domain control alone (new document over
-  TLS) and PAs MUST downgrade the business to L1 and warn on next
-  transaction. Signatures from a revoked key with `signed_at` after
+  TLS) and PAs MUST downgrade the business to attestation tier T0 and
+  warn on next transaction. Signatures from a revoked key with `signed_at` after
   `revoked_at` MUST be rejected (`identity.key_revoked`); signatures
   before `revoked_at` remain verifiable but SHOULD be flagged in disputes.
 - **Continuity / pinning.** A PA SHOULD pin `(domain → key_ids, first_seen)`
@@ -138,8 +150,9 @@ is only as strong as its issuer. Claim object:
 
 ```json
 {
-  "claim": "legal-entity | licence | insurance | tax-registration |
-            physical-premises | professional-credential | conformance",
+  "claim": "domain_control | legal_identity | licensing | insurance |
+            tax_registration | physical_premises |
+            professional_credential | conformance",  // canonical wire names
   "issuer": "registry.example",          // domain of attesting party
   "subject": "trattoria.example",        // MUST equal business.domain
   "evidence_url": "https://registry.example/attestations/01J…",
@@ -156,21 +169,32 @@ is only as strong as its issuer. Claim object:
   `https://<issuer>/.well-known/business-agent.json` or an issuer key
   document linked from `evidence_url`, MUST be treated as self-asserted
   (tier T0) regardless of the `issuer` string.
-- Expired claims (`expires_at` past, or evidence URL returning a signed
-  revocation) MUST be treated as absent.
+- Expired or revoked claims (`expires_at` past, or evidence URL
+  returning a signed revocation) MUST be treated as absent, and the
+  tier recomputed from the remaining evidence (GRANTS-AND-REVOCATION.md
+  §5.1 timeline).
 - Licence/identifier numbers SHOULD be published only as salted hashes
   (`licence_id_hash`) unless the identifier is public by law; the attester
   holds the mapping for dispute use.
 
-Attestation tiers (a PA policy input, not a protocol gate):
+Attestation tiers (a PA policy input, not a protocol gate). This table
+is the single canonical T-ladder; DISCOVERY-AND-VERIFICATION.md §5
+restates it and no other document may redefine a tier. The wire enum is
+`schemas/common.schema.json#/$defs/attestation_tier`. A tier is
+**assessed by the PA/registry from evidence** — a business MUST NOT
+self-declare a tier in its discovery document (there is deliberately no
+tier field there; `conformance_level` is the only self-declared ladder,
+and it is verified only via a `conformance` claim). Reputation /
+transaction-history aggregates are an orthogonal signal (§5), never a
+tier rung.
 
 | Tier | Meaning | Minimum evidence |
 |------|---------|------------------|
-| T0 | Self-asserted | Signed discovery doc only (L1) |
+| T0 | Self-asserted | Signed discovery doc only (domain control) |
 | T1 | Domain + continuity | T0 + pinned key history ≥ 30 days, no unresolved revocation |
-| T2 | Legal entity verified | Signed `legal-entity` claim from an issuer the PA trusts |
-| T3 | Regulated/licensed | T2 + signed `licence`/`insurance`/`professional-credential` claims covering the capability's vertical profile |
-| T4 | Conformance-verified | T1+ and a current signed `conformance` claim from a re-test (§7) at the level the business advertises |
+| T2 | Legal entity verified | Signed `legal_identity` claim from an issuer the PA trusts |
+| T3 | Regulated/licensed | T2 + signed `licensing`/`insurance`/`professional_credential` claims covering the capability's vertical profile |
+| T4 | Conformance-verified | T1+ and a current signed `conformance` claim from a re-test (§7) at the conformance level the business advertises |
 
 Vertical profiles MAY require a tier for specific capabilities (e.g.
 healthcare scheduling SHOULD require T3). Core BAP MUST NOT require T2+
@@ -184,10 +208,12 @@ Registries are optional, plural, and competitive. A registry:
 
 - MAY crawl `/.well-known/business-agent.json`, archive key history,
   re-run conformance tests, issue signed claims (§2), and publish a
-  searchable index with per-business tier and conformance level.
+  searchable index with per-business attestation tier (T0–T4, §2) and
+  conformance level (L1–L4).
 - MUST publish its attestation methodology, claim-signing keys, revocation
   list, and re-test cadence. Conformance claims MUST expire (RECOMMENDED
-  ≤ 90 days) and MUST be revoked on failed re-test.
+  ≤ 90 days) and MUST be revoked immediately on failed re-test
+  (GRANTS-AND-REVOCATION.md §5.1).
 - MUST NOT be required for a PA to transact with a business, and a PA MUST
   support direct discovery without any registry. (A PA MAY default to a
   registry for search; it MUST NOT hard-block unregistered businesses
@@ -198,7 +224,7 @@ Registries are optional, plural, and competitive. A registry:
   silo.
 - Listing MUST NOT be pay-to-rank in any surface labelled as trust or
   conformance; paid placement, if any, MUST be labelled as advertising
-  and MUST NOT alter tier/level fields.
+  and MUST NOT alter attestation-tier or conformance-level fields.
 
 ## 4. Agent identity and pseudonymous users
 
@@ -234,13 +260,17 @@ Registries are optional, plural, and competitive. A registry:
   transactions MUST be supported for capabilities that do not legally
   require identity.
 - Account linking (OAuth-style) is OPTIONAL and capability-scoped; linking
-  MUST NOT silently upgrade data release beyond the grant. Revocation of a
-  grant MUST stop future data release and webhook delivery within 24h and
-  MUST be honoured for new quotes immediately.
+  MUST NOT silently upgrade data release beyond the grant. Revocation
+  timelines are defined once, normatively, in
+  GRANTS-AND-REVOCATION.md §5.1: grant revocation is honoured
+  immediately at commit for new quotes/approvals/executions and future
+  data release, bound webhook delivery stops in the same commit (outer
+  bound 5 minutes for distributed deployments), and no 24-hour grace
+  applies to any of these.
 - Businesses MUST NOT require raw identity, account creation, or marketing
   consent as a condition of a quote for capabilities whose profile does
   not require it (`policy.identity_overreach` is a conformance failure at
-  L2+).
+  conformance level L2+).
 
 ### 4.3 Approval-integrity attestation
 
@@ -257,6 +287,65 @@ The business's core risk is a forged or inflated approval. Therefore:
   it; businesses MAY set policy floors (e.g. `explicit_confirmation` only above a value
   threshold) in capability definitions, declared *before* quoting, never
   retroactively.
+
+### 4.4 Signer authority binding (cycle 3)
+
+An approval signature proves possession of a key; it does not by itself
+prove the key belongs to the platform named in `approver.platform`.
+Approvals and grant-issuance requests therefore carry a first-class
+`signer` object (`schemas/common.schema.json#/$defs/signer_authority`)
+naming how the signing key is bound to a platform identity:
+
+| `signer.authority` | Meaning | Business check |
+|---|---|---|
+| `self_asserted` | Key presented in the reference extension only | Possession only; no platform identity is proven. Dev/reference profile. |
+| `platform_cimd` | `client_id` is an HTTPS Client ID Metadata Document URL (OAuth CIMD, as in PAP) on `platform_domain` | Resolve the platform's published keys from the CIMD; signing key MUST be an active, in-window key for that `client_id`. |
+| `web_bot_auth` | Key published by `platform_domain` for HTTP Message Signatures (Web Bot Auth / RFC 9421) | Resolve from the platform's published key directory; same active/in-window check. |
+
+Rules:
+
+- `signer.key_id`/`algorithm` MUST equal the document signature's, and
+  `signer.public_key`, when present, MUST equal both the presenting agent
+  key and the resolved platform key. For platform-bound authority,
+  `client_id` host, `platform_domain`, and the presenter platform
+  (`approver.platform` / `grantor.platform`) MUST all be equal — a key
+  from platform A can never present as platform B.
+- An authority claim that cannot be resolved MUST fail closed
+  (`bap.consent.signer_authority_unverifiable`); it MUST NOT be silently
+  downgraded to self-asserted. Malformed/inconsistent claims are
+  `bap.consent.signer_authority_invalid`.
+- A business MAY require platform-bound authority, advertised in
+  discovery `policies.signer_authority_required: true`; missing or
+  self-asserted signers are then refused
+  (`bap.consent.signer_authority_required`). The reference profile
+  implements this via `BAP_REQUIRE_SIGNER_AUTHORITY=1` with key
+  resolution from a pinned directory snapshot
+  (`BAP_TRUSTED_PLATFORMS_FILE`: `{platforms:[{platform_domain,
+  client_id, keys:[…]}]}`) — the verified result of fetching the CIMD /
+  well-known key document, pinned by the operator. Production resolvers
+  fetch live (SSRF-guarded, cached, key-continuity pinned per §1.3) and
+  MUST apply the same active/status/validity/revocation checks against
+  the signed body timestamp.
+- Error codes use the `bap.consent.*` taxonomy (schemas/error.schema.json);
+  older `identity.*` spellings in this document are descriptive, not wire
+  codes.
+
+### 4.5 Authenticated receipt/status reads (option)
+
+Receipt IDs are identifiers, not capabilities (cycle 2 hardened
+cancel/dispute). For reads, a business MAY require authenticated
+receipt/status reads, advertised as discovery
+`policies.authenticated_reads: true` (reference profile:
+`BAP_REQUIRE_AUTHENTICATED_READS=1`). The reader signs
+`{action: "receipt.read"|"status.read", receipt_id, requester, nonce,
+requested_at}` with the approval's agent key and sends it in
+`BAP-Read-Requester/-Platform/-Nonce/-Requested-At/-Key-Id/-Signature`
+headers (Web Bot Auth style signed request; GET has no body). The
+business MUST verify requester = approval approver, key = approval agent
+key, freshness within ±5 minutes, and nonce single-use. Missing proof is
+`401 bap.consent.authenticated_read_required`; invalid/stale/replayed
+proof is `403 bap.consent.authenticated_read_invalid`. Businesses that
+do not require authenticated reads MUST still serve reads `no-store`.
 
 ## 5. Reputation without a central gatekeeper
 
@@ -398,9 +487,11 @@ raw identity is prohibited.
   conformance suite against the live endpoint, including adversarial
   cases: tampered quote, replayed approval, expired key, revoked key,
   terms exceeding declared policy, identity overreach. A claim names the
-  suite version, level, endpoint, and timestamp.
-- **Re-verification:** claims expire (§3); PAs SHOULD treat an expired
-  conformance claim as T1. Registries SHOULD re-test on key rotation,
+  suite version, conformance level, endpoint, and timestamp.
+- **Re-verification:** claims expire (§3); when a conformance claim
+  expires or is revoked the tier drops to the highest tier the
+  remaining evidence supports (T4 is lost; T2/T3 claim evidence, if
+  still current, still counts). Registries SHOULD re-test on key rotation,
   endpoint change, or credible complaint, not only on schedule.
 - **Archival verification:** a dispute bundle (CORE §10) must verify
   offline years later: discovery document version + key history + quote +
@@ -433,7 +524,7 @@ A PA MUST implement, at minimum:
 | `identity.domain_mismatch` | Discovery doc domain ≠ serving host | No |
 | `identity.key_revoked` | Signature by revoked/expired key | No |
 | `identity.key_continuity_broken` | All pinned keys gone, no signed rotation | User decision |
-| `identity.claim_invalid` | Attestation signature/expiry failure | Treat as T0 |
+| `identity.claim_invalid` | Attestation signature/expiry failure | Claim absent; recompute tier |
 | `identity.replay` | Reused `request_id`/nonce or stale timestamp | Fresh request |
 | `policy.identity_overreach` | Raw identity demanded beyond profile need | No |
 | `policy.terms_exceed_declared` | Quote terms exceed declared abuse policy | No |

@@ -16,8 +16,9 @@ Before an `explicit` approval can be recorded, the PA surface MUST render,
 from the signed commitment itself (never from business-supplied marketing
 copy or conversation text):
 
-1. **Who:** business display name + domain; trust tier in plain language
-   when T0/T1 or when tier is below the user's floor
+1. **Who:** business display name + domain; attestation tier
+   (T0–T4, TRUST-AND-IDENTITY §2) in plain language when T0/T1 or when
+   tier is below the user's floor
    (TRUST-AND-IDENTITY §8). Delegate/provider identity if a delegate
    issued the quote ("via Reservations SaaS for Trattoria Example").
 2. **What:** the commitment `summary` plus structured essentials for the
@@ -158,7 +159,7 @@ PAYMENTS-AND-LIABILITY §3; approval-relevant scope fields:
 ```json
 "scope": {
   "capabilities": ["restaurant.reserve_table"],
-  "businesses": {"allow": ["trattoria.example"], "min_tier": "T1"},
+  "businesses": {"allow": ["trattoria.example"], "min_attestation_tier": "T1"},
   "max_amount_cap": {"amount": "50.00", "currency": "USD"},
   "max_per_period": {"amount": "200.00", "period": "P1M"},
   "data_release_max": ["display_name", "phone"],
@@ -172,7 +173,19 @@ Rules:
 - Mandate creation is itself an `explicit` approval (§§1–2) showing the
   full scope in plain language, with expiry (RECOMMENDED ≤ 12 months,
   MUST be finite).
-- A mandate approval (`approval_method: "mandate"`) is valid only if
+- Representation (cycle 3): the mandate travels on the approval as a
+  principal-signed `mandate` object (`schemas/common.schema.json#/$defs/mandate`:
+  `kind: standing_mandate|delegation`, principal, delegate+relationship
+  for delegation, scope {capability_ids, business_domains, max_amount
+  (money), data_fields, conditions}, validity window,
+  `sub_delegation_allowed: false`, principal signing key + signature,
+  `mandate_hash` over the mandate core). `approval_method` is
+  `delegated_mandate` (the schema enum; earlier "mandate"/"delegated"
+  spellings in this document are descriptive). A `delegated_mandate`
+  approval without a mandate object, or a delegate approver without a
+  delegation mandate, MUST be refused (`bap.consent.mandate_required`);
+  tampered scope/hash/signature is `bap.consent.mandate_invalid`.
+- A mandate approval (`approval_method: "delegated_mandate"`) is valid only if
   every scope dimension covers the commitment: capability, business/tier,
   amount cap, period budget remaining, data fields, conditions. Any
   dimension exceeded → fall back to explicit approval; the PA MUST NOT
@@ -181,7 +194,10 @@ Rules:
   delivery) with a one-action revoke/undo path where the commitment
   allows cancellation.
 - Mandates MUST be listed, inspectable, and revocable in one place on the
-  PA surface; revocation is immediate for new quotes.
+  PA surface; revocation follows the single normative timeline
+  (GRANTS-AND-REVOCATION.md §5.1): immediate at the PA for new
+  quotes/approvals, business-side refusal of unexecuted commitments on
+  notice within 24 hours, executed receipts stand.
 - Mandates MUST NOT cover: first transaction with a T0 business above a
   platform-declared small threshold, regulated capabilities requiring
   explicit consent by profile/law, or commitments with recurrence unless
@@ -213,13 +229,15 @@ booking for a team, executive assistant, caregiver.
   scope, delegate identity, and expiry. Delegates MUST NOT sub-delegate
   unless the grant explicitly allows it (default: no), and sub-delegation
   MUST narrow, never widen, scope.
-- Delegated approvals carry `approval_method: "delegated"`,
-  `delegation_id`, and the delegate's pseudonymous ID; the receipt MUST
+- Delegated approvals carry `approval_method: "delegated_mandate"`, the
+  delegation `mandate` object (principal, delegate, relationship, scope),
+  and the delegate's pseudonymous ID; the receipt MUST
   show both principal and delegate so the business and principal can audit
   who approved what.
 - The principal MUST be notified of delegated executions (receipt copy)
   unless the grant explicitly suppresses per-transaction notice, and MUST
-  be able to revoke instantly; revocation semantics as §5.
+  be able to revoke instantly; revocation semantics and timelines as
+  §5 / GRANTS-AND-REVOCATION.md §5.1.
 - Businesses MUST accept conforming delegated approvals on equal footing
   unless a capability profile requires the principal personally (e.g.
   regulated/healthcare consent) — declared in advance.

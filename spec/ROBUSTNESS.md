@@ -215,9 +215,12 @@ What is premature:
   and restart persistence run in reference + seller + gateway
   (`conformance/event-subscriptions.mjs`), alongside gateway→brand
   order webhooks (`conformance/webhook-retry.mjs`) and replay (§8).
-  Remaining: grant-revocation cascade (no grant object yet),
-  receiver-side ordering/gap handling (§7) in a real PA, and
-  production queue/rate-limit operations.
+  Grant-revocation cascade is implemented (grant object, binding
+  checks, atomic cascade to subscriptions/approvals/payment
+  authorizations, events + audit; GRANTS-AND-REVOCATION.md,
+  `conformance/grants.mjs`). Remaining: receiver-side
+  ordering/gap handling (§7) in a real PA, and production
+  queue/rate-limit operations.
 - **SSRF surface**: business → PA webhook URLs and PA → business
   subscription endpoints are attacker-controlled URLs; the registry
   prototype already needed SSRF guards for discovery fetch. Gateway
@@ -248,7 +251,8 @@ What is premature:
   more than "passed these checks on this date," and current copy
   must be audited for exactly that.
 - **Attestation tiers T2/T3 (legal identity, licensing) are
-  unimplemented**; T0/T1 only. Anti-spam, Sybil resistance (one
+  unimplemented**; T0/T1 only (canonical ladder TRUST-AND-IDENTITY §2;
+  T4 evidence is the registry conformance claim). Anti-spam, Sybil resistance (one
   operator, 500 domains), dispute/suspension due process, registry
   federation/snapshot signing: designed-for, not built.
 - **Re-verification actually books/cancels a real transaction**

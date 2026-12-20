@@ -134,13 +134,16 @@ safety behavior mandatory-to-skip, or require a proprietary client.
 - A profile version declares the core version range it is compatible with.
   A business MUST NOT advertise a profile version against an incompatible
   core version; agents MUST treat such a pairing as not offered.
-- Within a profile major version: additive only (new optional fields, new
-  capabilities). Removing/renaming capabilities, tightening required
-  inputs, or changing policy semantics is a major bump.
+- Breaking vs additive, where breaking changes may land, and deprecation
+  windows follow the single regime in MUST-IGNORE-AND-VERSIONING.md §4 —
+  the same definition as core, applied to the profile's own version
+  (pre-1.0 the profile minor is its breaking unit). Removing/renaming
+  capabilities, tightening required inputs, or changing policy semantics
+  is breaking by that definition.
 - Core evolution must not silently break profiles: core breaking changes
-  follow GOVERNANCE.md (new protocol version, migration path, deprecation
-  windows from 1.0). Profile maintainers get the same deprecation window
-  as any implementer.
+  follow MUST-IGNORE-AND-VERSIONING.md §4 (new protocol version, migration
+  path, deprecation window). Profile maintainers get the same deprecation
+  window as any implementer.
 - Extension evolution: unknown-key tolerance (§4) is the compatibility
   mechanism; an extension that changes meaning must change its key.
 

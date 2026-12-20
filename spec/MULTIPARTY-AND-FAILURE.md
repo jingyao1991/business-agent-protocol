@@ -168,7 +168,7 @@ indistinguishable way:
    `GET /bap/actions/{quote_id}` / receipt status (EVENTS-AND-LIFECYCLE
    §9) which MUST report one of `not_executed`, `executing`, `executed`
    (+ receipt), `failed` (+ error), `compensated` (§8); (c) await
-   `receipt.created` event if subscribed.
+   `receipt.issued` event if subscribed.
 3. Businesses MUST make execute outcome queryable by quote ID and by
    idempotency key for at least the dispute window. "We don't know either"
    is a conformance failure at L3+.
@@ -184,7 +184,7 @@ indistinguishable way:
 
 Where execution is inherently asynchronous (manual review, carrier
 booking), execute returns `202` with `status: executing` and an expected
-completion bound; completion is signalled by `receipt.created` /
+completion bound; completion is signalled by `receipt.issued` /
 `receipt.status_changed` event and is always pollable. Async is declared
 in capability metadata, not sprung on the PA. Quote hold and payment
 authorization lifetimes MUST cover the declared async window, or the quote

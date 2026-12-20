@@ -61,6 +61,24 @@ MUST NOT hide price, consent, or safety semantics in ignorable fields
 (PROFILES-AND-EXTENSIONS.md §4). This resolves hardening item H0.6:
 ignore the ignorable, refuse the critical-unknown, never guess.
 
+### 2.1 Reconciliation with closed schemas (cycle 2)
+
+Schemas are closed (`additionalProperties: false`) because they define
+the *known-version* shape; must-ignore defines *wire* behavior toward
+newer peers. The two reconcile by object class, not by blanket rule:
+
+| Class | Unknown material | Behavior |
+|---|---|---|
+| Descriptive (discovery, capabilities list, status, support, error, manifest top level) | fields, enum values, extensions | **Ignore** (preserve if forwarding/archiving) |
+| Commitment (quote, approval, receipt, grant, payment authorization, cancel/dispute request) | any field outside `extensions`; any field inside `price`/`payment`/`scope`/`approver`/`business`/money objects | **Refuse** `unknown_critical_field`, no state change |
+| Extensions bag | reverse-domain keys, opaque values | Ignore unknown; **never act** on them; producers MUST NOT put price/consent/identity/safety semantics there. Non-namespaced keys are refused. A *known* extension (e.g. the reference agent-signing-key extension) is identity-bearing and validated closed |
+| Manifest capabilities | unknown capability/commitment/pricing/data fields | Compiler **rejects**; silently dropping a consent condition is a silent-commitment bug, not must-ignore |
+| Required extension / unknown signature algorithm / unknown approval requirement | — | **Refuse**; never downgrade |
+
+A receiver that refuses a critical-unknown is conforming, not brittle:
+the producer's remedy is a version bump or a namespaced extension, not
+an unversioned field in a signed commitment.
+
 ## 3. Extension negotiation
 
 Extensions are declared in discovery as `extensions_supported`:
@@ -83,22 +101,98 @@ BAP-Extensions: org.example.loyalty;v=1, org.example.strict-kyc;v=2;required
   it `required: true` in discovery and in that capability; agents
   that do not support it must not attempt the capability.
 
-## 4. Version compatibility
+## 4. Version compatibility — one breaking-change regime
+
+Cycle 4: this section is the **single** breaking-change regime for core,
+profiles, capabilities, and extensions. GOVERNANCE.md (proposal process)
+and PROFILES-AND-EXTENSIONS.md §6 defer to it; where older text stated a
+different rule ("0.x is one additive line" here, "pre-1.0 minors may
+break" in GOVERNANCE, "additive within a profile major" in PROFILES),
+this section replaces all three.
 
 - `protocol_versions` in discovery lists every version the business
   speaks; `bap_version` is its preferred/default. Agents select the
   highest mutually supported version and send it as
   `BAP-Protocol-Version`. No mutual version → refuse cleanly
   (`bap.validation.unsupported_version`), offer human fallback.
-- Within a major version (0.x counts as one evolving line until 1.0,
-  then semver applies): changes are additive only — new optional
-  fields, new enum values, new event types, new capabilities, new
-  optional extensions. Removing/renaming fields, tightening required
-  fields, or changing semantics requires a new major version.
+- **What counts as breaking** (same definition everywhere): removing or
+  renaming a field/enum value/event type; tightening a required field
+  or a validation rule; changing the semantics of an existing field,
+  enum value, error category, or lifecycle state; changing
+  canonicalization, hash, or signature rules; weakening consent,
+  approval, payment, or identity requirements; making a previously
+  optional extension required. Anything not on this list is additive:
+  new optional descriptive fields, new values in extensible
+  enumerations, new capabilities/event types/error codes within a
+  known category, new optional extensions, deprecation markings.
+- **Where breaking changes may land:** pre-1.0, the minor version is
+  the breaking unit (0.1 → 0.2 may break; within 0.1, additive only).
+  From 1.0, breaking requires a major bump and minors are additive.
+  Editorial/patch changes never break, at any version. A breaking
+  release MUST ship a changelog (added/changed/deprecated/removed)
+  and a migration path, and discovery MUST keep advertising the old
+  version through the deprecation window (§5) unless it is unsafe to
+  do so (security removal, stated in the changelog).
+- Profiles and capabilities version independently under the same
+  definition: profile/capability major (pre-1.0: minor) may break,
+  minor/patch are additive. A profile declares the core version range
+  it is compatible with; advertising an incompatible pairing is
+  non-conformant. An extension that changes meaning MUST change its
+  key — extensions have no breaking-change lane of their own.
 - Capability versions are independent semver; a capability may be
   `deprecated` with `deprecation_date` while its replacement runs
   alongside. Quotes/receipts already issued remain valid and
   verifiable under the version that issued them.
+
+### 4.1 Signed instances carry their protocol version
+
+Discovery was versioned but the instances that move money were not: a
+quote, approval, receipt, grant, or lifecycle event said nothing about
+which semantics it was issued under, so a future breaking change would
+be indistinguishable from corruption. Therefore:
+
+- Every signed instance (quote, approval, receipt, grant, lifecycle
+  event) carries `protocol_version` **inside the signed body**, so it
+  is covered by the signature and, for quotes, by `commitment_hash`.
+  Signed requests (grant issuance, event subscription, cancel/dispute
+  ownership) carry it likewise.
+- Producers MUST emit it. Receivers MUST refuse a present value they
+  do not support with `bap.validation.unsupported_version` and no
+  state change — never guess semantics. In Draft 0.1 a missing value
+  is tolerated and means `0.1` (pre-cycle-4 peers); it becomes
+  required in the next minor version, which is exactly the kind of
+  tightening §4 reserves for a breaking-unit bump. Moving `signed_at`
+  into the signed body is the same class of change and rides the same
+  bump.
+
+### 4.2 Capability semantics are hash-bound
+
+Capability semantics (approval requirement, pricing, data required,
+input/output schemas) were unsigned and unbound: the capabilities
+endpoint is not signed and discovery named only capability ids, so
+semantics could change between discovery and quote with nothing to
+check against. Therefore:
+
+- `capability_hash` is the SHA-256 of the canonical JSON
+  (CANONICALIZATION.md) of the capability **semantic projection**:
+  `capability_id`, `version`, `action_type`, `business`,
+  `input_schema`, `output_schema`, `pricing`, `commitment`,
+  `approval_requirement`, `data_required`, `idempotency`, `scopes`,
+  `vertical_profiles`, `error_codes`, `deprecated`,
+  `deprecation_date`. Descriptive/volatile fields (`title`,
+  `description`, `tags`, `examples`, `rate_limits`, `sla`,
+  `extensions`) are excluded; non-canonical numbers in the projection
+  are invalid (integer minor units / basis points / strings).
+- Signed discovery lists `capabilities: [{capability_id, version,
+  capability_hash}]`; each served capability carries its
+  `capability_hash`; each quote carries `capability_version` and
+  `capability_hash` inside the signed body, so the approval's
+  `commitment_hash` binds the exact semantics approved.
+- Agents MUST refuse to transact when a served capability or a quote
+  does not match the signed discovery hash/version for that
+  capability. A semantic change without a version bump (hash changes,
+  version does not) is non-conformant; the hash makes it detectable,
+  §4 makes it a breaking change.
 
 ## 5. Lifecycle and deprecation (mirroring MCP)
 
@@ -111,9 +205,10 @@ Following the MCP specification lifecycle pattern:
 3. **Stable**: semver guarantees above apply; schemas immutable at
    their versioned `$id`.
 4. **Deprecated**: a version/feature is marked deprecated with a
-   published sunset date at least 12 months out (6 months pre-1.0),
-   discovery keeps advertising it until sunset, and the validator
-   warns rather than fails during the window.
+   published sunset at least max(12 months, two minor releases) out
+   from 1.0, max(6 months, one minor release) pre-1.0 — one window,
+   stated here only — discovery keeps advertising it until sunset,
+   and the validator warns rather than fails during the window.
 5. **Removed**: after sunset, servers may refuse the version with
    `unsupported_version`; archival verification of old signed
    documents MUST keep working indefinitely (keys retained per
@@ -128,5 +223,9 @@ and the conformance validator states which version it tests.
 Validators check: unknown optional field/extension/event tolerated;
 unknown required extension refused; safety-critical unknown in a
 signed quote refused by SDK approval paths; version header echoed;
-discovery declares `extensions_supported`. See
-`conformance/fundamentals.mjs`.
+discovery declares `extensions_supported`. Cycle 4 adds: signed
+instances carry `protocol_version` and unsupported values are refused;
+discovery/capabilities/quote capability hashes agree; the generated
+OpenAPI binding covers the core lifecycle and every capability with
+approval semantics intact. See `conformance/fundamentals.mjs` and
+`conformance/cycle4-wire-versioning.mjs`.

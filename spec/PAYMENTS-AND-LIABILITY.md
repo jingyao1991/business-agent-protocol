@@ -45,11 +45,34 @@ Rules:
   MUST NOT appear in any BAP message. Only provider-issued token
   references. A business receiving raw credentials MUST reject and SHOULD
   report the sending platform as non-conforming.
-- `amount_cap` MUST equal the maximum chargeable under the commitment
-  (price + declared fees/taxes maximum). A charge, hold, or capture above
-  `amount_cap`, after `valid_until`, or against a different
-  `commitment_hash` is unauthorised by definition in BAP.
-- The authorization MUST be signed by the PA platform key; where the rail
+- **Cap equality (cycle 2).** There is exactly one worst-case number in
+  a deal: the quote's `payment.amount_cap` (price + declared fees/taxes
+  maximum, same currency as price, `>= price`). The approval's
+  `scope.max_amount` and the authorization's `amount_cap` MUST each
+  **exactly equal** it — same amount, same currency. "At least the
+  price" is non-conforming: three different caps mean three different
+  deals, and the widest silently wins at capture time. Mismatch is
+  refused before recording (`consent.cap_mismatch` /
+  `payment.cap_mismatch`), so a rejected approval never burns the quote.
+  Money is non-negative safe-integer minor units; refunds are positive
+  amounts on refund records, never negative money. Grant accounting
+  reserves/spends at the cap, not the price (GRANTS-AND-REVOCATION §4).
+- A charge, hold, or capture above `amount_cap`, after `valid_until`, or
+  against a different `commitment_hash` is unauthorised by definition.
+- **Binding fields.** The authorization names its `purpose` and
+  `valid_until` (`<=` approval and quote expiry). Embedded in an
+  approval, it is covered by the approval signature; payer is the
+  approver and payee is `approval.business` by definition, and explicit
+  `payer`/`business`/`quote_id` fields, when present, MUST match them.
+  A standalone authorization (not embedded) MUST carry its own PA
+  platform signature plus explicit payer/payee. `status` at presentation
+  is a claim only; the business records authoritative state, and the
+  receipt references the funding authorization
+  (`payment_authorization_id`) so evidence bundles cannot substitute a
+  different authorization — bundle `payment_authorization` MUST deep-equal
+  the approval's.
+- The authorization MUST be signed by the PA platform key (directly, or
+  via the enclosing approval signature); where the rail
   supports it (AP2 mandate, wallet cryptogram), the rail's own proof is
   attached via `mandate_ref`/instrument proof and verified by the payment
   provider, not by the business re-implementing rail cryptography.
@@ -126,8 +149,10 @@ spending) is a **mandate**, distinct from per-deal approval:
   present, and MUST NOT treat an AP2 mandate alone as approval of a
   specific commitment unless the mandate scope explicitly covers that
   capability, amount, and business (APPROVAL-UX §5).
-- Mandates MUST be revocable by the user at any time, effective for new
-  quotes immediately and for unexecuted commitments within 24h.
+- Mandates MUST be revocable by the user at any time, on the single
+  normative timeline (GRANTS-AND-REVOCATION.md §5.1): immediate at the
+  PA for new quotes/approvals; the business refuses unexecuted
+  commitments on notice, outer bound 24 hours from revocation.
   Revocation MUST NOT retroactively invalidate executed receipts.
 - Mandate grants and revocations are signed, timestamped, and retained
   for the dispute window (TRUST-AND-IDENTITY §7).
@@ -250,8 +275,10 @@ these survive local law is a review item, not an assumption.
 ## 7. Key compromise and incident duties
 
 - On suspected platform/business key compromise: revoke immediately
-  (TRUST-AND-IDENTITY §1.3), notify counterparties with unexecuted
-  commitments, and freeze mandate-based execution until re-keyed.
+  (TRUST-AND-IDENTITY §1.3; timeline GRANTS-AND-REVOCATION.md §5.1 —
+  publish at once, verifiers bounded by the 1-hour discovery-cache
+  rule), notify counterparties with unexecuted commitments, and freeze
+  mandate-based execution until re-keyed.
 - Transactions signed before `revoked_at` stand unless individually
   disputed; transactions after MUST be rejected. The compromise window
   (earliest suspected time) SHOULD be published; liability for the window

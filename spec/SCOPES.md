@@ -51,6 +51,7 @@ receipt/evidence bundle is how that gets proven.
 | `payments.authorize` | write | time_limited | sensitive | Authorize payment up to a cap bound to a commitment hash |
 | `payments.refund` | write | fully_reversible | pseudonymous | Request/track refunds to original instrument |
 | `events.read` | read | fully_reversible | pseudonymous | Replay own lifecycle-event history (EVENTS-AND-LIFECYCLE.md §8) |
+| `receipts.read` | read | fully_reversible | pseudonymous | Read own receipts and order/booking status |
 
 Profiles may add scopes namespaced by profile (`beauty.shade_profile.read`)
 with the same hint shape; they must not redefine defaults. Unknown
@@ -68,9 +69,10 @@ unknown scope must not be invoked (MUST-IGNORE-AND-VERSIONING.md §2).
   (APPROVAL-UX.md mandates).
 - `sensitive` personal data requires strong approval and field-level
   consent in the approval `scope.data_fields_consented`.
-- Grants expire, are revocable, and revocation propagates to
-  sessions/webhooks (CORE.md §5). Scope use is auditable against
-  receipts.
+- Grants expire, are revocable, and revocation cascades to bound
+  subscriptions, pending approvals, and uncaptured payment
+  authorizations (GRANTS-AND-REVOCATION.md). Scope use is auditable
+  against receipts and the grant audit log.
 
 ## 4. Disclosure tie-in
 

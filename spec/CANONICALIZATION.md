@@ -103,6 +103,15 @@ To sign a document:
 3. Sign the UTF-8 bytes with the named key and algorithm. Set `signature`
    to `{algorithm, key_id, value, signed_at}` with `value` base64url.
 
+> **Adversarial-review note (cycle 1):** `signed_at` sits inside the
+> removed `signature` object, so it is **unauthenticated** — anyone can
+> rewrite it without invalidating the signature. It MUST therefore
+> never govern key-revocation/retirement validity or freshness on its
+> own. The governing timestamp is the signed body field
+> (`issued_at`/`approved_at`/`executed_at`/`occurred_at` as applicable);
+> `signed_at` is advisory diagnostics only. Moving it into the signed
+> body is a 0.2 breaking change, tracked in docs/reviews/cycle-1.md.
+
 To verify: remove `signature`, canonicalize the rest, and verify `value`
 against those bytes with the public key identified by `key_id` (for
 business documents, the key published in the discovery document's
@@ -156,6 +165,20 @@ the canonical event with `signature` and `event_hash` removed) and
 3. Sign the approval over the verified `commitment_hash` only.
 4. On receiving a receipt: verify its signature and that its
    `commitment_hash` equals the approved quote's.
+
+## 5. Canonical-safe profile for open objects (cycle 3)
+
+Open objects inside signed/hashed documents — quote `parameters`,
+`extensions` values — are schema-typed as recursive canonical-safe values
+(`schemas/common.schema.json#/$defs/canonical_value`): null, boolean,
+string, safe integer, or arrays/objects thereof. A schema-valid quote
+can therefore never be uncanonicalizable: float parameters (e.g. a
+`ratio: 0.25` or fractional quantity) are invalid at the schema layer,
+and servers MUST additionally reject non-safe-integer numbers anywhere
+in a signed request body (approval, grant issuance, quote parameters)
+with `bap.validation.non_canonical_number` — a validation error naming
+the field, never a misleading signature failure or a 500. Encode
+fractions as integer minor units / basis points or as strings.
 
 ## Open questions
 

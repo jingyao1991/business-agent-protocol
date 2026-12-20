@@ -30,74 +30,143 @@ Design principles:
 
 ## 2. Event envelope
 
-Every event is a single JSON object with this envelope. Field names are
-normative; unknown fields MUST be ignored by receivers (forward
-compatibility), unknown `type` values MUST be stored/ignored, not error.
+Every event is a single JSON object with this envelope. The normative
+wire shape is `schemas/lifecycle-event.schema.json`; this section and
+the schema are the same envelope (cycle 4 — an earlier draft of this
+section described a different one: `type`/`data`/`previous_sequence`,
+per-subject sequence from 1, signature as a bare string. That envelope
+is withdrawn; no server ever emitted it). Field names are normative;
+unknown fields MUST be ignored by receivers (forward compatibility),
+unknown `event_type` values MUST be stored/ignored, not error.
 
 ```json
 {
-  "bap_version": "0.1",
-  "event_id": "evt_01J9Z3K7Q8M2N4P6R8T0V2X4Z6",
-  "type": "receipt.status_changed",
+  "event_id": "44444444-4444-4444-8444-444444444444",
+  "event_type": "receipt.issued",
   "occurred_at": "2026-12-20T15:04:05Z",
-  "business": { "domain": "trattoria.example.com", "legal_name": "Trattoria Example LLC" },
-  "subject": {
-    "receipt_id": "r_01J9…",
-    "quote_id": "q_01J9…",
-    "commitment_hash": {"algorithm": "sha-256", "value": "9f2c…"}
-  },
   "sequence": 7,
-  "previous_sequence": 6,
-  "data": { "status": "confirmed", "previous_status": "pending" },
-  "signature": "base64url(Ed25519 over canonical JSON of all fields except signature)"
+  "actor": { "type": "business", "id": "trattoria.example.com" },
+  "subject": {
+    "quote_id": "11111111-1111-4111-8111-111111111111",
+    "receipt_id": "33333333-3333-4333-8333-333333333333",
+    "capability_id": "restaurant.reserve_table",
+    "business": { "domain": "trattoria.example.com",
+                  "legal_name": "Trattoria Example LLC" }
+  },
+  "previous_event_hash": { "algorithm": "sha-256", "value": "b2c3…" },
+  "event_hash": { "algorithm": "sha-256", "value": "a1b2…" },
+  "payload": { "receipt_id": "33333333-3333-4333-8333-333333333333",
+               "status": "completed" },
+  "signature": { "algorithm": "Ed25519", "key_id": "trattoria-2026-01",
+                 "value": "base64url…", "signed_at": "2026-12-20T15:04:05Z" }
 }
 ```
 
 Rules:
 
-- `event_id`: globally unique, opaque, MUST NOT be reused by the business
-  for a different event. ULID/UUIDv7 RECOMMENDED (sortable, no coordination).
+- `event_id`: globally unique UUID, opaque, MUST NOT be reused by the
+  business for a different event. Primary dedup key (§7).
+- `event_type`: dotted core/profile type (§3). There is no `type` field.
 - `occurred_at`: RFC 3339 UTC, when the state change happened at the
   business — not when delivery was attempted. Delivery time is transport
-  metadata, never a substitute.
-- `subject`: MUST identify the receipt (or quote, for pre-execution events
-  such as quote expiry) the event is about. Events about nothing in
+  metadata, never a substitute. It is the signed body timestamp for
+  freshness/archival key-validity judgement; `signature.signed_at` is
+  advisory only (CANONICALIZATION.md).
+- `actor`: who caused the event (`business` in the reference profile).
+- `subject`: MUST identify what the event is about — a receipt subject
+  `{quote_id, receipt_id, capability_id, business}`, a quote subject
+  `{quote_id, capability_id, business}` (no receipt exists yet;
+  `quote.expired`), a grant subject `{grant_id, business}`
+  (`business.grant_*` events), a subscription subject
+  `{subscription_id, business}` (`subscription.cancelled`), or a
+  business subject `{business}` (`business.key_rotated`, and the
+  subscription challenge). The hash chain is per subject: a quote
+  subject and the receipt subject later created from that quote are
+  different subjects with different chains. Events about nothing in
   particular are not BAP events; use the conversation channel (CORE §8).
-- `sequence`: per-subject monotonic integer starting at 1, incremented by
-  exactly 1 per event on that subject. This is the ordering primitive (§7).
-- `signature`: over the canonical JSON (RFC 8785 JCS) of the envelope with
-  `signature` removed, using a key published in the discovery document.
-  `kid` identifies the key. Receivers MUST verify before acting (§6).
+  `subject.business.domain` MUST match the business the subject belongs
+  to.
+- `sequence`: **global per-business** (per-tenant on a hosted gateway)
+  monotonic integer **starting at 0**, incremented by exactly 1 per
+  stored event across *all* subjects. It is not per-subject: a subject's
+  events are a subsequence, and gaps between a subject's sequence
+  numbers are other subjects' events, not missing events. Subject-level
+  gap detection is the hash chain (below), never `sequence + 1` (§7).
+  The one exception is `business.subscription_challenge` (§4.1): not
+  stored, not replayed, not part of any chain, carrying `sequence: 0`
+  as a sentinel.
+- `previous_event_hash`: `event_hash` of the previous event **on the
+  same subject**, or `null` for the subject's first event. Required
+  (nullable): a missing field is malformed; `null` asserts chain start.
+- `event_hash`: SHA-256 hash object over the canonical envelope with
+  `event_hash` and `signature` removed.
+- `payload`: event-type-specific data (§3); canonical-safe values only
+  (integers, never floats — the envelope is signed and hashed). There
+  is no `data` field.
+- `signature`: **REQUIRED, never optional** — the standard signature
+  object `{algorithm, key_id, value, signed_at}` over the canonical
+  JSON of the envelope with `signature` removed, using a key published
+  in the discovery document (`signature.key_id` identifies the key;
+  there is no `kid` field). An unsigned event is not a BAP event:
+  receivers MUST reject it and MUST NOT change state or pass it through
+  unverified (§6.1). Optional fields: `correlation_id`, `extensions`.
 
 ## 3. Event types (core registry)
 
-Core types are namespaced `receipt.*`, `quote.*`, `payment.*`,
-`subscription.*`, `business.*`. Vertical profiles MAY add types under their
-profile namespace (e.g. `travel.flight_delayed`); they MUST NOT redefine
-core types. A profile type that is really a core state change MUST also emit
-the core event (e.g. a flight delay emits `receipt.status_changed` with
-`data.detail_type: "travel.flight_delayed"`), so a PA with no profile
-knowledge still learns the state changed.
+Core types are namespaced `quote.*`, `approval.*`, `execution.*`,
+`receipt.*`, `cancellation.*`, `refund.*`, `payment.*`,
+`subscription.*`, `business.*`. Vertical profiles MAY add types under
+their profile namespace (e.g. `travel.flight_delayed`); they MUST NOT
+redefine core types. A profile type that is really a core state change
+MUST also emit the core event (e.g. a flight delay emits
+`receipt.status_changed` with `payload.detail_type:
+"travel.flight_delayed"`), so a PA with no profile knowledge still
+learns the state changed. One transition, one canonical type name:
+`receipt.issued` (not `receipt.created`), `cancellation.completed`
+(not `receipt.cancelled`), `refund.issued` (not `payment.refunded`) —
+the names the reference/seller/gateway servers emit are the canonical
+ones, and the withdrawn synonyms MUST NOT be emitted.
 
-| Type | When | Required `data` |
-|------|------|-----------------|
-| `quote.expiring` | Hold/quote expiry is near (business-declared lead time) | `expires_at` |
-| `quote.expired` | Quote lapsed unexecuted | `expired_at` |
-| `receipt.created` | Execute succeeded (mirrors the execute response; for async execute, this is the completion signal) | `status`, `confirmation_code` if any |
-| `receipt.status_changed` | Any status transition not covered by a more specific type | `status`, `previous_status` |
-| `receipt.delayed` | Fulfilment time moved later (flight, delivery, appointment) | `previous_starts_at`, `new_starts_at` (or `new_eta`), `reason_code` |
-| `receipt.shipped` | Goods left the business | `carrier`, `tracking_ref`, `eta` if known |
-| `receipt.delivered` | Goods/service delivered | `delivered_at`, `proof_ref` if any |
-| `receipt.price_changed` | Price of a *future/recurring* charge changed, or a quoted-but-unexecuted price is withdrawn | `previous_price`, `new_price`, `effective_at`, `requires_approval` (bool) |
-| `receipt.cancelled` | Cancelled by either party | `cancelled_by` (`user`/`business`/`system`), `reason_code`, `refund` object or `null` |
-| `receipt.modified` | Terms changed via an approved modify action | `modifying_receipt_id`, `changed_fields` |
-| `payment.captured` | Authorized amount captured | `amount`, `payment_ref` |
-| `payment.refunded` | Refund issued (full or partial) | `amount`, `refund_ref`, `expected_settlement_by` |
-| `payment.failed` | A scheduled/recurring charge failed | `amount`, `reason_code`, `retry_at` if any, `action_required` |
-| `subscription.renewing` | Renewal charge upcoming (lead time per profile/policy) | `renews_at`, `price` |
-| `subscription.cancelled` | Subscription ends | `effective_at`, `cancelled_by` |
-| `business.policy_changed` | Material policy change affecting existing receipts/grants | `policy`, `effective_at`, `summary_url` |
-| `business.key_rotated` | Signing key rotation (also published in discovery doc) | `new_kid`, `old_kid`, `valid_from` |
+Emitted in Draft 0.1 (reference, independent seller, gateway, except
+where a row says otherwise). Every emitted type below is signed,
+globally sequenced, hash-chained per subject, persisted with the
+transition that caused it, delivered to matching subscriptions (§4),
+and replayable (§8) — there is no second-class event path:
+
+| Type | When | Required `payload` |
+|------|------|--------------------|
+| `quote.issued` | Quote issued as part of an execution flow | `price` |
+| `quote.expired` | Quote lapsed unexecuted (quote subject; emitted exactly once, by the expiry sweep or on first approve/execute touch after `expires_at`, whichever comes first; `occurred_at` is the lapse instant) | `quote_id`, `expired_at` |
+| `approval.recorded` | Approval recorded against the quote | `approval_id` |
+| `execution.completed` | Execute succeeded | `status` |
+| `payment.captured` | Authorized amount captured on execute, between `execution.completed` and `receipt.issued`; `amount` is the amount actually charged now (the deposit, where the quote splits payment), not the cap | `amount` (money object), `payment_ref` |
+| `receipt.issued` | Signed receipt issued (mirrors the execute response; for async execute, this is the completion signal) | `receipt_id`, `status` |
+| `cancellation.completed` | Cancellation completed by either party | `cancellation_receipt_id`, `status: "cancelled"`, `refund` (money object) |
+| `refund.issued` | Refund issued with a cancellation (full or partial) | `refund` (money object) |
+| `subscription.cancelled` | An event subscription ends (subscription subject): deleted by the subscriber (`cancelled_by: "subscriber"`) or stopped by a grant-revocation cascade (`cancelled_by: "grant_revocation"`, `grant_id` included). Never delivered to the subscription it ends — a stopped subscription receives nothing further (§4.1, GRANTS §5.1); other live subscriptions of the same subscriber + agent key receive it, and it is always replayable (§8) | `subscription_id`, `effective_at`, `cancelled_by` |
+| `business.grant_issued` | Standing grant issued (grant subject) | `grant_id`, `status: "active"` |
+| `business.grant_revoked` | Standing grant revoked (grant subject) | `grant_id`, `status: "revoked"`, `revoked_at` |
+| `business.grant_cascade_completed` | Revocation cascade finished (grant subject) | `grant_id`, `status: "revoked"`, `cascade` summary |
+| `business.key_rotated` | Signing key rotation (business subject; also published in discovery doc). Emitted by the hosted gateway, whose admin rotate/revoke-active-key operations are a real runtime transition, signed with the new key; the reference/seller rotate by operator key-file/env change across a restart, so they emit nothing — discovery is authoritative either way (§6.3) | `new_key_id`, `old_key_id`, `valid_from` |
+| `business.subscription_challenge` | Endpoint-ownership challenge (§4.1); not stored/replayed, `sequence: 0` sentinel | `subscription_id`, `challenge_nonce`, `endpoint`, `challenge_expires_at` |
+
+Reserved core types (specified, not yet emitted by the Draft 0.1
+servers because no corresponding transition exists in them; emit
+exactly these names when the transition exists — never fake-emit a
+reserved type for a transition that did not happen):
+
+| Type | When | Required `payload` | Why still reserved in Draft 0.1 |
+|------|------|--------------------|---------------------------------|
+| `quote.expiring` | Hold/quote expiry is near (business-declared lead time) | `expires_at` | No declared lead time, and a quote has no bound subscriber/approver identity before approval to scope delivery to; `quote.expired` is emitted instead |
+| `receipt.status_changed` | Any status transition not covered by a more specific type | `status`, `previous_status` | The only receipt status transition the servers cause is cancellation, which `cancellation.completed` already covers — emitting both would double-report one transition, so it MUST NOT accompany a more specific event for the same transition |
+| `receipt.delayed` | Fulfilment time moved later (flight, delivery, appointment) | `previous_starts_at`, `new_starts_at` (or `new_eta`), `reason_code` | No fulfilment rescheduling transition |
+| `receipt.shipped` | Goods left the business | `carrier`, `tracking_ref`, `eta` if known | Orders stay `processing`; no ship transition (an estimated ship date is not a shipment) |
+| `receipt.delivered` | Goods/service delivered | `delivered_at`, `proof_ref` if any | No delivery/completion transition |
+| `receipt.price_changed` | Price of a *future/recurring* charge changed, or a quoted-but-unexecuted price is withdrawn | `previous_price`, `new_price`, `effective_at`, `requires_approval` (bool) | No repricing transition; quoted prices bind until expiry |
+| `receipt.modified` | Terms changed via an approved modify action | `modifying_receipt_id`, `changed_fields` | No modify action; changes go through a new quote |
+| `payment.failed` | A scheduled/recurring charge failed | `amount`, `reason_code`, `retry_at` if any, `action_required` | No scheduled/recurring charge and no processor capture attempt that can fail; an invalid authorization at execute is a rejected request, not a failed charge |
+| `subscription.renewing` | Renewal charge upcoming (lead time per profile/policy) | `renews_at`, `price` | No commercial (paid) subscription or renewal charge; event-subscription expiry/renewal is a registration lifetime, not a charge |
+| `business.policy_changed` | Material policy change affecting existing receipts/grants | `policy`, `effective_at`, `summary_url` | No policy-mutation operation; policies are static server configuration |
 
 Normative constraints:
 
@@ -106,10 +175,10 @@ Normative constraints:
   event is a proposal trigger, not a fait accompli. Price changes to an
   already-executed, already-paid commitment are prohibited outright: the
   signed quote binds (CORE §10). A business that cannot honour a price
-  MUST emit `receipt.cancelled` with refund, not silently reprice.
-- `receipt.cancelled` by the business MUST state the refund (amount,
-  method, expected settlement) or explicitly `refund: null` with a
-  `reason_code` the user can dispute.
+  MUST emit `cancellation.completed` with refund, not silently reprice.
+- `cancellation.completed` by the business MUST state the refund
+  (amount, method, expected settlement) in `payload.refund`, or
+  explicitly `refund: null` with a `reason_code` the user can dispute.
 - `reason_code` values come from the error taxonomy (CORE §10) extended
   with lifecycle codes (`capacity`, `weather`, `carrier`, `user_request`,
   `payment`, `policy`, `force_majeure`, `other`). Free-text `reason` MAY
@@ -131,7 +200,7 @@ POST /bap/events/subscriptions
   "secret_ref": "…",                            // see §6.2
   "expires_at": "2027-01-19T00:00:00Z"          // optional, max 90 days
 }
-→ 201 { "subscription_id": "sub_01J9…", "expires_at": "…", "signing_kid": "2026-12" }
+→ 201 { "subscription_id": "sub_01J9…", "expires_at": "…", "signing_key_id": "2026-12" }
 ```
 
 - Subscriptions are scoped to a connection/grant (CORE §5). A business MUST
@@ -155,10 +224,14 @@ POST /bap/events/subscriptions
   POST a `business.subscription_challenge` event containing a nonce; the
   endpoint echoes it in the 2xx body) to prevent event-spam amplification
   against third parties.
-- Subscriptions expire (max 90 days, renewable) and die immediately on
-  grant revocation. Revocation MUST stop delivery within 5 minutes and
-  MUST NOT delete the PA's ability to poll status for existing receipts
-  during the dispute window.
+- Subscriptions expire (max 90 days, renewable) and die on grant
+  revocation under the single normative timeline
+  (GRANTS-AND-REVOCATION.md §5.1): bound subscriptions are tombstoned
+  and pending deliveries cancelled in the revocation commit, no new
+  delivery attempt starts after commit, and distributed deployments
+  MUST stop delivery within 5 minutes of revocation acceptance.
+  Revocation MUST NOT delete the PA's ability to poll status for
+  existing receipts during the dispute window.
 - A PA MAY register multiple endpoints (e.g. phone + server); each is an
   independent subscription with independent retry state.
 
@@ -172,19 +245,34 @@ require the conversation channel or a human UI for either.
 > list/renew/delete, scoped signed delivery with retry/dead-letter, and
 > persistence are implemented in the reference server, independent
 > seller, and hosted gateway (per tenant), proven by
-> `conformance/event-subscriptions.mjs`. Registration is signed by the
+> `conformance/event-subscriptions.mjs`. Subscribable namespaces are
+> the core namespaces of §3 (`quote`, `approval`, `execution`,
+> `receipt`, `cancellation`, `refund`, `payment`, `subscription`,
+> `business`, plus the servers' `order` alias namespace): a pattern in
+> any other namespace is refused as out of scope. Delivery scoping by
+> subject: receipt/quote events go only to subscriptions whose
+> subscriber + agent key match the approval behind the subject (a
+> quote with no recorded approval has no owner and is delivered to
+> nobody — it remains replayable by quote id); `subscription.cancelled`
+> goes to the ended subscription's owner's other live subscriptions,
+> never to the ended one; business-subject events go to every live
+> subscription of the business/tenant. A `subject_filter` of receipt
+> ids matches receipt subjects only. The reserved/emitted event types
+> of §3 are proven by `conformance/cycle5-events.mjs`. Registration is signed by the
 > PA agent key and bound to the approval's pseudonymous identity + key;
 > management uses a one-time-returned bearer token (hash stored);
-> renewal of an expired subscription re-runs the challenge. Grant
-> revocation has no grant object in the prototypes yet — unsubscribe
-> and expiry are the implemented stop paths.
+> renewal of an expired subscription re-runs the challenge.
+> Subscriptions may bind to a grant (`grant_id`); revoking the grant
+> stops bound subscriptions and cancels pending deliveries in the
+> same commit (GRANTS-AND-REVOCATION.md §5, `conformance/grants.mjs`).
 
 ## 5. Delivery
 
 - Transport: HTTPS POST of the envelope JSON, `Content-Type:
   application/json`, headers `BAP-Event-Id`, `BAP-Event-Type`,
-  `BAP-Signature` (mirroring the envelope signature for cheap pre-filtering;
-  the envelope signature is authoritative).
+  `BAP-Subscription-Id`, and `BAP-Signature` carrying the envelope
+  `signature.value` for cheap pre-filtering; the envelope signature
+  object is authoritative.
 - Success: any 2xx within 10 seconds. Response body is ignored except for
   the subscription challenge (§4.1).
 - Failure (non-2xx, timeout, TLS error): retry with exponential backoff and
@@ -192,7 +280,8 @@ require the conversation channel or a human UI for either.
   for at least 72 hours from first attempt. After that the business MAY
   stop retrying that event but MUST retain it for replay (§8) for at least
   30 days or the dispute window, whichever is longer.
-- Deliveries for the same subject SHOULD be attempted in `sequence` order,
+- Deliveries for the same subject SHOULD be attempted in global
+  `sequence` order (the subject subsequence),
   but retries make strict ordering impossible; receivers MUST NOT assume
   arrival order (§7). Deliveries for different subjects are independent —
   one failing endpoint/subject MUST NOT head-of-line block others beyond
@@ -219,18 +308,20 @@ require the conversation channel or a human UI for either.
 > `gateway/outbound.test.mjs`, mock-resolver DNS cases included);
 > replay (§8) is implemented in all
 > three servers (see §8 note). Subscription registration/challenge (§4)
-> for PA endpoints is the remaining unimplemented piece; status polling
-> (§9) remains the floor.
+> for PA endpoints is implemented in all three servers (see §4 note);
+> status polling (§9) remains the floor.
 
 ## 6. Signing, authentication, replay protection
 
 ### 6.1 Business → PA (events)
 
-- Every event is signed as in §2. The PA MUST verify: signature valid under
-  a key currently (or recently, §6.3) published in the discovery document;
-  `business.domain` matches the business the subject belongs to;
-  `occurred_at` is not implausibly in the future (>5 min skew); `event_id`
-  not seen before (§7 dedup).
+- Every event is signed as in §2 — signature REQUIRED. The PA MUST
+  verify: signature present and valid under a key currently (or
+  recently, §6.3) published in the discovery document, resolved by
+  `signature.key_id`; `subject.business.domain` matches the business
+  the subject belongs to; `occurred_at` is not implausibly in the
+  future (>5 min skew); `event_id` not seen before (§7 dedup). An
+  unsigned event fails verification by definition.
 - An event failing verification MUST NOT change PA state. It SHOULD be
   logged for abuse reporting; repeated forgeries SHOULD trigger
   re-verification of the discovery document.
@@ -263,22 +354,29 @@ that receipt's user — event history is personal data.
 
 ## 7. Ordering and deduplication (receiver rules)
 
-Per subject, the PA tracks `last_applied_sequence`.
+`sequence` is global per business (§2), so a subject's events arrive as
+a subsequence with normal gaps. Per subject, the PA tracks the last
+applied event's `event_hash` and `sequence`.
 
-- `sequence == last_applied + 1`: apply, advance.
-- `sequence <= last_applied`: duplicate or stale — acknowledge (2xx),
-  do not re-apply. Dedup key is `(subject, sequence)`; `event_id` dedup
-  is a second line of defence.
-- `sequence > last_applied + 1`: gap. The PA SHOULD buffer the event
-  briefly (RECOMMENDED up to 60s) awaiting the missing sequence, then
-  either fetch via replay (§8) or poll status (§9) and apply the
-  authoritative state, marking sequences up to the fetched state as
-  applied. A gap MUST NOT block applying later *terminal* events
-  (`receipt.cancelled`, `receipt.delivered`) after a status poll confirms
-  them.
+- Dedup key is `event_id` (primary); `(subject, sequence)` is the
+  second line of defence. An already-seen `event_id`, or an event whose
+  `sequence` is ≤ the last applied sequence *for that subject*, is a
+  duplicate/stale delivery: acknowledge (2xx), do not re-apply.
+- Chain check: an event whose `previous_event_hash` equals the last
+  applied `event_hash` for the subject (or is `null` for the subject's
+  first event) is the next event — apply it, whatever its global
+  sequence gap. A larger sequence with a matching chain link is not a
+  gap.
+- Gap: `previous_event_hash` does not match the last applied hash —
+  an intermediate subject event is missing (or the event is forged /
+  from a forked chain). The PA SHOULD buffer briefly (RECOMMENDED up
+  to 60s) awaiting the missing link, then fetch via replay (§8) or
+  poll status (§9) and apply the authoritative state. A gap MUST NOT
+  block applying later *terminal* events (`cancellation.completed`,
+  `receipt.delivered`) after a status poll confirms them.
 - State application MUST be idempotent and monotonic in the lifecycle state
   machine: e.g. a delayed `receipt.status_changed: confirmed` arriving
-  after `receipt.cancelled` MUST NOT resurrect the receipt. Terminal
+  after `cancellation.completed` MUST NOT resurrect the receipt. Terminal
   states (`cancelled`, `delivered`, `refunded`-complete, `expired`) are
   absorbing except via a new modifying receipt.
 
@@ -289,6 +387,19 @@ GET /bap/events?subject=receipt:r_01J9…&after_sequence=6&limit=100
 → 200 { "events": [ …envelopes in sequence order… ], "next_cursor": "…" }
 ```
 
+Subject selectors: `receipt:<receipt_id>`, `quote:<quote_id>` (the
+quote subject only — `quote.expired`, not the receipt events of an
+executed quote), `subscription:<subscription_id>`, `grant:<grant_id>`,
+and `business` (business-subject events such as
+`business.key_rotated`). Authorization follows the subject (§6.4):
+receipt/quote ids are unguessable capabilities in the guest flow,
+subscription/grant replay requires that record's management token (a
+deleted subscription's token still authorizes reading its
+`subscription.cancelled` event), and business-subject events carry no
+personal data (key ids are already in the public discovery document).
+A configured events token + `events.read` scope authorizes any
+subject and is required for cross-subject `since` replay.
+
 - Returns retained events (§5: ≥30 days / dispute window) for subjects the
   grant owns. Cursor pagination; `after_sequence` is exclusive.
 - Also supported: `GET /bap/events?since=<RFC3339>` across the grant's
@@ -296,7 +407,7 @@ GET /bap/events?subject=receipt:r_01J9…&after_sequence=6&limit=100
   (RECOMMENDED ≥30 days) and MUST document the cap in the discovery doc
   (`policies.event_retention_days`).
 - Replay responses carry the same signed envelopes as original delivery —
-  byte-identical `event_id`, `sequence`, `signature` — so dedup works
+  byte-identical `event_id`, `sequence`, `event_hash`, `signature` — so dedup works
   across push and pull.
 - Pagination: `limit` (RECOMMENDED default 100, max 500) plus an opaque
   `next_cursor` bound to the query (subject or `since` window); a cursor
@@ -319,19 +430,23 @@ GET /bap/events?subject=receipt:r_01J9…&after_sequence=6&limit=100
   events-read scope (default vocabulary: `events.read`, SCOPES.md) and
   MUST fail closed when none is configured — it must never enumerate
   other customers' events.
-- Sequence numbering: §2 defines per-subject sequences; an implementation
-  MAY use a global monotonic sequence instead provided per-subject order
-  is the subsequence and the hash chain (`previous_event_hash`) still
-  links each subject's events — gap detection then reads the global range
-  plus chain continuity. (Draft 0.1 reference/seller/gateway do this,
-  starting at 0.)
+- Sequence numbering is the §2 global per-business sequence (from 0):
+  `after_sequence` is an exclusive global-sequence cursor, subject
+  replay returns that subject's subsequence in sequence order, and
+  subject completeness is proven by `previous_event_hash` chain
+  continuity plus the `retention`/`gap` reporting above — not by
+  consecutive sequence numbers.
 
 > Implementation note (Draft 0.1): replay is implemented in the reference
 > server, independent seller, and hosted gateway (`GET /bap/events`,
 > per-brand on the gateway), proven by `conformance/event-replay.mjs` —
 > subject + `since` queries, cursor pagination, gap/retention reporting,
 > auth/scope fail-closed, and byte-identical envelopes across a
-> SIGKILL restart from `BAP_STATE_FILE`. Prototype auth: optional
+> SIGKILL restart from `BAP_STATE_FILE`. Quote/subscription/business
+> subject replay and the §3 emitted types are proven by
+> `conformance/cycle5-events.mjs`, including exactly-once
+> `quote.expired` across restarts (a quote that lapses while the
+> server is down is emitted once by the startup sweep, never twice). Prototype auth: optional
 > `BAP_EVENTS_TOKEN` bearer + `events.read` scope header; without it,
 > subject replay uses the receipt-ID capability model of status polling
 > and cross-subject replay is refused. Production binds replay to the
@@ -342,13 +457,16 @@ GET /bap/events?subject=receipt:r_01J9…&after_sequence=6&limit=100
 ```
 GET /bap/receipts/{receipt_id}
 → 200 { "receipt": { …current signed state… }, "last_sequence": 7,
-        "status": "confirmed", "updated_at": "…" }
+        "status": "confirmed", "lifecycle_events": [ …signed envelopes… ],
+        "updated_at": "…" }
 ```
 
 - MUST be available at every conformance level ≥ L3, with or without
-  webhooks. L4 requires webhooks in addition, never instead.
-- Response includes `last_sequence` so a PA can detect missed events and
-  decide whether replay is worthwhile.
+  webhooks. Conformance L4 requires webhooks in addition, never instead.
+- Response includes `last_sequence`: the global sequence (§2) of the
+  subject's most recent event, or `null` if it has none — so a PA can
+  detect missed events (compare with its last applied sequence/hash
+  for the subject) and decide whether replay is worthwhile.
 - Polling rate limits MUST be declared in the discovery document and MUST
   permit at least 1 request/minute/receipt sustained — polling is the
   reliability floor, not a loophole to close.
@@ -364,7 +482,7 @@ GET /bap/receipts/{receipt_id}
   normal operation and MUST declare typical latency in the discovery doc
   if they cannot.
 - A business that emits an event contradicting its signed receipt (e.g.
-  `receipt.cancelled` for a receipt it later claims is valid) is bound by
+  `cancellation.completed` for a receipt it later claims is valid) is bound by
   the signed event in dispute evidence, same as quotes/receipts (CORE §10).
 
 ## 11. Privacy and data minimization
@@ -379,8 +497,9 @@ GET /bap/receipts/{receipt_id}
 
 ## 12. Conformance hooks
 
-- L3: status polling (§9), `receipt.created` semantics for async execute.
-- L4: subscriptions, signed webhook delivery with retries, replay,
+- Conformance L3: status polling (§9), `receipt.issued` semantics for
+  async execute, signed hash-chained envelopes (§2) in status responses.
+- Conformance L4: subscriptions, signed webhook delivery with retries, replay,
   core event types for every state transition the business can cause,
   gap/duplicate handling demonstrated against the validator's fault
   injection (duplicate, reorder, delay, forge — see

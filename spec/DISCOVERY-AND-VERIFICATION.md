@@ -23,11 +23,14 @@ GET https://<domain>/.well-known/business-agent.json
 ```
 
 - Served over HTTPS, `Content-Type: application/json`, no authentication,
-  no cookies required, cacheable (`Cache-Control` max-age ≤ 3600
-  RECOMMENDED; PAs MUST re-fetch on signature failure or key rotation
-  signals, rate-limited per EVENTS-AND-LIFECYCLE §6.3).
+  no cookies required, cacheable (`Cache-Control` max-age ≤ 3600;
+  PAs MUST NOT rely on a cached copy older than 1 hour for a new
+  commitment — that bound is what makes key/delegation revocation
+  propagation finite, GRANTS-AND-REVOCATION.md §5.1 — and MUST
+  re-fetch on signature failure or key rotation signals, rate-limited
+  per EVENTS-AND-LIFECYCLE §6.3).
 - Contents per CORE §3: protocol versions, business identity (legal name,
-  domain, signing keys with `kid`/algorithm/validity windows, verification
+  domain, signing keys with `key_id`/algorithm/validity windows, verification
   claims), endpoints (connect, capabilities, actions, conversation,
   events/subscriptions), policies (data use, retention, rate limits,
   event retention, agent conduct), supported capabilities/profiles,
@@ -38,7 +41,7 @@ GET https://<domain>/.well-known/business-agent.json
   (§5) layers legal identity on top. A PA MUST verify the signature and
   domain match before trusting endpoints or keys, and MUST pin keys per
   business, alerting on unexpected key change outside a published rotation.
-- Version negotiation: document lists `bap_versions`; PA picks the highest
+- Version negotiation: document lists `protocol_versions`; PA picks the highest
   mutually supported; capability-level versions ride in capability
   metadata (CORE §12). A business MUST NOT silently serve different
   protocol semantics at the same version.
@@ -83,7 +86,7 @@ afterthoughts:
 | **PAP / Poppy** | BAP capabilities exposed inside a PAP session; PAP operations approval maps to BAP approval only if it binds the commitment hash | Session ≠ consent: a PAP session MUST NOT be treated as approval of any commitment |
 | **MCP** | Each BAP capability exposed as an MCP tool with the capability's JSON Schema; quote/execute/receipt as structured tool results | Tool call success ≠ transaction success; receipt semantics preserved end-to-end |
 | **UCP / ACP** | Retail checkout stays UCP/ACP; BAP references the checkout receipt for lifecycle (modify/return/dispute) where the merchant supports both | No double-charge paths: one system of record per transaction, declared in receipt |
-| **OpenAPI** | Generated OpenAPI description of capabilities/actions endpoints from the same schemas | Generated, never hand-maintained in parallel |
+| **OpenAPI** | OpenAPI 3.1 wire API generated from the capability manifest (`openapi.json`, advertised as discovery `endpoints.openapi`): core lifecycle + capability operations, schema refs, error taxonomy, approval semantics in `x-bap` | Generated, never hand-maintained in parallel; advertising the endpoint commits the business to serving the document (no dead URLs); a capability operation returns a quote, never a silent execution |
 | **WebMCP / in-page** | Page-declared tools MAY bootstrap discovery (point at well-known doc) | In-page declaration is a hint, never trust anchor; verify via well-known |
 | **AP2 mandates** | Payment authorization reuses AP2 mandate format bound to commitment hash + share | Reuse, don't reinvent, payment consent |
 
@@ -124,33 +127,45 @@ Protocols win when implementing is easier than not implementing:
 
 # Part B — Verification
 
-## 5. Identity verification tiers
+## 5. Attestation tiers (canonical T0–T4)
 
 Discovery proves domain control. Commerce needs more, in tiers a PA can
-reason about and display:
+reason about and display. The single canonical ladder is
+TRUST-AND-IDENTITY.md §2, restated here without redefinition (an earlier
+draft of this section shifted every tier by one; that ladder is
+withdrawn). `T` codes denote attestation only, `L` codes conformance
+only (§6). A tier is assessed by the PA/registry from evidence and is
+never self-declared in the discovery document.
 
-| Tier | Claim | Verified by |
-|------|-------|-------------|
-| T0 | Domain control + key continuity | Well-known signature (§1) |
-| T1 | Legal entity exists, matches domain | Registry check against business registers / platform KYC |
-| T2 | Licensed/insured where the vertical requires it (healthcare, finance, home services…) | Registry attestation with expiry, per-profile |
-| T3 | Transaction history / reputation above threshold | Registry-computed from dispute outcomes, privacy-preserving aggregates |
+| Tier | Meaning | Minimum evidence |
+|------|---------|------------------|
+| T0 | Self-asserted | Signed discovery doc only (domain control, §1) |
+| T1 | Domain + continuity | T0 + pinned key history ≥ 30 days, no unresolved revocation |
+| T2 | Legal entity verified | Signed `legal_identity` claim from an issuer the PA trusts (registry check against business registers / platform KYC) |
+| T3 | Regulated/licensed | T2 + signed `licensing`/`insurance`/`professional_credential` claims covering the capability's vertical profile (healthcare, finance, home services…) |
+| T4 | Conformance-verified | T1+ and a current signed `conformance` claim from a re-test (§7) at the conformance level the business advertises |
 
-- Claims are explicit in the discovery document (`verification_claims`)
-  with attestor + expiry; unattested claims MUST be presented by PAs as
-  self-declared. Expired attestation = claim gone, automatically.
+Transaction-history / reputation aggregates are an orthogonal signal
+(TRUST-AND-IDENTITY.md §5), not a tier: a high-reputation T0 business is
+still T0, and reputation MUST NOT be presented as attestation.
+
+- Claims are explicit in the discovery document (`verification_claims`,
+  canonical claim names per TRUST-AND-IDENTITY.md §2) with issuer +
+  expiry; claims without a valid `issuer_signature` MUST be presented
+  by PAs as self-declared. Expired or revoked attestation = claim gone,
+  automatically, and the tier is recomputed from remaining evidence.
 - PAs set policy by tier × action risk (e.g. T0 fine for a restaurant
-  reservation, T2 required before a PA will route a healthcare booking).
+  reservation, T3 required before a PA will route a healthcare booking).
   BAP standardizes the claims and their verification, not each PA's risk
   appetite.
 - Agent-side symmetry: businesses verify PA platform identity and may set
   conduct policies (CORE §11); reputation signals flow both directions,
   with portability and anti-gatekeeping rules: reputation data about a
   business or agent MUST be exportable by its subject, and no single
-  registry may be the only path to being transactable (T0 + conformance
+  registry may be the only path to being transactable (tier T0 + conformance
   always suffices to participate).
 
-## 6. Conformance levels — detailed criteria
+## 6. Conformance levels (canonical L1–L4) — detailed criteria
 
 Levels are cumulative. "Pass" means the public validator (§7) passes
 against the live endpoint, at a stated validator version, within the
@@ -244,14 +259,16 @@ never a bare "BAP certified."
   a static image alone proves nothing and PAs MUST check the record, not
   the image.
 - **Expiry:** badges expire after 90 days (RECOMMENDED; registry policy
-  may shorten for T2+ claims). Registry re-runs the validator
+  may shorten for T2+ attestation claims). Registry re-runs the validator
   automatically before expiry; pass → renewed, fail → badge lapses and
   listing shows lapsed status + failing checks. Claims decay unless
   re-proven — that is the point.
 - **Continuous spot checks:** registry MAY re-validate at any time
   (key rotation, complaint, random sampling). Material failure (double
   charge, approval reuse accepted, forged receipt) → immediate suspension
-  pending fix + re-pass, with public incident note.
+  pending fix + re-pass, with public incident note. Claim/badge
+  revocation deadlines: GRANTS-AND-REVOCATION.md §5.1 (revoke on
+  determination; tier recomputed on seeing it).
 - **Dispute feedback loop:** upheld disputes against a business feed its
   registry record (aggregate, privacy-preserving); patterns trigger
   re-validation. Verification is a loop, not a launch event.
@@ -271,5 +288,6 @@ makes failure attributable, which is what makes it rare.
   model; see GOVERNANCE.md).
 - Cross-registry federation protocol (multiple registries, PA trust
   policies) — design for plural registries from day one.
-- Privacy-preserving reputation aggregates (T3) without a central
+- Privacy-preserving reputation aggregates (orthogonal to tier, §5)
+  without a central
   transaction ledger.

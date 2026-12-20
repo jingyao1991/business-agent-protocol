@@ -44,8 +44,12 @@ material (MUST-IGNORE-AND-VERSIONING.md).
 
 ## 5. Connection and consent
 - User links a business account (OAuth-style) OR transacts as guest.
-- Grants are scoped: capability, data fields, spending limits, expiry, purpose.
-- Consent is revocable; revocation propagates to sessions and webhooks.
+- Grants are scoped: capability, data fields, spending limits, expiry, purpose
+  (grant object, binding rules, and revocation cascade:
+  GRANTS-AND-REVOCATION.md; schemas/grant.schema.json).
+- Consent is revocable; revocation cascades atomically to bound
+  subscriptions, pending approvals, and uncaptured payment
+  authorizations, with signed events and an audit log.
 - Data minimization: each action declares required fields; PA releases only
   fields covered by grant + approval.
 
@@ -58,6 +62,18 @@ Business advertises typed capabilities, each with:
 - commitment semantics (binding quote, hold duration, cancellation terms)
 - approval requirement (none, user approval, strong approval/payment auth)
 - idempotency, rate limits, SLA, error taxonomy
+
+**Silent-commitment closure (cycle 2).** `approval_requirement: "none"`
+is permitted only for free, non-binding search/support capabilities with
+no required raw personal data (`user.pseudonymous_id` identification
+excepted), and a quote carrying it must be free (price 0, payment not
+required, cap 0). A binding, paid, or state-changing commitment with
+`none` is invalid everywhere: manifest compilers refuse to compile it,
+businesses must not issue it, agents must refuse to approve/execute it,
+and there is no execute-without-approval path — receipts always carry
+`approval_id`. `strong_approval` means the approval method must be
+`biometric` or `passkey`; `explicit_confirmation`/`delegated_mandate`
+do not satisfy it.
 
 ## 7. Action lifecycle
 1. Propose: PA submits intent + parameters.
@@ -72,6 +88,18 @@ Business advertises typed capabilities, each with:
 6. Follow-up: status queries, modifications, cancellations, refunds, support
    conversation — all referencing the receipt.
 
+**Receipt IDs are identifiers, not capabilities (cycle 2).** Mutating or
+evidence-releasing follow-ups (cancel, dispute) require a signed
+ownership request: requester = the receipt approval's approver, signed
+by the same agent key that signed the approval, fresh `requested_at`,
+single-use nonce (idempotent cancel replay excepted). Knowing a
+receipt_id alone authorizes nothing. Read/status by unguessable UUID
+remains a bearer read in Draft 0.1 reference implementations — responses
+are `no-store`/`no-referrer`, IDs must never be logged or put in URLs
+shared with third parties, and production deployments should require
+authenticated reads. All mutating endpoints require
+`application/json` and reject cross-origin `Origin` (CSRF closure).
+
 ## 8. Conversation
 Optional BA channel for advice, negotiation within declared bounds, and support.
 Conversation cannot expand consent: any commitment still goes through
@@ -82,7 +110,9 @@ disclosed state, never a silent substitution.
 
 ## 9. Payments
 - Payment authorization is separate from action approval but bound to the
-  same commitment hash and amount cap.
+  same commitment hash and amount cap. One worst-case number per deal:
+  quote cap = approval `scope.max_amount` = authorization `amount_cap`,
+  exactly, same currency (PAYMENTS-AND-LIABILITY §1.1).
 - Support card wallets, bank, invoicing, escrow/holds where vertical needs it.
 - Refunds/chargebacks reference receipts; protocol defines evidence bundle.
 
@@ -99,10 +129,19 @@ disclosed state, never a silent substitution.
 - Businesses may declare agent-conduct policies; violations are auditable.
 
 ## 12. Versioning and conformance
-- Semantic protocol versions; capability-level versioning; deprecation windows
-  (MUST-IGNORE-AND-VERSIONING.md, mirroring the MCP lifecycle).
+- One breaking-change regime for core/profiles/capabilities/extensions,
+  signed instances carrying `protocol_version`, and capability semantics
+  hash-bound in discovery and quotes (MUST-IGNORE-AND-VERSIONING.md §4,
+  mirroring the MCP lifecycle). The wire API is defined by the OpenAPI 3.1
+  document generated from the capability manifest
+  (`tools/compile_manifest.mjs` → `openapi.json`): core lifecycle endpoints
+  plus one operation per capability, approval semantics never dropped.
 - Conformance levels: L1 discoverable, L2 quotable, L3 transactable,
-  L4 full lifecycle (modify/cancel/dispute/support).
+  L4 full lifecycle (modify/cancel/dispute/support). Namespace rule
+  (cycle 4): `L1`–`L4` denote conformance only; attestation tiers are
+  `T0`–`T4` (TRUST-AND-IDENTITY.md §2) and are assessed by the
+  PA/registry, never self-declared in discovery. No other ladder may
+  reuse either namespace.
 - Public test suite and reference implementations for PA and Business sides.
 
 ## 13. Vertical profiles (follow core)
