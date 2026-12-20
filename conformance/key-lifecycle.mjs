@@ -168,7 +168,7 @@ try {
 
   console.log("\ngateway: tenant key persistence, rotate/revoke endpoints");
   const gwFile = join(tmp, "gateway.json");
-  const gwEnv = { PORT: "0", GATEWAY_ADMIN_TOKEN: "drill-admin", GATEWAY_KEY_FILE: gwFile };
+  const gwEnv = { PORT: "0", GATEWAY_ADMIN_TOKEN: "drill-admin", GATEWAY_KEY_FILE: gwFile, GATEWAY_DEV_MODE: "1" };
   const onboard = (base) => call(base, "POST", "/admin/brands",
     { domain: "drill-beauty.example.com", name: "Drill Beauty",
       catalog: [{ sku: "serum", name: "Serum", price_minor: 6800, inventory: 5 }] },

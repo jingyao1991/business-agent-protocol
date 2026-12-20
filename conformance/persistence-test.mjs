@@ -268,7 +268,7 @@ await scenario({
 await scenario({
   name: "gateway tenant (inventory + onboarding)",
   script: "gateway/server.mjs",
-  env: { GATEWAY_ADMIN_TOKEN: "persistence-test-admin" },
+  env: { GATEWAY_ADMIN_TOKEN: "persistence-test-admin", GATEWAY_DEV_MODE: "1" },
   prefix: async (base) => {
     const onboard = await call(base, "POST", "/admin/brands", {
       domain: "persist-beauty.example.com",

@@ -28,7 +28,8 @@
 //     delivery processed once; exact replay deduplicated by event_id;
 //     tampered / attacker-signed / stale deliveries rejected by a
 //     reference receiver; duplicate execute emits no second webhook;
-//     dead webhook endpoint does not fail the order (log records failure).
+//     dead webhook endpoint does not fail the order (retry scheduled with
+//     backoff; full retry/DLQ/restart cycle: webhook-retry.mjs).
 //   * server restart mid-flow, both modes: without persistence, seller
 //     state is in-memory — old quote/approval/receipt unknown after
 //     restart (taxonomy 404, never 5xx, never phantom/double order),
@@ -525,7 +526,7 @@ async function main() {
     await new Promise((r) => receiver.listen(0, "127.0.0.1", r));
     const receiverBase = `http://127.0.0.1:${receiver.address().port}`;
 
-    const gateway = await spawnServer(gatewayScript, { GATEWAY_ADMIN_TOKEN: "faults-admin" });
+    const gateway = await spawnServer(gatewayScript, { GATEWAY_ADMIN_TOKEN: "faults-admin", GATEWAY_DEV_MODE: "1" });
     const admin = { "content-type": "application/json", "x-admin-token": "faults-admin" };
     const domain = "faults-beauty.example.com";
     const onboard = await fetch(`${gateway.base}/admin/brands`, {
@@ -595,7 +596,7 @@ async function main() {
     check("webhook: order.cancelled delivered and processed",
       receiverState.processed.length === 2 && receiverState.processed[1].type === "order.cancelled");
 
-    // Dead webhook endpoint: order still succeeds, failure is logged.
+    // Dead webhook endpoint: order still succeeds, retry is scheduled.
     const deadPort = await freePort();
     const domain2 = "faults-dead-webhook.example.com";
     await fetch(`${gateway.base}/admin/brands`, {
@@ -614,14 +615,15 @@ async function main() {
     for (let i = 0; i < 50; i++) {
       const r = await fetch(`${gateway.base}/admin/brands/${domain2}/webhooks`, { headers: admin });
       deadLog = await r.json();
-      if (deadLog.webhooks[0]?.status === "failed") break;
+      if (deadLog.webhooks[0]?.attempts >= 1) break;
       await sleep(100);
     }
-    check("webhook: delivery failure recorded in log (attempts + error), not silent",
-      deadLog?.webhooks[0]?.status === "failed" && deadLog.webhooks[0].attempts >= 1 &&
-      typeof deadLog.webhooks[0].error === "string",
+    check("webhook: dead endpoint recorded as pending retry (attempts + error + next_attempt_at), not silent",
+      deadLog?.webhooks[0]?.status === "pending" && deadLog.webhooks[0].attempts >= 1 &&
+      typeof deadLog.webhooks[0].error === "string" &&
+      Date.parse(deadLog.webhooks[0].next_attempt_at) > Date.now(),
       JSON.stringify(deadLog?.webhooks[0] ?? {}).slice(0, 120));
-    notes.push("webhook delivery is fire-and-forget (1 attempt, no retry/backoff/DLQ yet) — production gap, see docs/HARDENING-PLAN.md");
+    notes.push("webhook retry/backoff/DLQ/redrive/restart-redelivery covered by conformance/webhook-retry.mjs (compressed schedule); PA subscription registration/challenge (EVENTS §4) still unimplemented");
     receiver.close();
   }
 

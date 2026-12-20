@@ -608,7 +608,10 @@ async function freePort() {
 async function spawnServer(script, env = {}) {
   const port = await freePort();
   const child = spawn(process.execPath, [script], {
-    env: { ...process.env, PORT: String(port), ...env },
+    // Gateway fixture brand is a fictional domain: explicit dev mode
+    // (ignored by reference/seller). Production proof is tested in
+    // gateway/domain-control.test.mjs.
+    env: { ...process.env, PORT: String(port), GATEWAY_DEV_MODE: "1", ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";

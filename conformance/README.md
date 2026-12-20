@@ -127,8 +127,14 @@ approval, approval outliving the quote, execute after approval expiry
 then re-approval of the still-valid quote, quote expiry releasing its
 inventory hold), gateway webhook forgery/replay against a reference
 receiver (signature + brand + freshness + `event_id` dedup; duplicate
-execute emits no second webhook; dead endpoint fails the delivery, not
-the order), and server restart mid-flow.
+execute emits no second webhook; dead endpoint schedules a retry, not a
+failed order), and server restart mid-flow. Webhook delivery lifecycle
+has its own harness: `node webhook-retry.mjs` — flaky endpoint delivered
+after backoff retries (byte-identical payload, §5 headers), 429 +
+Retry-After honoured, dead endpoint dead-lettered after max attempts and
+redriven to delivery, pending retry redelivered after SIGKILL restart
+from `BAP_STATE_FILE` while dead-lettered entries stay parked
+(18 checks, CI).
 
 Restart asserts both modes: without persistence, seller state is
 in-memory and a restart loses quotes/approvals/receipts/orders — the
