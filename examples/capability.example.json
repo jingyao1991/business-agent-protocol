@@ -1,0 +1,84 @@
+{
+  "capability_id": "restaurant.reserve_table",
+  "version": "1.0.0",
+  "action_type": "reserve",
+  "title": "Reserve a table",
+  "description": "Hold and book a table for a party at a date/time.",
+  "business": {
+    "domain": "bistro.example.com",
+    "legal_name": "Example Bistro LLC"
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "party_size": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 12
+      },
+      "starts_at": {
+        "type": "string",
+        "format": "date-time"
+      }
+    },
+    "required": [
+      "party_size",
+      "starts_at"
+    ]
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "confirmation_code": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "confirmation_code"
+    ]
+  },
+  "pricing": {
+    "model": "quoted",
+    "currency": "USD",
+    "notes": "Deposit credited against the bill."
+  },
+  "commitment": {
+    "binding_quote": true,
+    "hold_duration_seconds": 900,
+    "cancellation_policy": "Free cancellation until 4 hours before seating."
+  },
+  "approval_requirement": "user_approval",
+  "data_required": [
+    {
+      "field": "contact.name",
+      "purpose": "Name for the reservation",
+      "required": true,
+      "retention_days": 365
+    },
+    {
+      "field": "contact.email",
+      "purpose": "Confirmation delivery",
+      "required": true,
+      "retention_days": 365
+    }
+  ],
+  "idempotency": {
+    "required": true,
+    "key_ttl_seconds": 86400
+  },
+  "rate_limits": {
+    "requests_per_minute": 30,
+    "burst": 5
+  },
+  "sla": {
+    "response_time_ms_p95": 2000,
+    "availability_percent": 99.5
+  },
+  "error_codes": [
+    "bap.capacity.no_tables",
+    "bap.validation.invalid_party_size"
+  ],
+  "vertical_profiles": [
+    "restaurant"
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "bap_version": "0.1",
+  "protocol_versions": [
+    "0.1"
+  ],
+  "business": {
+    "legal_name": "Example Bistro LLC",
+    "display_name": "Example Bistro",
+    "domain": "bistro.example.com",
+    "service_areas": [
+      "US-CA-SF"
+    ]
+  },
+  "signing_keys": [
+    {
+      "key_id": "bistro-2026-01",
+      "algorithm": "Ed25519",
+      "public_key": "dGVzdHB1YmxpY2tleWZvcmV4YW1wbGVvbmx5",
+      "use": "discovery",
+      "status": "active",
+      "valid_from": "2026-12-01T00:00:00Z",
+      "valid_until": "2027-12-01T00:00:00Z"
+    }
+  ],
+  "endpoints": {
+    "connect": "https://bistro.example.com/bap/connect",
+    "capabilities": "https://bistro.example.com/bap/capabilities",
+    "actions": "https://bistro.example.com/bap/actions",
+    "conversation": "https://bistro.example.com/bap/conversation",
+    "webhooks": "https://bistro.example.com/bap/webhooks",
+    "keys": "https://bistro.example.com/.well-known/business-agent-keys.json"
+  },
+  "supported_action_types": [
+    "search",
+    "quote",
+    "reserve",
+    "cancel",
+    "support"
+  ],
+  "vertical_profiles": [
+    "restaurant"
+  ],
+  "conformance_level": "L3",
+  "policies": {
+    "data_use_url": "https://bistro.example.com/privacy",
+    "agent_conduct_url": "https://bistro.example.com/agent-policy",
+    "retention_days": 365,
+    "rate_limits": {
+      "requests_per_minute": 60,
+      "burst": 10
+    }
+  },
+  "verification_claims": [
+    {
+      "claim": "domain_control",
+      "issuer": "bistro.example.com",
+      "expires_at": "2027-12-01T00:00:00Z"
+    }
+  ],
+  "human_fallback": {
+    "url": "https://bistro.example.com/reservations",
+    "support_email": "support@bistro.example.com"
+  },
+  "updated_at": "2026-12-19T18:00:00Z",
+  "signature": {
+    "algorithm": "Ed25519",
+    "key_id": "bistro-2026-01",
+    "value": "dGVzdHNpZ25hdHVyZXZhbHVlZm9yZXhhbXBsZW9ubHk",
+    "signed_at": "2026-12-19T18:00:00Z"
+  }
+}
