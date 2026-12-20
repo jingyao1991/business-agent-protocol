@@ -37,11 +37,16 @@ except ImportError:
 ROOT = Path(__file__).resolve().parent.parent
 
 # --- canonical JSON (spec/CANONICALIZATION.md: JCS-compatible subset) ------
-# Keys here are ASCII, so Python code-point sort == UTF-16 code-unit sort.
+# Reuse the Python SDK's canonicalizer: UTF-16 code-unit key sort (Python's
+# sort_keys is code-point order, which diverges for astral-plane keys),
+# safe-integer-only, lone-surrogate rejection. Proven byte-identical to the
+# Node implementations by tools/interop_test.py.
+sys.path.insert(0, str(ROOT / "sdk/python/src"))
+from business_agent_protocol.canonical import canonicalize as _canonicalize  # noqa: E402
+
 
 def canonical(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False).encode("utf-8")
+    return _canonicalize(value)
 
 
 def sha256_hash(value) -> dict:
@@ -270,8 +275,11 @@ def main():
 
     # Quote
     example = capability["extensions"]["org.businessagentprotocol.reference"]["example_input"]
-    starts_at = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat().replace("+00:00", "Z")
-    parameters = {**example, "starts_at": starts_at}
+    parameters = {**example}
+    if "starts_at" in parameters:
+        # Only appointment-style capabilities take starts_at; sending
+        # undeclared fields is data over-collection and servers reject it.
+        parameters["starts_at"] = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat().replace("+00:00", "Z")
     status, quote = call("POST", f"{actions_path}/quote",
                          {"capability_id": capability["capability_id"], "parameters": parameters})
     check("quote issued", status == 200, f"HTTP {status}: {quote}")
