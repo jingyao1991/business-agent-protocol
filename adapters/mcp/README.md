@@ -70,11 +70,17 @@ one business — run one per business, named for the business.
 
 For a production business, point `BAP_BASE_URL` at its public origin,
 e.g. `https://studio.example`. The adapter reads
-`/.well-known/business-agent.json` there and follows the discovery
-document's `endpoints.capabilities` / `endpoints.actions` URLs. (When
-the base is `localhost`, endpoint pathnames are mapped onto the local
-origin, matching the reference client — discovery URLs are canonical
-https URLs even for a local reference server.)
+`/.well-known/business-agent.json` there, verifies the discovery
+document's Ed25519 signature against its published active signing keys
+before trusting it, and follows its `endpoints.capabilities` /
+`endpoints.actions` URLs under endpoint-origin containment:
+`BAP_BASE_URL` must use https unless it is a loopback development
+base, and discovery endpoints must be https and same-origin with the
+base (cross-origin/downgrade endpoints are refused even when validly
+signed). Against a loopback base, canonical endpoint pathnames are
+rewritten onto the base origin (same host/port) and the named public
+host is never contacted. The BAP bearer token is sent only to the
+configured base origin, and redirects are refused rather than followed.
 
 ## Tools
 
@@ -124,7 +130,7 @@ treats it that way:
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `BAP_BASE_URL` | yes | Base URL of the BAP business, e.g. `http://127.0.0.1:8787` or `https://studio.example`. |
+| `BAP_BASE_URL` | yes | Base URL of the BAP business, e.g. `http://127.0.0.1:8787` or `https://studio.example` (https required for non-loopback; discovery endpoints must be same-origin). |
 | `BAP_BEARER_TOKEN` | no | Sent as `Authorization: Bearer <token>` on BAP requests (e.g. a PAP/OAuth session token). Never logged. |
 | `BAP_AGENT_KEY_ID` | no | `key_id` for the adapter's approval signing key. Default `bap-mcp-adapter-1`. |
 | `BAP_TIMEOUT_MS` | no | Per-request timeout. Default `15000`. |
@@ -141,8 +147,10 @@ treats it that way:
   pass-through seam for a PAP/OAuth session, not a login flow.
 - **Stdio transport only.** No HTTP/SSE MCP transport, no resources or
   prompts — tools only, which is all the BAP lifecycle needs.
-- **Signatures are passed through, not verified, by the adapter.** The
-  host/agent should verify discovery/quote/receipt signatures against
-  the discovery `signing_keys` before trusting them (the reference
-  client and conformance validator show how). The business verifies
-  the approval signature and commitment hash on its side.
+- **Discovery signature is verified by the adapter** (active signer,
+  exactly one matching key) before its endpoints are trusted or
+  followed. Quote/receipt signatures are passed through: the
+  host/agent should verify them against the discovery `signing_keys`
+  before trusting them (the reference client and conformance validator
+  show how). The business verifies the approval signature and
+  commitment hash on its side.

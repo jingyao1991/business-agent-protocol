@@ -31,17 +31,26 @@
 // bap_approve (and bap_cancel) behind a real user approval surface —
 // a model deciding to call the tool is not user consent.
 //
+// Verification: the adapter verifies the business's Ed25519 signature on
+// the discovery document (active signer, exactly one matching key)
+// before trusting its endpoints or returning it, and enforces
+// endpoint-origin containment (below). Quote/receipt signatures are
+// passed through for the host/agent to verify.
+//
 // Environment:
 //   BAP_BASE_URL       (required) Base URL of the BAP business,
-//                      e.g. http://127.0.0.1:8787 or https://studio.example
+//                      e.g. http://127.0.0.1:8787 or https://studio.example.
+//                      Non-loopback bases must use https, and discovery
+//                      endpoints must be same-origin with the base;
+//                      auth is never sent cross-origin.
 //   BAP_BEARER_TOKEN   (optional) Sent as Authorization: Bearer <token> on
-//                      BAP requests (e.g. a PAP/OAuth session token).
-//                      Never logged.
+//                      BAP requests (e.g. a PAP/OAuth session token), only
+//                      to the configured BAP origin. Never logged.
 //   BAP_AGENT_KEY_ID   (optional) key_id for the adapter's approval
 //                      signing key. Default "bap-mcp-adapter-1".
 //   BAP_TIMEOUT_MS     (optional) Per-request timeout. Default 15000.
 import { createInterface } from "node:readline";
-import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 
 const SERVER_NAME = "business-agent-protocol-mcp-adapter";
 const SERVER_VERSION = "0.1.0";
@@ -98,6 +107,43 @@ function signDoc(doc) {
   };
 }
 
+const agentSigningKey = () => ({
+  key_id: agentKeyId, algorithm: "Ed25519", public_key: agentPublicKeyB64Url, status: "active",
+});
+
+// Cycle-2 binding state, in-process only: quotes seen via bap_quote
+// (canonical cap/business/purpose source for bap_approve) and the
+// approver recorded at bap_approve, mapped to the receipt at
+// bap_execute so bap_cancel can sign the ownership proof for the same
+// approver/key. Callers whose quote/approval happened elsewhere pass
+// business (approve) / approver (cancel) explicitly instead.
+const quotesById = new Map();
+const approverByApproval = new Map();
+const approverByReceipt = new Map();
+
+const moneyEqual = (a, b) =>
+  Boolean(a && b && a.amount_minor === b.amount_minor && a.currency === b.currency);
+const paymentPurposeForQuote = (quote) =>
+  quote?.parameters?.payment_plan === "deposit" || quote?.payment?.timing === "deposit_then_balance"
+    ? "deposit"
+    : "full_payment";
+
+/** Signed cancel/dispute ownership body (same adapter key + approver). */
+function signedReceiptAction(action, receiptId, idempotencyKey, approver, reason) {
+  return signDoc({
+    receipt_id: receiptId,
+    idempotency_key: idempotencyKey,
+    action,
+    requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+    nonce: `nonce-${randomUUID()}`,
+    requested_at: new Date().toISOString(),
+    ...(reason ? { reason } : {}),
+    extensions: {
+      "org.businessagentprotocol.reference": { agent_signing_key: agentSigningKey() },
+    },
+  });
+}
+
 // --- BAP HTTP bridge --------------------------------------------------------
 
 class BapError extends Error {
@@ -107,36 +153,95 @@ class BapError extends Error {
   }
 }
 
+/** Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1. */
+function isLoopbackHost(hostname) {
+  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
 function requireBaseUrl() {
   if (!BASE_URL) {
     throw new BapError("BAP_BASE_URL environment variable is not set; the adapter does not know which BAP business to bridge.");
   }
+  let base;
   try {
-    return new URL(BASE_URL);
+    base = new URL(BASE_URL);
   } catch {
     throw new BapError(`BAP_BASE_URL is not a valid URL: ${BASE_URL}`);
   }
+  if (base.protocol !== "http:" && base.protocol !== "https:") {
+    throw new BapError(`BAP_BASE_URL must use http or https, not ${base.protocol}`);
+  }
+  if (base.username || base.password) {
+    throw new BapError("BAP_BASE_URL must not contain credentials; use BAP_BEARER_TOKEN instead.");
+  }
+  if (!isLoopbackHost(base.hostname) && base.protocol !== "https:") {
+    throw new BapError(
+      `BAP_BASE_URL must use https for a non-loopback business (got ${base.origin}); ` +
+        "http is only accepted for loopback development bases.",
+    );
+  }
+  return base;
 }
 
 /**
- * Resolve a discovery endpoint URL against the configured base.
- * Discovery documents carry canonical https endpoint URLs; when bridging a
- * local business (localhost base, e.g. the reference server) only the
- * pathname is meaningful, so it is mapped onto the base origin — the same
- * rule the reference client uses. For a remote base the endpoint URL is
- * used verbatim.
+ * Resolve a discovery endpoint URL against the configured base, with
+ * endpoint-origin containment: a (signed) discovery document must not be
+ * able to redirect this adapter — or its BAP bearer token — to another
+ * origin.
+ *
+ * - Non-loopback base: the endpoint must be https and same-origin with
+ *   the base (scheme + host + port). Cross-origin, subdomain, other-port,
+ *   http-downgrade, credentialed, and non-http(s) endpoints are refused.
+ *   Relative endpoints resolve against the base and are same-origin.
+ * - Loopback dev exception: discovery documents carry canonical https
+ *   endpoint URLs naming the public host even for a local business, so
+ *   only the pathname+query is taken and the request is rewritten onto
+ *   the configured base origin (same host/port/scheme as BAP_BASE_URL).
+ *   The named host is never contacted.
  */
 function resolveEndpoint(endpointUrl) {
   const base = requireBaseUrl();
-  const endpoint = new URL(endpointUrl, base);
-  const localHosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-  if (localHosts.has(base.hostname)) {
-    return new URL(endpoint.pathname.replace(/\/$/, "") + endpoint.search, base).toString().replace(/\/$/, "");
+  if (typeof endpointUrl !== "string" || endpointUrl.length === 0) {
+    throw new BapError("Discovery endpoint is missing or not a string.");
+  }
+  let endpoint;
+  try {
+    endpoint = new URL(endpointUrl, base);
+  } catch {
+    throw new BapError(`Discovery endpoint is not a valid URL: ${endpointUrl}`);
+  }
+  if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
+    throw new BapError(`Refusing discovery endpoint with non-http(s) scheme: ${endpointUrl}`);
+  }
+  if (endpoint.username || endpoint.password) {
+    throw new BapError(`Refusing credentialed discovery endpoint: ${endpoint.origin}`);
+  }
+  endpoint.hash = "";
+  if (isLoopbackHost(base.hostname)) {
+    const path = endpoint.pathname.replace(/\/$/, "") || "/";
+    return new URL(path + endpoint.search, base.origin).toString().replace(/\/$/, "");
+  }
+  if (endpoint.protocol !== "https:") {
+    throw new BapError(`Refusing non-https discovery endpoint for a non-loopback business: ${endpointUrl}`);
+  }
+  if (endpoint.origin !== base.origin) {
+    throw new BapError(
+      `Refusing cross-origin discovery endpoint ${endpoint.origin}: endpoints must be same-origin with BAP_BASE_URL (${base.origin}).`,
+    );
   }
   return endpoint.toString().replace(/\/$/, "");
 }
 
 async function bapRequest(method, url, body) {
+  // Defense in depth: every BAP request (and therefore the bearer token)
+  // goes to the configured base origin only. Redirects are refused rather
+  // than followed, so a 3xx cannot bounce the token to another origin.
+  const base = requireBaseUrl();
+  const target = new URL(url);
+  if (target.origin !== base.origin) {
+    throw new BapError(`Refusing cross-origin BAP request to ${target.origin}; only ${base.origin} is allowed and auth is never sent cross-origin.`);
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   let res;
@@ -144,6 +249,7 @@ async function bapRequest(method, url, body) {
     res = await fetch(url, {
       method,
       signal: controller.signal,
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         accept: "application/json",
@@ -171,9 +277,47 @@ async function bapRequest(method, url, body) {
   return json;
 }
 
+/**
+ * Verify the discovery document's Ed25519 signature against its own
+ * published signing keys. Discovery is a live document: the signer must
+ * be exactly one published key with status `active` (pending/retiring/
+ * retired/revoked/unknown never verify a fresh discovery — same policy
+ * as the SDKs and the A2A adapter). Without this, anyone who can answer
+ * at the base URL could hand the adapter attacker endpoints and keys.
+ */
+function verifyDiscoveryDoc(doc) {
+  const sig = doc?.signature;
+  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
+  const candidates = (Array.isArray(doc.signing_keys) ? doc.signing_keys : []).filter(
+    (k) => k?.key_id === sig.key_id && k?.algorithm === "Ed25519",
+  );
+  if (candidates.length !== 1) return false;
+  const key = candidates[0];
+  if ((key.status ?? "active") !== "active") return false;
+  try {
+    const { signature: _sig, ...unsigned } = doc;
+    const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.public_key }, format: "jwk" });
+    return verify(null, Buffer.from(canonical(unsigned), "utf8"), publicKey, Buffer.from(sig.value, "base64url"));
+  } catch {
+    return false;
+  }
+}
+
 async function discover() {
   const base = requireBaseUrl();
-  return bapRequest("GET", `${base.origin}${base.pathname.replace(/\/$/, "")}/.well-known/business-agent.json`);
+  const doc = await bapRequest("GET", `${base.origin}${base.pathname.replace(/\/$/, "")}/.well-known/business-agent.json`);
+  if (!verifyDiscoveryDoc(doc)) {
+    throw new BapError(
+      "Discovery document signature does not verify against its published active signing keys; refusing to trust its endpoints.",
+    );
+  }
+  // Containment is checked here too, so bap_discover never presents
+  // cross-origin/downgrade endpoints as trustworthy and no later tool
+  // can be steered to them.
+  const eps = doc?.endpoints ?? {};
+  if (eps.capabilities) resolveEndpoint(eps.capabilities);
+  if (eps.actions) resolveEndpoint(eps.actions);
+  return doc;
 }
 
 async function endpoints() {
@@ -291,7 +435,9 @@ const TOOLS = [
       const capability_id = requireString(args, "capability_id");
       const parameters = requireObject(args, "parameters");
       const { actionsUrl } = await endpoints();
-      return bapRequest("POST", `${actionsUrl}/quote`, { capability_id, parameters });
+      const quote = await bapRequest("POST", `${actionsUrl}/quote`, { capability_id, parameters });
+      if (quote?.quote_id) quotesById.set(quote.quote_id, quote);
+      return quote;
     },
   },
   {
@@ -303,6 +449,17 @@ const TOOLS = [
       properties: {
         quote_id: { type: "string", description: "quote_id from bap_quote." },
         capability_id: { type: "string", description: "capability_id from the quote." },
+        business: {
+          type: "object",
+          description:
+            "Business from the quote (quote.business). Optional when the quote came from bap_quote in this adapter process (filled from the stored quote); required otherwise. Must equal quote.business.",
+          properties: {
+            domain: { type: "string" },
+            legal_name: { type: "string" },
+          },
+          required: ["domain"],
+          additionalProperties: true,
+        },
         commitment_hash: HASH_SCHEMA,
         approver: {
           type: "object",
@@ -340,9 +497,19 @@ const TOOLS = [
         payment_authorization: {
           type: "object",
           description:
-            "Optional payment authorization bound to the same commitment_hash and amount cap. Token references only — never raw card or bank credentials. Required by most businesses before bap_execute.",
+            "Optional payment authorization bound to the same commitment_hash; amount_cap must exactly equal quote.payment.amount_cap (the canonical cap, also scope.max_amount). Binding fields (quote_id, business, payer, purpose, valid_until) are filled by the adapter from the quote/approver; supplied values that disagree are refused. Token references only — never raw card or bank credentials. Required by most businesses before bap_execute.",
           properties: {
             authorization_id: { type: "string" },
+            quote_id: { type: "string" },
+            business: { type: "object", additionalProperties: true },
+            payer: {
+              type: "object",
+              properties: { pseudonymous_id: { type: "string" }, platform: { type: "string" } },
+              required: ["pseudonymous_id", "platform"],
+              additionalProperties: false,
+            },
+            purpose: { type: "string", enum: ["full_payment", "deposit", "hold", "no_show_fee", "subscription"] },
+            valid_until: { type: "string" },
             method: { type: "string", enum: ["card_wallet", "card", "bank", "invoice", "escrow"] },
             provider: { type: "string" },
             token_reference: { type: "string", minLength: 1 },
@@ -382,6 +549,48 @@ const TOOLS = [
       if (!["explicit_confirmation", "biometric", "passkey", "delegated_mandate"].includes(approval_method)) {
         fail('"approval_method" is not a recognized approval method.');
       }
+      // Canonical cap + binding fields come from the stored quote when
+      // bap_quote issued it in this process. Without a stored quote the
+      // caller must name the business, and scope.max_amount is the cap
+      // the payment authorization must exactly equal.
+      const quote = quotesById.get(quote_id);
+      let business, cap, purpose, valid_until;
+      if (quote) {
+        if (quote.capability_id !== capability_id) {
+          fail(`"capability_id" does not match the stored quote (${quote.capability_id}).`);
+        }
+        if (quote.commitment_hash?.value !== commitment_hash.value) {
+          fail("commitment_hash does not match the stored quote; approval must bind to the exact quoted deal.");
+        }
+        if (expires_at !== quote.expires_at) {
+          fail(`"expires_at" must equal the quote's expires_at (${quote.expires_at}).`);
+        }
+        business = quote.business;
+        cap = quote.payment?.amount_cap;
+        if (!cap) fail("Stored quote carries no payment.amount_cap; refusing to approve without the canonical cap.");
+        purpose = paymentPurposeForQuote(quote);
+        valid_until = quote.expires_at;
+      } else {
+        business = args.business !== undefined ? requireObject(args, "business") : undefined;
+        if (!business?.domain) {
+          fail(
+            "This adapter has no stored quote for quote_id (quote via bap_quote first, or pass \"business\" " +
+            "copied from quote.business); approval must name the business it pays.",
+          );
+        }
+        cap = max_amount;
+        purpose = args.payment_authorization?.purpose ?? "full_payment";
+        valid_until = expires_at;
+      }
+      if (args.business !== undefined && canonical(args.business) !== canonical(business)) {
+        fail('"business" does not equal quote.business; refusing to approve a different business.');
+      }
+      if (!moneyEqual(max_amount, cap)) {
+        fail(
+          `scope.max_amount ${max_amount.amount_minor} ${max_amount.currency} must exactly equal ` +
+          `the quote payment amount_cap ${cap.amount_minor} ${cap.currency}.`,
+        );
+      }
       let payment_authorization;
       if (args.payment_authorization !== undefined) {
         const payment = requireObject(args, "payment_authorization");
@@ -389,20 +598,37 @@ const TOOLS = [
         if (paymentHash.value !== commitment_hash.value) {
           fail("Payment authorization must be bound to the same commitment_hash as the approval.");
         }
+        const amount_cap = requireMoney(payment, "amount_cap");
+        if (!moneyEqual(amount_cap, cap)) {
+          fail(
+            `payment_authorization.amount_cap ${amount_cap.amount_minor} ${amount_cap.currency} must exactly equal ` +
+            `the quote payment amount_cap ${cap.amount_minor} ${cap.currency}.`,
+          );
+        }
+        const payer = { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform };
+        const binding = { quote_id, business, payer, purpose, valid_until };
+        for (const [field, expected] of Object.entries(binding)) {
+          if (payment[field] !== undefined && canonical(payment[field]) !== canonical(expected)) {
+            fail(`payment_authorization.${field} does not match the quote/approver binding; refusing to approve.`);
+          }
+        }
         payment_authorization = {
           authorization_id: requireString(payment, "authorization_id"),
+          ...binding,
           method: requireString(payment, "method"),
           ...(payment.provider ? { provider: payment.provider } : {}),
           token_reference: requireString(payment, "token_reference"),
-          amount_cap: requireMoney(payment, "amount_cap"),
+          amount_cap: cap,
           commitment_hash: paymentHash,
           status: requireString(payment, "status"),
         };
       }
       const approval = signDoc({
+        protocol_version: "0.1",
         approval_id: randomUUID(),
         quote_id,
         capability_id,
+        business,
         commitment_hash,
         approver: { type: approver.type, pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
         approved_at: new Date().toISOString(),
@@ -410,7 +636,7 @@ const TOOLS = [
         single_use: true,
         nonce: `nonce-${randomUUID()}`,
         scope: {
-          max_amount,
+          max_amount: cap,
           data_fields_consented: scope.data_fields_consented,
           ...(scope.purpose ? { purpose: scope.purpose } : {}),
         },
@@ -418,20 +644,17 @@ const TOOLS = [
         ...(payment_authorization ? { payment_authorization } : {}),
         extensions: {
           // Same reference profile as reference/typescript/src/client.ts: the
-          // approval schema has no agent-key field, so the adapter's signing
-          // key travels in a namespaced extension for signature verification.
-          "org.businessagentprotocol.reference": {
-            agent_signing_key: {
-              key_id: agentKeyId,
-              algorithm: "Ed25519",
-              public_key: agentPublicKeyB64Url,
-              status: "active",
-            },
-          },
+          // adapter's signing key travels in a namespaced extension for
+          // signature verification.
+          "org.businessagentprotocol.reference": { agent_signing_key: agentSigningKey() },
         },
       });
       const { actionsUrl } = await endpoints();
-      return bapRequest("POST", `${actionsUrl}/approve`, approval);
+      const recorded = await bapRequest("POST", `${actionsUrl}/approve`, approval);
+      approverByApproval.set(approval.approval_id, {
+        pseudonymous_id: approver.pseudonymous_id, platform: approver.platform,
+      });
+      return recorded;
     },
   },
   {
@@ -459,7 +682,10 @@ const TOOLS = [
       const idempotency_key = requireString(args, "idempotency_key");
       if (idempotency_key.length < 8) fail('"idempotency_key" must be at least 8 characters.');
       const { actionsUrl } = await endpoints();
-      return bapRequest("POST", `${actionsUrl}/execute`, { quote_id, approval_id, idempotency_key });
+      const receipt = await bapRequest("POST", `${actionsUrl}/execute`, { quote_id, approval_id, idempotency_key });
+      const approver = approverByApproval.get(approval_id);
+      if (approver && receipt?.receipt_id) approverByReceipt.set(receipt.receipt_id, approver);
+      return receipt;
     },
   },
   {
@@ -497,7 +723,7 @@ const TOOLS = [
   {
     name: "bap_cancel",
     description:
-      "Cancel a completed execution by receipt_id, per the cancellation policy in the quote/receipt terms. Idempotent at the business. Only call after the user explicitly confirms the cancellation (user_confirmed: true). Returns a signed cancellation receipt.",
+      "Cancel a completed execution by receipt_id, per the cancellation policy in the quote/receipt terms. The adapter signs an ownership proof with its agent key for the approver recorded at bap_approve (or the approver passed here when approval happened elsewhere). Idempotent at the business. Only call after the user explicitly confirms the cancellation (user_confirmed: true). Returns a signed cancellation receipt.",
     inputSchema: {
       type: "object",
       properties: {
@@ -507,6 +733,18 @@ const TOOLS = [
           const: true,
           description: "Must be true, and only set after the user explicitly confirmed cancelling this receipt.",
         },
+        approver: {
+          type: "object",
+          description:
+            "Approver who approved this receipt ({pseudonymous_id, platform}). Optional when bap_approve/bap_execute ran in this adapter process (stored); required otherwise.",
+          properties: {
+            pseudonymous_id: { type: "string", minLength: 1 },
+            platform: { type: "string", minLength: 1 },
+          },
+          required: ["pseudonymous_id", "platform"],
+          additionalProperties: true,
+        },
+        reason: { type: "string", description: "Optional cancellation reason." },
         idempotency_key: { type: "string", description: "Optional caller-generated key for this cancellation." },
       },
       required: ["receipt_id", "user_confirmed"],
@@ -518,11 +756,31 @@ const TOOLS = [
         fail('Refusing to cancel: "user_confirmed" must be true. Confirm the cancellation with the user first.');
       }
       const receipt_id = requireString(args, "receipt_id");
+      let approver;
+      if (args.approver !== undefined) {
+        const given = requireObject(args, "approver");
+        approver = {
+          pseudonymous_id: requireString(given, "pseudonymous_id"),
+          platform: requireString(given, "platform"),
+        };
+      } else {
+        approver = approverByReceipt.get(receipt_id);
+      }
+      if (!approver) {
+        fail(
+          "Refusing to cancel without an approver: this adapter has none stored for this receipt " +
+          "(approve/execute via this adapter, or pass \"approver\" {pseudonymous_id, platform} from the approval). " +
+          "Cancel requires a signed ownership proof for the original approver.",
+        );
+      }
       const { actionsUrl } = await endpoints();
-      return bapRequest("POST", `${actionsUrl}/cancel`, {
+      return bapRequest("POST", `${actionsUrl}/cancel`, signedReceiptAction(
+        "cancel",
         receipt_id,
-        ...(args.idempotency_key ? { idempotency_key: String(args.idempotency_key) } : {}),
-      });
+        args.idempotency_key ? String(args.idempotency_key) : `mcp-cancel-${receipt_id}`,
+        approver,
+        args.reason ? String(args.reason) : undefined,
+      ));
     },
   },
 ];
