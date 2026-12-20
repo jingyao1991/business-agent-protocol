@@ -25,7 +25,9 @@ and one inventory**:
 | Personal agents | `POST /bap/actions/quote` | `product.order` — signed binding quote, inventory held |
 | Personal agents | `POST /bap/actions/approve` | User approval bound to the quote's commitment hash |
 | Personal agents | `POST /bap/actions/execute` | Idempotent order placement, signed receipt |
-| Personal agents | `GET /bap/actions/status/:receiptId` | Fulfillment status + signed lifecycle events |
+| Personal agents | `GET /bap/actions/status/:receiptId` | Fulfillment status + signed lifecycle events + `last_sequence` |
+| Personal agents | `GET /bap/events?subject=receipt:<id>` | Event replay (EVENTS §8): `GET /bap/events?subject=receipt:<id>&after_sequence=N` or `?since=<RFC3339>`, cursor pagination, 30-day retention (`policies.event_retention_days`) with explicit gap reporting and dedup guidance. Set `BAP_EVENTS_TOKEN` to require bearer + `events.read` scope; without it, subject replay uses the receipt-ID capability and cross-subject `since` fails closed. |
+| Personal agents | `POST /bap/events/subscriptions` | PA event subscription (EVENTS §4): signed registration (agent key, `events.read` scope), endpoint ownership challenge, then signed lifecycle webhooks with retry/backoff, 429/Retry-After, dead-lettering and restart resume. `GET` lists, `POST …/:id/renew` extends (re-challenge after expiry), `DELETE …/:id` removes — management via the bearer token returned once at registration. Advertised as `endpoints.webhooks` in discovery. |
 | Personal agents | `POST /bap/actions/cancel` | Cancel before shipment, full refund, restock |
 | Personal agents | `POST /bap/actions/support` | `shop.support` — talk to the studio's agent; Maren can join |
 | Personal agents | `POST /bap/actions/dispute` | Evidence bundle (discovery, quote, approval, receipt, events) |
@@ -123,6 +125,17 @@ python3 ../../tools/validate_live.py http://127.0.0.1:8791               # 38/38
   double-charge or double-decrement) and returns a signed receipt.
   Status, cancel-with-refund-and-restock, support, and dispute evidence all
   reference that receipt. Lifecycle events are signed and hash-chained.
+- **Event subscriptions, not polling-only.** A personal agent registers a
+  webhook endpoint with a signed request (same agent key as its approvals,
+  `events.read` scope, optional per-receipt subject filter); the shop
+  challenges the endpoint to echo a nonce before activating, and only ever
+  delivers events about receipts whose approver + agent key match the
+  subscriber. Endpoints must be HTTPS (http loopback excepted) and must not
+  resolve to private/reserved addresses. Delivery is at-least-once with
+  persisted attempt state; subscriptions expire (≤90 days, renewable) and
+  the management token is stored only as a hash. Tune with
+  `BAP_EVENT_CHALLENGE_TIMEOUT_MS`, `BAP_EVENT_DELIVERY_TIMEOUT_MS`, and
+  `BAP_EVENT_DELIVERY_RETRY_DELAYS_MS` (comma-separated retry delays).
 - **Sold out is a first-class answer.** Quoting more than available —
   counting units held by other live quotes — returns
   `bap.capacity.insufficient_inventory` with the available count, so an
@@ -146,7 +159,9 @@ This example is deliberately small — simulated payment authorization — so
 the protocol semantics stay visible. State is in-memory by default; set
 `BAP_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
 (fsynced transaction per mutation, replayed on startup: quotes/holds,
-approvals/consumed, receipts, orders, idempotency, inventory and events
+approvals/consumed, receipts, orders, idempotency, inventory, events, and
+event subscriptions/deliveries — pending webhook deliveries resume, and a
+scan re-enqueues post-activation events that have no delivery record —
 survive SIGKILL; torn final line truncated). The file holds the signing
 key (`0600` — protect like a secret). Limits: single process, no
 compaction, whole-log replay, no encryption at rest. Signing keys
@@ -156,7 +171,8 @@ ephemeral dev key is used. Maren's real deployment would: serve HTTPS on
 her own domain; move state to a real database (the JSONL store is a
 single-process bridge); take real payment via a wallet/provider token bound to the
 commitment hash; authenticate cancel/status to the buyer; compute tax with
-a real tax service; emit lifecycle webhooks (shipped, delivered) per
+a real tax service; emit the remaining lifecycle event types (shipped,
+delivered) through the subscription webhooks per
 [`spec/EVENTS-AND-LIFECYCLE.md`](../../spec/EVENTS-AND-LIFECYCLE.md); and
 list in a verified registry so agents can find her by capability, not just
 by domain. None of that changes the wire protocol demonstrated here — which
