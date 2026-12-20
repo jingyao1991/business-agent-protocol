@@ -1,0 +1,225 @@
+// Mock payment provider — reference enforcement of
+// spec/PAYMENTS-AND-LIABILITY.md §§1-2, 5. Zero dependencies.
+//
+// BAP does not move money; this provider simulates the rail-side checks a
+// real provider/business pair MUST enforce: amount_cap bound to one
+// commitment_hash, single-use authorization, idempotent capture, refund
+// state machine with partial refunds, and chargeback evidence bundles
+// whose hash chain (quote -> approval -> authorization -> receipt)
+// verifies or is reported broken. No raw credentials: token references
+// only, PAN-shaped tokens rejected.
+import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+
+export class PaymentError extends Error {
+  constructor(code, message, retryable = false) {
+    super(message);
+    this.code = `bap.payment.${code}`; // wire taxonomy; spec §9 lists the suffix
+    this.category = "payment";
+    this.retryable = retryable;
+  }
+}
+
+export function canonical(v) {
+  if (v === null || typeof v !== "object") {
+    if (typeof v === "number" && !Number.isSafeInteger(v)) throw new TypeError("non-integer in canonical form");
+    return JSON.stringify(v) ?? "null";
+  }
+  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
+  return "{" + Object.entries(v).filter(([, x]) => x !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, x]) => JSON.stringify(k) + ":" + canonical(x)).join(",") + "}";
+}
+export const sha256Hex = (v) => createHash("sha256").update(canonical(v), "utf8").digest("hex");
+export function commitmentHashOf(quote) {
+  const { signature: _s, commitment_hash: _h, ...rest } = quote;
+  return { algorithm: "sha-256", value: sha256Hex(rest) };
+}
+const hashesEqual = (a, b) =>
+  a?.algorithm === "sha-256" && b?.algorithm === "sha-256" &&
+  typeof a.value === "string" && a.value === b.value;
+const isMoney = (m) => m && Number.isSafeInteger(m.amount_minor) && /^[A-Z]{3}$/.test(m.currency ?? "");
+const PAN_SHAPED = /^[0-9][0-9 -]{11,}[0-9]$/;
+
+export class MockPaymentProvider {
+  constructor({ now = () => new Date(), keyId = "mock-provider-1" } = {}) {
+    this.now = now;
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    this.privateKey = privateKey;
+    this.key = { key_id: keyId, algorithm: "Ed25519", public_key: publicKey.export({ format: "jwk" }).x, status: "active" };
+    this.authorizations = new Map(); // id -> auth (single commitment, single use)
+    this.records = new Map();        // payment_record_id -> signed record
+    this.refunds = new Map();        // refund_id -> refund state machine entry
+    this.byIdempotency = new Map();  // `${op}:${key}` -> result id
+  }
+
+  #sign(doc) {
+    const { signature: _s, ...unsigned } = doc;
+    return { ...unsigned, signature: {
+      algorithm: "Ed25519", key_id: this.key.key_id,
+      value: sign(null, Buffer.from(canonical(unsigned), "utf8"), this.privateKey).toString("base64url"),
+      signed_at: this.now().toISOString(),
+    } };
+  }
+  #record(type, auth, amount, extra = {}) {
+    const rec = this.#sign({
+      payment_record_id: randomUUID(), type,
+      authorization_id: auth.authorization_id,
+      commitment_hash: auth.commitment_hash,
+      amount, rail_reference: `mock_${randomUUID()}`,
+      status: "settled", created_at: this.now().toISOString(), ...extra,
+    });
+    this.records.set(rec.payment_record_id, rec);
+    return rec;
+  }
+
+  // §1.1: one authorization = one commitment, cap is the maximum chargeable.
+  authorize({ authorization_id = `auth_${randomUUID()}`, quote_id, commitment_hash, amount_cap,
+              token_reference, method = "card_wallet", provider = "mock", valid_until, purpose = "full-payment" }) {
+    if (this.authorizations.has(authorization_id))
+      throw new PaymentError("authorization_reused", "Authorization id already exists; one authorization = one commitment.");
+    if (!hashesEqual(commitment_hash, commitment_hash) || !/^[a-f0-9]{64}$/.test(commitment_hash?.value ?? ""))
+      throw new PaymentError("binding_mismatch", "commitment_hash must be a sha-256 hash object.");
+    if (!isMoney(amount_cap) || amount_cap.amount_minor <= 0)
+      throw new PaymentError("binding_mismatch", "amount_cap must be positive integer minor units with ISO currency.");
+    if (typeof token_reference !== "string" || !token_reference || token_reference.length > 256 || PAN_SHAPED.test(token_reference))
+      throw new PaymentError("rail_declined", "token_reference must be an opaque provider token, never a raw credential.");
+    const auth = { authorization_id, quote_id, commitment_hash, amount_cap, token_reference,
+      method, provider, purpose, status: "authorized",
+      valid_until: valid_until ?? new Date(this.now().getTime() + 15 * 60_000).toISOString(),
+      captured_minor: 0, refunded_minor: 0, capture_record_id: null };
+    this.authorizations.set(authorization_id, auth);
+    return { authorization_id, method, provider, token_reference, amount_cap, commitment_hash, status: "authorized" };
+  }
+
+  // §2: capture <= cap, same hash, before expiry, single-use, idempotent.
+  capture(authorization_id, { amount, commitment_hash, idempotency_key, receipt_id } = {}) {
+    if (!idempotency_key) throw new PaymentError("binding_mismatch", "capture requires an idempotency_key.");
+    const prior = this.byIdempotency.get(`capture:${idempotency_key}`);
+    if (prior) return this.records.get(prior); // replay: original record, no double charge
+    const auth = this.authorizations.get(authorization_id);
+    if (!auth) throw new PaymentError("authorization_reused", "Unknown authorization.");
+    if (auth.status !== "authorized")
+      throw new PaymentError("authorization_reused", `Authorization already ${auth.status}; single-use.`);
+    if (!hashesEqual(commitment_hash, auth.commitment_hash))
+      throw new PaymentError("binding_mismatch", "Capture commitment_hash does not match the authorized commitment.");
+    if (!isMoney(amount) || amount.amount_minor <= 0 || amount.currency !== auth.amount_cap.currency)
+      throw new PaymentError("binding_mismatch", "Capture amount/currency does not match the authorization.");
+    if (amount.amount_minor > auth.amount_cap.amount_minor)
+      throw new PaymentError("cap_exceeded", `Capture ${amount.amount_minor} exceeds amount_cap ${auth.amount_cap.amount_minor}.`);
+    if (this.now() > new Date(auth.valid_until))
+      throw new PaymentError("authorization_expired", "Authorization past valid_until.");
+    auth.status = "captured"; // consumed even on partial capture; remainder released
+    auth.captured_minor = amount.amount_minor;
+    const rec = this.#record("capture", auth, amount, { receipt_id, idempotency_key });
+    auth.capture_record_id = rec.payment_record_id;
+    this.byIdempotency.set(`capture:${idempotency_key}`, rec.payment_record_id);
+    return rec;
+  }
+
+  void(authorization_id, { commitment_hash } = {}) {
+    const auth = this.authorizations.get(authorization_id);
+    if (!auth || auth.status !== "authorized")
+      throw new PaymentError("authorization_reused", "Only an unused authorization can be voided.");
+    if (commitment_hash && !hashesEqual(commitment_hash, auth.commitment_hash))
+      throw new PaymentError("binding_mismatch", "Void commitment_hash mismatch.");
+    auth.status = "voided";
+    return this.#record("void", auth, { amount_minor: 0, currency: auth.amount_cap.currency });
+  }
+
+  // §5.1 refund state machine:
+  // requested -> approved|auto-approved|denied -> submitted -> settled|failed
+  // Partial refunds accumulate; cumulative refunds never exceed capture.
+  refund(authorization_id, { amount, reason = "cancellation", idempotency_key,
+                             auto_approved = false, decision = "approve" } = {}) {
+    if (!idempotency_key) throw new PaymentError("binding_mismatch", "refund requires an idempotency_key.");
+    const prior = this.byIdempotency.get(`refund:${idempotency_key}`);
+    if (prior) return this.refunds.get(prior);
+    const auth = this.authorizations.get(authorization_id);
+    if (!auth || auth.status !== "captured")
+      throw new PaymentError("refund_denied", "No captured payment to refund for this authorization.");
+    if (!isMoney(amount) || amount.amount_minor <= 0 || amount.currency !== auth.amount_cap.currency)
+      throw new PaymentError("binding_mismatch", "Refund amount/currency mismatch.");
+    if (auth.refunded_minor + amount.amount_minor > auth.captured_minor)
+      throw new PaymentError("refund_denied",
+        `Cumulative refunds would exceed captured ${auth.captured_minor} (already refunded ${auth.refunded_minor}).`);
+    const entry = { refund_id: randomUUID(), authorization_id, amount, reason,
+      state: "requested", history: [{ state: "requested", at: this.now().toISOString() }],
+      commitment_hash: auth.commitment_hash, record: null };
+    const move = (state) => { entry.state = state; entry.history.push({ state, at: this.now().toISOString() }); };
+    if (decision === "deny") {
+      move("denied"); entry.denial_reason = "outside_refund_policy";
+    } else {
+      move(auto_approved ? "auto-approved" : "approved");
+      move("submitted");
+      if (decision === "fail") { move("failed"); entry.failure_reason = "rail_rejected_retry_alternate"; }
+      else {
+        move("settled");
+        auth.refunded_minor += amount.amount_minor;
+        entry.record = this.#record("refund", auth, amount, { refund_id: entry.refund_id, reason });
+      }
+    }
+    this.refunds.set(entry.refund_id, entry);
+    this.byIdempotency.set(`refund:${idempotency_key}`, entry.refund_id);
+    return entry;
+  }
+
+  recordsFor(authorization_id) {
+    return [...this.records.values()].filter((r) => r.authorization_id === authorization_id);
+  }
+}
+
+// §5.2 dispute/chargeback evidence bundle. Verifies the hash chain and
+// cap before assembling; a broken chain throws dispute.evidence_incomplete
+// with the per-check report attached, never a silently-assembled bundle.
+export function buildEvidenceBundle({ dispute_id = randomUUID(), reason = "charged_incorrectly",
+  description, opened_by = "user", requested_resolution = "refund", claim_amount,
+  discovery, quote, approval, receipt, payment_authorization, payment_records = [], lifecycle_events = [] }) {
+  const checks = [];
+  const check = (name, ok) => { checks.push({ name, ok: !!ok }); return !!ok; };
+  const payAuth = payment_authorization ?? approval?.payment_authorization;
+  check("quote_commitment_hash_recomputes", hashesEqual(commitmentHashOf(quote ?? {}), quote?.commitment_hash));
+  check("approval_bound_to_quote", hashesEqual(approval?.commitment_hash, quote?.commitment_hash) && approval?.quote_id === quote?.quote_id);
+  check("payment_authorization_bound", hashesEqual(payAuth?.commitment_hash, quote?.commitment_hash));
+  check("receipt_bound_to_quote", hashesEqual(receipt?.commitment_hash, quote?.commitment_hash) && receipt?.quote_id === quote?.quote_id);
+  check("charged_within_cap", isMoney(receipt?.amount_charged) && isMoney(payAuth?.amount_cap) &&
+    receipt.amount_charged.currency === payAuth.amount_cap.currency &&
+    receipt.amount_charged.amount_minor <= payAuth.amount_cap.amount_minor);
+  check("signatures_present", [quote, approval, receipt].every((d) => d?.signature?.value && d?.signature?.key_id));
+  check("no_raw_credentials", !PAN_SHAPED.test(payAuth?.token_reference ?? ""));
+  const valid = checks.every((c) => c.ok);
+  if (!valid) {
+    const err = new PaymentError("evidence_incomplete", "Evidence hash chain is broken; bundle not assembled.");
+    err.code = "bap.dispute.evidence_incomplete"; err.category = "dispute"; err.checks = checks;
+    throw err;
+  }
+  const bundle = {
+    dispute_id, status: "opened", opened_at: new Date().toISOString(), opened_by, reason,
+    description: description ?? "Chargeback evidence bundle generated from signed BAP documents.",
+    receipt_id: receipt.receipt_id, claim_amount: claim_amount ?? receipt.amount_charged,
+    requested_resolution,
+    evidence: {
+      discovery: { bap_version: discovery?.bap_version ?? "0.1",
+        document_hash: { algorithm: "sha-256", value: sha256Hex(discovery ?? {}) },
+        captured_at: new Date().toISOString(),
+        ...(discovery?.document_url ? { document_url: discovery.document_url } : {}) },
+      quote, approval, receipt, payment_authorization: payAuth,
+      payment_records, lifecycle_events,
+      payment_references: payment_records.map((r) => r.rail_reference).filter(Boolean),
+    },
+    extensions: { "org.businessagentprotocol.payments": { chain_verification: { valid, checks } } },
+  };
+  bundle.extensions["org.businessagentprotocol.payments"].bundle_hash =
+    { algorithm: "sha-256", value: sha256Hex(bundle) };
+  return bundle;
+}
+
+// Verify a signed payment record against the provider's published key.
+export function verifyRecord(record, publicKeyB64Url) {
+  const { signature, ...unsigned } = record ?? {};
+  if (!signature?.value) return false;
+  try {
+    const key = { kty: "OKP", crv: "Ed25519", x: publicKeyB64Url };
+    return verify(null, Buffer.from(canonical(unsigned), "utf8"),
+      { key, format: "jwk" }, Buffer.from(signature.value, "base64url"));
+  } catch { return false; }
+}
