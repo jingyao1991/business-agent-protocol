@@ -22,7 +22,8 @@ governance follow the same public process as changes to the protocol.
 
 ## Roles (today)
 
-The project is young: maintainers are the repository owners and anyone they
+The project is young (Draft 0.1, zero adopters, zero independent
+implementations as of 2026-12-20): maintainers are the repository owners and anyone they
 add based on sustained, quality contributions (spec, code, conformance,
 review). Maintainers merge PRs, triage issues, cut releases, and enforce the
 [Code of Conduct](CODE_OF_CONDUCT.md). As design partners and independent
@@ -50,28 +51,26 @@ Changes fall into three buckets:
 
 Decisions are by maintainer consensus after public discussion. If consensus
 fails, maintainers decide and record the reasoning in the issue/PR so the
-trade-off stays auditable. Dissenters may fork — Apache-2.0/CC-BY licensing
+trade-off stays auditable. Dissenters may fork — Apache-2.0 licensing of the repo as published
+(spec text intended CC-BY, not yet separately licensed)
 makes that a right, and the threat of a credible fork is a governance
 mechanism, not a failure.
 
 ## Versioning
 
-- **Protocol versions** use semantic versioning (`MAJOR.MINOR` on the wire,
-  e.g. `0.1`). Pre-1.0, minor versions may break; that instability is the
-  point of the draft phase and is stated plainly wherever versions appear.
-  From 1.0: breaking changes require a major bump; additive changes a minor
-  bump.
-- **Capability-level versioning:** individual capabilities and vertical
-  profiles version independently of the core, so a restaurant profile can
-  evolve without revving the whole protocol.
-- **Discovery advertises versions:** a business lists supported
-  `bap_versions` in its discovery document; agents negotiate the highest
-  mutually supported version and must not assume unadvertised features.
-- **Deprecation windows:** once 1.0 ships, deprecated features remain
-  supported for at least two minor releases or twelve months, whichever is
-  longer, with migration guidance in the changelog.
-- **Conformance levels** (L1–L4) are defined per protocol version; a badge
-  or claim must name the version and level it was tested against.
+One breaking-change regime governs core, profiles, capabilities, and
+extensions: spec/MUST-IGNORE-AND-VERSIONING.md §4 (what counts as
+breaking, where breaking changes may land, deprecation windows, signed
+instances carrying `protocol_version`, capability semantics hash-bound
+in discovery and quotes). This document owns the proposal process for
+changes, not a second versioning rule. In brief: `MAJOR.MINOR` on the
+wire; pre-1.0 the minor is the breaking unit (within a minor, additive
+only), from 1.0 breaking requires a major bump; capabilities and
+profiles version independently under the same definition; discovery
+advertises `protocol_versions` (`bap_version` is the preferred/default)
+and agents must not assume unadvertised features; conformance levels
+(L1–L4) are defined per protocol version and a badge or claim must name
+the version and level it was tested against.
 
 ## Foundation intent
 

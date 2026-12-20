@@ -7,7 +7,8 @@
 > protocol operations. It is the business contract layer above session/
 > identity (PAP/OAuth), tool transport (MCP/OpenAPI/HTTPS), and payment
 > mandates (AP2/wallets). It does not replace any of those. Status: design
-> draft, no production adopters yet, seeking design partners in
+> draft, zero adopters, zero independent implementations, simulated
+> payments only (no live rails), seeking design partners in
 > appointment/reservation software and agent builders. Apache-2.0.
 
 ## Core lifecycle
@@ -39,6 +40,10 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   bound to commitment, signed receipts.
 - L4 Full lifecycle: modify/cancel/refund/dispute, lifecycle webhooks,
   support conversation, abuse/reputation policies.
+- Namespace rule: L1–L4 = conformance only. Attestation tiers are
+  T0 self-asserted, T1 domain+continuity, T2 legal entity, T3
+  regulated/licensed, T4 conformance-verified (TRUST-AND-IDENTITY §2),
+  assessed by the PA/registry, never self-declared in discovery.
 
 ## Docs
 
@@ -48,6 +53,9 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   discovery, identity/trust, consent, capabilities, lifecycle, conversation,
   payments, errors/disputes/liability, abuse/reputation, versioning.
 - [Overview](spec/OVERVIEW.md): actors and end-to-end flow at a glance.
+- [Grants and revocation](spec/GRANTS-AND-REVOCATION.md): scoped expiring
+  standing consent, approval/subscription/payment binding, spending-cap
+  accounting, atomic revocation cascade with events + audit log.
 - [Positioning vs PAP](spec/POSITIONING-VS-PAP.md): BAP interoperates over
   Personal Agent Protocol sessions; it does not fork the session layer.
 - [Roadmap](ROADMAP.md): thesis, wedge (appointments/reservations first),
@@ -59,10 +67,17 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   become a design partner.
 - [Launch announcement draft](docs/ANNOUNCE.md)
 - [Conformance by binding](docs/CONFORMANCE-BY-BINDING.md): checklist per
-  binding (Poppy, A2A, MCP, UCP, BAP core) and test plan vs public
-  upstream validators (not yet run — claim self-tested only).
+  binding (Poppy, A2A, MCP, UCP, BAP core) and upstream test plan.
+  Done 2026-12-20: Poppy kit validator offline on generated poppy.json
+  (8 pass/0 fail/6 network-skips; document shape only, no live Poppy
+  surface) and A2A adapter interop with official @a2a-js/sdk 1.3.0
+  client (conformance suite not run). UCP validator not run (stub
+  only). Claim self-tested + those two dated checks; never certified.
 - [Standards watchlist](docs/WATCHLIST.md): Poppy 1.1/payments, A2A 1.1,
   UCP next release, IETF agentproto, foundation moves, with re-check dates.
+- [Brief compliance audit](docs/BRIEF-COMPLIANCE.md): line-by-line audit
+  vs the fundamentals brief constraints/deliverables, with gaps and the
+  open decisions (name/framing, first vertical, upstream submission).
 
 ## Implementation
 
@@ -76,13 +91,31 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   survey, level choice, keys, lifecycle, validate, report; plus
   checklist.md and report-template.md. Start here to implement BAP.
 - [sdk/typescript/](sdk/typescript/): zero-dependency TypeScript SDK,
-  signing/verification, hash-bound approval (18/18 checks).
+  signing/verification, hash-bound approval (70/70 checks).
 - [sdk/python/](sdk/python/): stdlib-only Python SDK, canonicalization
-  and Ed25519 verification (24/24 checks).
-- [adapters/](adapters/): PAP session mapping, MCP bridge.
+  and Ed25519 verification (74/74 checks).
+- [docs/MANIFEST.md](docs/MANIFEST.md): capability manifest — describe a
+  business once, compile BAP/PAP/A2A/MCP/OpenAPI discovery documents
+  (plus a UCP stub, commerce only — do not publish as live checkout)
+  from it
+  (tools/compile_manifest.mjs; examples in examples/manifest/).
+- [gateway/](gateway/): hosted-gateway prototype (multi-tenant,
+  simulated payments) so small brands onboard once instead of
+  implementing BAP; design in docs/GATEWAY.md. Prototype, not a hosted
+  service. Quickstart demo (Node >= 22.6, ~1s, no install):
+  bash reference/typescript/demo.sh — reference server + agent client +
+  conformance validator (31/31 at L4). OAuth account linking is optional;
+  anonymous/guest mode is first-class (discovery/search need no
+  identity). "Binding" quote = protocol commitment; legal enforceability
+  is an open review item (spec/PAYMENTS-AND-LIABILITY.md section 10),
+  not legal advice.
+- [adapters/](adapters/): PAP session mapping (spec only, no runnable
+  adapter or live Poppy session yet), A2A bridge (58/58 internal;
+  official SDK client interop 2026-12-20) and MCP stdio bridge
+  (35/35 internal; no real MCP host or remote transport yet).
 - [registry/](registry/): verified-registry prototype — verified-only
   listings, signed 90-day expiring badges, re-verification, suspension
-  (32/32 checks). Prototype only, not a hosted service.
+  (50/50 checks). Prototype only, not a hosted service.
 - [research/](research/): PAP deep dive, market landscape, adoption strategy.
 
 ## Notes for agents implementing BAP
@@ -94,5 +127,6 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   first-class state and query status rather than retrying blindly.
 - Release only the data fields declared by the capability and covered by
   the user's grant + approval.
-- Draft 0.1 interfaces will change; negotiate via advertised bap_versions
+- Draft 0.1 interfaces will change; negotiate via advertised
+  protocol_versions (bap_version is the business's preferred/default)
   and do not assume unadvertised features.

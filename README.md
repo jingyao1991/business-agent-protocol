@@ -10,15 +10,92 @@ browser.**
 > **Status: Draft 0.1 — design draft, seeking design partners.**
 > Started 2026-12-19. There are **no adopters yet** and the spec will change.
 > What exists today: a core spec draft, research, JSON Schemas (validated
-> 17/17), a TypeScript reference implementation (business server + agent
-> client), an independent conformance validator passing 31/31 checks
-> at L4 against it (live responses validated 38/38 against the schemas),
+> 22/22), a TypeScript reference implementation (business server + agent
+> client), an in-repo conformance validator (shares no code with the
+> reference server; self-tested, not third-party certification) passing
+> 31/31 checks at L4 against it (live responses validated 38/38 against
+> the schemas),
 > TypeScript and Python SDKs, an agent-executable implementation kit,
-> PAP/MCP adapters, and a verified-registry prototype with signed,
-> expiring badges.
+> PAP/A2A/MCP adapters, and a verified-registry prototype with signed,
+> expiring badges. Payments are simulated only (no live rails); there
+> are zero independent implementations. Upstream evidence so far:
+> generated `poppy.json` passes the Poppy kit validator offline
+> (2026-12-20, document shape only — no live Poppy surface tested) and
+> the A2A adapter interoperates with the official `@a2a-js/sdk` 1.3.0
+> client (2026-12-20; A2A conformance suite not run). Never claim
+> "Poppy/A2A/UCP certified" — see
+> [docs/CONFORMANCE-BY-BINDING.md](docs/CONFORMANCE-BY-BINDING.md) §8.
 > If you build appointment/reservation software or personal agents, we want
 > your criticism before this hardens. See [Status](#status) and
 > [How to contribute](#how-to-contribute).
+
+## Quickstart
+
+**See it run (about a second).** Requires **Node ≥ 22.6** (native
+TypeScript type stripping) — no `npm install`, no dependencies:
+
+```bash
+git clone https://github.com/jingyao1991/business-agent-protocol
+cd business-agent-protocol
+bash reference/typescript/demo.sh
+```
+
+That starts the reference business server, drives the full
+discover → quote → approve → execute → receipt lifecycle with the agent
+client, then runs the in-repo conformance validator (shares no code with the reference server; self-tested) against it
+(31/31 checks, level L4) and exits green — or fails loudly.
+
+**Small business? Don't implement the protocol yourself.** Two paths
+exist today, both prototypes (Draft 0.1, no adopters, simulated
+payments — a design-partner proposition, not a hosted service you can
+sign up for yet):
+
+1. **Describe yourself once with a capability manifest.**
+   [docs/MANIFEST.md](docs/MANIFEST.md): one manifest compiles into the
+   discovery documents agents look for (BAP `business-agent.json`, PAP
+   `poppy.json`, A2A agent card, MCP tool list, OpenAPI 3.1 document,
+   and — commerce only — a UCP profile **stub** that must not be
+   published as live checkout support). Generated documents advertise;
+   they do not implement the endpoints behind them. Start from the worked
+   examples in [examples/manifest/](examples/manifest/) and compile with
+   `node tools/compile_manifest.mjs <your-manifest.json> --out dist/well-known`.
+   The generated documents advertise capabilities; something still has to
+   serve the actions behind them — that's path 2, or your own server.
+2. **Onboard with a hosted gateway.** [gateway/](gateway/) is a
+   multi-tenant prototype of the Shopify-pattern pass-through: a brand
+   onboards once, the gateway operates its business agent (signed
+   discovery on the brand's own domain, delegated signing key, binding
+   quotes, signed receipts, order webhooks back into the brand's
+   systems), and the brand keeps its domain, customer, pricing, and
+   terms. Design and honest production gaps: [docs/GATEWAY.md](docs/GATEWAY.md).
+
+**Implementing it yourself** (business, vertical SaaS, or agent)? Hand
+your coding agent [kit/SKILL.md](kit/SKILL.md), or start from the
+reference server in [reference/typescript/](reference/typescript/) and
+the SDKs in [sdk/typescript/](sdk/typescript/) /
+[sdk/python/](sdk/python/). See [How to implement](#how-to-implement).
+
+**You do not need to build or run an OAuth server to start.** That
+burden is real in PAP-style session layers, so BAP names it plainly:
+account linking (OAuth-style) is **optional and capability-scoped**, and
+**anonymous/guest mode is a first-class path** — discovery and search
+need no identity at all, and guest transactions (per-business
+pseudonymous ID + signed, hash-bound approval + token-referenced payment
+authorization) must be supported for capabilities that don't legally
+require identity. Add OAuth/PAP sign-in only if you want account access
+(past receipts, stored payment methods); a session is never consent, and
+it never replaces per-commitment approval. See
+[spec/TRUST-AND-IDENTITY.md](spec/TRUST-AND-IDENTITY.md) §4.
+
+> **"Binding" is a protocol commitment, not yet a legal conclusion.**
+> A signed quote binds the business *as a matter of BAP conformance* —
+> honour the price/terms until expiry or fail validation and owe the
+> draft liability defaults. Whether a signed quote is a legally
+> enforceable offer and hash-bound approval a legal acceptance, in which
+> jurisdictions, is an open legal-review item blocking 1.0
+> ([spec/PAYMENTS-AND-LIABILITY.md](spec/PAYMENTS-AND-LIABILITY.md) §10).
+> Nothing here is legal advice; consumer-protection and payment-network
+> rules override protocol defaults where they apply.
 
 ## The problem
 
@@ -284,20 +361,24 @@ right now.
 | [spec/CORE.md](spec/CORE.md) | Normative core specification, Draft 0.1 |
 | [spec/OVERVIEW.md](spec/OVERVIEW.md) | Actors and end-to-end flow at a glance |
 | [spec/POSITIONING-VS-PAP.md](spec/POSITIONING-VS-PAP.md) | How BAP relates to PAP/Poppy — interoperate, don't fork |
+| [spec/GRANTS-AND-REVOCATION.md](spec/GRANTS-AND-REVOCATION.md) | Scoped expiring grants, binding rules, spending-cap accounting, revocation cascade + audit |
 | [schemas/](schemas/) | JSON Schemas: capability, quote/commitment, approval, receipt, lifecycle, dispute bundle |
 | [reference/typescript/](reference/typescript/) | Reference implementation — business server + agent client |
 | [conformance/](conformance/) | Public conformance test suite and validator (L1–L4) |
 | [kit/](kit/) | Agent-executable implementation skill, checklist, report template |
-| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (18/18 lifecycle checks) |
-| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (24/24 lifecycle checks) |
-| [adapters/](adapters/) | PAP session mapping and MCP bridge |
-| [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges (32/32 checks) |
+| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (70/70 lifecycle checks) |
+| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (74/74 lifecycle checks) |
+| [docs/MANIFEST.md](docs/MANIFEST.md) | Capability manifest: describe a business once, compile BAP/PAP/A2A/MCP discovery documents |
+| [gateway/](gateway/) | Hosted-gateway prototype: multi-tenant pass-through so small brands onboard once instead of implementing BAP |
+| [adapters/](adapters/) | PAP session mapping (spec only, no runnable adapter or live Poppy session yet), A2A bridge (58/58; official SDK client interop 2026-12-20) and MCP stdio bridge (35/35; no real MCP host run yet) |
+| [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges (50/50 checks) |
 | [examples/](examples/) | Example discovery documents and action flows |
 | [research/](research/) | PAP deep dive, market landscape, adoption strategy |
 | [ROADMAP.md](ROADMAP.md) | Thesis, wedge, build sequence, risks |
 | [docs/ANNOUNCE.md](docs/ANNOUNCE.md) | Draft launch announcement |
 | [docs/CONFORMANCE-BY-BINDING.md](docs/CONFORMANCE-BY-BINDING.md) | Per-binding conformance checklist (Poppy/A2A/MCP/UCP/BAP core) + upstream validator test plan |
 | [docs/WATCHLIST.md](docs/WATCHLIST.md) | Upstream standards watchlist with re-check dates (Poppy 1.1/payments, A2A 1.1, UCP, IETF agentproto, foundations) |
+| [docs/BRIEF-COMPLIANCE.md](docs/BRIEF-COMPLIANCE.md) | Line-by-line audit vs the fundamentals brief (§5–§7): status, evidence, gaps, open decisions |
 | [llms.txt](llms.txt) | Compact protocol summary for agents |
 
 ## Status
@@ -306,12 +387,17 @@ right now.
   research are in this repo, along with validated JSON Schemas, a
   TypeScript reference implementation, a conformance validator
   (31/31 at L4 against the reference server), TypeScript/Python SDKs,
-  an implementation kit, PAP/MCP adapters, and a verified-registry
+  an implementation kit, PAP/A2A/MCP adapters, and a verified-registry
   prototype. SDKs are not yet published to npm/PyPI, and the registry
   is a prototype (in-memory store), not a hosted service.
 - **No adopters yet.** No business runs BAP in production, no agent platform
-  has committed to it, and nothing here is a standard until independent
-  implementations interoperate. We'd rather say that plainly than inflate it.
+  has committed to it, payments are simulated only (mock provider, no
+  live rails, no AP2 mandate alignment yet), and nothing here is a
+  standard until independent implementations interoperate — there are
+  zero so far. Upstream checks are limited to the Poppy offline
+  discovery-document validator and A2A official-SDK client interop
+  (both 2026-12-20; see docs/CONFORMANCE-BY-BINDING.md). We'd rather
+  say that plainly than inflate it.
 - **Wedge:** appointment/reservation businesses via vertical SaaS first
   (quote/hold/cancel/receipt pain, simpler payments), local-services
   marketplaces second. Retail checkout is deliberately *not* the beachhead.

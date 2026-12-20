@@ -1,4 +1,11 @@
-# Business Agent Protocol — Synthesis & Roadmap (2026-12-19)
+# Business Agent Protocol — Synthesis & Roadmap (2026-12-19; status notes 2026-12-20)
+
+> Status 2026-12-20: Draft 0.1, zero adopters, zero independent
+> implementations, simulated payments only. Items 1-4 below largely
+> exist as prototypes/self-tested code; item 5 (design partners) has
+> not happened — nobody has been contacted. Test counts and upstream
+> evidence: docs/CONFORMANCE-BY-BINDING.md. This roadmap is a dated
+> synthesis, not a claim of adoption.
 
 Research: research/pap-deep-dive.md, research/market-landscape.md, research/adoption-strategy.md
 
@@ -7,7 +14,8 @@ The agent stack is stratifying: MCP=tools, PAP=session/identity, UCP/ACP=retail
 checkout, AP2=payment mandates, Visa=agent legitimacy. Nobody owns the general
 business contract layer: typed capabilities, binding quotes, approval bound to
 exact payload, signed receipts, modify/cancel/dispute lifecycle, liability
-defaults, conformance. BAP owns that layer, interoperating over PAP/MCP/UCP/AP2.
+defaults, conformance. BAP aims at that layer, designed to interoperate over PAP/MCP/UCP/AP2
+(PAP mapping is spec-only; no live Poppy session yet).
 
 ## Reality checks
 - PAP: 102 design partners, ~16 actually serving poppy.json (2026-12-18 check);
@@ -24,7 +32,8 @@ head-on retail checkout. First adopters = platform-shaped: vertical SaaS/SMB
 platforms (one integration, thousands of businesses), plus agent builders.
 
 ## Build sequence
-1. Public repo, Apache-2.0 spec + CC-BY docs, neutrality commitment.
+1. Public repo, Apache-2.0 (spec text intended CC-BY, not yet separately
+   licensed), neutrality commitment.
 2. Core schemas: capability, quote/commitment, approval/mandate, receipt,
    lifecycle events, dispute evidence bundle.
 3. Reference implementations BOTH sides (business server, agent client),
