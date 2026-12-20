@@ -161,7 +161,7 @@ const approval = await client.approve({
   purpose: "interop test",
   paymentAuthorization: { authorization_id: "auth_" + Date.now(), method: "card_wallet",
     provider: "interop-test", token_reference: "tok_interop_test_only",
-    amount_cap: quote.price, status: "authorized" },
+    amount_cap: quote.payment.amount_cap, status: "authorized" },
 });
 const key = "exec_" + Date.now() + "_" + Math.random();
 const receipt = await client.execute({ quoteId: quote.quote_id, approvalId: approval.approval_id,
@@ -255,7 +255,7 @@ def mcp_lifecycle(base):
             "commitment_hash": quote["commitment_hash"],
             "approver": {"type": "user", "pseudonymous_id": "user_interop",
                          "platform": "interop-test"},
-            "scope": {"max_amount": quote["price"],
+            "scope": {"max_amount": quote["payment"]["amount_cap"],
                       "data_fields_consented": ["user.pseudonymous_id"]},
             "expires_at": quote["expires_at"],  # no user_confirmed
         })
@@ -265,14 +265,14 @@ def mcp_lifecycle(base):
             "commitment_hash": quote["commitment_hash"],
             "approver": {"type": "user", "pseudonymous_id": "user_interop",
                          "platform": "interop-test"},
-            "scope": {"max_amount": quote["price"],
+            "scope": {"max_amount": quote["payment"]["amount_cap"],
                       "data_fields_consented": ["user.pseudonymous_id"],
                       "purpose": "interop test"},
             "expires_at": quote["expires_at"], "user_confirmed": True,
             "payment_authorization": {
                 "authorization_id": f"auth_{uuid.uuid4()}", "method": "card_wallet",
                 "provider": "interop-test", "token_reference": "tok_interop_test_only",
-                "amount_cap": quote["price"], "commitment_hash": quote["commitment_hash"],
+                "amount_cap": quote["payment"]["amount_cap"], "commitment_hash": quote["commitment_hash"],
                 "status": "authorized"},
         })
         assert not err and approval["single_use"] is True, approval

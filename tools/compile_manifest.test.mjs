@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { compileManifest, stableStringify, validateManifest } from "./compile_manifest.mjs";
+import { capabilityHash, compileManifest, stableStringify, validateManifest } from "./compile_manifest.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const load = (p) => JSON.parse(readFileSync(join(root, p), "utf8"));
@@ -18,9 +18,9 @@ const check = (name, fn) => { fn(); passed++; console.log(`  PASS  ${name}`); };
 
 for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointments", north]]) {
   const out = compileManifest(manifest);
-  check(`${label}: emits exactly the five bindings`, () =>
+  check(`${label}: emits exactly the six bindings`, () =>
     assert.deepEqual(Object.keys(out).sort(),
-      ["agent-card.json", "business-agent.json", "mcp-tools.json", "poppy.json", "ucp-profile.json"]));
+      ["agent-card.json", "business-agent.json", "mcp-tools.json", "openapi.json", "poppy.json", "ucp-profile.json"]));
   check(`${label}: BAP discovery shape`, () => {
     const d = out["business-agent.json"];
     assert.equal(d.bap_version, "0.1");
@@ -29,15 +29,58 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
     assert.ok(d.endpoints.capabilities.startsWith("https://"));
     assert.ok(d.supported_action_types.length >= 3);
     assert.match(d.signature.value, /UNSIGNED/); // examples carry no real signature
+    // Cycle 4: signed discovery binds capability semantics hashes, and the
+    // openapi endpoint it advertises is the document the compiler emits.
+    assert.equal(d.endpoints.openapi, `https://${manifest.business.domain}/bap/openapi.json`);
+    assert.deepEqual(d.capabilities.map((c) => c.capability_id),
+      manifest.capabilities.map((c) => c.capability_id).sort());
+    for (const listed of d.capabilities) {
+      const cap = manifest.capabilities.find((c) => c.capability_id === listed.capability_id);
+      assert.equal(listed.version, cap.version);
+      assert.deepEqual(listed.capability_hash, capabilityHash(cap,
+        { domain: manifest.business.domain, legal_name: manifest.business.legal_name }));
+    }
   });
   check(`${label}: poppy.json carries BAP extension, identity anchors match`, () => {
     const p = out["poppy.json"];
     assert.equal(p.protocol_version, "1.0");
     assert.equal(p.organization.domain, manifest.business.domain);
-    const ext = p.extensions["businessagentprotocol.org/bap"];
+    const ext = p.extensions["businessagentprotocol.org/bap"][0];
     assert.equal(ext.discovery_url, `https://${manifest.business.domain}/.well-known/business-agent.json`);
     assert.equal(ext.approval.binding, "commitment_hash");
     assert.deepEqual(ext.capabilities, manifest.capabilities.map((c) => c.capability_id).sort());
+  });
+  check(`${label}: poppy.json matches upstream PAP 1.0 discovery shape`, () => {
+    // Mirror of upstream kit poppy schema; upstream validator executed
+    // offline 2026-12-20, 8 pass / 0 fail (CONFORMANCE-BY-BINDING §2).
+    const p = out["poppy.json"];
+    assert.match(p.protocol_version, /^[0-9]+\.[0-9]+$/);
+    assert.equal(p.supported_versions, undefined,
+      "supported_versions maps other versions to same-host documents, not the spec");
+    assert.ok(p.organization.name && p.organization.domain.includes("."));
+    for (const proto of p.agent.protocols) {
+      assert.ok(proto.type && proto.description);
+      assert.match(proto.endpoint, /^https:\/\//);
+    }
+    for (const api of p.apis) {
+      assert.ok(api.type && api.description);
+      assert.match(api.url, /^https:\/\//);
+    }
+    for (const [name, entries] of Object.entries(p.extensions)) {
+      assert.ok(Array.isArray(entries) && entries.length >= 1, `${name} is a list`);
+      for (const e of entries) assert.equal(typeof e.version, "string", `${name} version is a string`);
+    }
+    assert.match(p.tasks.endpoint, /^https:\/\//);
+    assert.match(p.web.browser_session_endpoint, /^https:\/\//);
+    assert.match(p.auth.issuer, /^https:\/\//);
+    // Scope descriptions + hints ride in auth (PAP 1.0 spec 3.1).
+    const declared = manifest.bindings.pap.oauth_scopes;
+    assert.deepEqual(Object.keys(p.auth.scopes).sort(), [...declared].sort());
+    for (const sc of declared) {
+      assert.ok(p.auth.scopes[sc].length > sc.length, `${sc} has a human description`);
+      assert.ok(["none", "reversible", "irreversible"].includes(p.auth.scope_hints[sc].changes));
+      assert.equal(typeof p.auth.scope_hints[sc].personal_data, "boolean");
+    }
   });
   check(`${label}: A2A agent card skills mirror capabilities, approval not dropped`, () => {
     const card = out["agent-card.json"];
@@ -56,6 +99,120 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
       assert.ok(t._meta["org.businessagentprotocol"].capability_id);
     }
   });
+  check(`${label}: OpenAPI 3.1 wire API — core lifecycle + capability operations, approval never dropped`, () => {
+    const api = out["openapi.json"];
+    assert.equal(api.openapi, "3.1.0");
+    assert.equal(api.info.version, "0.1");
+    assert.equal(api.servers[0].url, `https://${manifest.business.domain}`);
+    // Core lifecycle paths exactly as the reference servers route them.
+    const core = {
+      "/.well-known/business-agent.json": ["get"],
+      "/bap/capabilities": ["get"],
+      "/bap/actions/quote": ["post"],
+      "/bap/actions/approve": ["post"],
+      "/bap/actions/execute": ["post"],
+      "/bap/actions/receipts/{receipt_id}": ["get"],
+      "/bap/actions/status/{receipt_id}": ["get"],
+      "/bap/actions/cancel": ["post"],
+      "/bap/actions/dispute": ["post"],
+      "/bap/events": ["get"],
+      "/bap/events/subscriptions": ["post", "get"],
+      "/bap/events/subscriptions/{subscription_id}/renew": ["post"],
+      "/bap/events/subscriptions/{subscription_id}": ["delete"],
+      "/bap/grants": ["post", "get"],
+      "/bap/grants/{grant_id}/audit": ["get"],
+      "/bap/grants/{grant_id}/revoke": ["post"],
+      "/bap/grants/{grant_id}": ["delete"],
+    };
+    for (const [path, methods] of Object.entries(core))
+      for (const method of methods)
+        assert.ok(api.paths[path]?.[method]?.operationId, `${method} ${path}`);
+    // Schema refs point at the canonical BAP schemas, not inlined copies.
+    for (const name of ["Discovery", "Capability", "Quote", "Approval", "Receipt", "Grant", "LifecycleEvent", "Error"])
+      assert.match(api.components.schemas[name].$ref,
+        /^https:\/\/businessagentprotocol\.org\/schemas\/0\.1\//, name);
+    // Error taxonomy is part of the wire contract.
+    const taxonomy = api.info["x-bap-error-taxonomy"];
+    assert.deepEqual(taxonomy.categories,
+      ["validation", "consent", "payment", "capacity", "policy", "transient", "business_fault", "agent_fault"]);
+    assert.ok(api.components.responses.Error403.content["application/json"].schema.$ref.endsWith("#/components/schemas/Error"));
+    for (const path of ["/bap/actions/quote", "/bap/actions/approve", "/bap/actions/execute"])
+      assert.ok(api.paths[path].post.responses["403"], `${path} documents taxonomy errors`);
+    // Approval semantics at the document level.
+    const semantics = api.info["x-bap-approval-semantics"];
+    assert.equal(semantics.binding, "commitment_hash");
+    assert.equal(semantics.execute_without_approval, false);
+    assert.deepEqual(semantics.strong_approval_methods, ["biometric", "passkey"]);
+    // One operation per capability, input/output schemas carried, semantics
+    // in x-bap + description. Transactable ops return a Quote (not an
+    // execution); none ops return their output schema and cannot commit.
+    for (const cap of manifest.capabilities) {
+      const op = api.paths[`/bap/capabilities/${cap.capability_id}`]?.post;
+      assert.ok(op, `capability operation ${cap.capability_id}`);
+      assert.equal(op["x-bap"].approval_requirement, cap.approval_requirement);
+      assert.equal(op["x-bap"].binding_quote, cap.commitment.binding_quote);
+      assert.deepEqual(op["x-bap"].capability_hash,
+        out["business-agent.json"].capabilities.find((c) => c.capability_id === cap.capability_id).capability_hash);
+      assert.match(op.description, /approval_requirement:/);
+      const inputRef = op.requestBody.content["application/json"].schema.properties.parameters.$ref;
+      const inputSchema = api.components.schemas[inputRef.split("/").pop()];
+      assert.deepEqual(inputSchema, cap.input_schema);
+      const okSchema = op.responses["200"].content["application/json"].schema.$ref;
+      if (cap.approval_requirement === "none") {
+        assert.match(op.description, /cannot commit/);
+        assert.deepEqual(api.components.schemas[okSchema.split("/").pop()], cap.output_schema);
+        assert.deepEqual(op["x-bap"].next_steps, []);
+      } else {
+        assert.equal(okSchema, "#/components/schemas/Quote");
+        assert.match(op.description, /NOT an execution/);
+        assert.deepEqual(op["x-bap"].next_steps,
+          ["POST /bap/actions/approve", "POST /bap/actions/execute"]);
+      }
+    }
+    // Generic quote request discriminates transactable capabilities.
+    const variants = api.components.schemas.QuoteRequest.oneOf;
+    assert.deepEqual(variants.map((v) => v.properties.capability_id.const).sort(),
+      manifest.capabilities.filter((c) => c.approval_requirement !== "none")
+        .map((c) => c.capability_id).sort());
+    // Every local $ref resolves; operationIds are unique.
+    const ids = new Set();
+    const walk = (v) => {
+      if (Array.isArray(v)) return v.forEach(walk);
+      if (!v || typeof v !== "object") return;
+      if (typeof v.$ref === "string" && v.$ref.startsWith("#/")) {
+        let node = api;
+        for (const part of v.$ref.slice(2).split("/")) node = node?.[part];
+        assert.ok(node, `unresolved $ref ${v.$ref}`);
+      }
+      if (v.operationId) {
+        assert.ok(!ids.has(v.operationId), `duplicate operationId ${v.operationId}`);
+        ids.add(v.operationId);
+      }
+      Object.values(v).forEach(walk);
+    };
+    walk(api);
+  });
+  check(`${label}: capability hash binds semantics — consent/price change changes it, description does not`, () => {
+    const cap = manifest.capabilities.find((c) => c.approval_requirement !== "none");
+    const ref = { domain: manifest.business.domain, legal_name: manifest.business.legal_name };
+    const base = capabilityHash(cap, ref);
+    const described = { ...structuredClone(cap), title: "Renamed", description: "New copy", sla: { availability_percent: 99.9 } };
+    assert.deepEqual(capabilityHash(described, ref), base, "descriptive/volatile fields excluded");
+    for (const mutate of [
+      (c) => { c.approval_requirement = "strong_approval"; },
+      (c) => { c.pricing = { ...c.pricing, model: "fixed" }; },
+      (c) => { c.data_required = [...c.data_required, { field: "contact.email", purpose: "x", required: true }]; },
+      (c) => { c.input_schema = { ...c.input_schema, required: [...(c.input_schema.required ?? []), "extra"] }; },
+      (c) => { c.version = "9.9.9"; },
+    ]) {
+      const changed = structuredClone(cap); mutate(changed);
+      assert.notDeepEqual(capabilityHash(changed, ref), base, "semantic change must change hash");
+    }
+    // Non-canonical numbers in semantics refuse to compile, not hash loosely.
+    const floaty = structuredClone(manifest);
+    floaty.capabilities[0].input_schema = { type: "object", properties: { ratio: { type: "number", default: 0.25 } } };
+    assert.throws(() => compileManifest(floaty), /non-canonical number/);
+  });
   check(`${label}: determinism — same input, byte-identical output; capability order irrelevant`, () => {
     const again = compileManifest(structuredClone(manifest));
     const shuffled = structuredClone(manifest);
@@ -66,15 +223,25 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
       assert.equal(stableStringify(out[name]), stableStringify(shuffledOut[name]), `${name} order-independent`);
     }
   });
-  check(`${label}: must-ignore unknown fields at every level`, () => {
+  check(`${label}: must-ignore unknown descriptive fields; consent-bearing unknowns rejected`, () => {
     const noisy = structuredClone(manifest);
     noisy.future_field = { anything: true };
     noisy.business.future_field = 42;
-    noisy.capabilities[0].future_field = "ignore me";
     noisy.bindings = { ...(noisy.bindings ?? {}), future_binding: { x: 1 }, pap: { ...(noisy.bindings?.pap ?? {}), future: true } };
     const noisyOut = compileManifest(noisy);
     for (const name of Object.keys(out))
-      assert.equal(stableStringify(out[name]), stableStringify(noisyOut[name]), `${name} unchanged by unknown fields`);
+      assert.equal(stableStringify(out[name]), stableStringify(noisyOut[name]), `${name} unchanged by unknown descriptive fields`);
+    // Unknown capability/commitment/pricing fields could carry a consent
+    // condition; silently dropping them is the cycle-1 P0. Reject.
+    for (const mutate of [
+      (m) => { m.capabilities[0].future_consent_condition = "ignore me"; },
+      (m) => { m.capabilities[0].commitment.future_fee = 500; },
+      (m) => { m.capabilities[0].pricing.future_surcharge = 500; },
+    ]) {
+      const bad = structuredClone(manifest); mutate(bad);
+      assert.ok(validateManifest(bad).some((e) => e.includes("consent-bearing") || e.includes("price-bearing")),
+        "unknown consent/price-bearing field rejected");
+    }
   });
 }
 
@@ -86,6 +253,14 @@ check("validation rejects binding quote without approval (silent commitment)", (
   const bad = structuredClone(maren);
   bad.capabilities.find((c) => c.capability_id === "product.order").approval_requirement = "none";
   assert.ok(validateManifest(bad).some((e) => e.includes("binding_quote requires")));
+  // none + paid pricing / state-changing action / required raw data: also closed.
+  const paid = structuredClone(maren);
+  paid.capabilities.find((c) => c.capability_id === "product.search").pricing.model = "quoted";
+  assert.ok(validateManifest(paid).some((e) => e.includes("pricing.model free")));
+  const data = structuredClone(maren);
+  data.capabilities.find((c) => c.capability_id === "product.search").data_required =
+    [{ field: "contact.email", purpose: "x", required: true }];
+  assert.ok(validateManifest(data).some((e) => e.includes("raw personal data")));
 });
 check("validation rejects private keys, duplicate ids, missing active key", () => {
   const bad = structuredClone(maren);
@@ -96,11 +271,11 @@ check("validation rejects private keys, duplicate ids, missing active key", () =
   noActive.signing_keys[0].status = "retired";
   assert.ok(validateManifest(noActive).some((e) => e.includes("active")));
 });
-check("CLI writes five files and --check writes none", () => {
+check("CLI writes six files and --check writes none", () => {
   const dir = mkdtempSync(join(tmpdir(), "bap-manifest-"));
   execFileSync("node", [join(root, "tools/compile_manifest.mjs"),
     join(root, "examples/manifest/maren-and-oak.manifest.json"), "--out", dir], { stdio: "pipe" });
-  for (const name of ["business-agent.json", "poppy.json", "agent-card.json", "mcp-tools.json", "ucp-profile.json"])
+  for (const name of ["business-agent.json", "poppy.json", "agent-card.json", "mcp-tools.json", "openapi.json", "ucp-profile.json"])
     assert.ok(JSON.parse(readFileSync(join(dir, name), "utf8")), name);
   const badPath = join(dir, "bad.json");
   writeFileSync(badPath, JSON.stringify({ manifest_version: "0.1" }));

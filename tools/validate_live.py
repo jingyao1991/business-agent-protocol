@@ -295,10 +295,17 @@ def main():
 
     # Approval (agent-signed, schema-shaped)
     agent_public, agent_secret = ed25519_keypair(uuid.uuid4().bytes + uuid.uuid4().bytes)
+    # Canonical cap: scope.max_amount and payment amount_cap must each
+    # exactly equal quote.payment.amount_cap.
+    cap = quote["payment"]["amount_cap"]
+    purpose = ("deposit" if quote.get("parameters", {}).get("payment_plan") == "deposit"
+               or quote["payment"].get("timing") == "deposit_then_balance"
+               else "full_payment")
     approval = sign_doc({
         "approval_id": str(uuid.uuid4()),
         "quote_id": quote["quote_id"],
         "capability_id": capability["capability_id"],
+        "business": quote["business"],
         "commitment_hash": quote["commitment_hash"],
         "approver": {"type": "user", "pseudonymous_id": "user_validate_live",
                      "platform": "validate-live"},
@@ -306,16 +313,22 @@ def main():
         "expires_at": quote["expires_at"],
         "single_use": True,
         "nonce": f"nonce-{uuid.uuid4()}",
-        "scope": {"max_amount": quote["price"],
+        "scope": {"max_amount": cap,
                   "data_fields_consented": ["user.pseudonymous_id"],
                   "purpose": "live schema validation"},
         "approval_method": "explicit_confirmation",
         "payment_authorization": {
             "authorization_id": f"auth_{uuid.uuid4()}",
+            "quote_id": quote["quote_id"],
+            "business": quote["business"],
+            "payer": {"pseudonymous_id": "user_validate_live",
+                      "platform": "validate-live"},
+            "purpose": purpose,
+            "valid_until": quote["expires_at"],
             "method": "card_wallet",
             "provider": "validate-live",
             "token_reference": "tok_validate_live_only",
-            "amount_cap": quote["price"],
+            "amount_cap": cap,
             "commitment_hash": quote["commitment_hash"],
             "status": "authorized",
         },
@@ -357,18 +370,34 @@ def main():
         check(f"lifecycle event {event.get('event_type')} signature verifies",
               verify_doc(event, business_key))
 
+    # Signed cancel/dispute ownership proof (same agent key + approver).
+    def receipt_action(action, receipt_id, **extra):
+        return sign_doc({
+            "receipt_id": receipt_id,
+            "idempotency_key": f"{action}_{uuid.uuid4()}",
+            "action": action,
+            "requester": {"type": "user",
+                          "pseudonymous_id": "user_validate_live",
+                          "platform": "validate-live"},
+            "nonce": f"nonce-{uuid.uuid4()}",
+            "requested_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            **extra,
+            "extensions": {"org.businessagentprotocol.reference": {"agent_signing_key": {
+                "key_id": "validate-live-1", "algorithm": "Ed25519",
+                "public_key": b64url(agent_public), "status": "active"}}},
+        }, "validate-live-1", agent_secret)
+
     # Dispute evidence bundle
     status, dispute = call("POST", f"{actions_path}/dispute",
-                           {"receipt_id": receipt["receipt_id"],
-                            "reason": "charged_incorrectly",
-                            "description": "live schema validation"})
+                           receipt_action("dispute", receipt["receipt_id"],
+                                          reason="charged_incorrectly",
+                                          description="live schema validation"))
     check("dispute opened", status in (200, 201), f"HTTP {status}: {dispute}")
     check_schema("dispute evidence bundle", "dispute-evidence", dispute)
 
     # Cancel
     status, cancellation = call("POST", f"{actions_path}/cancel",
-                                {"receipt_id": receipt["receipt_id"],
-                                 "idempotency_key": f"cancel_{uuid.uuid4()}"})
+                                receipt_action("cancel", receipt["receipt_id"]))
     check("cancel succeeds", status in (200, 201) and cancellation.get("status") == "cancelled")
     check_schema("cancellation receipt", "receipt", cancellation)
     check("cancellation signature verifies", verify_doc(cancellation, business_key))

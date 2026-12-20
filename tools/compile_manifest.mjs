@@ -8,11 +8,18 @@
 //   poppy.json           PAP 1.0 discovery with the BAP extension (adapters/pap)
 //   agent-card.json      A2A agent card (/.well-known/agent-card.json)
 //   mcp-tools.json       MCP tool list ({tools:[...]}, tools/list result shape)
+//   openapi.json         OpenAPI 3.1 wire API (core lifecycle + one operation
+//                        per capability; approval semantics in x-bap-* and
+//                        descriptions, never dropped)
 //   ucp-profile.json     UCP profile stub (/.well-known/ucp) — stub, see docs/MANIFEST.md
 //
-// The manifest is authoring input, not a wire protocol. Unknown fields are
-// ignored at every level (must-ignore); known fields with wrong types fail.
+// The manifest is authoring input, not a wire protocol. Unknown descriptive
+// fields are must-ignored, but unknown fields inside a capability (or its
+// commitment/pricing/data_required) are consent-bearing: the compiler
+// rejects them rather than silently dropping a consent condition
+// (spec/MUST-IGNORE-AND-VERSIONING.md §2, cycle-2 reconciliation).
 // Zero dependencies. Exit 0 ok, 1 validation/IO error, 2 usage error.
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -73,16 +80,45 @@ export function validateManifest(m) {
       req(["none","user_approval","strong_approval"].includes(c.approval_requirement), `${at}.approval_requirement invalid`);
       req(Array.isArray(c.data_required), `${at}.data_required must be an array`);
       req(isObj(c.idempotency) && typeof c.idempotency.required === "boolean", `${at}.idempotency.required required`);
-      // Commitment/approval consistency: a binding quote without approval
-      // would let an agent commit the user silently. Refuse to compile it.
-      if (c.commitment?.binding_quote && c.approval_requirement === "none")
-        errs.push(`${at} (${c.capability_id}): binding_quote requires user_approval or strong_approval`);
+      // Unknown capability fields are consent-bearing (they could carry a
+      // consent/price/safety condition this compiler would silently drop).
+      const CAP_FIELDS = ["capability_id","version","action_type","title","description","tags","examples","input_schema","output_schema","pricing","commitment","approval_requirement","data_required","idempotency","rate_limits","sla","error_codes","vertical_profiles","deprecated","deprecation_date","scopes","extensions"];
+      for (const k of Object.keys(c))
+        if (!CAP_FIELDS.includes(k)) errs.push(`${at} (${c.capability_id}): unknown capability field ${k} is consent-bearing; refusing to silently drop it`);
+      if (isObj(c.commitment)) for (const k of Object.keys(c.commitment))
+        if (!["binding_quote","hold_duration_seconds","cancellation_policy"].includes(k))
+          errs.push(`${at} (${c.capability_id}): unknown commitment field ${k} is consent-bearing`);
+      if (isObj(c.pricing)) for (const k of Object.keys(c.pricing))
+        if (!["model","currency","notes"].includes(k))
+          errs.push(`${at} (${c.capability_id}): unknown pricing field ${k} is price-bearing`);
+      if (Array.isArray(c.data_required)) for (const [j, d] of c.data_required.entries()) {
+        if (!isObj(d)) { errs.push(`${at}.data_required[${j}] must be an object`); continue; }
+        for (const k of Object.keys(d))
+          if (!["field","purpose","required","retention_days"].includes(k))
+            errs.push(`${at}.data_required[${j}]: unknown field ${k} is consent-bearing`);
+      }
+      if (isObj(c.extensions)) for (const k of Object.keys(c.extensions))
+        if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k))
+          errs.push(`${at} (${c.capability_id}): extension key ${k} must be reverse-domain namespaced`);
+      // Silent-commitment closure: approval_requirement "none" is only for
+      // free, non-binding search/support with no required raw personal data
+      // (user.pseudonymous_id identification excepted).
+      if (c.approval_requirement === "none") {
+        if (c.commitment?.binding_quote)
+          errs.push(`${at} (${c.capability_id}): binding_quote requires user_approval or strong_approval`);
+        if (!["search","support"].includes(c.action_type))
+          errs.push(`${at} (${c.capability_id}): approval_requirement none only for search/support, not ${c.action_type}`);
+        if (c.pricing?.model !== "free")
+          errs.push(`${at} (${c.capability_id}): approval_requirement none requires pricing.model free`);
+        if (Array.isArray(c.data_required) && c.data_required.some((d) => isObj(d) && d.required === true && d.field !== "user.pseudonymous_id"))
+          errs.push(`${at} (${c.capability_id}): approval_requirement none cannot require raw personal data`);
+      }
     }
   }
   if (m.endpoints !== undefined) {
     req(isObj(m.endpoints), "endpoints must be an object");
     if (isObj(m.endpoints)) for (const [k, v] of Object.entries(m.endpoints))
-      if (["capabilities","actions","connect","conversation","webhooks","keys","agent","mcp","openapi","oauth_issuer","tasks","browser_session"].includes(k))
+      if (["capabilities","actions","connect","conversation","webhooks","keys","agent","mcp","openapi","oauth_issuer","tasks","browser_session","events","grants"].includes(k))
         req(isHttps(v), `endpoints.${k} must be https`);
   }
   return errs;
@@ -97,6 +133,557 @@ export function stableStringify(value) {
 const pick = (obj, keys) => Object.fromEntries(keys.filter((k) => obj?.[k] !== undefined).map((k) => [k, obj[k]]));
 const uniqSorted = (arr) => [...new Set(arr)].sort();
 
+// --- canonical JSON + capability semantics hash (cycle 4) ------------------
+// Canonical form per spec/CANONICALIZATION.md: sorted keys, no whitespace,
+// safe integers only. Capability semantics were previously unsigned and
+// unbound: the capabilities endpoint is not signed and discovery named only
+// capability ids, so approval_requirement/pricing/data_required could change
+// between discovery and quote with nothing to check against. The fix is a
+// hash over the semantic projection below (descriptive/volatile fields —
+// title, description, tags, examples, rate_limits, sla, extensions — are
+// excluded; everything price/consent/identity-bearing is included), carried
+// in signed discovery, on each served capability, and inside the signed
+// quote (so the approval's commitment_hash binds it transitively).
+export const CAPABILITY_SEMANTIC_FIELDS = [
+  "capability_id", "version", "action_type", "business", "input_schema",
+  "output_schema", "pricing", "commitment", "approval_requirement",
+  "data_required", "idempotency", "scopes", "vertical_profiles",
+  "error_codes", "deprecated", "deprecation_date",
+];
+export function canonicalJson(value) {
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value))
+      throw new Error(`non-canonical number ${value} in capability semantics (use integer minor units / basis points / strings)`);
+    return String(value);
+  }
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (isObj(value))
+    return "{" + Object.keys(value).filter((k) => value[k] !== undefined).sort()
+      .map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+  throw new Error("value is not canonicalizable JSON");
+}
+export function capabilitySemantics(capability, businessRef) {
+  const withBusiness = businessRef && capability.business === undefined
+    ? { ...capability, business: businessRef } : capability;
+  return pick(withBusiness, CAPABILITY_SEMANTIC_FIELDS);
+}
+export function capabilityHash(capability, businessRef) {
+  return {
+    algorithm: "sha-256",
+    value: createHash("sha256")
+      .update(canonicalJson(capabilitySemantics(capability, businessRef)), "utf8")
+      .digest("hex"),
+  };
+}
+
+
+// --- OpenAPI 3.1 wire API (cycle 4) ----------------------------------------
+// Previously there were no wire API definitions for the core lifecycle:
+// poppy.json advertised an openapi endpoint URL that nothing generated or
+// served, and binding conformance rested on metadata hints peers may ignore
+// (cycle-1 Spec #12). This generates the definition from the same manifest:
+// core lifecycle paths exactly as the reference servers route them, plus one
+// operation per capability. Approval semantics are never dropped: every
+// transactable capability operation states that it returns a signed quote
+// (not an execution), carries approval_requirement/binding_quote/
+// capability_hash in x-bap, and points at approve -> execute. A capability
+// operation must never be implemented as a silent commit.
+const SCHEMA_BASE = "https://businessagentprotocol.org/schemas/0.1";
+const ERROR_CATEGORIES = ["validation", "consent", "payment", "capacity",
+  "policy", "transient", "business_fault", "agent_fault"];
+const componentName = (capabilityId) =>
+  "Capability_" + capabilityId.replace(/[^a-zA-Z0-9]+/g, "_");
+
+export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
+  const json = (schema) => ({ "application/json": { schema } });
+  const ref = (name) => ({ $ref: `#/components/schemas/${name}` });
+  const errorResponses = (statuses) => Object.fromEntries(statuses.map((s) => [
+    String(s), { $ref: `#/components/responses/Error${s}` },
+  ]));
+  const approvalNote = (c) => c.approval_requirement === "none"
+    ? "approval_requirement: none — free, non-binding, read/support only; this operation cannot commit the user, charge, or reserve."
+    : `approval_requirement: ${c.approval_requirement}${c.approval_requirement === "strong_approval" ? " (approval_method must be biometric or passkey)" : ""}; ` +
+      `binding_quote: ${c.commitment.binding_quote}. Returns a signed quote, NOT an execution: the user must approve the exact commitment_hash ` +
+      "(POST /bap/actions/approve) and execution is a separate idempotent step (POST /bap/actions/execute). " +
+      "Never treat a 200 from this operation as consent or as a completed transaction.";
+  const capMeta = (c) => ({
+    capability_id: c.capability_id, version: c.version, action_type: c.action_type,
+    capability_hash: capHashes.get(c.capability_id),
+    approval_requirement: c.approval_requirement,
+    binding_quote: c.commitment.binding_quote,
+    approval_binding: "commitment_hash",
+    pricing_model: c.pricing.model,
+    data_required: (c.data_required ?? []).map((d) => d.field),
+    error_codes: c.error_codes ?? [],
+    next_steps: c.approval_requirement === "none" ? []
+      : ["POST /bap/actions/approve", "POST /bap/actions/execute"],
+  });
+
+  const schemas = {
+    Discovery: { $ref: `${SCHEMA_BASE}/discovery.schema.json` },
+    Capability: { $ref: `${SCHEMA_BASE}/capability.schema.json` },
+    Quote: { $ref: `${SCHEMA_BASE}/quote.schema.json` },
+    Approval: { $ref: `${SCHEMA_BASE}/approval.schema.json` },
+    Receipt: { $ref: `${SCHEMA_BASE}/receipt.schema.json` },
+    Grant: { $ref: `${SCHEMA_BASE}/grant.schema.json` },
+    LifecycleEvent: { $ref: `${SCHEMA_BASE}/lifecycle-event.schema.json` },
+    DisputeEvidence: { $ref: `${SCHEMA_BASE}/dispute-evidence.schema.json` },
+    Error: { $ref: `${SCHEMA_BASE}/error.schema.json` },
+    Hash: { $ref: `${SCHEMA_BASE}/common.schema.json#/$defs/hash` },
+    Signature: { $ref: `${SCHEMA_BASE}/common.schema.json#/$defs/signature` },
+    CapabilitiesResponse: {
+      type: "object", additionalProperties: false, required: ["capabilities"],
+      description: "Typed capabilities. Each capability_hash must equal the hash bound in signed discovery (capabilities[]) and in any quote for that capability; a mismatch means the semantics changed — refuse to transact.",
+      properties: { capabilities: { type: "array", items: ref("Capability") } },
+    },
+    QuoteRequest: {
+      type: "object", additionalProperties: false,
+      required: ["capability_id", "parameters"],
+      description: "Generic quote request. parameters must match the capability input_schema and contain only declared fields (data minimization); numbers must be canonical-safe (integers; fractions as minor units/basis points/strings).",
+      properties: {
+        capability_id: { type: "string", enum: caps.map((c) => c.capability_id) },
+        parameters: { type: "object" },
+        protocol_version: { type: "string", enum: ["0.1"] },
+      },
+      oneOf: caps.filter((c) => c.approval_requirement !== "none").map((c) => ({
+        type: "object", additionalProperties: false,
+        required: ["capability_id", "parameters"],
+        properties: {
+          capability_id: { const: c.capability_id },
+          parameters: ref(`${componentName(c.capability_id)}Input`),
+          protocol_version: { type: "string", enum: ["0.1"] },
+        },
+        "x-bap": capMeta(c),
+      })),
+    },
+    ExecuteRequest: {
+      type: "object", additionalProperties: false,
+      required: ["quote_id", "approval_id", "idempotency_key"],
+      description: "Idempotent execution of an approved quote. Same idempotency_key + same payload returns the original receipt; same key + different payload is bap.validation.idempotency_key_reuse (409). Approval is single-use and bound to commitment_hash; payment cap must exactly equal the quote cap.",
+      properties: {
+        quote_id: { type: "string", format: "uuid" },
+        approval_id: { type: "string", format: "uuid" },
+        idempotency_key: { type: "string", pattern: "^[!-~]{8,128}$" },
+        protocol_version: { type: "string", enum: ["0.1"] },
+      },
+    },
+    ReceiptOwnershipRequest: {
+      type: "object", additionalProperties: false,
+      required: ["receipt_id", "action", "requester", "nonce", "requested_at", "signature"],
+      description: "Signed ownership request for cancel/dispute: requester must equal the receipt approval's approver, signed by the same agent key, fresh requested_at (±5 min), single-use nonce (idempotent cancel replay excepted). receipt_id alone is not a capability.",
+      properties: {
+        receipt_id: { type: "string", format: "uuid" },
+        action: { type: "string", enum: ["cancel", "dispute"] },
+        idempotency_key: { type: "string", pattern: "^[!-~]{8,128}$" },
+        requester: {
+          type: "object", additionalProperties: false,
+          required: ["type", "pseudonymous_id", "platform"],
+          properties: {
+            type: { type: "string" }, pseudonymous_id: { type: "string" },
+            platform: { type: "string" },
+          },
+        },
+        nonce: { type: "string", minLength: 16, maxLength: 256 },
+        requested_at: { type: "string", format: "date-time" },
+        reason: { type: "string" },
+        description: { type: "string", maxLength: 4000 },
+        protocol_version: { type: "string", enum: ["0.1"] },
+        extensions: { type: "object" },
+        signature: ref("Signature"),
+      },
+    },
+    StatusResponse: {
+      type: "object", additionalProperties: false,
+      required: ["receipt_id", "status", "lifecycle_events"],
+      properties: {
+        receipt_id: { type: "string", format: "uuid" },
+        status: { type: "string" },
+        outcome: { type: "object" },
+        lifecycle_events: { type: "array", items: ref("LifecycleEvent") },
+        last_sequence: { type: ["integer", "null"] },
+      },
+    },
+    EventReplayResponse: {
+      type: "object", required: ["events", "count", "has_more"],
+      description: "Signed lifecycle-event envelopes in sequence order. Deduplicate on event_id; a detected retention gap means poll status, then resume replay.",
+      properties: {
+        events: { type: "array", items: ref("LifecycleEvent") },
+        count: { type: "integer", minimum: 0 },
+        has_more: { type: "boolean" },
+        next_cursor: { type: ["string", "null"] },
+        query: { type: "object" }, retention: { type: "object" },
+        gap: { type: "object" },
+        hash_chain_linked_within_page: { type: "boolean" },
+        dedup: { type: "object" },
+      },
+    },
+    SubscriptionRequest: {
+      type: "object", additionalProperties: false,
+      required: ["endpoint", "event_types", "scopes", "subscriber", "nonce", "signature"],
+      description: "Signed event-subscription registration; the business challenges the endpoint before activation. scopes must include events.read. A grant-bound subscription stops when the grant is revoked.",
+      properties: {
+        endpoint: { type: "string", format: "uri", pattern: "^https://" },
+        event_types: { type: "array", minItems: 1, uniqueItems: true, items: { type: "string" } },
+        subject_filter: {
+          type: "object", additionalProperties: false, required: ["receipt_ids"],
+          properties: { receipt_ids: { type: "array", items: { type: "string" } } },
+        },
+        scopes: { type: "array", uniqueItems: true, items: { type: "string", enum: ["events.read", "receipts.read"] } },
+        subscriber: {
+          type: "object", additionalProperties: false,
+          required: ["pseudonymous_id", "platform"],
+          properties: { pseudonymous_id: { type: "string" }, platform: { type: "string" } },
+        },
+        expires_at: { type: "string", format: "date-time" },
+        subscription_secret: { type: "string", minLength: 16, maxLength: 256 },
+        grant_id: { type: "string" },
+        nonce: { type: "string", minLength: 16, maxLength: 256 },
+        protocol_version: { type: "string", enum: ["0.1"] },
+        extensions: { type: "object" },
+        signature: ref("Signature"),
+      },
+    },
+    Subscription: {
+      type: "object", required: ["subscription_id", "status", "endpoint", "expires_at"],
+      properties: {
+        subscription_id: { type: "string" }, status: { type: "string" },
+        endpoint: { type: "string", format: "uri" },
+        event_types: { type: "array", items: { type: "string" } },
+        scopes: { type: "array", items: { type: "string" } },
+        subject_filter: { type: ["object", "null"] },
+        subscriber: { type: "object" },
+        expires_at: { type: "string", format: "date-time" },
+        signing_kid: { type: "string" },
+        grant_id: { type: ["string", "null"] },
+        management_token: { type: "string", description: "Returned exactly once at creation; bearer token for list/renew/delete. Never log it." },
+      },
+    },
+    GrantRequest: {
+      type: "object", additionalProperties: false,
+      required: ["grantor", "business", "scopes", "purpose", "expires_at", "nonce", "consent", "signature"],
+      description: "Signed standing-grant issuance with user-consent proof: consent.terms_hash binds the exact terms shown to the user. A grant bounds standing permission; it never replaces hash-bound per-transaction approval.",
+      properties: {
+        grantor: {
+          type: "object", additionalProperties: false,
+          required: ["pseudonymous_id", "platform"],
+          properties: { pseudonymous_id: { type: "string" }, platform: { type: "string" } },
+        },
+        business: {
+          type: "object", additionalProperties: false, required: ["domain"],
+          properties: { domain: { type: "string" }, legal_name: { type: "string" } },
+        },
+        scopes: { type: "array", minItems: 1, uniqueItems: true, items: { type: "string" } },
+        capability_ids: { type: "array", uniqueItems: true, items: { type: "string" } },
+        data_fields: { type: "array", uniqueItems: true, items: { type: "string" } },
+        spending_cap: { type: ["object", "null"] },
+        purpose: { type: "string", minLength: 1, maxLength: 2000 },
+        expires_at: { type: "string", format: "date-time" },
+        consent: { $ref: `${SCHEMA_BASE}/common.schema.json#/$defs/grant_consent` },
+        signer: { $ref: `${SCHEMA_BASE}/common.schema.json#/$defs/signer_authority` },
+        nonce: { type: "string", minLength: 16, maxLength: 256 },
+        protocol_version: { type: "string", enum: ["0.1"] },
+        extensions: { type: "object" },
+        signature: ref("Signature"),
+      },
+    },
+    GrantIssued: {
+      type: "object", additionalProperties: false, required: ["grant"],
+      properties: {
+        grant: ref("Grant"),
+        management_token: { type: "string", description: "Returned exactly once; bearer token for list/audit/revoke. Never log it." },
+      },
+    },
+  };
+  for (const c of caps) {
+    schemas[`${componentName(c.capability_id)}Input`] = c.input_schema;
+    schemas[`${componentName(c.capability_id)}Output`] = c.output_schema;
+  }
+
+  const paths = {
+    "/.well-known/business-agent.json": { get: {
+      operationId: "getDiscovery", tags: ["discovery"],
+      summary: "Signed discovery document",
+      description: "Identity, signing keys, endpoints, policies, and capabilities[] with capability_hash for every capability. Verify the signature against signing_keys before trusting any endpoint or hash in it.",
+      responses: { "200": { description: "Signed discovery", content: json(ref("Discovery")) },
+        ...errorResponses([404, 500]) },
+    } },
+    "/bap/capabilities": { get: {
+      operationId: "listCapabilities", tags: ["discovery"],
+      summary: "Typed capabilities with input/output schemas and approval semantics",
+      responses: { "200": { description: "Capabilities", content: json(ref("CapabilitiesResponse")) },
+        ...errorResponses([500]) },
+    } },
+    "/bap/actions/quote": { post: {
+      operationId: "requestQuote", tags: ["lifecycle"],
+      summary: "Request a signed, binding quote",
+      description: "Returns a signed Quote carrying protocol_version, capability_version, and capability_hash (bound by commitment_hash). A quote is a commitment offer, not consent and not an execution. approval_requirement none quotes are free/non-binding and cannot be approved or executed.",
+      requestBody: { required: true, content: json(ref("QuoteRequest")) },
+      responses: { "200": { description: "Signed binding quote", content: json(ref("Quote")) },
+        ...errorResponses([400, 403, 404, 409, 422, 429, 500]) },
+    } },
+    "/bap/actions/approve": { post: {
+      operationId: "approveQuote", tags: ["lifecycle"],
+      summary: "Record user approval bound to the exact commitment_hash",
+      description: "Body is the signed Approval document. Approval is single-use, scoped (capability, data fields, max_amount exactly equal to the quote payment cap, expiry), and cannot be reused for a different payload. strong_approval quotes require approval_method biometric or passkey. A rejected approval does not burn the quote.",
+      requestBody: { required: true, content: json(ref("Approval")) },
+      responses: { "200": { description: "Recorded approval, returned as signed", content: json(ref("Approval")) },
+        ...errorResponses([400, 403, 404, 409, 410, 422, 500]) },
+    } },
+    "/bap/actions/execute": { post: {
+      operationId: "executeQuote", tags: ["lifecycle"],
+      summary: "Execute an approved quote idempotently; returns the signed receipt",
+      description: "There is no execute-without-approval path. Unknown outcome is a first-class state: query status rather than retrying blindly with a new key.",
+      requestBody: { required: true, content: json(ref("ExecuteRequest")) },
+      responses: {
+        "201": { description: "Executed; signed receipt", content: json(ref("Receipt")) },
+        "200": { description: "Idempotent replay; original signed receipt", content: json(ref("Receipt")) },
+        ...errorResponses([400, 403, 404, 409, 410, 422, 429, 500]),
+      },
+    } },
+    "/bap/actions/receipts/{receipt_id}": { get: {
+      operationId: "getReceipt", tags: ["lifecycle"],
+      summary: "Signed receipt by id",
+      description: "receipt_id is an identifier, not a capability. Responses are no-store/no-referrer; businesses may require authenticated reads (BAP-Read-* signed headers, advertised in discovery policies.authenticated_reads).",
+      parameters: [{ $ref: "#/components/parameters/ReceiptId" },
+        { $ref: "#/components/parameters/ReadSignature" }],
+      responses: { "200": { description: "Signed receipt", content: json(ref("Receipt")) },
+        ...errorResponses([401, 403, 404, 500]) },
+    } },
+    "/bap/actions/status/{receipt_id}": { get: {
+      operationId: "getStatus", tags: ["lifecycle"],
+      summary: "Follow-up status and signed lifecycle events for a receipt",
+      parameters: [{ $ref: "#/components/parameters/ReceiptId" },
+        { $ref: "#/components/parameters/ReadSignature" }],
+      responses: { "200": { description: "Status + events", content: json(ref("StatusResponse")) },
+        ...errorResponses([401, 403, 404, 500]) },
+    } },
+    "/bap/actions/cancel": { post: {
+      operationId: "cancelReceipt", tags: ["lifecycle"],
+      summary: "Idempotent cancellation with signed ownership request",
+      description: "Returns a signed cancellation receipt. Cancelling a cancellation receipt is refused; cancel the original.",
+      requestBody: { required: true, content: json(ref("ReceiptOwnershipRequest")) },
+      responses: {
+        "201": { description: "Cancellation receipt", content: json(ref("Receipt")) },
+        "200": { description: "Idempotent replay; existing cancellation receipt", content: json(ref("Receipt")) },
+        ...errorResponses([400, 403, 404, 409, 500]),
+      },
+    } },
+    "/bap/actions/dispute": { post: {
+      operationId: "disputeReceipt", tags: ["lifecycle"],
+      summary: "Open a dispute; returns the signed evidence bundle",
+      requestBody: { required: true, content: json(ref("ReceiptOwnershipRequest")) },
+      responses: { "201": { description: "Dispute evidence bundle", content: json(ref("DisputeEvidence")) },
+        ...errorResponses([400, 403, 404, 409, 500]) },
+    } },
+    "/bap/events": { get: {
+      operationId: "replayEvents", tags: ["events"],
+      summary: "Replay signed lifecycle events (subject-scoped or since)",
+      description: "Cross-subject since replay requires bearer auth with the events.read scope; subject-scoped replay follows the business's advertised policy. Events are hash-chained per subject.",
+      parameters: [
+        { name: "subject", in: "query", schema: { type: "string", pattern: "^(receipt|grant):.+$" } },
+        { name: "since", in: "query", schema: { type: "string", format: "date-time" } },
+        { name: "after_sequence", in: "query", schema: { type: "integer" } },
+        { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 500, default: 100 } },
+        { name: "cursor", in: "query", schema: { type: "string" } },
+      ],
+      responses: { "200": { description: "Event page", content: json(ref("EventReplayResponse")) },
+        ...errorResponses([400, 401, 403, 404, 500]) },
+    } },
+    "/bap/events/subscriptions": {
+      post: {
+        operationId: "createSubscription", tags: ["events"],
+        summary: "Register a signed event subscription (endpoint challenge before activation)",
+        requestBody: { required: true, content: json(ref("SubscriptionRequest")) },
+        responses: { "201": { description: "Active subscription + one-time management token", content: json(ref("Subscription")) },
+          ...errorResponses([400, 403, 409, 422, 500]) },
+      },
+      get: {
+        operationId: "listSubscriptions", tags: ["events"],
+        summary: "List subscriptions for a subscriber (management-token bearer)",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: "subscriber_id", in: "query", required: true, schema: { type: "string" } },
+          { name: "platform", in: "query", required: true, schema: { type: "string" } },
+        ],
+        responses: { "200": { description: "Subscriptions", content: json({
+          type: "object", required: ["subscriptions"],
+          properties: { subscriptions: { type: "array", items: ref("Subscription") } } }) },
+          ...errorResponses([400, 401, 403, 500]) },
+      },
+    },
+    "/bap/events/subscriptions/{subscription_id}/renew": { post: {
+      operationId: "renewSubscription", tags: ["events"],
+      summary: "Renew a subscription (re-challenge; management-token bearer)",
+      security: [{ bearerAuth: [] }],
+      parameters: [{ name: "subscription_id", in: "path", required: true, schema: { type: "string" } }],
+      requestBody: { content: json({ type: "object", additionalProperties: false,
+        properties: { expires_at: { type: "string", format: "date-time" } } }) },
+      responses: { "200": { description: "Renewed subscription", content: json(ref("Subscription")) },
+        ...errorResponses([400, 401, 403, 404, 422, 500]) },
+    } },
+    "/bap/events/subscriptions/{subscription_id}": { delete: {
+      operationId: "deleteSubscription", tags: ["events"],
+      summary: "Delete a subscription (management-token bearer)",
+      security: [{ bearerAuth: [] }],
+      parameters: [{ name: "subscription_id", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "200": { description: "Deleted", content: json({
+        type: "object", required: ["subscription_id", "status"],
+        properties: { subscription_id: { type: "string" }, status: { const: "deleted" } } }) },
+        ...errorResponses([401, 403, 404, 500]) },
+    } },
+    "/bap/grants": {
+      post: {
+        operationId: "issueGrant", tags: ["grants"],
+        summary: "Issue a scoped, expiring standing grant with consent proof",
+        requestBody: { required: true, content: json(ref("GrantRequest")) },
+        responses: { "201": { description: "Signed grant + one-time management token", content: json(ref("GrantIssued")) },
+          ...errorResponses([400, 403, 409, 422, 500]) },
+      },
+      get: {
+        operationId: "listGrants", tags: ["grants"],
+        summary: "List grants for a grantor (management-token bearer)",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { name: "grantor_id", in: "query", required: true, schema: { type: "string" } },
+          { name: "platform", in: "query", required: true, schema: { type: "string" } },
+        ],
+        responses: { "200": { description: "Signed grants", content: json({
+          type: "object", required: ["grants"],
+          properties: { grants: { type: "array", items: ref("Grant") } } }) },
+          ...errorResponses([400, 401, 403, 500]) },
+      },
+    },
+    "/bap/grants/{grant_id}/audit": { get: {
+      operationId: "getGrantAudit", tags: ["grants"],
+      summary: "Grant audit log (management-token bearer)",
+      security: [{ bearerAuth: [] }],
+      parameters: [{ name: "grant_id", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "200": { description: "Audit entries", content: json({
+        type: "object", required: ["grant_id", "audit"],
+        properties: { grant_id: { type: "string" }, audit: { type: "array", items: { type: "object" } } } }) },
+        ...errorResponses([401, 403, 404, 500]) },
+    } },
+    "/bap/grants/{grant_id}/revoke": { post: {
+      operationId: "revokeGrant", tags: ["grants"],
+      summary: "Revoke a grant and run the revocation cascade (management-token bearer)",
+      description: "Cascade stops bound subscriptions, invalidates pending approvals, voids uncaptured payment authorizations, and records signed events + audit entries. Idempotent: replay returns the recorded cascade.",
+      security: [{ bearerAuth: [] }],
+      parameters: [{ name: "grant_id", in: "path", required: true, schema: { type: "string" } }],
+      requestBody: { content: json({ type: "object", additionalProperties: false,
+        properties: { reason: { type: ["string", "null"], maxLength: 512 } } }) },
+      responses: { "200": { description: "Revoked grant + cascade + audit", content: json({
+        type: "object", required: ["grant", "cascade", "audit"],
+        properties: { grant: ref("Grant"), cascade: { type: "object" },
+          audit: { type: "array", items: { type: "object" } } } }) },
+        ...errorResponses([400, 401, 403, 404, 500]) },
+    } },
+    "/bap/grants/{grant_id}": { delete: {
+      operationId: "deleteGrant", tags: ["grants"],
+      summary: "Revoke a grant (DELETE form of /revoke; management-token bearer)",
+      security: [{ bearerAuth: [] }],
+      parameters: [{ name: "grant_id", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "200": { description: "Revoked grant + cascade + audit", content: json({
+        type: "object", required: ["grant", "cascade", "audit"],
+        properties: { grant: ref("Grant"), cascade: { type: "object" },
+          audit: { type: "array", items: { type: "object" } } } }) },
+        ...errorResponses([401, 403, 404, 500]) },
+    } },
+  };
+
+  // One operation per capability. Transactable capabilities quote; none
+  // capabilities invoke directly and return their output schema.
+  for (const c of caps) {
+    const transactable = c.approval_requirement !== "none";
+    paths[`/bap/capabilities/${c.capability_id}`] = { post: {
+      operationId: `${transactable ? "quote" : "invoke"}_${c.capability_id.replace(/[^a-zA-Z0-9]+/g, "_")}`,
+      tags: ["capabilities", c.action_type],
+      summary: c.title,
+      description: `${c.description ?? c.title}\n\n${approvalNote(c)}`,
+      deprecated: c.deprecated === true,
+      "x-bap": capMeta(c),
+      requestBody: { required: true, content: json({
+        type: "object", additionalProperties: false, required: ["parameters"],
+        properties: {
+          parameters: ref(`${componentName(c.capability_id)}Input`),
+          protocol_version: { type: "string", enum: ["0.1"] },
+        },
+      }) },
+      responses: {
+        "200": transactable
+          ? { description: "Signed binding quote — approve commitment_hash, then execute", content: json(ref("Quote")) }
+          : { description: c.title, content: json(ref(`${componentName(c.capability_id)}Output`)) },
+        ...errorResponses([400, 403, 404, 409, 422, 429, 500]),
+      },
+    } };
+  }
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: `${displayName} — Business Agent Protocol API`,
+      version: "0.1",
+      description:
+        "Wire API generated from the capability manifest (one manifest, many bindings). " +
+        "Lifecycle: discover -> quote -> approve (hash-bound) -> execute (idempotent) -> receipt -> status/cancel/dispute, " +
+        "with signed lifecycle events, subscriptions, and standing grants. Approval semantics are part of the wire contract: " +
+        "no operation in this document commits the user without approval of the exact commitment_hash, and approval_requirement " +
+        "none is only for free non-binding search/support. Signed instances carry protocol_version; quotes and discovery bind " +
+        "capability_hash. Errors use the BAP taxonomy (see x-bap-error-taxonomy), never bare HTTP status alone.",
+      "x-bap-approval-semantics": {
+        binding: "commitment_hash",
+        approval_single_use: true,
+        execute_without_approval: false,
+        strong_approval_methods: ["biometric", "passkey"],
+        cap_rule: "quote payment.amount_cap == approval scope.max_amount == payment authorization amount_cap, exactly, same currency",
+        none_rule: "approval_requirement none only for free, non-binding search/support with no required raw personal data; such quotes cannot be approved or executed",
+      },
+      "x-bap-error-taxonomy": {
+        code_pattern: "^bap\\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault)\\.[a-z_]+$",
+        categories: ERROR_CATEGORIES,
+        retryable_categories: ["transient", "capacity"],
+        description: "Every error body matches schemas/error.schema.json: {code, category, message, retryable, occurred_at, http_status?, field_errors?, correlation_id?}. Unknown codes within a known category must be treated as that category, not crashed on (must-ignore).",
+      },
+      "x-bap-capabilities": caps.map(capMeta),
+    },
+    servers: [{ url: base, description: `${displayName} BAP endpoints` }],
+    externalDocs: { description: "Signed BAP discovery document", url: `${base}/.well-known/business-agent.json` },
+    tags: [
+      { name: "discovery" }, { name: "lifecycle" }, { name: "capabilities" },
+      { name: "events" }, { name: "grants" },
+    ],
+    paths,
+    components: {
+      securitySchemes: {
+        bearerAuth: { type: "http", scheme: "bearer",
+          description: "Management token issued once at grant/subscription creation, or the events.read bearer for cross-subject replay. Never send cross-origin." },
+      },
+      parameters: {
+        ReceiptId: { name: "receipt_id", in: "path", required: true,
+          schema: { type: "string", format: "uuid" } },
+        ReadSignature: { name: "BAP-Read-Signature", in: "header", required: false,
+          description: "Authenticated reads (when discovery policies.authenticated_reads): signature by the approval agent key over canonical {action, receipt_id, requester, nonce, requested_at}, with BAP-Read-* companion headers. receipt_id alone is not a capability.",
+          schema: { type: "string" } },
+        ProtocolVersion: { name: "BAP-Protocol-Version", in: "header", required: false,
+          description: "Negotiated protocol version; servers echo it on every response. No mutual version -> bap.validation.unsupported_version.",
+          schema: { type: "string", enum: ["0.1"] } },
+        Extensions: { name: "BAP-Extensions", in: "header", required: false,
+          description: "Extension negotiation: unknown optional extensions are ignored; unknown required (;required) extensions are refused bap.validation.unsupported_extension, never silently downgraded.",
+          schema: { type: "string" } },
+      },
+      responses: Object.fromEntries([400, 401, 403, 404, 409, 410, 422, 429, 500].map((s) => [
+        `Error${s}`, {
+          description: `BAP taxonomy error (HTTP ${s}); body code is bap.<category>.<name>`,
+          content: json(ref("Error")),
+        },
+      ])),
+      schemas,
+    },
+  };
+}
+
 export function compileManifest(m) {
   const errors = validateManifest(m);
   if (errors.length) throw new Error("invalid manifest:\n  - " + errors.join("\n  - "));
@@ -109,7 +696,8 @@ export function compileManifest(m) {
     agent: `${base}/agent`, mcp: `${base}/mcp`, openapi: `${base}/bap/openapi.json`,
     oauth_issuer: `${base}/oauth`, tasks: `${base}/poppy/tasks`,
     browser_session: `${base}/poppy/browser-session`,
-    ...pick(m.endpoints ?? {}, ["capabilities","actions","connect","conversation","webhooks","keys","agent","mcp","openapi","oauth_issuer","tasks","browser_session"]),
+    events: `${base}/bap/events`, grants: `${base}/bap/grants`,
+    ...pick(m.endpoints ?? {}, ["capabilities","actions","connect","conversation","webhooks","keys","agent","mcp","openapi","oauth_issuer","tasks","browser_session","events","grants"]),
   };
   const caps = [...m.capabilities].sort((a, b) => a.capability_id.localeCompare(b.capability_id));
   const actionTypes = ACTION_TYPES.filter((t) => caps.some((c) => c.action_type === t));
@@ -117,13 +705,21 @@ export function compileManifest(m) {
   const displayName = m.business.display_name ?? m.business.legal_name;
   const activeKey = m.signing_keys.find((k) => k.status === "active");
   const bindings = isObj(m.bindings) ? m.bindings : {};
+  const businessRef = { domain, legal_name: m.business.legal_name };
+  // Capability semantics hashes, bound into signed discovery below and into
+  // every quote the business issues for that capability (cycle 4).
+  const capHashes = new Map(caps.map((c) => [c.capability_id, capabilityHash(c, businessRef)]));
 
   // BAP discovery: only schema-known fields survive (must-ignore the rest).
   const businessAgent = {
     bap_version: "0.1", protocol_versions: ["0.1"],
     business: pick(m.business, ["legal_name","display_name","domain","identifiers","service_areas"]),
     signing_keys: m.signing_keys.map((k) => pick(k, ["key_id","algorithm","public_key","use","status","valid_from","valid_until","revoked_at","revocation_reason"])),
-    endpoints: pick(ep, ["connect","capabilities","actions","conversation","webhooks","keys"]),
+    endpoints: pick(ep, ["connect","capabilities","actions","conversation","webhooks","keys","events","grants","openapi"]),
+    capabilities: caps.map((c) => ({
+      capability_id: c.capability_id, version: c.version,
+      capability_hash: capHashes.get(c.capability_id),
+    })),
     supported_action_types: actionTypes,
     ...(profiles.length ? { vertical_profiles: profiles } : {}),
     conformance_level: m.conformance_level,
@@ -132,7 +728,7 @@ export function compileManifest(m) {
       ...(isObj(m.policies.rate_limits) ? { rate_limits: pick(m.policies.rate_limits, ["requests_per_minute","burst"]) } : {}),
     },
     ...(Array.isArray(m.verification_claims) && m.verification_claims.length
-      ? { verification_claims: m.verification_claims.map((c) => pick(c, ["claim","issuer","evidence_url","expires_at"])) } : {}),
+      ? { verification_claims: m.verification_claims.map((c) => pick(c, ["claim","issuer","subject","evidence_url","issued_at","expires_at","details","issuer_signature"])) } : {}),
     human_fallback: pick(m.human_fallback, ["url","support_email","support_phone"]),
     updated_at: m.updated_at,
     signature: m.discovery_signature ?? {
@@ -143,25 +739,56 @@ export function compileManifest(m) {
       "org.businessagentprotocol.manifest": {
         compiled_from: "capability-manifest/0.1",
         capabilities: caps.map((c) => c.capability_id),
-        bindings: ["bap","pap","a2a","mcp","ucp"],
+        bindings: ["bap","pap","a2a","mcp","openapi","ucp"],
       },
       ...(isObj(m.extensions) ? m.extensions : {}),
     },
   };
 
   // PAP poppy.json, following adapters/pap/poppy.example.json.
+  // Shape verified against the upstream kit validator offline
+  // 2026-12-20, 8 pass / 0 fail (docs/CONFORMANCE-BY-BINDING.md §2): agent.protocols
+  // entries are {type, endpoint, description} objects, apis entries carry
+  // a description, and each extension is a list of {version: string, ...}
+  // entries. supported_versions is omitted: it maps *other* versions to
+  // that version's document on this same host, not to the spec.
+  const papScopes = uniqSorted(bindings.pap?.oauth_scopes ?? []);
+  const papScopeDetails = bindings.pap?.oauth_scope_details ?? {};
   const poppy = {
     protocol_version: "1.0",
-    supported_versions: { "1.0": "https://personalagentprotocol.org/docs/1.0/spec" },
     organization: { name: displayName, domain, ...(m.business.logo_uri ? { logo_uri: m.business.logo_uri } : {}) },
-    agent: { protocols: [ep.agent] },
-    apis: [{ type: "openapi", url: ep.openapi }, { type: "mcp", url: ep.mcp }],
-    auth: { issuer: ep.oauth_issuer },
+    agent: { protocols: [{
+      type: "poppy", endpoint: ep.agent,
+      description: m.business.description ?? `${displayName} business agent: ${caps.map((c) => c.title).join("; ")}`,
+    }] },
+    apis: [
+      { type: "openapi", url: ep.openapi, description: `${displayName} structured actions (BAP capabilities) as OpenAPI` },
+      { type: "mcp", url: ep.mcp, description: `${displayName} structured actions (BAP capabilities) as MCP tools` },
+    ],
+    auth: {
+      issuer: ep.oauth_issuer,
+      // PAP 1.0 spec 3.1: scope descriptions + hints (most consequential
+      // operation per scope), from bindings.pap.oauth_scope_details.
+      ...(papScopes.length ? {
+        scopes: Object.fromEntries(papScopes.map((sc) =>
+          [sc, papScopeDetails[sc]?.description ?? sc])),
+        ...(papScopes.some((sc) => papScopeDetails[sc]) ? {
+          scope_hints: Object.fromEntries(papScopes
+            .filter((sc) => papScopeDetails[sc])
+            .map((sc) => [sc, {
+              changes: papScopeDetails[sc].changes,
+              personal_data: papScopeDetails[sc].personal_data,
+            }])),
+        } : {}),
+      } : {}),
+    },
     tasks: { endpoint: ep.tasks },
     web: { browser_session_endpoint: ep.browser_session },
     extensions: {
-      operations: { version: 3 },
-      "businessagentprotocol.org/bap": {
+      operations: [{ version: "3" }],
+      "businessagentprotocol.org/bap": [{
+        version: "1",
+        endpoint: `${base}/.well-known/business-agent.json`,
         bap_versions: ["0.1"],
         discovery_url: `${base}/.well-known/business-agent.json`,
         endpoints: { capabilities: ep.capabilities, actions: ep.actions },
@@ -172,10 +799,10 @@ export function compileManifest(m) {
         approval: { binding: "commitment_hash", operations_mapping: true },
         session: {
           guest_allowed: bindings.pap?.guest_allowed ?? true,
-          oauth_scopes: uniqSorted(bindings.pap?.oauth_scopes ?? []),
+          oauth_scopes: papScopes,
           pap_session_required: true,
         },
-      },
+      }],
     },
   };
 
@@ -207,13 +834,14 @@ export function compileManifest(m) {
           binding_quote: c.commitment.binding_quote,
           approval_requirement: c.approval_requirement,
           approval_binding: "commitment_hash",
+          capability_hash: capHashes.get(c.capability_id),
           discovery_url: `${base}/.well-known/business-agent.json`,
         },
       },
     })),
     securitySchemes: { oauth2: { type: "oauth2", flows: { authorizationCode: {
       authorizationUrl: `${ep.oauth_issuer}/authorize`, tokenUrl: `${ep.oauth_issuer}/token`,
-      scopes: Object.fromEntries(uniqSorted(bindings.pap?.oauth_scopes ?? []).map((s) => [s, s])),
+      scopes: Object.fromEntries(papScopes.map((s) => [s, papScopeDetails[s]?.description ?? s])),
     } } } },
     supportsAuthenticatedExtendedCard: false,
   };
@@ -237,7 +865,8 @@ export function compileManifest(m) {
         openWorldHint: true,
       },
       _meta: { "org.businessagentprotocol": {
-        capability_id: c.capability_id, action_type: c.action_type,
+        capability_id: c.capability_id, version: c.version, action_type: c.action_type,
+        capability_hash: capHashes.get(c.capability_id),
         approval_requirement: c.approval_requirement, binding_quote: c.commitment.binding_quote,
         endpoints: { capabilities: ep.capabilities, actions: ep.actions },
       } },
@@ -275,8 +904,11 @@ export function compileManifest(m) {
     },
   };
 
+  const openapi = buildOpenApi(m, caps, { base, ep, displayName, capHashes });
+
   return {
     "business-agent.json": businessAgent,
+    "openapi.json": openapi,
     "poppy.json": poppy,
     "agent-card.json": agentCard,
     "mcp-tools.json": mcpTools,
