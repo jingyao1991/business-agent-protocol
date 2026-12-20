@@ -12,9 +12,12 @@ import {
   canonicalize,
   commitmentHash,
   generateKeyPair,
+  isKeyUsableForDocument,
+  keyPolicyViolation,
   sign,
   verify,
 } from "../src/index.ts";
+import type { SigningKey } from "../src/index.ts";
 
 let passed = 0;
 function assert(cond: boolean, message: string): void {
@@ -60,6 +63,56 @@ function unitChecks(): void {
   const doc = sign({ hello: "world", n: 42 }, key);
   assert(verify(doc, key.public_key), "sign/verify round-trip (Ed25519)");
   assert(!verify({ ...doc, n: 43 }, key.public_key), "tampered document fails verification");
+}
+
+function keyPolicyChecks(): void {
+  console.log("Unit: signing-key status policy (no server)");
+  const base: SigningKey = {
+    key_id: "biz-2026-01",
+    algorithm: "Ed25519",
+    public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    status: "active",
+  };
+  const signedAt = "2026-06-01T00:00:00.000Z";
+  const usable = (key: SigningKey, kind: "discovery" | "quote" | "receipt" | "lifecycle", at = signedAt) =>
+    isKeyUsableForDocument(key, at, kind);
+
+  assert(usable(base, "discovery") && usable(base, "quote") && usable(base, "receipt"),
+    "active key verifies live and archival documents");
+  const pending = { ...base, status: "pending" as const };
+  assert(!usable(pending, "discovery") && !usable(pending, "quote") &&
+    !usable(pending, "receipt") && !usable(pending, "lifecycle"),
+    "pending key verifies nothing");
+  for (const status of ["retiring", "retired"] as const) {
+    const key = { ...base, status, valid_until: "2026-06-01T00:00:00.000Z" };
+    assert(!usable(key, "discovery") && !usable(key, "quote"),
+      `${status} key must not sign live discovery/quote`);
+    assert(usable(key, "receipt") && usable(key, "lifecycle"),
+      `${status} key verifies archival docs signed at valid_until`);
+    assert(!usable(key, "receipt", "2026-06-01T00:00:01.000Z"),
+      `${status} key rejects archival docs signed after valid_until`);
+    assert(usable({ ...base, status }, "receipt", "2030-01-01T00:00:00.000Z"),
+      `${status} key without valid_until verifies archival docs`);
+  }
+  const revoked = {
+    ...base,
+    status: "revoked" as const,
+    revoked_at: "2026-06-02T00:00:00.000Z",
+    revocation_reason: "compromise" as const,
+  };
+  assert(!usable(revoked, "discovery") && !usable(revoked, "quote"),
+    "revoked key must not sign live discovery/quote");
+  assert(usable(revoked, "receipt") && usable(revoked, "lifecycle"),
+    "revoked key verifies archival docs signed before revoked_at");
+  assert(!usable(revoked, "receipt", "2026-06-02T00:00:00.000Z") &&
+    !usable(revoked, "receipt", "2026-06-03T00:00:00.000Z"),
+    "revoked key rejects archival docs signed at/after revoked_at");
+  assert(!usable({ ...base, status: "revoked" as const }, "receipt"),
+    "revoked key without revoked_at verifies nothing");
+  assert(!isKeyUsableForDocument(revoked, undefined, "receipt"),
+    "revoked key rejects archival docs with no signed_at");
+  assert(keyPolicyViolation(pending, signedAt, "quote")?.includes("pending") ?? false,
+    "keyPolicyViolation explains the rejection");
 }
 
 async function lifecycle(base: string): Promise<void> {
@@ -157,6 +210,7 @@ async function lifecycle(base: string): Promise<void> {
 
 async function main(): Promise<void> {
   unitChecks();
+  keyPolicyChecks();
   const port = 20000 + Math.floor(Math.random() * 20000);
   const base = `http://127.0.0.1:${port}`;
   const serverPath = fileURLToPath(new URL("../../../reference/typescript/src/server.ts", import.meta.url));
