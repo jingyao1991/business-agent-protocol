@@ -67,6 +67,17 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   business server + agent client.
 - [conformance/](conformance/): public conformance suite/validator, L1–L4.
 - [examples/](examples/): example discovery documents and action flows.
+- [kit/SKILL.md](kit/SKILL.md): agent-executable implementation skill —
+  survey, level choice, keys, lifecycle, validate, report; plus
+  checklist.md and report-template.md. Start here to implement BAP.
+- [sdk/typescript/](sdk/typescript/): zero-dependency TypeScript SDK,
+  signing/verification, hash-bound approval (18/18 checks).
+- [sdk/python/](sdk/python/): stdlib-only Python SDK, canonicalization
+  and Ed25519 verification (24/24 checks).
+- [adapters/](adapters/): PAP session mapping, MCP bridge.
+- [registry/](registry/): verified-registry prototype — verified-only
+  listings, signed 90-day expiring badges, re-verification, suspension
+  (32/32 checks). Prototype only, not a hosted service.
 - [research/](research/): PAP deep dive, market landscape, adoption strategy.
 
 ## Notes for agents implementing BAP

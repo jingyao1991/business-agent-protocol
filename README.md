@@ -9,8 +9,11 @@ browser.**
 > Started 2026-12-19. There are **no adopters yet** and the spec will change.
 > What exists today: a core spec draft, research, JSON Schemas (validated
 > 17/17), a TypeScript reference implementation (business server + agent
-> client), and an independent conformance validator passing 27/27 checks
-> at L4 against it, with live responses validated 38/38 against the schemas.
+> client), an independent conformance validator passing 27/27 checks
+> at L4 against it (live responses validated 38/38 against the schemas),
+> TypeScript and Python SDKs, an agent-executable implementation kit,
+> PAP/MCP adapters, and a verified-registry prototype with signed,
+> expiring badges.
 > If you build appointment/reservation software or personal agents, we want
 > your criticism before this hardens. See [Status](#status) and
 > [How to contribute](#how-to-contribute).
@@ -242,8 +245,11 @@ self-declared once and forgotten.
 > ⚠️ Draft 0.1: interfaces will change. Build to learn and to shape the
 > spec, not yet to depend on it in production.
 
-**Businesses / vertical SaaS** — the fastest path is the reference
-implementation, then the conformance suite:
+**Businesses / vertical SaaS** — if a coding agent is doing the work,
+point it at [kit/SKILL.md](kit/SKILL.md): an agent-executable
+implementation skill (survey → level choice → keys → lifecycle →
+validate → report, with a checklist and report template). Otherwise the
+fastest path is the reference implementation, then the conformance suite:
 
 1. Read [spec/CORE.md](spec/CORE.md) (15 minutes) and
    [spec/OVERVIEW.md](spec/OVERVIEW.md).
@@ -259,8 +265,11 @@ implementation, then the conformance suite:
 discover → verify signature → propose → render the exact commitment for
 approval → execute idempotently → store and verify the receipt. The
 reference client in [reference/typescript/](reference/typescript/) and the
-examples in [examples/](examples/) show the flow end to end. Agents can also
-read [llms.txt](llms.txt) for a compact map of this repo.
+examples in [examples/](examples/) show the flow end to end — or start from
+the zero-dependency SDKs in [sdk/typescript/](sdk/typescript/) and
+[sdk/python/](sdk/python/), which verify signatures and refuse
+hash-mismatched approvals locally. Agents can also read
+[llms.txt](llms.txt) for a compact map of this repo.
 
 **Everyone** — if the spec is ambiguous, that's a bug in the spec. File an
 issue; ambiguity reports from implementers are the most valuable contribution
@@ -276,6 +285,11 @@ right now.
 | [schemas/](schemas/) | JSON Schemas: capability, quote/commitment, approval, receipt, lifecycle, dispute bundle |
 | [reference/typescript/](reference/typescript/) | Reference implementation — business server + agent client |
 | [conformance/](conformance/) | Public conformance test suite and validator (L1–L4) |
+| [kit/](kit/) | Agent-executable implementation skill, checklist, report template |
+| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (18/18 lifecycle checks) |
+| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (24/24 lifecycle checks) |
+| [adapters/](adapters/) | PAP session mapping and MCP bridge |
+| [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges (32/32 checks) |
 | [examples/](examples/) | Example discovery documents and action flows |
 | [research/](research/) | PAP deep dive, market landscape, adoption strategy |
 | [ROADMAP.md](ROADMAP.md) | Thesis, wedge, build sequence, risks |
@@ -286,8 +300,11 @@ right now.
 
 - **Draft 0.1, published for discussion.** Core spec, positioning, and
   research are in this repo, along with validated JSON Schemas, a
-  TypeScript reference implementation, and a conformance validator
-  (27/27 at L4 against the reference server).
+  TypeScript reference implementation, a conformance validator
+  (27/27 at L4 against the reference server), TypeScript/Python SDKs,
+  an implementation kit, PAP/MCP adapters, and a verified-registry
+  prototype. SDKs are not yet published to npm/PyPI, and the registry
+  is a prototype (in-memory store), not a hosted service.
 - **No adopters yet.** No business runs BAP in production, no agent platform
   has committed to it, and nothing here is a standard until independent
   implementations interoperate. We'd rather say that plainly than inflate it.
@@ -320,9 +337,10 @@ nobody's moat:
   intent is to hand governance to a neutral foundation, as MCP, A2A, and
   AP2 did. That commitment is stated now, while it's cheap, so it can be
   held against us later.
-- **Verified, not listed:** any future registry re-tests conformance
-  periodically; badges expire. No pay-to-list, no logo walls of
-  non-implementers.
+- **Verified, not listed:** the registry prototype only lists businesses
+  that pass live conformance probing; badges are signed, expire after
+  90 days, and lapse or suspend on failed re-verification. No
+  pay-to-list, no pay-to-rank, no logo walls of non-implementers.
 
 ## How to contribute
 
