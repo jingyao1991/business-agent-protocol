@@ -71,7 +71,7 @@ _Attach full outputs; summaries without evidence don't count._
 
 - **Canonicalization test vector:** _pass/fail —
   `0e1e89e485cab9c2e2312054c4b6a3c20e9ae8f48a512c754cdeb3f6249047d8`_
-- **`tools/validate_schemas.py`:** _e.g. 17/17_
+- **`tools/validate_schemas.py`:** _e.g. 22/22_
 - **Conformance validator:** _command, base URL (sandbox/production),
   `--require` level, exit code, checks passed/total, validator version,
   date; attach `--json` output_

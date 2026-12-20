@@ -16,8 +16,11 @@ conformance validator, not with assertions.
 > before 1.0. Implement behind a feature flag / separate routes, pin the
 > version you implemented (`0.1`), and tell the business owner all of this
 > up front. What is solid today: normative JSON Schemas, a reference
-> implementation, and an independent validator that passes 27/27 checks at
-> L4 against it. Legal review of the liability defaults is still open
+> implementation, and an in-repo validator (shares no code with the
+> reference server; self-tested, not certification) that passes
+> 31/31 checks at L4 against it. Zero independent implementations;
+> payments in the examples are simulated only (no live rails). The reference demo and validator need Node ≥ 22.6
+> (native TypeScript type stripping); no `npm install` anywhere. Legal review of the liability defaults is still open
 > (`spec/PAYMENTS-AND-LIABILITY.md` §10) — do not present the defaults as
 > legal advice.
 
@@ -31,7 +34,7 @@ fetch the repo: <https://github.com/jingyao1991/business-agent-protocol>
 | Lifecycle, actors, conformance levels | `spec/CORE.md` |
 | Exact wire shapes (normative) | `schemas/*.schema.json`, index in `schemas/README.md` |
 | Exact bytes hashed/signed | `spec/CANONICALIZATION.md` (single definition) |
-| Identity, keys, trust tiers, abuse | `spec/TRUST-AND-IDENTITY.md` |
+| Identity, keys, attestation tiers T0–T4, abuse | `spec/TRUST-AND-IDENTITY.md` |
 | Payments, refunds, liability defaults | `spec/PAYMENTS-AND-LIABILITY.md` |
 | What the user sees/approves | `spec/APPROVAL-UX.md` |
 | Events, webhooks, status polling | `spec/EVENTS-AND-LIFECYCLE.md` |
@@ -58,7 +61,13 @@ instead of guessing — ambiguity is a spec bug.
    declared `data_required` says otherwise.
 3. **Quotes are binding.** A signed quote's price/terms are honored until
    `expires_at`. Repricing after approval is a conformance failure and,
-   under the draft liability defaults, the business's loss.
+   under the draft liability defaults, the business's loss. Note the
+   limit: "binding" is a protocol/conformance commitment — whether a
+   signed quote is a legally enforceable offer (and approval a legal
+   acceptance) by jurisdiction is still open legal review
+   (`spec/PAYMENTS-AND-LIABILITY.md` §10), not legal advice. Tell the
+   business owner exactly that; don't sell the quote as a court-tested
+   contract.
 4. **Executed amount never exceeds the approved cap.** Enforce
    `payment.amount_cap` at execute; reject, don't partially charge, on
    mismatch.
@@ -332,22 +341,31 @@ prove against the test vector before anything else:
 
 ## Step 6 — Validate, fix, re-validate
 
+Run this sequence as-is from the **BAP repo root** (Node ≥ 22.6; the
+demo runs in about a second). It is copy-paste safe: step 1 runs in a
+subshell so it does not strand your shell in `reference/typescript/`
+for the validator commands after it — the old `cd … && bash demo.sh`
+form broke exactly that.
+
 ```bash
 # 0. Schemas/examples sanity (from BAP repo root)
-python3 tools/validate_schemas.py            # expect 17/17
+python3 tools/validate_schemas.py            # expect 22/22
 
 # 1. Reference demo — see green before debugging your own server
-cd reference/typescript && bash demo.sh       # client lifecycle + validator L4
+#    (subshell: your working directory stays at the repo root)
+(cd reference/typescript && bash demo.sh)    # client lifecycle + validator 31/31 at L4
 
-# 2. Your server, sandbox first (validator books then cancels for real)
-node conformance/validate.mjs <base-url> --require L3   # your target level
-node conformance/validate.mjs <base-url> --require L3 --json > report.json
+# 2. Your server, sandbox first (validator books then cancels for real).
+#    Point BASE_URL at your sandbox; L3 = your target level from Step 1.
+BASE_URL=http://127.0.0.1:8787
+node conformance/validate.mjs "$BASE_URL" --require L3
+node conformance/validate.mjs "$BASE_URL" --require L3 --json > report.json
 
 # 3. Full schema validation of every live response
-python3 tools/validate_live.py <base-url>    # expect all checks pass
+python3 tools/validate_live.py "$BASE_URL"   # expect all checks pass (38/38 vs reference)
 ```
 
-The validator (27 checks, zero dependencies, shares no code with the
+The validator (31 checks, zero dependencies, shares no code with the
 reference server) checks, cumulatively: L1 signed discovery + identity +
 endpoints + policies; L2 typed capabilities, binding quote, hash/signature
 verification, **wrong-hash approval rejected**, correct approval accepted

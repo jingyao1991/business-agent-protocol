@@ -114,8 +114,10 @@ Record evidence (command output, URLs, dates) in
 
 ## 6. Verification
 
-- [ ] `python3 tools/validate_schemas.py` → 17/17
-- [ ] Reference demo seen green: `cd reference/typescript && bash demo.sh`
+- [ ] `python3 tools/validate_schemas.py` → 22/22 (from BAP repo root)
+- [ ] Reference demo seen green (Node ≥ 22.6, ~1s):
+      `(cd reference/typescript && bash demo.sh)` — subshell, so later
+      validator commands still run from the repo root
 - [ ] `node conformance/validate.mjs <sandbox-url> --require <target>`
       → exit 0; `--json` report saved
 - [ ] `python3 tools/validate_live.py <sandbox-url>` → all checks pass
