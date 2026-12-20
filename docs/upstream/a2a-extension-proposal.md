@@ -94,8 +94,10 @@ the namespaced extension object in the quote.
   must-ignore except price/consent/safety-bearing unknowns):
   `schemas/*.schema.json`
 - Appointments profile + examples: `profiles/appointments/`
-- A2A adapter (zero-dependency, seller + reference e2e, 35/35):
-  `adapters/a2a/README.md`, `server.mjs`, `test.mjs`
+- A2A adapter (zero-dependency, seller + reference e2e, 37/37;
+  official `@a2a-js/sdk` 1.3.0 client interop 2026-12-20, 1.0 +
+  v0.3 compat transports): `adapters/a2a/README.md`, `server.mjs`,
+  `test.mjs`, `interop-sdk.mjs`
 - Manifest compiler emitting Agent Card + poppy.json + MCP tools +
   UCP profile from one model: `tools/compile_manifest.mjs`,
   `docs/MANIFEST.md`
