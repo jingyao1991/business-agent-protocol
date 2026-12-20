@@ -56,8 +56,19 @@ def _canonical_text(value: Any) -> str:
     if isinstance(value, bool):  # unreachable; kept for clarity
         raise TypeError("boolean handled above")
     if isinstance(value, int):
+        if abs(value) > 2**53 - 1:
+            raise ValueError(
+                "integers outside the safe range +/-(2^53-1) MUST NOT appear "
+                "in signed/hashed BAP objects (spec/CANONICALIZATION.md section 1)"
+            )
         return str(value)  # plain decimal; -0 is 0 in Python
     if isinstance(value, float):
+        # An integral float on the wire (4500.0) is the integer 4500 under
+        # JCS/ECMAScript number semantics and canonicalizes as such; JS
+        # implementations cannot distinguish it. Non-integral or unsafe
+        # values reject identically everywhere.
+        if value.is_integer() and abs(value) <= 2**53 - 1:
+            return str(int(value))
         raise ValueError(
             "non-integer numbers MUST NOT appear in signed/hashed BAP objects; "
             "use integer minor units (spec/CANONICALIZATION.md section 1)"
