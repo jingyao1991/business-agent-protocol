@@ -373,6 +373,71 @@ Analytics is a retention feature, not a data business. Selling or
 pooling brand/customer data would violate the pitch and the spec's data
 minimization; it is contractually excluded.
 
+### 4.8 Domain-control proof before delegation
+
+Implemented in the gateway prototype (`gateway/server.mjs`, tested by
+`gateway/domain-control.test.mjs`). Production is the default: a tenant
+cannot claim a domain — and an unverified tenant restored from state is
+not served or listed — until domain control is proven. The only bypass
+is the explicit `GATEWAY_DEV_MODE=1` flag for local demos/fixtures; it is
+refused when `NODE_ENV=production`, dev tenants carry
+`domain_control.status: "unverified"` and no `domain_control`
+verification claim in discovery, and production also requires
+`GATEWAY_ADMIN_TOKEN`.
+
+Flow:
+
+1. Operator: `POST /admin/domain-challenges {domain, method}` where
+   `method` is `dns_txt` (default) or `well_known`. The response shows a
+   256-bit token **once**, with exact publication instructions. Only its
+   SHA-256 hash is stored (including in the append-only state file).
+2. Brand publishes either:
+   - DNS TXT at `_business-agent-challenge.<domain>` with value
+     `business-agent-domain-verification=<token>`, or
+   - HTTPS `/.well-known/business-agent-challenge.txt` on the claimed
+     domain with that value (or the bare token) as the body. Redirects
+     are not proof; the claimed domain must serve it directly.
+3. Operator: `POST /admin/domain-challenges/:challenge_id/verify`. The
+   gateway resolves DNS TXT (chunked records reassembled) or fetches the
+   well-known file (5s timeout, 16 KiB cap, non-public resolved
+   addresses refused as an SSRF guard).
+4. Operator onboards with `domain_challenge_id` in the
+   `POST /admin/brands` body. Challenges are bound to one domain +
+   method + gateway, expire after 24 hours by default
+   (`GATEWAY_DOMAIN_CHALLENGE_TTL_MS`), allow a bounded number of verify
+   attempts (`GATEWAY_DOMAIN_CHALLENGE_MAX_ATTEMPTS`, default 10), and
+   are **consumed atomically with onboarding** in the same durable state
+   record — replay, cross-domain use, and restart resurrection all fail.
+   For a pre-existing unverified tenant (dev-mode or legacy state),
+   verification instead attaches proof to that tenant and consumes the
+   challenge in one record.
+5. Proof is recorded on the tenant (`domain_control: {status, method,
+   verified_at, reverify_by, challenge_id, evidence}`), published in
+   discovery as a `domain_control` verification claim expiring at
+   `reverify_by` (90 days; re-prove quarterly), and surfaced in
+   `/discover` and admin summaries. After `reverify_by`, production
+   serving/listing stops until a fresh challenge is verified.
+
+What this proves — and does not: control of DNS or the HTTPS origin at
+verification time. It does **not** prove legal identity, trademark
+rights, licence/insurance, or catalog truth; those are higher
+attestation tiers (§5) plus the signed delegation contract and
+countersignature still required before real money (§4.4, §6).
+
+Testability: `GATEWAY_DOMAIN_VERIFICATION_MOCK=1` plus
+`GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE=<path>` injects a mock resolver.
+The JSON file is re-read on every verification, so a test issues a
+challenge, writes the evidence a brand would publish
+(`{dns_txt: {"_business-agent-challenge.example.com": [["business-agent-domain-verification=…"]]},
+well_known: {"example.com": "…"}}`), then verifies. Mock mode is refused
+under `NODE_ENV=production`.
+
+Residual production hardening: pin the validated public IP for the
+well-known fetch (SNI/Host preserved) to close the DNS-rebinding TOCTOU
+window between address check and fetch; add challenge-issuance rate
+limits/audit log per operator; alert before `reverify_by`; and treat a
+domain transfer or DNS-provider change as a re-verification trigger.
+
 ## 5. Trust model
 
 Layered per TRUST-AND-IDENTITY: TLS + signed discovery on the brand
@@ -437,10 +502,11 @@ Design-partner onboarding is concierge; self-serve comes later. The
    privilege: read catalog/inventory, create orders, read fulfilment).
    Initial catalog sync; map structured attributes; flag missing data
    (weights for shipping, shade variants, ingredient lists).
-3. **Identity (30 min).** Generate brand key (option 1 or 2, §4.4);
-   publish brand-signed discovery document with gateway delegation
-   (shape A or B, §4.1); verify from outside: domain match, signature,
-   delegation scope.
+3. **Identity (30 min).** Prove domain control (§4.8: DNS TXT or
+   well-known challenge, consumed by onboarding); generate brand key
+   (option 1 or 2, §4.4); publish brand-signed discovery document with
+   gateway delegation (shape A or B, §4.1); verify from outside: domain
+   match, signature, delegation scope.
 4. **Policy configuration (30 min).** Quote hold duration, proof-of-intent
    rung, rate limits, free-cancel window, refund SLA, support route,
    human fallback URL. Defaults from the beauty profile; brand approves
@@ -550,7 +616,8 @@ failure. Not lock-in — portability is contractual.
 - Shopify + manual catalog sync; WooCommerce next.
 - Per-brand endpoint at L3 (discoverable, quotable, transactable) with
   cancel/status; support/dispute evidence to reach L4 where feasible.
-- Brand-signed discovery + delegation (shapes A/B), key custody options
+- Domain-control proof before delegation (§4.8, implemented);
+  brand-signed discovery + delegation (shapes A/B), key custody options
   1–2, rotation/revocation runbook.
 - Payments on brand's stack, cap/hash binding, deposit-then-balance,
   auto-refund on failure; order write-back + fulfilment webhooks.
