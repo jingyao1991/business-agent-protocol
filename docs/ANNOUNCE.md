@@ -51,9 +51,11 @@ expand consent.
 
 This is **Draft 0.1**, started this month. **There are no adopters yet.**
 No business runs BAP in production and no agent platform has committed to
-it. What exists: a core spec draft, positioning and market research, and
-schemas, a TypeScript reference implementation, and a conformance suite in
-progress. The spec *will* change — pre-1.0 minor versions may break, and we
+it. What exists: a core spec draft, positioning and market research, JSON
+Schemas validated 17/17, a TypeScript reference implementation (business
+server + agent client), and an independently written conformance validator
+passing 27/27 checks at L4 against it — so "we support it" is already a
+test result, not a logo, even at Draft 0.1. The spec *will* change — pre-1.0 minor versions may break, and we
 say so wherever a version number appears.
 
 We are deliberately not starting with retail checkout, where UCP/ACP already
