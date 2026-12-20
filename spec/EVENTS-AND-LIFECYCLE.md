@@ -180,6 +180,20 @@ require the conversation channel or a human UI for either.
 - Payload size: events are notifications, not data dumps. Envelope SHOULD
   stay under 64 KB; large attachments are referenced by signed URL.
 
+- Dead-lettering: after the retry window the business MUST retain the
+  event in an operator-visible dead-letter state (attempt history, last
+  error) with a redrive path, rather than dropping it; retention/replay
+  (§8) still applies. Redrive reuses the same `event_id`/envelope so
+  receiver dedup covers it.
+
+> Implementation note (Draft 0.1): the hosted gateway's brand order
+> webhooks (`gateway/`) implement this section's delivery semantics —
+> backoff schedule above, jitter, Retry-After floor, dead-letter +
+> redrive, restart resume from persisted attempt state — proven by
+> `conformance/webhook-retry.mjs`. Subscription registration/challenge
+> (§4) and replay (§8) for PA endpoints are not yet implemented anywhere;
+> status polling (§9) remains the floor.
+
 ## 6. Signing, authentication, replay protection
 
 ### 6.1 Business → PA (events)

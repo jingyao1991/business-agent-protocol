@@ -209,11 +209,14 @@ record hash-chained events and expose them via status.
 
 What is premature:
 
-- **No webhook has ever been delivered.** Subscription registration,
-  endpoint challenge, retry schedule, dead-letter behavior,
-  signature verification on receipt, ordering/dedup/gap handling at
-  a real receiver: all unimplemented. The push half of the protocol
-  is currently a polling protocol with aspirations.
+- **PA-facing push is still unimplemented.** Gateway→brand order
+  webhooks are delivered with retry/backoff, dead-letter + redrive, and
+  restart resume (`conformance/webhook-retry.mjs`), and a reference
+  receiver's signature/dedup/freshness checks are fault-tested
+  (`conformance/faults.mjs`). But subscription registration, endpoint
+  challenge, replay endpoint, and ordering/gap handling for PA
+  subscriptions (EVENTS §4/§7/§8) remain unimplemented: for personal
+  agents this is still a polling protocol with aspirations.
 - **SSRF surface**: business → PA webhook URLs and PA → business
   subscription endpoints are attacker-controlled URLs; the registry
   prototype already needed SSRF guards for discovery fetch. Event
