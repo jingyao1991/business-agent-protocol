@@ -19,7 +19,8 @@ import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, ver
 
 const args = process.argv.slice(2);
 const base = (args.find((a) => !a.startsWith("--")) ?? "").replace(/\/$/, "");
-const requireLevel = (args[args.indexOf("--require") + 1] ?? "L4").toUpperCase();
+const requireIdx = args.indexOf("--require");
+const requireLevel = (requireIdx >= 0 ? args[requireIdx + 1] ?? "L4" : "L4").toUpperCase();
 const asJson = args.includes("--json");
 if (!base) {
   console.error("usage: node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json]");
@@ -35,12 +36,32 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // --- independent canonical-JSON + signature verification -------------------
 // BAP canonical form (spec/CANONICALIZATION.md): RFC 8785 (JCS) restricted
 // to the subset signed objects use — sorted keys, no whitespace, integers.
-function canonical(v) {
-  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
-  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
-  return "{" + Object.entries(v).filter(([, x]) => x !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([k, x]) => JSON.stringify(k) + ":" + canonical(x)).join(",") + "}";
+function canonical(value) {
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new Error("non-integer or unsafe number in signed/hashed object");
+    return String(value);
+  }
+  if (typeof value === "string") {
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = value.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("lone surrogate in signed/hashed object");
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) throw new Error("lone surrogate in signed/hashed object");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (typeof value === "object") {
+    const entries = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return "{" + entries.map(([k, v]) => canonical(k) + ":" + canonical(v)).join(",") + "}";
+  }
+  throw new Error("value is not canonicalizable JSON");
 }
 const sha256Hex = (v) => createHash("sha256").update(canonical(v), "utf8").digest("hex");
 // commitment_hash = {algorithm:"sha-256", value: SHA-256 hex of canonical

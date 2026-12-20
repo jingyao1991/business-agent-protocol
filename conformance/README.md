@@ -60,6 +60,41 @@ for registries/badges.
 For full JSON-Schema validation of every live response (not just the
 conformance checks), run `python3 tools/validate_live.py <base-url>`.
 
+## Adversarial robustness harness
+
+`adversarial.mjs` is the hostile counterpart to the validator: it attacks
+a business endpoint and requires every attack to be rejected safely with a
+taxonomy error (HTTP 4xx, never 5xx) and without state corruption — no
+extra orders/receipts, inventory and booked slots exactly as the
+legitimate flow left them, server healthy afterwards.
+
+```bash
+node adversarial.mjs --self-test          # spawn reference + seller + gateway tenant, attack all (CI)
+node adversarial.mjs --target reference   # or: --target seller | --target gateway
+node adversarial.mjs <base-url> [--json]  # attack an external endpoint
+```
+
+Attacks include: approval replay (exact resubmit, nonce reuse, approval_id
+reuse), approval reuse after execution and after cancellation, quote
+tampering (price / commitment_hash / signature, client-side verification
+plus server rejection), expired quote (self-test spawns a short-TTL
+instance via the servers' `BAP_QUOTE_TTL_MS` test hook) and expired /
+future-dated / outliving approvals, wrong approver (second approval for a
+quote, approval for quote A executing quote B), double execution with
+different idempotency keys (sequential and concurrent), idempotency-key
+reuse with a different payload, cancel-after-cancel (no double
+refund/restock, no freeing a rebooked slot), oversized (>256 KiB, expects
+413) / malformed / non-object JSON, missing fields, unknown capability,
+capability-parameter abuse (out-of-range, wrong types, merged-quantity
+overflow, unknown fields), data over-collection (consented fields beyond
+`data_required`, raw identity in `approver`, raw card number as
+`token_reference`), forged lifecycle events and receipts (client-side
+signature/hash-chain verification), and prototype-pollution attempts.
+
+Against an external base URL the expired-quote attacks are skipped (quote
+TTL is server-chosen); everything else runs. Like the validator, it
+creates and cancels real example orders — sandbox only.
+
 The validator books and then cancels a real (example) appointment using the
 capability's reference-extension `example_input`, with a randomized future slot — run it
 against production endpoints only if that side effect is acceptable, or

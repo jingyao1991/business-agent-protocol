@@ -1,1 +1,19 @@
-{"bin":{"bap-validate":"./validate.mjs"},"description":"Zero-dependency conformance validator for the Business Agent Protocol (L1-L4).","engines":{"node":">=18"},"license":"Apache-2.0","name":"business-agent-protocol-conformance","private":true,"type":"module","version":"0.1.0"}
+{
+  "bin": {
+    "bap-validate": "./validate.mjs",
+    "bap-adversarial": "./adversarial.mjs"
+  },
+  "description": "Zero-dependency conformance validator (L1-L4) and adversarial robustness harness for the Business Agent Protocol.",
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "Apache-2.0",
+  "name": "business-agent-protocol-conformance",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "validate": "node validate.mjs",
+    "adversarial": "node adversarial.mjs --self-test"
+  }
+}
