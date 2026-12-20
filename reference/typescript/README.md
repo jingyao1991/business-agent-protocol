@@ -71,10 +71,24 @@ validator re-implements these rules independently and verifies both, and
 `tools/validate_live.py` validates every live response against
 [`schemas/`](../../schemas/) — the normative wire shapes.
 
+## Signing keys
+
+Persistent via `BAP_KEY_FILE` (generated once, `0600`, outside the repo) or
+`BAP_PRIVATE_KEY_PEM` (KMS/secret-manager injection); `BAP_KEY_ID` names the
+first key. Neither set = ephemeral dev key with a stderr warning. Rotate /
+revoke with `tools/rotate_key.mjs`, then restart — discovery publishes
+retiring/revoked keys so old receipts still verify. See
+[`docs/KEY-CUSTODY.md`](../../docs/KEY-CUSTODY.md).
+
 ## Deliberate simplifications
 
-In-memory state, ephemeral signing key per process start (`BAP_KEY_ID` names
-it), simulated approval surface and test-card payment authorization, no
-OAuth account linking (guest flow only). These are the seams where a
-production implementation plugs in persistence, key management, a real
-approval UX, and a payment provider — the wire semantics stay the same.
+State is in-memory by default; set `BAP_STATE_FILE=/path/state.jsonl` for
+append-only JSONL persistence (one fsynced transaction record per mutation,
+replayed on startup; quotes/approvals/consumed approvals/receipts/
+idempotency/booked slots/events survive SIGKILL, torn final line truncated).
+The state file also holds the signing key — created `0600`, protect it like
+a secret; explicit `BAP_KEY_FILE`/`BAP_PRIVATE_KEY_PEM` custody supersedes it.
+Limits: single process only (no locking/multi-writer), whole log replayed
+into memory, no compaction/snapshots, no encryption at rest. Simulated
+approval surface and test-card payment authorization, no OAuth account
+linking (guest flow only).
