@@ -283,6 +283,21 @@ async function main() {
     status.ok && typeof status.json?.status === "string" && events.length > 0 &&
     events.every((e) => UUID.test(e.event_id ?? "") && e.event_hash?.algorithm === "sha-256" && verifyBusinessDoc(signingKeys, e, "archival")),
     `${status.json?.status ?? ""}, ${events.length} events`);
+  // Event replay (§8): subject-scoped, after_sequence exclusive. Servers
+  // with BAP_EVENTS_TOKEN set require bearer + events.read; the validator
+  // runs against the default (receipt-capability) mode.
+  const eventsPath = actionsPath ? actionsPath.replace(/\/actions$/, "/events") : null;
+  const eventReplay = eventsPath && receipt.receipt_id
+    ? await call("GET", `${eventsPath}?subject=receipt:${receipt.receipt_id}&limit=500`) : { json: null };
+  const replayEvents = eventReplay.json?.events ?? [];
+  check("L4", "event replay returns signed sequenced envelopes with gap/dedup reporting",
+    eventReplay.ok && replayEvents.length === events.length &&
+    replayEvents.every((e, i) => e.event_id === events[i].event_id &&
+      e.sequence === events[i].sequence && verifyBusinessDoc(signingKeys, e, "archival")) &&
+    eventReplay.json?.gap?.detected === false &&
+    eventReplay.json?.dedup?.key === "event_id" &&
+    typeof eventReplay.json?.retention?.event_retention_days === "number",
+    `${replayEvents.length} events replayed`);
   const dispute = actionsPath && receipt.receipt_id
     ? await call("POST", `${actionsPath}/dispute`, { receipt_id: receipt.receipt_id, reason: "charged_incorrectly", description: "conformance check" })
     : { json: null };

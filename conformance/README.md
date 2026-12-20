@@ -134,7 +134,11 @@ after backoff retries (byte-identical payload, §5 headers), 429 +
 Retry-After honoured, dead endpoint dead-lettered after max attempts and
 redriven to delivery, pending retry redelivered after SIGKILL restart
 from `BAP_STATE_FILE` while dead-lettered entries stay parked
-(18 checks, CI).
+(18 checks, CI). Event replay (§8) has its own harness:
+`node event-replay.mjs` — subject + `since` queries on reference/seller/
+gateway, bearer + `events.read` scope fail-closed, cursor pagination,
+retention-gap reporting, tenant isolation, byte-identical envelopes
+across SIGKILL restart (78 checks, CI).
 
 Restart asserts both modes: without persistence, seller state is
 in-memory and a restart loses quotes/approvals/receipts/orders — the
@@ -150,8 +154,41 @@ the same receipt, approval replay/consumed-approval still rejected,
 inventory/slot exact, signing key unchanged, fresh transaction and
 cancel+restart all verified (63 checks, CI).
 
+## Load / soak harness
+
+`load.mjs` drives concurrent quote → approve → execute purchases
+against the seller example and a gateway tenant, plus a last-unit
+contention race, and asserts integrity under load: exactly one
+contention winner (losers get taxonomy capacity rejections, no 5xx),
+unique receipt_ids, sum charged == sum quoted, inventory decrement ==
+successful orders (no oversell, never negative), idempotent execute
+replays return the same receipt (no double charge), healthy after.
+
+```bash
+node load.mjs                              # CI smoke: 16 flows @ concurrency 8, 25 checks
+node load.mjs --concurrency 32 --flows 500 # soak (seller capped by example inventory)
+node load.mjs --json
+```
+
+It reports per-op p50/p95/p99/max latency, flows/sec, and error
+counts. Numbers are localhost, single-process, in-memory — a
+regression smoke signal, not a production capacity claim.
+
 ## Level semantics
 
 A level is achieved only if **every** check at that level and below passes.
 Badges/registry listings should be tied to a fresh validator run and
 expire — claims decay unless re-proven.
+
+## Event-subscription harness
+
+`event-subscriptions.mjs` proves EVENTS §4 against reference + seller +
+gateway tenant: signed registration bound to approval identity/key,
+wrong-scope/forged/other-subject rejection, signed challenge with exact
+nonce echo (wrong echo never activates), signed delivery with
+retry/dead-letter, expiry/renewal re-challenge, unsubscribe, and
+SIGKILL-restart persistence.
+
+```bash
+node event-subscriptions.mjs   # exit 0 = green (CI)
+```

@@ -623,7 +623,7 @@ async function main() {
       typeof deadLog.webhooks[0].error === "string" &&
       Date.parse(deadLog.webhooks[0].next_attempt_at) > Date.now(),
       JSON.stringify(deadLog?.webhooks[0] ?? {}).slice(0, 120));
-    notes.push("webhook retry/backoff/DLQ/redrive/restart-redelivery covered by conformance/webhook-retry.mjs (compressed schedule); PA subscription registration/challenge (EVENTS §4) still unimplemented");
+    notes.push("webhook retry/backoff/DLQ/redrive/restart-redelivery covered by conformance/webhook-retry.mjs (compressed schedule); PA subscription registration/challenge/delivery covered by conformance/event-subscriptions.mjs");
     receiver.close();
   }
 
