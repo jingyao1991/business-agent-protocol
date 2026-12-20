@@ -100,6 +100,50 @@ capability's reference-extension `example_input`, with a randomized future slot 
 against production endpoints only if that side effect is acceptable, or
 point it at a sandbox.
 
+## Fault-injection harness
+
+`faults.mjs` is the failure-mode counterpart: not an attacker, but a
+misbehaving network and clocks (see `spec/MULTIPARTY-AND-FAILURE.md`
+Part B and the chaos matrix in `docs/HARDENING-PLAN.md`). It spawns the
+independent-seller example and hosted gateway on ephemeral ports and
+injects faults through a real proxy that forwards a request, reads the
+committed upstream response, then destroys the client socket — the
+unknown-outcome case.
+
+```bash
+node faults.mjs          # 75 checks, exit 0/1 (CI)
+node faults.mjs --json
+```
+
+Covered: dropped response after execute/approve/cancel (retry with the
+same idempotency key / approval converges on the one original outcome,
+never a second charge/order/restock), duplicate delivery of
+approve/execute/cancel (concurrent), concurrent execute race with
+different keys (exactly one winner), inventory race for the last unit
+(exactly one quote hold; multi-item quotes fail atomically with no
+partial hold leak), clock skew (approval `approved_at` inside/outside
+the symmetric ±5-minute tolerance, backdated approvals, expired
+approval, approval outliving the quote, execute after approval expiry
+then re-approval of the still-valid quote, quote expiry releasing its
+inventory hold), gateway webhook forgery/replay against a reference
+receiver (signature + brand + freshness + `event_id` dedup; duplicate
+execute emits no second webhook; dead endpoint fails the delivery, not
+the order), and server restart mid-flow.
+
+Restart asserts both modes: without persistence, seller state is
+in-memory and a restart loses quotes/approvals/receipts/orders — the
+harness asserts the integrity boundary (taxonomy errors, no phantom or
+double order in the new process) and that signing keys survive when
+`BAP_KEY_FILE` is set. With `BAP_STATE_FILE` + `BAP_KEY_FILE`, restart
+mid-flow and after a committed order must survive: same key,
+pre-restart quote/approval executable, receipt retrievable, idempotent
+retry returns the original. Crash-recovery persistence for all three servers (reference, seller,
+gateway tenant) has its own harness: `node persistence-test.mjs` —
+execute, SIGKILL, torn-append, restart, then idempotent replay returns
+the same receipt, approval replay/consumed-approval still rejected,
+inventory/slot exact, signing key unchanged, fresh transaction and
+cancel+restart all verified (63 checks, CI).
+
 ## Level semantics
 
 A level is achieved only if **every** check at that level and below passes.

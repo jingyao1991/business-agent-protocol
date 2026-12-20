@@ -1,9 +1,10 @@
 {
   "bin": {
     "bap-validate": "./validate.mjs",
-    "bap-adversarial": "./adversarial.mjs"
+    "bap-adversarial": "./adversarial.mjs",
+    "bap-faults": "./faults.mjs"
   },
-  "description": "Zero-dependency conformance validator (L1-L4) and adversarial robustness harness for the Business Agent Protocol.",
+  "description": "Zero-dependency conformance validator (L1-L4), adversarial robustness harness, and fault-injection harness for the Business Agent Protocol.",
   "engines": {
     "node": ">=18"
   },
@@ -14,6 +15,7 @@
   "version": "0.1.0",
   "scripts": {
     "validate": "node validate.mjs",
-    "adversarial": "node adversarial.mjs --self-test"
+    "adversarial": "node adversarial.mjs --self-test",
+    "faults": "node faults.mjs"
   }
 }

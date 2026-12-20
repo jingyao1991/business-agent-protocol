@@ -80,6 +80,40 @@ function verifyDoc(doc, publicKeyB64Url) {
     return verify(null, Buffer.from(canonical(unsigned), "utf8"), key, Buffer.from(sig.value, "base64url"));
   } catch { return false; }
 }
+// Signing-key status policy (schemas/discovery.schema.json,
+// docs/KEY-CUSTODY.md): live documents (discovery, quote) must be
+// signed by a published, *active* key matching signature.key_id --
+// not merely the first active key, and never a pending/retiring/
+// retired/revoked one. Archival documents (receipt, lifecycle event,
+// evidence bundle) may verify under retiring/retired keys signed at
+// or before valid_until, or a revoked key signed strictly before
+// revoked_at (revoked without revoked_at verifies nothing).
+function keyUsableFor(key, doc, kind) {
+  const signedMs = Date.parse(doc?.signature?.signed_at ?? "");
+  switch (key?.status) {
+    case "active": return true;
+    case "retiring":
+    case "retired": {
+      if (kind !== "archival") return false;
+      if (key.valid_until === undefined) return true;
+      const untilMs = Date.parse(key.valid_until);
+      return !Number.isNaN(untilMs) && !Number.isNaN(signedMs) && signedMs <= untilMs;
+    }
+    case "revoked": {
+      if (kind !== "archival" || !key.revoked_at) return false;
+      const revokedMs = Date.parse(key.revoked_at);
+      return !Number.isNaN(revokedMs) && !Number.isNaN(signedMs) && signedMs < revokedMs;
+    }
+    default: return false; // pending or unknown: never
+  }
+}
+function verifyBusinessDoc(signingKeys, doc, kind) {
+  const matches = (signingKeys ?? []).filter((k) => k.key_id === doc?.signature?.key_id);
+  if (matches.length !== 1) return false; // unpublished or ambiguous key_id
+  const key = matches[0];
+  return key.algorithm === "Ed25519" && keyUsableFor(key, doc, kind) &&
+    verifyDoc(doc, key.public_key ?? "");
+}
 function signDoc(doc, keyId, privateKey) {
   const { signature, ...unsigned } = doc;
   return {
@@ -123,15 +157,25 @@ async function main() {
   check("L1", "discovery document served at /.well-known/business-agent.json (bap_version 0.1)",
     disc.ok && d.bap_version === "0.1");
   check("L1", "protocol_versions declared", Array.isArray(d.protocol_versions) && d.protocol_versions.length > 0, (d.protocol_versions ?? []).join(","));
-  const signingKey = (d.signing_keys ?? []).find((k) => k.status === "active") ?? d.signing_keys?.[0] ?? {};
-  check("L1", "business identity with top-level signing_keys (key_id/algorithm/public_key/status)",
-    Boolean(d.business?.legal_name && d.business?.domain && signingKey.key_id && signingKey.algorithm === "Ed25519" && signingKey.public_key && signingKey.status));
+  const signingKeys = d.signing_keys ?? [];
+  const activeKey = signingKeys.find(
+    (k) => k.status === "active" && k.key_id && k.algorithm === "Ed25519" && k.public_key) ?? {};
+  check("L1", "business identity with top-level signing_keys incl. an active Ed25519 key (key_id/algorithm/public_key/status)",
+    Boolean(d.business?.legal_name && d.business?.domain && activeKey.key_id));
   check("L1", "endpoints declared (capabilities + actions, https URLs)",
     ["capabilities", "actions"].every((k) => typeof d.endpoints?.[k] === "string" && d.endpoints[k].startsWith("https://")));
   check("L1", "policies + human fallback declared", Boolean(d.policies?.data_use_url && d.human_fallback?.url));
-  const businessKey = signingKey.public_key ?? "";
-  check("L1", "discovery signature {algorithm,key_id,value} verifies against published key",
-    d.signature?.key_id === signingKey.key_id && verifyDoc(d, businessKey));
+  check("L1", "graceful gaps declared (unsupported actions with alternatives + feedback)",
+    Array.isArray(d.graceful_gaps?.unsupported) && d.graceful_gaps.unsupported.every((u) => u.action && u.alternative) &&
+    Boolean(d.graceful_gaps.feedback_endpoint || d.graceful_gaps.feedback_email));
+  check("L1", "scopes_supported with change/reversibility/personal-data hints",
+    Array.isArray(d.scopes_supported) && d.scopes_supported.length > 0 &&
+    d.scopes_supported.every((x) => x.id && x.change && x.reversibility && x.personal_data));
+  check("L1", "conversation policy: AI disclosure + human handoff",
+    d.conversation_policy?.ai_disclosure_required === true && d.conversation_policy?.human_handoff_available === true);
+  check("L1", "discovery signature verifies against the published, active key matching signature.key_id",
+    verifyBusinessDoc(signingKeys, d, "live"),
+    d.signature?.key_id ?? "");
   // Endpoint URLs are canonical https; map their pathnames onto the base URL.
   const pathOf = (u) => { try { return new URL(u).pathname.replace(/\/$/, ""); } catch { return ""; } };
   const capabilitiesPath = pathOf(d.endpoints?.capabilities);
@@ -159,7 +203,7 @@ async function main() {
     quote.price ? `${quote.price.amount_minor} ${quote.price.currency}, expires ${quote.expires_at}` : "");
   check("L2", "commitment_hash = {sha-256, SHA-256 of canonical quote minus signature/commitment_hash}",
     hashesEqual(quote.commitment_hash, commitmentHash(quote)));
-  check("L2", "quote signature verifies", verifyDoc(quote, businessKey));
+  check("L2", "quote signature verifies against a published, active key", verifyBusinessDoc(signingKeys, quote, "live"));
 
   // Approval bound to the exact commitment hash (agent-signed, schema-shaped).
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -213,7 +257,7 @@ async function main() {
   check("L3", "execute succeeds with approval + payment authorization",
     execRes.ok && UUID.test(receipt.receipt_id ?? "") && receipt.status === "completed",
     receipt.references?.confirmation_code ?? "");
-  check("L3", "receipt signature verifies", verifyDoc(receipt, businessKey));
+  check("L3", "receipt signature verifies (archival key policy)", verifyBusinessDoc(signingKeys, receipt, "archival"));
   check("L3", "receipt amount_charged, commitment_hash, dispute window match the quote",
     receipt.amount_charged?.amount_minor === quote.price?.amount_minor &&
     hashesEqual(receipt.commitment_hash, quote.commitment_hash) &&
@@ -224,7 +268,7 @@ async function main() {
   const fetched = actionsPath && receipt.receipt_id
     ? await call("GET", `${actionsPath}/receipts/${receipt.receipt_id}`) : { json: null };
   check("L3", "receipt retrievable by id and signature verifies",
-    fetched.ok && verifyDoc(fetched.json ?? {}, businessKey));
+    fetched.ok && verifyBusinessDoc(signingKeys, fetched.json ?? {}, "archival"));
   const badCap = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: "does.not_exist", parameters: {} }) : { json: null };
   check("L3", "errors use the standard taxonomy (bap.<category>.<code>, unwrapped)",
     !badCap.ok && isError(badCap), badCap.json?.code ?? "");
@@ -237,7 +281,7 @@ async function main() {
   const events = status.json?.lifecycle_events ?? [];
   check("L4", "status follow-up by receipt id with signed lifecycle events",
     status.ok && typeof status.json?.status === "string" && events.length > 0 &&
-    events.every((e) => UUID.test(e.event_id ?? "") && e.event_hash?.algorithm === "sha-256" && verifyDoc(e, businessKey)),
+    events.every((e) => UUID.test(e.event_id ?? "") && e.event_hash?.algorithm === "sha-256" && verifyBusinessDoc(signingKeys, e, "archival")),
     `${status.json?.status ?? ""}, ${events.length} events`);
   const dispute = actionsPath && receipt.receipt_id
     ? await call("POST", `${actionsPath}/dispute`, { receipt_id: receipt.receipt_id, reason: "charged_incorrectly", description: "conformance check" })
@@ -245,13 +289,13 @@ async function main() {
   const evidence = dispute.json?.evidence ?? {};
   check("L4", "dispute returns evidence bundle (discovery hash + signed quote/approval/receipt)",
     dispute.ok && dispute.json?.status === "opened" && Boolean(evidence.discovery?.document_hash) &&
-    hashesEqual(evidence.quote?.commitment_hash, quote.commitment_hash) && verifyDoc(evidence.quote ?? {}, businessKey) &&
+    hashesEqual(evidence.quote?.commitment_hash, quote.commitment_hash) && verifyBusinessDoc(signingKeys, evidence.quote ?? {}, "archival") &&
     hashesEqual(evidence.approval?.commitment_hash, quote.commitment_hash) &&
-    evidence.receipt?.receipt_id === receipt.receipt_id && verifyDoc(evidence.receipt ?? {}, businessKey));
+    evidence.receipt?.receipt_id === receipt.receipt_id && verifyBusinessDoc(signingKeys, evidence.receipt ?? {}, "archival"));
   const cancelBody = { receipt_id: receipt.receipt_id, idempotency_key: `validator_cancel_${randomUUID()}` };
   const cancel = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
   check("L4", "cancel issues signed cancellation receipt",
-    cancel.ok && cancel.json?.status === "cancelled" && verifyDoc(cancel.json ?? {}, businessKey));
+    cancel.ok && cancel.json?.status === "cancelled" && verifyBusinessDoc(signingKeys, cancel.json ?? {}, "archival"));
   const cancelReplay = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
   check("L4", "cancel is idempotent", cancelReplay.ok && cancelReplay.json?.receipt_id === cancel.json?.receipt_id);
   const statusAfter = actionsPath && receipt.receipt_id
