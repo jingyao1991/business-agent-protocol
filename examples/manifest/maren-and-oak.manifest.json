@@ -444,7 +444,19 @@
       "oauth_scopes": [
         "orders:read",
         "orders:write"
-      ]
+      ],
+      "oauth_scope_details": {
+        "orders:read": {
+          "description": "See your orders",
+          "changes": "none",
+          "personal_data": true
+        },
+        "orders:write": {
+          "description": "Place, change, or cancel orders (exact terms still need your approval)",
+          "changes": "irreversible",
+          "personal_data": true
+        }
+      }
     },
     "mcp": {
       "tool_name_prefix": "maren_oak"

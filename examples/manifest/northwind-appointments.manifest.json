@@ -678,7 +678,19 @@
       "oauth_scopes": [
         "appointments:read",
         "appointments:write"
-      ]
+      ],
+      "oauth_scope_details": {
+        "appointments:read": {
+          "description": "See your appointments",
+          "changes": "none",
+          "personal_data": true
+        },
+        "appointments:write": {
+          "description": "Book, reschedule, or cancel appointments (fees still need your approval)",
+          "changes": "reversible",
+          "personal_data": true
+        }
+      }
     },
     "ucp": {
       "enabled": false
