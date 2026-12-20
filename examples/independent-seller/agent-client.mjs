@@ -13,11 +13,31 @@ const base = (process.argv[2] ?? "http://127.0.0.1:8791").replace(/\/$/, "");
 const query = process.argv[3] ?? "mug";
 
 function canonical(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new Error("non-integer or unsafe number in signed/hashed object");
+    return String(value);
+  }
+  if (typeof value === "string") {
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = value.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("lone surrogate in signed/hashed object");
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) throw new Error("lone surrogate in signed/hashed object");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "boolean") return String(value);
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
-  return "{" + Object.entries(value).filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([k, v]) => JSON.stringify(k) + ":" + canonical(v)).join(",") + "}";
+  if (typeof value === "object") {
+    const entries = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return "{" + entries.map(([k, v]) => canonical(k) + ":" + canonical(v)).join(",") + "}";
+  }
+  throw new Error("value is not canonicalizable JSON");
 }
 function verifyDoc(doc, publicKeyB64) {
   const { signature, ...unsigned } = doc;

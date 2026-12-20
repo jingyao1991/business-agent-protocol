@@ -32,7 +32,10 @@ const PROTOCOL_VERSION = "0.1";
 const DOMAIN = "marenandoak.example.com";
 const LEGAL_NAME = "Maren & Oak Studio LLC (example)";
 const ORIGIN = `https://${DOMAIN}`; // canonical URLs in signed docs (schemas require https)
-const QUOTE_TTL_MS = 15 * 60 * 1000;
+// BAP_QUOTE_TTL_MS is a test hook (conformance/adversarial.mjs spawns a
+// short-TTL instance to exercise quote expiry); default 15 minutes.
+const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 15 * 60 * 1000) || 15 * 60 * 1000);
+const MAX_BODY_BYTES = 256 * 1024;
 const CANCELLATION_POLICY =
   "Free cancellation with a full refund until the order ships (usually within 3 business days). " +
   "After delivery, returns within 30 days; buyer pays return shipping unless the piece arrived damaged.";
@@ -64,12 +67,31 @@ const SHIPPING_MINOR = { standard: 900, expedited: 2400, local_pickup: 0 };
 // Canonical JSON + signing per spec/CANONICALIZATION.md (JCS subset:
 // sorted keys recursively, no whitespace, integers only in signed objects).
 function canonical(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new Error("non-integer or unsafe number in signed/hashed object");
+    return String(value);
+  }
+  if (typeof value === "string") {
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = value.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("lone surrogate in signed/hashed object");
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) throw new Error("lone surrogate in signed/hashed object");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "boolean") return String(value);
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
-  const entries = Object.entries(value)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return "{" + entries.map(([k, v]) => JSON.stringify(k) + ":" + canonical(v)).join(",") + "}";
+  if (typeof value === "object") {
+    const entries = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return "{" + entries.map(([k, v]) => canonical(k) + ":" + canonical(v)).join(",") + "}";
+  }
+  throw new Error("value is not canonicalizable JSON");
 }
 const sha256Hash = (value) => ({
   algorithm: "sha-256",
@@ -109,6 +131,9 @@ const businessRef = { domain: DOMAIN, legal_name: LEGAL_NAME };
 // ------------------------------------------------------------------ state
 const quotes = new Map(); // quote_id -> signed quote (holds inventory until expiry)
 const approvals = new Map(); // approval_id -> approval as presented by the PA
+const approvalNonces = new Set(); // replay protection (recorded approvals only)
+const approvalByQuote = new Map(); // quote_id -> approval_id (one approval per quote)
+const consumedApprovals = new Set(); // single-use: an approval executes at most once
 const receipts = new Map(); // receipt_id -> signed receipt (orders + cancellations)
 const orders = new Map(); // receipt_id -> {items, status, ...} fulfillment state
 const cancellations = new Map(); // order receipt_id -> cancellation receipt
@@ -168,15 +193,158 @@ function fail(res, status, category, code, message, fieldErrors, details) {
     occurred_at: new Date().toISOString(),
   });
 }
+/** Client error carrying taxonomy fields; thrown by readJson, mapped in the router. */
+class RequestError extends Error {
+  constructor(status, category, code, message) {
+    super(message);
+    this.status = status;
+    this.category = category;
+    this.code = code;
+  }
+}
+const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+/**
+ * Read a JSON object body with a hard size cap. Oversized, malformed, and
+ * non-object bodies are taxonomy errors, never 500s or unbounded reads.
+ */
 async function readJson(req) {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  if (chunks.length === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    return null;
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new RequestError(413, "validation", "body_too_large", `Request body exceeds ${MAX_BODY_BYTES} bytes.`);
+    }
+    chunks.push(chunk);
   }
+  if (total === 0) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new RequestError(400, "validation", "invalid_json", "Request body is not valid JSON.");
+  }
+  if (!isPlainObject(parsed)) {
+    throw new RequestError(400, "validation", "invalid_json", "Request body must be a JSON object.");
+  }
+  return parsed;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IDEMPOTENCY_KEY_RE = /^[!-~]{8,128}$/; // printable ASCII, no spaces
+const APPROVAL_METHODS = new Set(["explicit_confirmation", "biometric", "passkey", "delegated_mandate"]);
+const PAYMENT_METHODS = new Set(["card_wallet", "card", "bank", "invoice", "escrow"]);
+const APPROVAL_FIELDS = new Set([
+  "approval_id", "quote_id", "capability_id", "commitment_hash", "approver",
+  "approved_at", "expires_at", "single_use", "nonce", "scope",
+  "approval_method", "payment_authorization", "signature", "extensions",
+]);
+const problem = (status, category, code, message) => ({ status, category, code, message });
+const isMoney = (v) =>
+  isPlainObject(v) && Number.isInteger(v.amount_minor) && v.amount_minor >= 0 &&
+  typeof v.currency === "string" && /^[A-Z]{3}$/.test(v.currency);
+
+/**
+ * Validate an approval against its quote (schemas/approval.schema.json +
+ * consent rules). Returns the first problem found, or null. Recording
+ * (nonce/id/quote binding) happens only after this passes, so a rejected
+ * approval never burns the quote for the legitimate approver.
+ */
+function validateApproval(body, quote) {
+  const price = quote.price;
+  for (const field of Object.keys(body)) {
+    if (!APPROVAL_FIELDS.has(field)) {
+      return problem(400, "validation", "unknown_field", `Unknown approval field: ${field}`);
+    }
+  }
+  if (typeof body.approval_id !== "string" || !UUID_RE.test(body.approval_id)) {
+    return problem(400, "validation", "invalid_approval_id", "approval_id must be a UUID.");
+  }
+  if (approvals.has(body.approval_id) || (typeof body.nonce === "string" && approvalNonces.has(body.nonce))) {
+    return problem(409, "consent", "approval_replay", "Approval id/nonce was already recorded; approvals are single-use.");
+  }
+  if (approvalByQuote.has(quote.quote_id)) {
+    return problem(409, "consent", "approval_already_recorded", "This quote already has a recorded approval.");
+  }
+  if (!hashesEqual(body.commitment_hash, quote.commitment_hash)) {
+    return problem(403, "consent", "commitment_hash_mismatch", "Approval does not match the quoted commitment hash.");
+  }
+  const approver = body.approver;
+  if (!isPlainObject(approver)) return problem(400, "validation", "invalid_approver", "approver is required.");
+  for (const field of Object.keys(approver)) {
+    if (!["type", "pseudonymous_id", "platform"].includes(field)) {
+      return problem(403, "policy", "data_overcollection", `approver.${field} is raw identity; only type/pseudonymous_id/platform are accepted.`);
+    }
+  }
+  if (!["user", "delegate"].includes(approver.type) ||
+      typeof approver.pseudonymous_id !== "string" || !approver.pseudonymous_id ||
+      typeof approver.platform !== "string" || !approver.platform) {
+    return problem(400, "validation", "invalid_approver", "approver.type, approver.pseudonymous_id, and approver.platform are required.");
+  }
+  if (body.single_use !== true || typeof body.nonce !== "string" || body.nonce.length < 16 || body.nonce.length > 256) {
+    return problem(400, "consent", "invalid_approval", "Approval must be single_use with a replay-protection nonce (16-256 chars).");
+  }
+  const now = Date.now();
+  const approvedAt = Date.parse(body.approved_at ?? "");
+  const expiresAt = Date.parse(body.expires_at ?? "");
+  if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000) {
+    return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time not in the future.");
+  }
+  if (Number.isNaN(expiresAt) || expiresAt <= now) {
+    return problem(410, "consent", "approval_expired", "Approval has expired.");
+  }
+  if (expiresAt > Date.parse(quote.expires_at)) {
+    return problem(400, "consent", "approval_outlives_quote", "Approval expires_at must not exceed the quote expiry.");
+  }
+  if (!APPROVAL_METHODS.has(body.approval_method)) {
+    return problem(400, "validation", "invalid_approval_method", "approval_method is not recognized.");
+  }
+  const scope = body.scope;
+  if (!isPlainObject(scope) || !isMoney(scope.max_amount) ||
+      scope.max_amount.currency !== price.currency || scope.max_amount.amount_minor < price.amount_minor) {
+    return problem(403, "consent", "scope_amount_insufficient", "scope.max_amount must cover the quote price in the quote currency.");
+  }
+  const allowedFields = new Set((quote.data_required ?? []).map((d) => String(d.field)));
+  const consented = scope.data_fields_consented;
+  if (!Array.isArray(consented) || consented.some((f) => typeof f !== "string") ||
+      new Set(consented).size !== consented.length) {
+    return problem(400, "validation", "invalid_scope", "scope.data_fields_consented must be an array of unique field names.");
+  }
+  for (const field of consented) {
+    if (!allowedFields.has(field)) {
+      return problem(403, "policy", "data_overcollection", `Data field ${field} is not in the quote's data_required.`);
+    }
+  }
+  for (const d of quote.data_required ?? []) {
+    if (d.required === true && !consented.includes(String(d.field))) {
+      return problem(403, "consent", "required_data_not_consented", `Required data field ${d.field} was not consented to.`);
+    }
+  }
+  const paymentRequired = quote.payment?.required === true;
+  const payment = body.payment_authorization;
+  if (paymentRequired && !isPlainObject(payment)) {
+    return problem(402, "payment", "payment_authorization_invalid", "Quote requires a payment authorization bound to the commitment hash.");
+  }
+  if (isPlainObject(payment)) {
+    for (const field of Object.keys(payment)) {
+      if (!["authorization_id", "method", "provider", "token_reference", "amount_cap", "commitment_hash", "status"].includes(field)) {
+        return problem(403, "policy", "data_overcollection", `payment_authorization.${field} is not accepted; raw payment credentials must never appear.`);
+      }
+    }
+    const token = payment.token_reference;
+    if (typeof token !== "string" || !token || token.length > 256 || /^[0-9][0-9 -]{11,}[0-9]$/.test(token)) {
+      return problem(403, "policy", "data_overcollection", "token_reference must be an opaque provider token, never a card/account number.");
+    }
+    if (!PAYMENT_METHODS.has(payment.method) || payment.status !== "authorized" ||
+        typeof payment.authorization_id !== "string" || !payment.authorization_id ||
+        !hashesEqual(payment.commitment_hash, quote.commitment_hash) ||
+        !isMoney(payment.amount_cap) || payment.amount_cap.currency !== price.currency ||
+        payment.amount_cap.amount_minor < price.amount_minor) {
+      return problem(402, "payment", "payment_authorization_invalid",
+        "Payment authorization must be authorized, bound to the commitment hash, with a cap >= quote price.");
+    }
+  }
+  return null;
 }
 
 // -------------------------------------------------------------- discovery
@@ -389,11 +557,21 @@ function publicProduct(p) {
 
 async function handleSearch(req, res) {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
   if (body.capability_id && body.capability_id !== "product.search") {
     return fail(res, 400, "validation", "unknown_capability", `Unknown capability for search: ${String(body.capability_id)}`);
   }
   const params = body.parameters ?? body ?? {};
+  if (!isPlainObject(params)) return fail(res, 400, "validation", "invalid_parameters", "parameters must be an object.");
+  for (const field of Object.keys(params)) {
+    if (!["query", "max_price_minor", "in_stock_only", "capability_id"].includes(field)) {
+      return fail(res, 400, "validation", "unknown_parameter", `Unknown parameter: ${field} (data minimization: only declared fields are accepted).`);
+    }
+  }
+  if ((params.query !== undefined && typeof params.query !== "string") ||
+      (params.max_price_minor !== undefined && (!Number.isInteger(params.max_price_minor) || params.max_price_minor < 0)) ||
+      (params.in_stock_only !== undefined && typeof params.in_stock_only !== "boolean")) {
+    return fail(res, 400, "validation", "invalid_parameters", "query must be a string, max_price_minor a non-negative integer, in_stock_only a boolean.");
+  }
   const query = String(params.query ?? "").toLowerCase().trim();
   const results = catalog
     .map(publicProduct)
@@ -406,11 +584,26 @@ async function handleSearch(req, res) {
 // ------------------------------------------------------------------ quote
 async function handleQuote(req, res) {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
   if (body.capability_id !== "product.order") {
     return fail(res, 400, "validation", "unknown_capability", `Unknown capability: ${String(body.capability_id)}`);
   }
   const params = body.parameters ?? {};
+  if (!isPlainObject(params)) return fail(res, 400, "validation", "invalid_parameters", "parameters must be an object.");
+  for (const field of Object.keys(params)) {
+    if (!["items", "shipping_region", "shipping_method", "payment_plan"].includes(field)) {
+      return fail(res, 400, "validation", "unknown_parameter", `Unknown parameter: ${field} (data minimization: only declared fields are accepted).`);
+    }
+  }
+  if (params.shipping_region !== undefined &&
+      (typeof params.shipping_region !== "string" || !/^[A-Za-z]{2}$/.test(params.shipping_region))) {
+    return fail(res, 400, "validation", "invalid_shipping_region", "shipping_region must be a 2-letter region code.");
+  }
+  if (params.shipping_method !== undefined && SHIPPING_MINOR[params.shipping_method] === undefined) {
+    return fail(res, 400, "validation", "invalid_shipping_method", "shipping_method must be standard, expedited, or local_pickup.");
+  }
+  if (params.payment_plan !== undefined && !["full", "deposit"].includes(params.payment_plan)) {
+    return fail(res, 400, "validation", "invalid_payment_plan", "payment_plan must be full or deposit.");
+  }
   const itemsIn = Array.isArray(params.items) ? params.items : [];
   if (itemsIn.length === 0) {
     return fail(res, 400, "validation", "missing_items", "parameters.items must contain at least one {sku, quantity}.", [
@@ -421,8 +614,11 @@ async function handleQuote(req, res) {
   // (inventory minus units held by other unexpired quotes).
   const merged = new Map();
   for (const item of itemsIn) {
-    const sku = String(item?.sku ?? "");
-    const quantity = Number(item?.quantity);
+    if (!isPlainObject(item) || Object.keys(item).some((f) => !["sku", "quantity"].includes(f))) {
+      return fail(res, 400, "validation", "invalid_item", "Each item must be exactly {sku, quantity}.");
+    }
+    const sku = typeof item.sku === "string" ? item.sku : "";
+    const quantity = item.quantity;
     if (!bySku.has(sku)) {
       return fail(res, 400, "validation", "unknown_sku", `Unknown sku: ${sku}`, [{ field: "parameters.items", issue: `unknown sku ${sku}` }]);
     }
@@ -434,6 +630,13 @@ async function handleQuote(req, res) {
     merged.set(sku, (merged.get(sku) ?? 0) + quantity);
   }
   const items = [...merged.entries()].map(([sku, quantity]) => ({ sku, quantity }));
+  for (const { sku, quantity } of items) {
+    if (quantity > 20) {
+      return fail(res, 400, "validation", "invalid_quantity", `Merged quantity for ${sku} exceeds the per-item maximum of 20.`, [
+        { field: "parameters.items", issue: `merged quantity for ${sku} over maximum` },
+      ]);
+    }
+  }
   for (const { sku, quantity } of items) {
     const available = availableUnits(bySku.get(sku));
     if (quantity > available) {
@@ -528,25 +731,21 @@ async function handleQuote(req, res) {
 // ---------------------------------------------------------------- approve
 async function handleApprove(req, res) {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
   const quote = quotes.get(String(body.quote_id));
   if (!quote) return fail(res, 404, "validation", "unknown_quote", "quote_id not found.");
   if (Date.parse(quote.expires_at) < Date.now()) return fail(res, 410, "consent", "quote_expired", "Quote has expired; request a new quote.");
   if (body.capability_id !== "product.order") {
     return fail(res, 400, "validation", "unknown_capability", `Unknown capability: ${String(body.capability_id)}`);
   }
-  if (!hashesEqual(body.commitment_hash, quote.commitment_hash)) {
-    return fail(res, 403, "consent", "commitment_hash_mismatch", "Approval does not match the quoted commitment hash.");
-  }
-  if (!body.approver?.pseudonymous_id) {
-    return fail(res, 400, "validation", "missing_pseudonymous_id", "approver.pseudonymous_id is required (raw identity is never required).");
-  }
-  if (body.single_use !== true || typeof body.nonce !== "string" || body.nonce.length < 16) {
-    return fail(res, 400, "consent", "invalid_approval", "Approval must be single_use with a replay-protection nonce (>= 16 chars).");
-  }
+  // Schema + consent validation (hash binding, replay, expiry, scope,
+  // data minimization, payment binding). Nothing is recorded on failure.
+  const issue = validateApproval(body, quote);
+  if (issue) return fail(res, issue.status, issue.category, issue.code, issue.message);
   // Agent key carried in the reference-profile extension (production
   // deployments resolve platform keys from the platform's discovery doc).
-  const agentKey = body.extensions?.["org.businessagentprotocol.reference"]?.agent_signing_key ?? {};
+  const agentKey = isPlainObject(body.extensions)
+    ? (body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key ?? {})
+    : {};
   if (
     agentKey.algorithm !== "Ed25519" ||
     typeof agentKey.public_key !== "string" ||
@@ -555,20 +754,20 @@ async function handleApprove(req, res) {
   ) {
     return fail(res, 403, "consent", "invalid_approval_signature", "Approval signature does not verify against the agent signing key.");
   }
-  const payment = body.payment_authorization;
-  if (payment && !hashesEqual(payment.commitment_hash, quote.commitment_hash)) {
-    return fail(res, 403, "payment", "payment_authorization_invalid", "Payment authorization must be bound to the commitment hash.");
-  }
   approvals.set(String(body.approval_id), body);
+  approvalNonces.add(String(body.nonce));
+  approvalByQuote.set(quote.quote_id, String(body.approval_id));
   send(res, 200, body); // recorded approval returned as-is; signature is the approver's
 }
 
 // ---------------------------------------------------------------- execute
 async function handleExecute(req, res) {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
-  const idempotencyKey = String(body.idempotency_key ?? "");
+  const idempotencyKey = typeof body.idempotency_key === "string" ? body.idempotency_key : "";
   if (!idempotencyKey) return fail(res, 400, "validation", "missing_idempotency_key", "idempotency_key is required.");
+  if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
+    return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
+  }
   const payloadHash = sha256Hash({ quote_id: body.quote_id, approval_id: body.approval_id }).value;
   const prior = idempotency.get(idempotencyKey);
   if (prior) {
@@ -579,11 +778,18 @@ async function handleExecute(req, res) {
   }
   const quote = quotes.get(String(body.quote_id));
   if (!quote) return fail(res, 404, "validation", "unknown_quote", "quote_id not found.");
-  if (quote.executed) return fail(res, 409, "consent", "quote_already_executed", "This quote was already executed; approvals are single-use.");
+  // Single-use enforcement: executed quote / consumed approval can never
+  // execute again, even after cancellation restocks the inventory.
+  if (quote.executed || consumedApprovals.has(String(body.approval_id))) {
+    return fail(res, 409, "consent", "approval_already_used", "This quote/approval was already executed; approvals are single-use.");
+  }
   if (Date.parse(quote.expires_at) < Date.now()) return fail(res, 410, "consent", "quote_expired", "Quote has expired; request a new quote.");
   const approval = approvals.get(String(body.approval_id));
   if (!approval || approval.quote_id !== quote.quote_id || !hashesEqual(approval.commitment_hash, quote.commitment_hash)) {
     return fail(res, 403, "consent", "approval_mismatch", "A valid approval bound to this quote's commitment hash is required.");
+  }
+  if (Date.parse(approval.expires_at) < Date.now()) {
+    return fail(res, 410, "consent", "approval_expired", "Approval has expired.");
   }
   const payment = approval.payment_authorization ?? {};
   const cap = payment.amount_cap;
@@ -593,6 +799,7 @@ async function handleExecute(req, res) {
   // The quote held the inventory; converting the hold cannot oversell.
   for (const { sku, quantity } of quote.parameters.items) bySku.get(sku).inventory -= quantity;
   quote.executed = true;
+  consumedApprovals.add(String(approval.approval_id));
 
   const ext = quote.extensions["org.businessagentprotocol.example"];
   const charged = ext.amount_due_on_execute;
@@ -653,7 +860,13 @@ async function handleExecute(req, res) {
 // ----------------------------------------------------------------- cancel
 async function handleCancel(req, res) {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
+  if (typeof body.receipt_id !== "string" || !body.receipt_id) {
+    return fail(res, 400, "validation", "missing_receipt_id", "receipt_id is required.");
+  }
+  if (body.idempotency_key !== undefined &&
+      (typeof body.idempotency_key !== "string" || !IDEMPOTENCY_KEY_RE.test(body.idempotency_key))) {
+    return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
+  }
   const receipt = receipts.get(String(body.receipt_id));
   if (!receipt || !orders.has(String(body.receipt_id))) {
     return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
@@ -700,7 +913,9 @@ async function handleCancel(req, res) {
 const DISPUTE_REASONS = new Set(["not_as_quoted", "not_fulfilled", "charged_incorrectly", "cancellation_refused", "data_misuse", "unauthorized", "other"]);
 async function handleDispute(req, res) {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
+  if (typeof body.receipt_id !== "string" || !body.receipt_id) {
+    return fail(res, 400, "validation", "missing_receipt_id", "receipt_id is required.");
+  }
   const receipt = receipts.get(String(body.receipt_id));
   if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   const quote = quotes.get(String(receipt.quote_id));
@@ -736,8 +951,8 @@ async function handleDispute(req, res) {
 
 async function handleSupport(req, res) {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
-  const message = String(body.message ?? "").trim();
+  const message = typeof body.message === "string" ? body.message.trim() : "";
+  if (message.length > 4000) return fail(res, 400, "validation", "invalid_message", "message must be at most 4000 characters.");
   if (!message) return fail(res, 400, "validation", "invalid_message", "message is required.");
   const order = body.receipt_id ? orders.get(String(body.receipt_id)) : undefined;
   send(res, 201, {
@@ -800,6 +1015,7 @@ const server = createServer((req, res) => {
       }
       return fail(res, 404, "validation", "unknown_route", `No route for ${route}`);
     } catch (err) {
+      if (err instanceof RequestError) return fail(res, err.status, err.category, err.code, err.message);
       return fail(res, 500, "business_fault", "internal_error", err instanceof Error ? err.message : "internal error");
     }
   })();

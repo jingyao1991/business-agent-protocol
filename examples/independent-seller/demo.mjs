@@ -30,18 +30,33 @@ const budgetMinor = Math.round(Number(opt("budget", "75")) * 100);
 const autoApprove = argv.includes("--yes") || process.env.DEMO_AUTO_APPROVE === "1";
 
 // ---------- BAP crypto (spec/CANONICALIZATION.md) ----------
-const canonical = (v) =>
-  v === null || typeof v !== "object"
-    ? JSON.stringify(v) ?? "null"
-    : Array.isArray(v)
-      ? "[" + v.map(canonical).join(",") + "]"
-      : "{" +
-        Object.entries(v)
-          .filter(([, x]) => x !== undefined)
-          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-          .map(([k, x]) => JSON.stringify(k) + ":" + canonical(x))
-          .join(",") +
-        "}";
+function canonical(value) {
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new Error("non-integer or unsafe number in signed/hashed object");
+    return String(value);
+  }
+  if (typeof value === "string") {
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = value.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("lone surrogate in signed/hashed object");
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) throw new Error("lone surrogate in signed/hashed object");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (typeof value === "object") {
+    const entries = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return "{" + entries.map(([k, v]) => canonical(k) + ":" + canonical(v)).join(",") + "}";
+  }
+  throw new Error("value is not canonicalizable JSON");
+}
 const sha256 = (v) => ({ algorithm: "sha-256", value: createHash("sha256").update(canonical(v), "utf8").digest("hex") });
 const commitmentHash = (quote) => {
   const { signature, commitment_hash, ...rest } = quote;
@@ -173,8 +188,10 @@ async function main() {
 
   // 4. Binding quote: exact price/terms, signed, expiring.
   const exampleInput = Object.values(orderCap.extensions ?? {}).find((e) => e && typeof e === "object" && e.example_input)?.example_input;
+  // Only declared capability parameters: servers reject undeclared fields
+  // as data over-collection.
   const parameters = product
-    ? { items: [{ sku: product.id, quantity: 1 }], product_id: product.id, sku: product.id, quantity: 1, shipping_region: "CA" }
+    ? { items: [{ sku: product.id, quantity: 1 }], shipping_region: "CA" }
     : { ...(exampleInput ?? {}) };
   say("MUSE → SELLER AGENT", `Requesting a binding quote for ${product ? product.name : JSON.stringify(parameters)}`);
   const quote = await call("POST", `${actionsPath}/quote`, { capability_id: orderCap.capability_id, parameters });
