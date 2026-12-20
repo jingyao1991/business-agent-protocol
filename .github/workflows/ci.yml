@@ -65,6 +65,9 @@ jobs:
       - name: Gateway domain-control proof (DNS TXT + well-known, dev-mode gate)
         run: node gateway/domain-control.test.mjs
 
+      - name: Gateway outbound SSRF guard + per-endpoint rate limiting (mock DNS)
+        run: node gateway/outbound.test.mjs
+
       - name: Adversarial robustness harness (reference + seller)
         run: node conformance/adversarial.mjs --self-test
 
@@ -85,3 +88,15 @@ jobs:
 
       - name: Webhook retry / dead-letter / restart redelivery (gateway)
         run: node conformance/webhook-retry.mjs
+
+      - name: Event replay (subject/since, cursor, gap, auth, restart persistence)
+        run: node conformance/event-replay.mjs
+
+      - name: Load smoke (concurrent quotes/executes, integrity under load)
+        run: node conformance/load.mjs
+
+      - name: Payment authorization hardening (cap, single-use, refunds, evidence)
+        run: node conformance/payment-hardening.mjs
+
+      - name: Event subscriptions (challenge, scopes, delivery, expiry, restart)
+        run: node conformance/event-subscriptions.mjs
