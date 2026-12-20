@@ -14,11 +14,13 @@ Run directly (no pytest or install needed):
 Also collectable by pytest if available. Exit 0 = all pass.
 """
 
+import http.server
 import os
 import random
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import uuid
@@ -39,6 +41,8 @@ from business_agent_protocol import (  # noqa: E402
     ed25519_verify,
     is_key_usable_for_document,
     key_policy_violation,
+    payment_purpose_for_quote,
+    quote_terms_violation,
     sign_document,
     verify_document,
 )
@@ -175,10 +179,232 @@ def test_key_policy():
           "pending" in (key_policy_violation(pending, signed_at, "quote") or ""))
 
 
+def test_endpoint_containment():
+    """Endpoint-origin containment, https policy, auth/redirect safety."""
+    biz_key = Ed25519KeyPair.generate()
+
+    def discovery_with(capabilities, actions):
+        return sign_document(
+            {
+                "bap_version": "0.1",
+                "protocol_versions": ["0.1"],
+                "business": {"legal_name": "Containment Test LLC", "domain": "shop.example"},
+                "signing_keys": [biz_key.signing_key("biz-containment-1")],
+                "endpoints": {"capabilities": capabilities, "actions": actions},
+                "supported_action_types": ["order"],
+                "conformance_level": "L4",
+                "policies": {},
+                "human_fallback": {"url": "https://shop.example/book"},
+                "updated_at": "2026-06-01T00:00:00Z",
+            },
+            biz_key,
+            "biz-containment-1",
+        )
+
+    def client_with(doc, base="https://shop.example"):
+        client = BapClient(base, headers={"Authorization": "Bearer secret-token"})
+        calls = []
+
+        def fake_request(method, url, body=None):
+            calls.append(url)
+            if "/.well-known/" in url:
+                return doc
+            return {"capabilities": [{"capability_id": "product.order"}]}
+
+        client._request = fake_request
+        return client, calls
+
+    def raises_verification(fn):
+        try:
+            fn()
+        except BapVerificationError:
+            return True
+        return False
+
+    # Base URL policy: https for non-loopback, no embedded credentials.
+    check("http non-loopback base_url is refused (https required)",
+          raises_verification(lambda: BapClient("http://shop.example")))
+    check("credentialed base_url is refused",
+          raises_verification(lambda: BapClient("https://user:pass@shop.example")))
+    check("http loopback base_url is accepted for development",
+          BapClient("http://127.0.0.1:8787").base_url == "http://127.0.0.1:8787")
+
+    # Cross-origin / downgrade discovery endpoints: refused at discover(),
+    # and only the discovery URL on the base origin was ever requested.
+    for label, caps in [
+        ("cross-origin", "https://evil.example/bap/capabilities"),
+        ("subdomain", "https://api.shop.example/bap/capabilities"),
+        ("other-port", "https://shop.example:8443/bap/capabilities"),
+        ("http downgrade", "http://shop.example/bap/capabilities"),
+        ("credentialed", "https://user:pass@shop.example/bap/capabilities"),
+    ]:
+        client, calls = client_with(
+            discovery_with(caps, "https://shop.example/bap/actions")
+        )
+        check(f"{label} discovery endpoint is refused at discover()",
+              raises_verification(client.discover))
+        check(f"{label}: only the base origin was requested",
+              len(calls) == 1 and calls[0].startswith("https://shop.example/"))
+
+    # Same-origin https endpoints (absolute + relative) work.
+    client, calls = client_with(
+        discovery_with("/bap/capabilities", "https://shop.example/bap/actions")
+    )
+    caps = client.capabilities()
+    check("same-origin/relative endpoints are accepted",
+          caps and caps[0]["capability_id"] == "product.order")
+    check("same-origin requests stay on the base origin",
+          all(u.startswith("https://shop.example/") for u in calls))
+
+    # Loopback dev exception: canonical public-host endpoints are rewritten
+    # onto the loopback base (same host/port); the named host is never hit.
+    client, calls = client_with(
+        discovery_with(
+            "https://shop.example/bap/capabilities?x=1",
+            "https://evil.example/bap/actions",
+        ),
+        base="http://127.0.0.1:9999",
+    )
+    client.capabilities()
+    check("loopback base rewrites canonical endpoint onto base origin",
+          calls[1] == "http://127.0.0.1:9999/bap/capabilities?x=1")
+    check("loopback rewrite never contacts the named public/evil host",
+          all(u.startswith("http://127.0.0.1:9999/") for u in calls))
+
+    # Transport guard: a direct cross-origin request (with an Authorization
+    # header configured) is refused before any network I/O.
+    client = BapClient(
+        "https://shop.example", headers={"Authorization": "Bearer secret-token"}
+    )
+    check("cross-origin request is refused before sending auth",
+          raises_verification(
+              lambda: client._request("GET", "https://evil.example/bap/actions")
+          ))
+
+    # Redirects are refused, not followed with auth to another origin.
+    evil_hits = []
+
+    class EvilHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            evil_hits.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    evil = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EvilHandler)
+    evil_port = evil.server_address[1]
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{evil_port}/evil")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    redirector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    for server in (evil, redirector):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = BapClient(
+            f"http://127.0.0.1:{redirector.server_address[1]}",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        check("redirect to another origin is refused",
+              raises_verification(
+                  lambda: client._request(
+                      "GET",
+                      f"http://127.0.0.1:{redirector.server_address[1]}/.well-known/business-agent.json",
+                  )
+              ))
+        check("redirect target never received the Authorization header",
+              evil_hits == [])
+    finally:
+        evil.shutdown()
+        redirector.shutdown()
+
+
 def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def test_quote_terms():
+    # Cycle-2 quote terms: canonical cap, silent commitment, unknown fields.
+    def quote_like(**over):
+        quote = {
+            "quote_id": "11111111-1111-4111-8111-111111111111",
+            "capability_id": "product.order",
+            "business": {"domain": "shop.example", "legal_name": "Shop LLC"},
+            "status": "quoted",
+            "issued_at": "2026-06-01T00:00:00.000Z",
+            "expires_at": "2026-06-01T00:15:00.000Z",
+            "parameters": {"payment_plan": "full"},
+            "price": {"amount_minor": 4500, "currency": "USD"},
+            "line_items": [],
+            "commitment_hash": {"algorithm": "sha-256", "value": "0" * 64},
+            "terms": {"summary": "s", "cancellation_policy": "c"},
+            "data_required": [],
+            "payment": {
+                "required": True, "methods": ["card_wallet"],
+                "amount_cap": {"amount_minor": 4500, "currency": "USD"},
+                "timing": "on_execute",
+            },
+            "approval_requirement": "user_approval",
+            "signature": {"algorithm": "Ed25519", "key_id": "k", "value": "v",
+                          "signed_at": "2026-06-01T00:00:00.000Z"},
+        }
+        quote.update(over)
+        return quote
+
+    check("quote terms: well-formed quote passes",
+          quote_terms_violation(quote_like()) is None)
+    check("quote terms: approval_requirement none with price/cap/payment refused",
+          quote_terms_violation(quote_like(approval_requirement="none")) is not None)
+    check("quote terms: approval_requirement none on free quote passes",
+          quote_terms_violation(quote_like(
+              approval_requirement="none",
+              price={"amount_minor": 0, "currency": "USD"},
+              payment={"required": False, "methods": ["none"],
+                       "amount_cap": {"amount_minor": 0, "currency": "USD"},
+                       "timing": "on_execute"})) is None)
+    check("quote terms: cap below price refused",
+          quote_terms_violation(quote_like(payment={
+              "required": True, "methods": ["card"],
+              "amount_cap": {"amount_minor": 4499, "currency": "USD"},
+              "timing": "on_execute"})) is not None)
+    check("quote terms: cap currency mismatch refused",
+          quote_terms_violation(quote_like(payment={
+              "required": True, "methods": ["card"],
+              "amount_cap": {"amount_minor": 4500, "currency": "EUR"},
+              "timing": "on_execute"})) is not None)
+    check("quote terms: unknown critical quote field refused",
+          quote_terms_violation(quote_like(
+              surprise_fee={"amount_minor": 1, "currency": "USD"})) is not None)
+    check("quote terms: unknown critical payment field refused",
+          quote_terms_violation(quote_like(payment={
+              "required": True, "methods": ["card"],
+              "amount_cap": {"amount_minor": 4500, "currency": "USD"},
+              "timing": "on_execute", "auto_renew": True})) is not None)
+    check("quote terms: unknown critical price field refused",
+          quote_terms_violation(quote_like(
+              price={"amount_minor": 4500, "currency": "USD", "plus_tax": True}))
+          is not None)
+    check("payment purpose: payment_plan deposit -> deposit",
+          payment_purpose_for_quote(
+              quote_like(parameters={"payment_plan": "deposit"})) == "deposit")
+    check("payment purpose: deposit_then_balance -> deposit",
+          payment_purpose_for_quote(quote_like(payment={
+              "required": True, "methods": ["card"],
+              "amount_cap": {"amount_minor": 4500, "currency": "USD"},
+              "timing": "deposit_then_balance"})) == "deposit")
+    check("payment purpose: default full_payment",
+          payment_purpose_for_quote(quote_like()) == "full_payment")
 
 
 def test_lifecycle_against_reference_server():
@@ -237,6 +463,27 @@ def test_lifecycle_against_reference_server():
         except BapVerificationError:
             check("approve refuses mismatched explicit commitment_hash", True)
 
+        # Caps other than the canonical quote cap are refused locally.
+        over_cap = {
+            "amount_minor": quote["payment"]["amount_cap"]["amount_minor"] + 1,
+            "currency": quote["payment"]["amount_cap"]["currency"],
+        }
+        for label, kwargs in (
+            ("scope cap above quote cap",
+             {"scope": {"max_amount": over_cap,
+                        "data_fields_consented": ["user.pseudonymous_id"]}}),
+            ("payment cap above quote cap",
+             {"payment_authorization": {
+                 "authorization_id": f"auth_{uuid.uuid4()}",
+                 "method": "card_wallet", "token_reference": "tok_test_only",
+                 "amount_cap": over_cap}}),
+        ):
+            try:
+                client.approve(quote, commitment_hash=quote["commitment_hash"], **kwargs)
+                check(f"approve refuses {label}", False)
+            except BapVerificationError:
+                check(f"approve refuses {label}", True)
+
         approval = client.approve(
             quote,
             commitment_hash=quote["commitment_hash"],  # explicit, as shown to user
@@ -251,6 +498,18 @@ def test_lifecycle_against_reference_server():
         check("approval recorded, bound to commitment hash, signature intact",
               approval["commitment_hash"] == quote["commitment_hash"]
               and verify_document(approval, client.keypair.public_key_b64url))
+        pay = approval.get("payment_authorization") or {}
+        check("approval business + payment binding filled, caps equal quote cap",
+              approval.get("business") == quote["business"]
+              and approval["scope"]["max_amount"] == quote["payment"]["amount_cap"]
+              and pay.get("amount_cap") == quote["payment"]["amount_cap"]
+              and pay.get("quote_id") == quote["quote_id"]
+              and pay.get("business") == quote["business"]
+              and pay.get("payer") == {
+                  "pseudonymous_id": client.pseudonymous_id,
+                  "platform": client.platform}
+              and pay.get("purpose") == "full_payment"
+              and pay.get("valid_until") == quote["expires_at"])
 
         idempotency_key = f"exec_{uuid.uuid4()}"
         receipt = client.execute(
@@ -293,6 +552,8 @@ def main():
     test_canonicalization_vector()
     test_ed25519()
     test_key_policy()
+    test_endpoint_containment()
+    test_quote_terms()
     test_lifecycle_against_reference_server()
     passed = sum(1 for _name, ok in CHECKS if ok)
     print(f"\n{passed}/{len(CHECKS)} checks passed — Python SDK lifecycle green.")
