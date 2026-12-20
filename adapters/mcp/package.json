@@ -1,0 +1,1 @@
+{"bin":{"bap-mcp-adapter":"./server.mjs"},"description":"Zero-dependency MCP (stdio) adapter bridging a Business Agent Protocol business to MCP hosts such as Claude.","engines":{"node":">=18"},"license":"Apache-2.0","name":"business-agent-protocol-mcp-adapter","private":true,"scripts":{"start":"node server.mjs","test":"node test.mjs"},"type":"module","version":"0.1.0"}

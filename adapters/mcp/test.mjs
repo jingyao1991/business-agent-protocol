@@ -1,0 +1,273 @@
+#!/usr/bin/env node
+// End-to-end test for the BAP -> MCP adapter.
+//
+// Starts the reference BAP business (reference/typescript/src/server.ts)
+// and the MCP adapter (server.mjs), then drives the adapter over stdio
+// JSON-RPC exactly as an MCP host would: initialize, tools/list,
+// bap_discover, bap_list_capabilities, bap_quote, a refused approval
+// (missing commitment_hash / no user confirmation), then the full
+// approve -> execute -> receipt -> status -> cancel lifecycle.
+// Exits non-zero on the first failed assertion.
+//
+//   node test.mjs        # or: npm test
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REFERENCE_SERVER = join(HERE, "..", "..", "reference", "typescript", "src", "server.ts");
+const ADAPTER = join(HERE, "server.mjs");
+const PORT = 18000 + Math.floor(Math.random() * 2000);
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+
+let checks = 0;
+function assert(cond, message) {
+  checks++;
+  if (!cond) throw new Error(`assertion failed: ${message}`);
+  console.log(`  PASS  ${message}`);
+}
+
+async function waitForHealth(deadlineMs = 15000) {
+  const deadline = Date.now() + deadlineMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${BASE_URL}/health`);
+      if (res.ok) return;
+    } catch {
+      // not up yet
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`reference server did not become healthy on ${BASE_URL}`);
+}
+
+/** Minimal MCP stdio client: newline-delimited JSON-RPC 2.0. */
+class McpStdioClient {
+  constructor(child) {
+    this.child = child;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.buffer = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      this.buffer += chunk;
+      let newline;
+      while ((newline = this.buffer.indexOf("\n")) >= 0) {
+        const line = this.buffer.slice(0, newline).trim();
+        this.buffer = this.buffer.slice(newline + 1);
+        if (!line) continue;
+        const message = JSON.parse(line);
+        const waiter = this.pending.get(message.id);
+        if (waiter) {
+          this.pending.delete(message.id);
+          waiter(message);
+        }
+      }
+    });
+  }
+
+  request(method, params) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out waiting for ${method} (id ${id})`)), 15000);
+      this.pending.set(id, (message) => {
+        clearTimeout(timer);
+        resolve(message);
+      });
+      this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  }
+
+  notify(method, params) {
+    this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  }
+
+  async callTool(name, args = {}) {
+    const message = await this.request("tools/call", { name, arguments: args });
+    if (message.error) throw new Error(`tools/call ${name} returned JSON-RPC error: ${JSON.stringify(message.error)}`);
+    return message.result;
+  }
+}
+
+function structured(result) {
+  // Prefer structuredContent; fall back to parsing the text content block.
+  if (result.structuredContent) return result.structuredContent;
+  return JSON.parse(result.content[0].text);
+}
+
+async function main() {
+  console.log(`Starting reference BAP business on ${BASE_URL} ...`);
+  const business = spawn(process.execPath, [REFERENCE_SERVER], {
+    env: { ...process.env, PORT: String(PORT) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  business.stderr.on("data", (d) => process.stderr.write(`[business] ${d}`));
+
+  let adapter;
+  try {
+    await waitForHealth();
+
+    console.log("Starting MCP adapter (stdio) ...");
+    adapter = spawn(process.execPath, [ADAPTER], {
+      env: { ...process.env, BAP_BASE_URL: BASE_URL },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    adapter.stderr.on("data", (d) => process.stderr.write(`[adapter] ${d}`));
+    const mcp = new McpStdioClient(adapter);
+
+    console.log("initialize");
+    const init = await mcp.request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "bap-mcp-adapter-test", version: "0.1.0" },
+    });
+    assert(!init.error, "initialize succeeds");
+    assert(init.result.protocolVersion === "2025-03-26", `protocol version negotiated (${init.result.protocolVersion})`);
+    assert(init.result.serverInfo.name === "business-agent-protocol-mcp-adapter", "serverInfo identifies the adapter");
+    assert(Boolean(init.result.capabilities.tools), "tools capability declared");
+    mcp.notify("notifications/initialized");
+
+    console.log("tools/list");
+    const listed = await mcp.request("tools/list", {});
+    const tools = listed.result.tools;
+    const names = tools.map((t) => t.name);
+    const expected = [
+      "bap_discover",
+      "bap_list_capabilities",
+      "bap_quote",
+      "bap_approve",
+      "bap_execute",
+      "bap_receipt",
+      "bap_status",
+      "bap_cancel",
+    ];
+    assert(JSON.stringify(names) === JSON.stringify(expected), `all 8 BAP tools exposed (${names.join(", ")})`);
+    assert(
+      tools.every((t) => t.inputSchema?.type === "object" && typeof t.description === "string" && t.description.length > 0),
+      "every tool has a description and object inputSchema",
+    );
+    const approveTool = tools.find((t) => t.name === "bap_approve");
+    assert(
+      ["commitment_hash", "approver", "user_confirmed"].every((f) => approveTool.inputSchema.required.includes(f)),
+      "bap_approve requires commitment_hash + approver + user_confirmed (never auto-approve)",
+    );
+
+    console.log("bap_discover");
+    const discovery = structured(await mcp.callTool("bap_discover"));
+    assert(discovery.business?.legal_name?.includes("Northwind"), `discovery identifies the business (${discovery.business?.legal_name})`);
+    assert(Array.isArray(discovery.signing_keys) && discovery.signing_keys[0].algorithm === "Ed25519", "discovery carries signing keys");
+    assert(Boolean(discovery.endpoints?.capabilities && discovery.endpoints?.actions), "discovery declares capabilities/actions endpoints");
+
+    console.log("bap_list_capabilities");
+    const { capabilities } = structured(await mcp.callTool("bap_list_capabilities"));
+    const capability = capabilities[0];
+    assert(capability.capability_id === "appointment.reserve", `typed capability listed (${capability.capability_id})`);
+    assert(Boolean(capability.input_schema && capability.approval_requirement === "user_approval"), "capability carries input schema + approval requirement");
+
+    console.log("bap_quote");
+    const startsAt = new Date(Date.now() + (7 + Math.random() * 30) * 86400_000).toISOString();
+    const quoteResult = await mcp.callTool("bap_quote", {
+      capability_id: capability.capability_id,
+      parameters: { service_id: "haircut", starts_at: startsAt, party_size: 1 },
+    });
+    assert(quoteResult.isError === false, "bap_quote succeeds");
+    const quote = structured(quoteResult);
+    assert(typeof quote.quote_id === "string" && quote.status === "quoted", `binding quote issued (${quote.quote_id})`);
+    assert(quote.price.amount_minor === 4500 && quote.price.currency === "USD", "quote fixes exact price (4500 USD minor units)");
+    assert(
+      quote.commitment_hash?.algorithm === "sha-256" && /^[0-9a-f]{64}$/.test(quote.commitment_hash.value),
+      "quote carries a sha-256 commitment_hash to approve against",
+    );
+    assert(Boolean(quote.signature?.value && quote.expires_at), "quote is signed and expires");
+
+    console.log("bap_approve refuses without explicit commitment_hash / confirmation");
+    const noHash = await mcp.callTool("bap_approve", {
+      quote_id: quote.quote_id,
+      capability_id: quote.capability_id,
+      approver: { type: "user", pseudonymous_id: "user_test", platform: "bap-mcp-adapter-test" },
+      scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id"] },
+      expires_at: quote.expires_at,
+      user_confirmed: true,
+    });
+    assert(noHash.isError === true, "approval without commitment_hash is refused");
+    const noConfirm = await mcp.callTool("bap_approve", {
+      quote_id: quote.quote_id,
+      capability_id: quote.capability_id,
+      commitment_hash: quote.commitment_hash,
+      approver: { type: "user", pseudonymous_id: "user_test", platform: "bap-mcp-adapter-test" },
+      scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id"] },
+      expires_at: quote.expires_at,
+    });
+    assert(noConfirm.isError === true, "approval without user_confirmed is refused (never auto-approve)");
+
+    console.log("bap_approve (explicit hash + approver + confirmation)");
+    const approvalResult = await mcp.callTool("bap_approve", {
+      quote_id: quote.quote_id,
+      capability_id: quote.capability_id,
+      commitment_hash: quote.commitment_hash,
+      approver: { type: "user", pseudonymous_id: "user_test", platform: "bap-mcp-adapter-test" },
+      scope: {
+        max_amount: quote.price,
+        data_fields_consented: ["user.pseudonymous_id"],
+        purpose: "Reserve appointment",
+      },
+      expires_at: quote.expires_at,
+      user_confirmed: true,
+      approval_method: "explicit_confirmation",
+      payment_authorization: {
+        authorization_id: `auth_${randomUUID()}`,
+        method: "card_wallet",
+        provider: "reference-test-wallet",
+        token_reference: "tok_reference_test_only",
+        amount_cap: quote.price,
+        commitment_hash: quote.commitment_hash,
+        status: "authorized",
+      },
+    });
+    assert(approvalResult.isError === false, "bap_approve succeeds with explicit commitment_hash + approver");
+    const approval = structured(approvalResult);
+    assert(approval.single_use === true && approval.commitment_hash.value === quote.commitment_hash.value, "recorded approval is single-use and hash-bound");
+
+    console.log("bap_execute -> bap_receipt -> bap_status");
+    const idempotencyKey = `exec_${randomUUID()}`;
+    const receipt = structured(
+      await mcp.callTool("bap_execute", {
+        quote_id: quote.quote_id,
+        approval_id: approval.approval_id,
+        idempotency_key: idempotencyKey,
+      }),
+    );
+    assert(receipt.status === "completed" && Boolean(receipt.receipt_id), `signed receipt issued (${receipt.outcome?.details?.booking_reference})`);
+    const replay = structured(
+      await mcp.callTool("bap_execute", {
+        quote_id: quote.quote_id,
+        approval_id: approval.approval_id,
+        idempotency_key: idempotencyKey,
+      }),
+    );
+    assert(replay.receipt_id === receipt.receipt_id, "idempotent execute replay returns the same receipt");
+    const fetched = structured(await mcp.callTool("bap_receipt", { receipt_id: receipt.receipt_id }));
+    assert(fetched.receipt_id === receipt.receipt_id && Boolean(fetched.signature?.value), "bap_receipt fetches the signed receipt");
+    const status = structured(await mcp.callTool("bap_status", { receipt_id: receipt.receipt_id }));
+    assert(status.status === "completed" && status.lifecycle_events.length === 4, "bap_status reports status + signed lifecycle events");
+
+    console.log("bap_cancel");
+    const cancelRefused = await mcp.callTool("bap_cancel", { receipt_id: receipt.receipt_id });
+    assert(cancelRefused.isError === true, "cancel without user_confirmed is refused");
+    const cancellation = structured(
+      await mcp.callTool("bap_cancel", { receipt_id: receipt.receipt_id, user_confirmed: true }),
+    );
+    assert(cancellation.status === "cancelled", "bap_cancel issues a signed cancellation receipt");
+
+    console.log(`\nAll ${checks} checks passed — MCP adapter bridges the BAP lifecycle end-to-end.`);
+  } finally {
+    adapter?.kill("SIGTERM");
+    business.kill("SIGTERM");
+  }
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+});
