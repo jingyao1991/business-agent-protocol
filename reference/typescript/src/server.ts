@@ -42,7 +42,10 @@ import type { ErrorCategory, Hash, Money, Signature } from "./protocol.ts";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const key = generateKeyPair(process.env.BAP_KEY_ID ?? "northwind-2026-1");
-const QUOTE_TTL_MS = 5 * 60 * 1000;
+// BAP_QUOTE_TTL_MS is a test hook (conformance/adversarial.mjs spawns a
+// short-TTL instance to exercise quote expiry); default 5 minutes.
+const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 5 * 60 * 1000) || 5 * 60 * 1000);
+const MAX_BODY_BYTES = 256 * 1024;
 const CANCELLATION_POLICY = "Free cancellation until 2 hours before start; then 50% fee.";
 const DATA_REQUIRED = [
   { field: "user.pseudonymous_id", purpose: "Identify the booking without raw user identity", required: true, retention_days: 90 },
@@ -57,6 +60,10 @@ type Doc = Record<string, unknown> & { signature?: Signature };
 
 const quotes = new Map<string, Doc>();
 const approvals = new Map<string, Doc>();
+const approvalNonces = new Set<string>(); // replay protection (recorded approvals only)
+const approvalByQuote = new Map<string, string>(); // quote_id -> approval_id (one approval per quote)
+const executedQuotes = new Set<string>(); // single-use: a quote executes at most once
+const consumedApprovals = new Set<string>(); // single-use: an approval executes at most once
 const receipts = new Map<string, Doc>();
 const idempotency = new Map<string, { payload_hash: string; receipt_id: string }>();
 const bookedSlots = new Set<string>(); // `${service_id}@${starts_at}`
@@ -90,15 +97,173 @@ function fail(
   });
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown> | null> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
-  if (chunks.length === 0) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
-  } catch {
-    return null;
+/** Client error carrying taxonomy fields; thrown by readJson, mapped in the router. */
+class RequestError extends Error {
+  status: number;
+  category: ErrorCategory;
+  code: string;
+  constructor(status: number, category: ErrorCategory, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.category = category;
+    this.code = code;
   }
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Read a JSON object body with a hard size cap. Oversized, malformed, and
+ * non-object bodies are taxonomy errors, never 500s or unbounded reads.
+ */
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += (chunk as Buffer).length;
+    if (total > MAX_BODY_BYTES) {
+      throw new RequestError(413, "validation", "body_too_large", `Request body exceeds ${MAX_BODY_BYTES} bytes.`);
+    }
+    chunks.push(chunk as Buffer);
+  }
+  if (total === 0) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new RequestError(400, "validation", "invalid_json", "Request body is not valid JSON.");
+  }
+  if (!isPlainObject(parsed)) {
+    throw new RequestError(400, "validation", "invalid_json", "Request body must be a JSON object.");
+  }
+  return parsed;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IDEMPOTENCY_KEY_RE = /^[!-~]{8,128}$/; // printable ASCII, no spaces
+const APPROVAL_METHODS = new Set(["explicit_confirmation", "biometric", "passkey", "delegated_mandate"]);
+const PAYMENT_METHODS = new Set(["card_wallet", "card", "bank", "invoice", "escrow"]);
+const APPROVAL_FIELDS = new Set([
+  "approval_id", "quote_id", "capability_id", "commitment_hash", "approver",
+  "approved_at", "expires_at", "single_use", "nonce", "scope",
+  "approval_method", "payment_authorization", "signature", "extensions",
+]);
+
+type ApprovalProblem = { status: number; category: ErrorCategory; code: string; message: string };
+const problem = (status: number, category: ErrorCategory, code: string, message: string): ApprovalProblem =>
+  ({ status, category, code, message });
+
+function isMoney(v: unknown): v is Money {
+  return isPlainObject(v) && Number.isInteger(v.amount_minor) && (v.amount_minor as number) >= 0 &&
+    typeof v.currency === "string" && /^[A-Z]{3}$/.test(v.currency);
+}
+
+/**
+ * Validate an approval against its quote (schemas/approval.schema.json +
+ * consent rules). Returns the first problem found, or null. Recording
+ * (nonce/id/quote binding) happens only after this passes, so a rejected
+ * approval never burns the quote for the legitimate approver.
+ */
+function validateApproval(body: Record<string, unknown>, quote: Doc): ApprovalProblem | null {
+  const price = quote.price as Money;
+  for (const field of Object.keys(body)) {
+    if (!APPROVAL_FIELDS.has(field)) {
+      return problem(400, "validation", "unknown_field", `Unknown approval field: ${field}`);
+    }
+  }
+  if (typeof body.approval_id !== "string" || !UUID_RE.test(body.approval_id)) {
+    return problem(400, "validation", "invalid_approval_id", "approval_id must be a UUID.");
+  }
+  if (approvals.has(body.approval_id) || (typeof body.nonce === "string" && approvalNonces.has(body.nonce))) {
+    return problem(409, "consent", "approval_replay", "Approval id/nonce was already recorded; approvals are single-use.");
+  }
+  if (approvalByQuote.has(String(quote.quote_id))) {
+    return problem(409, "consent", "approval_already_recorded", "This quote already has a recorded approval.");
+  }
+  if (!hashesEqual(body.commitment_hash, quote.commitment_hash)) {
+    return problem(403, "consent", "commitment_hash_mismatch", "Approval does not match the quoted commitment hash.");
+  }
+  const approver = body.approver;
+  if (!isPlainObject(approver)) {
+    return problem(400, "validation", "invalid_approver", "approver is required.");
+  }
+  for (const field of Object.keys(approver)) {
+    if (!["type", "pseudonymous_id", "platform"].includes(field)) {
+      return problem(403, "policy", "data_overcollection", `approver.${field} is raw identity; only type/pseudonymous_id/platform are accepted.`);
+    }
+  }
+  if (!["user", "delegate"].includes(String(approver.type)) ||
+      typeof approver.pseudonymous_id !== "string" || !approver.pseudonymous_id ||
+      typeof approver.platform !== "string" || !approver.platform) {
+    return problem(400, "validation", "invalid_approver", "approver.type, approver.pseudonymous_id, and approver.platform are required.");
+  }
+  if (body.single_use !== true || typeof body.nonce !== "string" || body.nonce.length < 16 || body.nonce.length > 256) {
+    return problem(400, "consent", "invalid_approval", "Approval must be single_use with a replay-protection nonce (16-256 chars).");
+  }
+  const now = Date.now();
+  const approvedAt = Date.parse(String(body.approved_at ?? ""));
+  const expiresAt = Date.parse(String(body.expires_at ?? ""));
+  if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000) {
+    return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time not in the future.");
+  }
+  if (Number.isNaN(expiresAt) || expiresAt <= now) {
+    return problem(410, "consent", "approval_expired", "Approval has expired.");
+  }
+  if (expiresAt > Date.parse(String(quote.expires_at))) {
+    return problem(400, "consent", "approval_outlives_quote", "Approval expires_at must not exceed the quote expiry.");
+  }
+  if (!APPROVAL_METHODS.has(String(body.approval_method))) {
+    return problem(400, "validation", "invalid_approval_method", "approval_method is not recognized.");
+  }
+  const scope = body.scope;
+  if (!isPlainObject(scope) || !isMoney(scope.max_amount) ||
+      scope.max_amount.currency !== price.currency || scope.max_amount.amount_minor < price.amount_minor) {
+    return problem(403, "consent", "scope_amount_insufficient", "scope.max_amount must cover the quote price in the quote currency.");
+  }
+  const allowedFields = new Set(
+    ((quote.data_required ?? []) as Array<Record<string, unknown>>).map((d) => String(d.field)),
+  );
+  const consented = scope.data_fields_consented;
+  if (!Array.isArray(consented) || consented.some((f) => typeof f !== "string") ||
+      new Set(consented).size !== consented.length) {
+    return problem(400, "validation", "invalid_scope", "scope.data_fields_consented must be an array of unique field names.");
+  }
+  for (const field of consented as string[]) {
+    if (!allowedFields.has(field)) {
+      return problem(403, "policy", "data_overcollection", `Data field ${field} is not in the quote's data_required.`);
+    }
+  }
+  for (const d of (quote.data_required ?? []) as Array<Record<string, unknown>>) {
+    if (d.required === true && !(consented as string[]).includes(String(d.field))) {
+      return problem(403, "consent", "required_data_not_consented", `Required data field ${String(d.field)} was not consented to.`);
+    }
+  }
+  const paymentRequired = (quote.payment as Record<string, unknown> | undefined)?.required === true;
+  const payment = body.payment_authorization;
+  if (paymentRequired && !isPlainObject(payment)) {
+    return problem(402, "payment", "payment_authorization_invalid", "Quote requires a payment authorization bound to the commitment hash.");
+  }
+  if (isPlainObject(payment)) {
+    for (const field of Object.keys(payment)) {
+      if (!["authorization_id", "method", "provider", "token_reference", "amount_cap", "commitment_hash", "status"].includes(field)) {
+        return problem(403, "policy", "data_overcollection", `payment_authorization.${field} is not accepted; raw payment credentials must never appear.`);
+      }
+    }
+    const token = payment.token_reference;
+    if (typeof token !== "string" || !token || token.length > 256 || /^[0-9][0-9 -]{11,}[0-9]$/.test(token)) {
+      return problem(403, "policy", "data_overcollection", "token_reference must be an opaque provider token, never a card/account number.");
+    }
+    if (!PAYMENT_METHODS.has(String(payment.method)) || payment.status !== "authorized" ||
+        typeof payment.authorization_id !== "string" || !payment.authorization_id ||
+        !hashesEqual(payment.commitment_hash, quote.commitment_hash) ||
+        !isMoney(payment.amount_cap) || payment.amount_cap.currency !== price.currency ||
+        payment.amount_cap.amount_minor < price.amount_minor) {
+      return problem(402, "payment", "payment_authorization_invalid",
+        "Payment authorization must be authorized, bound to the commitment hash, with a cap >= quote price.");
+    }
+  }
+  return null;
 }
 
 const businessRef = { domain: BUSINESS_DOMAIN, legal_name: BUSINESS_LEGAL_NAME };
@@ -229,25 +394,32 @@ function recordEvent(
 
 async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
   if (body.capability_id !== CAPABILITY_ID) {
     return fail(res, 400, "validation", "unknown_capability", `Unknown capability: ${String(body.capability_id)}`);
   }
   const parameters = (body.parameters ?? body.input ?? {}) as Record<string, unknown>;
-  const service = SERVICES[String(parameters.service_id)];
+  if (!isPlainObject(parameters)) {
+    return fail(res, 400, "validation", "invalid_parameters", "parameters must be an object.");
+  }
+  for (const field of Object.keys(parameters)) {
+    if (!["service_id", "starts_at", "party_size"].includes(field)) {
+      return fail(res, 400, "validation", "unknown_parameter", `Unknown parameter: ${field} (data minimization: only declared fields are accepted).`);
+    }
+  }
+  const service = typeof parameters.service_id === "string" ? SERVICES[parameters.service_id] : undefined;
   if (!service) {
     return fail(res, 400, "validation", "unknown_service", `Unknown service_id: ${String(parameters.service_id)}`, [
       { field: "parameters.service_id", issue: "unknown service" },
     ]);
   }
-  const startsAt = String(parameters.starts_at ?? "");
-  if (Number.isNaN(Date.parse(startsAt))) {
-    return fail(res, 400, "validation", "invalid_starts_at", "parameters.starts_at must be an ISO 8601 date-time.", [
-      { field: "parameters.starts_at", issue: "must be an ISO 8601 date-time" },
+  const startsAt = typeof parameters.starts_at === "string" ? parameters.starts_at : "";
+  if (Number.isNaN(Date.parse(startsAt)) || Date.parse(startsAt) <= Date.now()) {
+    return fail(res, 400, "validation", "invalid_starts_at", "parameters.starts_at must be a future ISO 8601 date-time.", [
+      { field: "parameters.starts_at", issue: "must be a future ISO 8601 date-time" },
     ]);
   }
-  const partySize = Number(parameters.party_size ?? 1);
-  if (!Number.isInteger(partySize) || partySize < 1 || partySize > 4) {
+  const partySize = parameters.party_size ?? 1;
+  if (typeof partySize !== "number" || !Number.isInteger(partySize) || partySize < 1 || partySize > 4) {
     return fail(res, 400, "validation", "invalid_party_size", "parameters.party_size must be an integer 1-4.", [
       { field: "parameters.party_size", issue: "must be an integer 1-4" },
     ]);
@@ -290,7 +462,6 @@ async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<v
 
 async function handleApprove(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
   const quote = quotes.get(String(body.quote_id));
   if (!quote) return fail(res, 404, "validation", "unknown_quote", "quote_id not found.");
   if (Date.parse(String(quote.expires_at)) < Date.now()) {
@@ -299,26 +470,18 @@ async function handleApprove(req: IncomingMessage, res: ServerResponse): Promise
   if (body.capability_id !== CAPABILITY_ID) {
     return fail(res, 400, "validation", "unknown_capability", `Unknown capability: ${String(body.capability_id)}`);
   }
-  // Approval is bound to the exact commitment hash; it cannot be reused
-  // for a different payload (spec section 7, step 3).
-  if (!hashesEqual(body.commitment_hash, quote.commitment_hash)) {
-    return fail(res, 403, "consent", "commitment_hash_mismatch", "Approval does not match the quoted commitment hash.");
-  }
-  const approver = (body.approver ?? {}) as Record<string, unknown>;
-  if (!approver.pseudonymous_id) {
-    return fail(res, 400, "validation", "missing_pseudonymous_id", "approver.pseudonymous_id is required (raw identity is never required).");
-  }
-  if (body.single_use !== true || typeof body.nonce !== "string" || body.nonce.length < 16) {
-    return fail(res, 400, "consent", "invalid_approval", "Approval must be single_use with a replay-protection nonce (>= 16 chars).");
-  }
+  // Schema + consent validation (hash binding, replay, expiry, scope,
+  // data minimization, payment binding). Nothing is recorded on failure.
+  const issue = validateApproval(body, quote);
+  if (issue) return fail(res, issue.status, issue.category, issue.code, issue.message);
   // The approval schema has no agent-key field; the reference profile carries
   // the agent platform's signing key in a namespaced extension so the
   // business can verify the approval signature. Production deployments
   // resolve platform keys from the platform's own discovery document.
-  const ext = ((body.extensions ?? {}) as Record<string, unknown>)["org.businessagentprotocol.reference"] as
-    | Record<string, unknown>
-    | undefined;
-  const agentKey = (ext?.agent_signing_key ?? {}) as Record<string, unknown>;
+  const ext = isPlainObject(body.extensions)
+    ? (body.extensions["org.businessagentprotocol.reference"] as Record<string, unknown> | undefined)
+    : undefined;
+  const agentKey = (isPlainObject(ext?.agent_signing_key) ? ext.agent_signing_key : {}) as Record<string, unknown>;
   if (
     agentKey.algorithm !== "Ed25519" ||
     typeof agentKey.public_key !== "string" ||
@@ -327,12 +490,10 @@ async function handleApprove(req: IncomingMessage, res: ServerResponse): Promise
   ) {
     return fail(res, 403, "consent", "invalid_approval_signature", "Approval signature does not verify against the agent signing key.");
   }
-  const payment = body.payment_authorization as Record<string, unknown> | undefined;
-  if (payment && !hashesEqual(payment.commitment_hash, quote.commitment_hash)) {
-    return fail(res, 403, "payment", "payment_authorization_invalid", "Payment authorization must be bound to the commitment hash.");
-  }
   const approval = body as Doc;
   approvals.set(String(approval.approval_id), approval);
+  approvalNonces.add(String(approval.nonce));
+  approvalByQuote.set(String(quote.quote_id), String(approval.approval_id));
   // Recorded approval is returned as-is: its signature is the approver's and
   // must not be overwritten by the business.
   send(res, 200, approval);
@@ -340,9 +501,11 @@ async function handleApprove(req: IncomingMessage, res: ServerResponse): Promise
 
 async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
-  const idempotencyKey = String(body.idempotency_key ?? "");
+  const idempotencyKey = typeof body.idempotency_key === "string" ? body.idempotency_key : "";
   if (!idempotencyKey) return fail(res, 400, "validation", "missing_idempotency_key", "idempotency_key is required.");
+  if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
+    return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
+  }
   const payloadHash = sha256Hash({ quote_id: body.quote_id, approval_id: body.approval_id }).value;
   const prior = idempotency.get(idempotencyKey);
   if (prior) {
@@ -354,12 +517,21 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
   }
   const quote = quotes.get(String(body.quote_id));
   if (!quote) return fail(res, 404, "validation", "unknown_quote", "quote_id not found.");
+  // Single-use enforcement before expiry/capacity: an executed quote or a
+  // consumed approval can never execute again, even after cancellation
+  // frees the slot (approval reuse must not resurrect a cancelled order).
+  if (executedQuotes.has(String(quote.quote_id)) || consumedApprovals.has(String(body.approval_id))) {
+    return fail(res, 409, "consent", "approval_already_used", "This quote/approval was already executed; approvals are single-use.");
+  }
   if (Date.parse(String(quote.expires_at)) < Date.now()) {
     return fail(res, 410, "consent", "quote_expired", "Quote has expired; request a new quote.");
   }
   const approval = approvals.get(String(body.approval_id));
   if (!approval || approval.quote_id !== quote.quote_id || !hashesEqual(approval.commitment_hash, quote.commitment_hash)) {
     return fail(res, 403, "consent", "approval_mismatch", "A valid approval bound to this quote's commitment hash is required.");
+  }
+  if (Date.parse(String(approval.expires_at)) < Date.now()) {
+    return fail(res, 410, "consent", "approval_expired", "Approval has expired.");
   }
   const price = quote.price as Money;
   const payment = (approval.payment_authorization ?? {}) as Record<string, unknown>;
@@ -371,6 +543,8 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
   const slot = `${parameters.service_id}@${parameters.starts_at}`;
   if (bookedSlots.has(slot)) return fail(res, 409, "capacity", "slot_unavailable", "That slot was booked after the quote was issued.");
   bookedSlots.add(slot);
+  executedQuotes.add(String(quote.quote_id));
+  consumedApprovals.add(String(approval.approval_id));
 
   const receiptId = randomUUID();
   const bookingReference = `NW-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -425,7 +599,13 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
 
 async function handleCancel(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
+  if (typeof body.receipt_id !== "string" || !body.receipt_id) {
+    return fail(res, 400, "validation", "missing_receipt_id", "receipt_id is required.");
+  }
+  if (body.idempotency_key !== undefined &&
+      (typeof body.idempotency_key !== "string" || !IDEMPOTENCY_KEY_RE.test(body.idempotency_key))) {
+    return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
+  }
   const receipt = receipts.get(String(body.receipt_id));
   if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   const existing = cancellations.get(String(receipt.receipt_id));
@@ -482,7 +662,13 @@ const DISPUTE_REASONS = new Set([
 
 async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
-  if (!body) return fail(res, 400, "validation", "invalid_json", "Request body is not valid JSON.");
+  if (typeof body.receipt_id !== "string" || !body.receipt_id) {
+    return fail(res, 400, "validation", "missing_receipt_id", "receipt_id is required.");
+  }
+  if (body.idempotency_key !== undefined &&
+      (typeof body.idempotency_key !== "string" || !IDEMPOTENCY_KEY_RE.test(body.idempotency_key))) {
+    return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
+  }
   const receipt = receipts.get(String(body.receipt_id));
   if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   const quote = quotes.get(String(receipt.quote_id));
@@ -551,6 +737,7 @@ const server = createServer((req, res) => {
       }
       return fail(res, 404, "validation", "unknown_route", `No route for ${route}`);
     } catch (err) {
+      if (err instanceof RequestError) return fail(res, err.status, err.category, err.code, err.message);
       return fail(res, 500, "business_fault", "internal_error", err instanceof Error ? err.message : "internal error");
     }
   })();
