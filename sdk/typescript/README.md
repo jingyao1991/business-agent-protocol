@@ -1,0 +1,167 @@
+# @business-agent-protocol/sdk
+
+Zero-dependency TypeScript SDK for the **Business Agent Protocol** (Draft 0.1):
+discover a business, read its typed capabilities, get a signed binding quote,
+approve the exact commitment, execute idempotently, and verify the signed
+receipt. Every business signature and the quote's `commitment_hash` are
+verified locally before anything is presented for approval or acted on.
+
+Node ≥ 22.6 (native TypeScript type stripping). No build step, no
+dependencies — `node:crypto` and global `fetch` only.
+
+## Quickstart
+
+```ts
+import { BapClient } from "@business-agent-protocol/sdk";
+
+const client = new BapClient({ baseUrl: "https://bistro.example.com" });
+
+// 1. Discover (signature verified against the published signing key)
+const discovery = await client.discover();
+console.log(discovery.business.legal_name, discovery.conformance_level);
+
+// 2. Typed capabilities
+const capabilities = await client.capabilities();
+
+// 3. Binding quote — signature, commitment hash, and expiry verified locally
+const quote = await client.quote("appointment.reserve", {
+  service_id: "haircut",
+  starts_at: "2030-01-01T10:00:00Z",
+  party_size: 1,
+});
+console.log(quote.price, quote.terms.summary); // render THIS for approval
+
+// 4. Approve the exact commitment hash the user confirmed.
+//    approve() refuses any other hash — there is no auto-approve path.
+const approval = await client.approve({
+  quote,
+  commitmentHash: quote.commitment_hash, // the hash shown on your approval surface
+  approver: { type: "user", pseudonymous_id: "user_8f3ka", platform: "my-agent" },
+  purpose: "Reserve appointment",
+  paymentAuthorization: {
+    authorization_id: "auth_123",
+    method: "card_wallet",
+    provider: "my-wallet",
+    token_reference: "tok_…", // token reference only, never raw credentials
+    amount_cap: quote.price,
+    status: "authorized",
+  },
+});
+
+// 5. Execute (idempotent — retry with the same key safely)
+const receipt = await client.execute({
+  quoteId: quote.quote_id,
+  approvalId: approval.approval_id,
+  idempotencyKey: "exec_…",
+  expectedCommitmentHash: quote.commitment_hash,
+});
+
+// 6. Follow up by receipt
+const status = await client.status(receipt.receipt_id);
+const cancellation = await client.cancel(receipt.receipt_id);
+```
+
+Try it against the reference business in this repo:
+
+```bash
+cd reference/typescript && PORT=8787 node src/server.ts   # terminal 1
+# point baseUrl at http://127.0.0.1:8787 in your code, or just run the test:
+cd sdk/typescript && npm test   # spawns the reference server itself
+```
+
+## API
+
+### `BapClient`
+
+```ts
+new BapClient({
+  baseUrl,        // business base URL (required)
+  agentKey,       // KeyPair for signing approvals; ephemeral if omitted
+  bearerToken,    // optional pass-through (e.g. PAP/OAuth session token)
+  headers,        // extra headers on every request
+  fetch,          // custom fetch implementation
+  timeoutMs,      // per-request timeout (default 15000)
+})
+```
+
+| Method | What it does |
+|---|---|
+| `discover(force?)` | Fetch + verify the signed `/.well-known/business-agent.json` (cached). |
+| `capabilities()` | Typed capability list from the discovery endpoints. |
+| `quote(capabilityId, parameters)` | Binding quote; signature, `commitment_hash`, and expiry verified. Throws `BapVerificationError` on any mismatch. |
+| `approve({ quote, commitmentHash, approver, … })` | Signs a single-use approval bound to the exact hash passed in. Refuses locally if it doesn't match the quote. |
+| `execute({ quoteId, approvalId, idempotencyKey?, expectedCommitmentHash? })` | Idempotent execution; receipt signature (and hash, if given) verified. |
+| `receipt(receiptId)` | Fetch a signed receipt, verifying its signature. |
+| `status(receiptId)` | Status + lifecycle events for a receipt. |
+| `cancel(receiptId, idempotencyKey?)` | Idempotent cancellation; returns the signed cancellation receipt. |
+| `verifyQuote(quote)` | Re-verify a quote you already hold (e.g. before rendering approval). |
+
+Business errors throw `BapError` carrying the schema-shaped error object
+(`code`, `category`, `retryable`, HTTP `status`, raw `body`). Local
+verification failures throw `BapVerificationError` — never present or act on
+a document that raises one.
+
+### Crypto helpers
+
+```ts
+import {
+  canonicalize,   // canonical JSON (spec/CANONICALIZATION.md)
+  commitmentHash, // SHA-256 hash object over a quote minus signature/hash
+  sha256Hash,
+  hashesEqual,
+  generateKeyPair,
+  signingKey,     // discovery signing_keys entry for a key pair
+  sign,           // sign a document (Ed25519), returns copy with signature
+  verify,         // verify a signed document against a base64url public key
+} from "@business-agent-protocol/sdk";
+```
+
+`signDocument` / `verifyDocument` / `canonical` are aliases. Signing keys on
+the wire are base64url raw Ed25519 public keys (JWK `x`), per
+`spec/CANONICALIZATION.md`.
+
+### Types
+
+Core object types mirror the normative JSON Schemas in `schemas/`:
+`Discovery`, `Capability`, `Quote`, `Approval`, `Receipt`, `LifecycleEvent`,
+`Status`, `Money`, `Hash`, `Signature`, `SigningKey`, `Approver`,
+`PaymentAuthorization`, `BapErrorObject`, and friends. They are compile-time
+types; the SDK verifies signatures/hashes at runtime but does not perform
+full JSON-Schema validation (see `tools/validate_live.py` and the
+`conformance/` validator for that).
+
+## Design notes & honest limits (Draft 0.1)
+
+- **Approval is explicit.** `approve()` requires the exact commitment hash
+  the user confirmed and re-verifies the quote first. The SDK has no
+  auto-approve path; your approval surface must render the signed quote's
+  terms (see `spec/APPROVAL-UX.md`) and pass back the hash it showed.
+- **Agent key.** Approvals are signed with `agentKey` and the public key is
+  carried in the `org.businessagentprotocol.reference` extension so the
+  business can verify. Production platforms should supply a stable key
+  published in their own discovery document. The default ephemeral key is
+  for development and tests.
+- **Endpoint resolution.** Discovery endpoint URLs are canonical https URLs
+  and are used verbatim, except against a localhost base (development /
+  reference server), where their pathnames are mapped onto the base origin.
+- **Ed25519 only.** The schema permits ES256/RS256; this SDK verifies
+  Ed25519 (REQUIRED to verify in Draft 0.1) and throws on other algorithms.
+- **Guest flow.** `bearerToken` is a pass-through seam for PAP/OAuth
+  sessions; account linking itself is out of scope for the SDK.
+- **TypeScript source.** The package ships `.ts` source and relies on
+  Node ≥ 22.6 type stripping. A compiled `dist/` build will come with the
+  first npm publish; nothing is published yet.
+
+## Test
+
+```bash
+npm test
+```
+
+Spawns the reference server on a random port and drives the full lifecycle
+through `BapClient` (18 checks), including the normative canonicalization
+test vector, wrong-hash approval refusal, and tampered-quote rejection.
+
+## License
+
+Apache-2.0.
