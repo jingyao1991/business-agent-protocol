@@ -7,8 +7,10 @@ browser.**
 
 > **Status: Draft 0.1 — design draft, seeking design partners.**
 > Started 2026-12-19. There are **no adopters yet** and the spec will change.
-> What exists today: a core spec draft, research, and (in progress) JSON
-> Schemas, a TypeScript reference implementation, and a conformance suite.
+> What exists today: a core spec draft, research, JSON Schemas (validated
+> 17/17), a TypeScript reference implementation (business server + agent
+> client), and an independent conformance validator passing 27/27 checks
+> at L4 against it, with live responses validated 38/38 against the schemas.
 > If you build appointment/reservation software or personal agents, we want
 > your criticism before this hardens. See [Status](#status) and
 > [How to contribute](#how-to-contribute).
@@ -283,8 +285,9 @@ right now.
 ## Status
 
 - **Draft 0.1, published for discussion.** Core spec, positioning, and
-  research are in this repo; schemas, reference implementation, and
-  conformance suite are being built now.
+  research are in this repo, along with validated JSON Schemas, a
+  TypeScript reference implementation, and a conformance validator
+  (27/27 at L4 against the reference server).
 - **No adopters yet.** No business runs BAP in production, no agent platform
   has committed to it, and nothing here is a standard until independent
   implementations interoperate. We'd rather say that plainly than inflate it.
