@@ -18,6 +18,11 @@
       "type": "string",
       "format": "uuid"
     },
+    "payment_authorization_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Authorization that funded this receipt; REQUIRED when the quote required payment, so evidence bundles cannot substitute a different authorization."
+    },
     "capability_id": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
@@ -141,6 +146,9 @@
         }
       },
       "required": []
+    },
+    "protocol_version": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/protocol_version"
     },
     "signature": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"

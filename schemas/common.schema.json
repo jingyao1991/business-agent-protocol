@@ -1,16 +1,25 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://businessagentprotocol.org/schemas/0.1/common.schema.json",
-  "title": "Business Agent Protocol \u2014 Common definitions",
+  "title": "Business Agent Protocol — Common definitions",
   "description": "Shared definitions referenced by all BAP 0.1 schemas. Not a standalone message.",
   "$defs": {
+    "protocol_version": {
+      "type": "string",
+      "enum": [
+        "0.1"
+      ],
+      "description": "Protocol version of this signed instance, inside the signed body (cycle 4). Producers MUST emit it; receivers MUST refuse a value they do not support (bap.validation.unsupported_version), never guess semantics from an unversioned or differently-versioned commitment. In Draft 0.1 a missing value is tolerated on the wire for pre-cycle-4 peers and means 0.1; it becomes required in the next minor version (spec/MUST-IGNORE-AND-VERSIONING.md section 4.1)."
+    },
     "money": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "amount_minor": {
           "type": "integer",
-          "description": "Amount in the currency's minor unit (e.g. cents). Negative only where the containing schema permits refunds/credits."
+          "description": "Amount in the currency's minor unit (e.g. cents). Non-negative safe integer (<=2^53-1) so every schema-valid money value is canonicalizable; refunds/credits are positive amounts on refund records, never negative money.",
+          "minimum": 0,
+          "maximum": 9007199254740991
         },
         "currency": {
           "type": "string",
@@ -131,8 +140,10 @@
           "minLength": 1
         },
         "quantity": {
-          "type": "number",
-          "exclusiveMinimum": 0
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Integer quantity; fractional quantities are not canonicalizable in signed objects (CANONICALIZATION.md) and must be modelled as separate line items or integer minor units."
         },
         "unit_amount": {
           "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
@@ -149,8 +160,13 @@
     },
     "extensions": {
       "type": "object",
-      "description": "Namespaced extensions; keys SHOULD be reverse-domain names. Extensions MUST NOT weaken core consent, identity, or receipt rules.",
-      "additionalProperties": true
+      "description": "Namespaced extensions; keys MUST be reverse-domain names. Extension values are opaque and ignorable: they MUST NOT carry price, consent, identity, or safety semantics, and receivers MUST NOT act on unknown extensions. Extensions MUST NOT weaken core consent, identity, or receipt rules (MUST-IGNORE-AND-VERSIONING.md).",
+      "additionalProperties": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+      },
+      "propertyNames": {
+        "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$"
+      }
     },
     "scope": {
       "type": "object",
@@ -326,10 +342,74 @@
     "payment_authorization": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Payment authorization bound to one commitment_hash with an amount_cap (spec/PAYMENTS-AND-LIABILITY.md \u00a71.1). Single-use; reuse across quotes/businesses/purposes MUST be rejected. Raw credentials MUST NOT appear \u2014 provider token references only.",
+      "description": "Payment authorization bound to one commitment_hash with an amount_cap exactly equal to the quote payment amount_cap and approval scope.max_amount (PAYMENTS-AND-LIABILITY.md §1.1, cycle-2 cap-equality rule). When embedded in an approval it is covered by the approval signature; payer defaults to the approver and payee to approval.business, and explicit payer/business/quote_id fields, when present, MUST match. Standalone authorizations MUST carry their own signature. Single-use; status at presentation is a claim only — the business records authoritative state. Raw credentials MUST NOT appear.",
       "properties": {
         "authorization_id": {
           "type": "string"
+        },
+        "quote_id": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Quote this authorization pays for; MUST equal the approval quote_id when present."
+        },
+        "business": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/business_ref",
+          "description": "Payee; MUST equal approval.business / quote.business when present."
+        },
+        "payer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pseudonymous_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "platform": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "pseudonymous_id"
+          ],
+          "description": "Payer; MUST match the approver when present. Omitted only when embedded in a signed approval, where payer = approver by definition."
+        },
+        "purpose": {
+          "type": "string",
+          "enum": [
+            "full_payment",
+            "deposit",
+            "hold",
+            "no_show_fee",
+            "subscription"
+          ]
+        },
+        "valid_until": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Authorization expiry; MUST be <= approval expires_at and <= quote expires_at."
+        },
+        "mandate_ref": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "mandate_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "mandate_hash": {
+              "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+            }
+          },
+          "required": [
+            "type",
+            "mandate_id",
+            "mandate_hash"
+          ]
         },
         "method": {
           "type": "string",
@@ -363,6 +443,11 @@
             "voided",
             "expired"
           ]
+        },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "description": "Standing grant this authorization is made under; must match the approval's grant_id when either is present. Revoking the grant voids uncaptured bound authorizations."
         }
       },
       "required": [
@@ -371,13 +456,15 @@
         "token_reference",
         "amount_cap",
         "commitment_hash",
-        "status"
+        "status",
+        "purpose",
+        "valid_until"
       ]
     },
     "payment_record": {
       "type": "object",
-      "additionalProperties": true,
-      "description": "Signed record of one money movement (spec/PAYMENTS-AND-LIABILITY.md \u00a71.2).",
+      "additionalProperties": false,
+      "description": "Signed record of one money movement (spec/PAYMENTS-AND-LIABILITY.md §1.2).",
       "properties": {
         "payment_record_id": {
           "type": "string"
@@ -432,6 +519,363 @@
         "amount",
         "status",
         "created_at"
+      ]
+    },
+    "canonical_value": {
+      "description": "Canonical-safe JSON value (CANONICALIZATION.md §1): null, boolean, string, safe integer, or arrays/objects thereof. Non-integer numbers MUST NOT appear in signed/hashed objects; encode fractions as integer minor units or strings. (4500.0 is the integer 4500.)",
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+          }
+        }
+      ]
+    },
+    "signer_authority": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How the approval/grant signing key is bound to a platform identity (TRUST-AND-IDENTITY.md §4.4). self_asserted proves key possession only. platform_cimd: client_id is an HTTPS Client ID Metadata Document URL on platform_domain and the key resolves from that platform's published keys. web_bot_auth: key published by platform_domain for HTTP Message Signatures. Unverifiable platform claims MUST fail closed; businesses MAY require platform-bound authority (discovery policies.signer_authority_required).",
+      "properties": {
+        "authority": {
+          "type": "string",
+          "enum": [
+            "self_asserted",
+            "platform_cimd",
+            "web_bot_auth"
+          ]
+        },
+        "platform_domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "client_id": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "description": "Required for platform_cimd/web_bot_auth; host MUST equal platform_domain and the presenter platform."
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "Ed25519"
+          ]
+        },
+        "public_key": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Base64url raw public key; when present MUST equal the resolved platform key and the presenting agent key."
+        }
+      },
+      "required": [
+        "authority",
+        "platform_domain",
+        "key_id",
+        "algorithm"
+      ]
+    },
+    "mandate": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Principal-signed standing mandate or delegation carried on an approval (APPROVAL-UX.md §§5-6). Required iff approval_method is delegated_mandate. Every scope dimension MUST cover the commitment or the approval is refused; no partial application. principal_signature and mandate_hash cover the mandate minus mandate_hash and principal_signature. Sub-delegation is not representable in Draft 0.1 (sub_delegation_allowed MUST be false).",
+      "properties": {
+        "mandate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "standing_mandate",
+            "delegation"
+          ]
+        },
+        "principal": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pseudonymous_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "platform": {
+              "type": "string",
+              "minLength": 1
+            },
+            "relationship": {
+              "type": "string",
+              "enum": [
+                "family",
+                "employee",
+                "assistant",
+                "caregiver",
+                "other"
+              ]
+            }
+          },
+          "required": [
+            "pseudonymous_id",
+            "platform"
+          ]
+        },
+        "delegate": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pseudonymous_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "platform": {
+              "type": "string",
+              "minLength": 1
+            },
+            "relationship": {
+              "type": "string",
+              "enum": [
+                "family",
+                "employee",
+                "assistant",
+                "caregiver",
+                "other"
+              ]
+            }
+          },
+          "required": [
+            "pseudonymous_id",
+            "platform"
+          ]
+        },
+        "scope": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "capability_ids": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              }
+            },
+            "business_domains": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              }
+            },
+            "max_amount": {
+              "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+            },
+            "data_fields": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              }
+            },
+            "conditions": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "free_cancellation_required": {
+                  "type": "boolean"
+                },
+                "no_recurrence": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "required": [
+            "capability_ids",
+            "business_domains",
+            "max_amount",
+            "data_fields"
+          ]
+        },
+        "valid_from": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "valid_until": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "sub_delegation_allowed": {
+          "const": false
+        },
+        "principal_signing_key": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "key_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "algorithm": {
+              "const": "Ed25519"
+            },
+            "public_key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "key_id",
+            "algorithm",
+            "public_key"
+          ]
+        },
+        "principal_signature": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+        },
+        "mandate_hash": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+        }
+      },
+      "required": [
+        "mandate_id",
+        "kind",
+        "principal",
+        "scope",
+        "valid_from",
+        "valid_until",
+        "sub_delegation_allowed",
+        "principal_signing_key",
+        "principal_signature",
+        "mandate_hash"
+      ]
+    },
+    "grant_consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "User consent proof for grant issuance (GRANTS-AND-REVOCATION.md §2): explicit consent, fresh, bound by terms_hash to the exact grant terms shown including the business. The agent signature alone is not consent evidence.",
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "explicit_confirmation",
+            "biometric",
+            "passkey"
+          ]
+        },
+        "consented_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "terms_hash": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+        }
+      },
+      "required": [
+        "method",
+        "consented_at",
+        "terms_hash"
+      ]
+    },
+    "conformance_level": {
+      "type": "string",
+      "enum": [
+        "L1",
+        "L2",
+        "L3",
+        "L4"
+      ],
+      "description": "Canonical conformance level (DISCOVERY-AND-VERIFICATION.md §6): L1 discoverable, L2 quotable, L3 transactable, L4 full lifecycle. The L namespace is reserved for conformance; it never denotes trust. Self-declared in discovery/manifest; only a current validator pass or signed conformance claim makes it verified (attestation tier T4)."
+    },
+    "attestation_tier": {
+      "type": "string",
+      "enum": [
+        "T0",
+        "T1",
+        "T2",
+        "T3",
+        "T4"
+      ],
+      "description": "Canonical attestation tier (TRUST-AND-IDENTITY.md §2), assessed by the PA/registry from evidence, never self-declared by the business in its discovery document: T0 self-asserted (signed discovery only), T1 domain + key continuity >=30 days, T2 legal entity verified, T3 regulated/licensed, T4 conformance-verified. The T namespace is reserved for attestation; reputation is an orthogonal signal, not a tier."
+    },
+    "verification_claim": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One verification claim (TRUST-AND-IDENTITY.md §2). A claim without a valid issuer_signature verifiable against the issuer's published keys is self-asserted (tier T0 evidence) regardless of the issuer string. Expired or revoked claims are treated as absent and the tier is recomputed from remaining evidence.",
+      "properties": {
+        "claim": {
+          "type": "string",
+          "enum": [
+            "domain_control",
+            "legal_identity",
+            "licensing",
+            "insurance",
+            "tax_registration",
+            "physical_premises",
+            "professional_credential",
+            "conformance"
+          ],
+          "description": "Canonical claim names (snake_case wire spellings). Tier evidence: legal_identity supports T2; licensing/insurance/professional_credential support T3; conformance supports T4. domain_control alone is T0/T1 evidence."
+        },
+        "issuer": {
+          "type": "string",
+          "description": "Domain of the attesting party."
+        },
+        "subject": {
+          "type": "string",
+          "description": "Business domain the claim is about; MUST equal business.domain when present."
+        },
+        "evidence_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "issued_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "details": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value",
+          "description": "Claim details (jurisdiction, licence type, hashed identifiers). Canonical-safe values only; licence numbers only as salted hashes unless public by law."
+        },
+        "issuer_signature": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature",
+          "description": "Issuer signature over the canonical claim object with issuer_signature removed."
+        }
+      },
+      "required": [
+        "claim",
+        "issuer"
       ]
     }
   }

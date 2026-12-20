@@ -2,26 +2,29 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://businessagentprotocol.org/schemas/0.1/lifecycle-event.schema.json",
   "title": "BAP Lifecycle Event",
-  "description": "An event in an action's lifecycle, delivered via webhook or status query. Events form a hash chain per subject so gaps/tampering are detectable.",
+  "description": "Signed lifecycle event envelope (spec/EVENTS-AND-LIFECYCLE.md §2, normative). Every event is signed by a business key: signature is REQUIRED, never optional; receivers MUST verify before acting and MUST reject unsigned events. Events form a hash chain per subject (previous_event_hash/event_hash) so gaps/tampering are detectable, under a single global per-business sequence.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "event_id": {
       "type": "string",
-      "format": "uuid"
+      "format": "uuid",
+      "description": "Globally unique opaque id (UUID in Draft 0.1); never reused for a different event. Primary dedup key."
     },
     "event_type": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
-      "description": "Known types in spec/EVENTS-AND-LIFECYCLE.md. Unknown types must be ignored while preserving sequence/hash chain."
+      "description": "Canonical core types in spec/EVENTS-AND-LIFECYCLE.md §3 (quote.issued, approval.recorded, execution.completed, receipt.issued, cancellation.completed, refund.issued, business.grant_*, business.subscription_challenge, payment.captured, quote.expired, subscription.cancelled, business.key_rotated, plus reserved receipt.*/payment.*/subscription.* types). Unknown types must be stored/ignored, preserving sequence/hash chain."
     },
     "occurred_at": {
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "description": "RFC 3339 UTC when the state change happened at the business, not delivery time. Signed body timestamp; freshness/archival validity is judged from it, never signature.signed_at alone."
     },
     "sequence": {
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "description": "Global per-business (per-tenant on a gateway) monotonic integer starting at 0, incremented by exactly 1 per stored event across ALL subjects. Per-subject order is the subsequence; gaps between a subject's sequences are normal (other subjects' events) and are NOT missing events -- subject gap detection uses the previous_event_hash chain. The business.subscription_challenge is not stored/replayed and carries sequence 0 as a sentinel outside the chain."
     },
     "actor": {
       "type": "object",
@@ -64,6 +67,15 @@
           "type": "string",
           "format": "uuid"
         },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "description": "Grant subject for business.grant_* events."
+        },
+        "subscription_id": {
+          "type": "string",
+          "description": "Subscription subject for subscription.cancelled events."
+        },
         "capability_id": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
@@ -75,7 +87,8 @@
       },
       "required": [
         "business"
-      ]
+      ],
+      "description": "What the event is about: receipt subject {quote_id, receipt_id, capability_id, business}, quote subject {quote_id, capability_id, business} (quote.expired), grant subject {grant_id, business}, subscription subject {subscription_id, business} (subscription.cancelled), or business subject {business} (business.key_rotated, subscription challenge). subject.business.domain MUST match the business the subject belongs to."
     },
     "previous_event_hash": {
       "anyOf": [
@@ -85,20 +98,29 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "event_hash of the previous event on the same subject, or null for the subject's first event. REQUIRED (nullable): a missing field is malformed, null asserts chain start."
     },
     "event_hash": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash",
+      "description": "SHA-256 hash object over the canonical envelope with event_hash and signature removed."
     },
     "payload": {
       "type": "object",
-      "additionalProperties": true
+      "additionalProperties": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+      },
+      "description": "Event-type-specific data (EVENTS-AND-LIFECYCLE.md §3). Canonical-safe values only (integers, never floats) because the envelope is signed/hashed."
     },
     "correlation_id": {
       "type": "string"
     },
+    "protocol_version": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/protocol_version"
+    },
     "signature": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature",
+      "description": "REQUIRED business signature {algorithm, key_id, value, signed_at} over the canonical envelope with signature removed. An unsigned event is not a BAP event and MUST be rejected, not passed through."
     },
     "extensions": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
@@ -111,7 +133,9 @@
     "sequence",
     "actor",
     "subject",
+    "previous_event_hash",
     "event_hash",
-    "payload"
+    "payload",
+    "signature"
   ]
 }

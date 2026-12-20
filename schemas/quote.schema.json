@@ -37,8 +37,10 @@
     },
     "parameters": {
       "type": "object",
-      "description": "Echo of the proposed action parameters this quote commits to.",
-      "additionalProperties": true
+      "description": "Echo of the proposed action parameters this quote commits to. Values MUST be canonical-safe (integers only, no floats): parameters are inside the commitment hash.",
+      "additionalProperties": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+      }
     },
     "price": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
@@ -157,7 +159,20 @@
         "none",
         "user_approval",
         "strong_approval"
-      ]
+      ],
+      "description": "none is permitted ONLY for non-committing quotes: price 0, payment not required, amount_cap 0. A binding or paid commitment with approval_requirement none is invalid (silent-commitment closure); strong_approval requires biometric/passkey approval_method."
+    },
+    "capability_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "Version of the capability semantics this quote was issued under (cycle 4)."
+    },
+    "capability_hash": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash",
+      "description": "SHA-256 of the canonical capability semantic projection (spec/MUST-IGNORE-AND-VERSIONING.md section 4.2). Inside the signed quote and covered by commitment_hash, so approval binds the exact capability semantics (approval requirement, pricing, data required, input/output schemas), not just the capability id. Must equal the hash in signed discovery capabilities[] for this capability_id."
+    },
+    "protocol_version": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/protocol_version"
     },
     "signature": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
@@ -182,5 +197,55 @@
     "payment",
     "approval_requirement",
     "signature"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "approval_requirement": {
+            "const": "none"
+          }
+        },
+        "required": [
+          "approval_requirement"
+        ]
+      },
+      "then": {
+        "properties": {
+          "price": {
+            "properties": {
+              "amount_minor": {
+                "const": 0
+              }
+            },
+            "required": [
+              "amount_minor"
+            ]
+          },
+          "payment": {
+            "properties": {
+              "required": {
+                "const": false
+              },
+              "amount_cap": {
+                "properties": {
+                  "amount_minor": {
+                    "const": 0
+                  }
+                },
+                "required": [
+                  "amount_minor"
+                ]
+              }
+            },
+            "required": [
+              "required",
+              "amount_cap"
+            ]
+          }
+        }
+      },
+      "description": "approval_requirement none => free, non-committing quote only."
+    }
   ]
 }

@@ -95,7 +95,8 @@
         "none",
         "user_approval",
         "strong_approval"
-      ]
+      ],
+      "description": "none ONLY for free, non-binding, read/support capabilities with no required personal data. Binding quotes, paid actions, and state-changing commitments require user_approval or strong_approval."
     },
     "data_required": {
       "type": "array",
@@ -172,6 +173,10 @@
       "type": "string",
       "format": "date"
     },
+    "capability_hash": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash",
+      "description": "SHA-256 of the canonical capability semantic projection (capability_id, version, action_type, business, input/output schemas, pricing, commitment, approval_requirement, data_required, idempotency, scopes, vertical_profiles, error_codes, deprecation). Descriptive/volatile fields (title, description, tags, examples, rate_limits, sla, extensions) are excluded. Must equal signed discovery capabilities[] and any quote capability_hash for this capability; mismatch = semantics changed, refuse to transact."
+    },
     "extensions": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
     },
@@ -195,5 +200,76 @@
     "approval_requirement",
     "data_required",
     "idempotency"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "approval_requirement": {
+            "const": "none"
+          }
+        },
+        "required": [
+          "approval_requirement"
+        ]
+      },
+      "then": {
+        "properties": {
+          "action_type": {
+            "enum": [
+              "search",
+              "support"
+            ]
+          },
+          "commitment": {
+            "properties": {
+              "binding_quote": {
+                "const": false
+              }
+            },
+            "required": [
+              "binding_quote"
+            ]
+          },
+          "pricing": {
+            "properties": {
+              "model": {
+                "const": "free"
+              }
+            },
+            "required": [
+              "model"
+            ]
+          },
+          "data_required": {
+            "items": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "required": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "required"
+                  ]
+                },
+                {
+                  "properties": {
+                    "field": {
+                      "const": "user.pseudonymous_id"
+                    }
+                  },
+                  "required": [
+                    "field"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "description": "approval_requirement none => free non-binding search/support only."
+    }
   ]
 }

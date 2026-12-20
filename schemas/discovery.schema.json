@@ -182,12 +182,51 @@
           "format": "uri",
           "pattern": "^https://",
           "description": "Event replay endpoint (GET ?subject=receipt:<id>&after_sequence=N or ?since=<RFC3339>)."
+        },
+        "grants": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "description": "Grant endpoint (POST issue, GET list, POST/DELETE :id/revoke, GET :id/audit; spec/GRANTS-AND-REVOCATION.md)."
+        },
+        "openapi": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "description": "OpenAPI 3.1 wire API document for this business (core lifecycle + capability operations), generated from the capability manifest (tools/compile_manifest.mjs). Advertising it commits the business to serving that document; a dead URL is non-conformant."
         }
       },
       "required": [
         "capabilities",
         "actions"
       ]
+    },
+    "capabilities": {
+      "type": "array",
+      "description": "Signed binding of capability semantics (cycle 4): one entry per capability with its version and capability_hash (SHA-256 of the canonical semantic projection). The capabilities endpoint itself is unsigned; agents MUST check each served capability and each quote against this signed list and refuse on mismatch.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "capability_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$"
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+          },
+          "capability_hash": {
+            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+          }
+        },
+        "required": [
+          "capability_id",
+          "version",
+          "capability_hash"
+        ]
+      },
+      "uniqueItems": true
     },
     "supported_action_types": {
       "type": "array",
@@ -207,13 +246,7 @@
       "uniqueItems": true
     },
     "conformance_level": {
-      "type": "string",
-      "enum": [
-        "L1",
-        "L2",
-        "L3",
-        "L4"
-      ]
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/conformance_level"
     },
     "policies": {
       "type": "object",
@@ -256,7 +289,15 @@
         "event_retention_days": {
           "type": "integer",
           "minimum": 0,
-          "description": "Days lifecycle events are retained for replay (EVENTS-AND-LIFECYCLE.md \u00a78); at least 30 or the dispute window, whichever is longer."
+          "description": "Days lifecycle events are retained for replay (EVENTS-AND-LIFECYCLE.md §8); at least 30 or the dispute window, whichever is longer."
+        },
+        "authenticated_reads": {
+          "type": "boolean",
+          "description": "True when receipt/status reads require a signed read request (BAP-Read-* headers) from the approval agent key; receipt_id alone is not a capability (TRUST-AND-IDENTITY.md §4.5)."
+        },
+        "signer_authority_required": {
+          "type": "boolean",
+          "description": "True when approvals/grants require platform-bound signer authority (platform_cimd or web_bot_auth); self-asserted agent keys are refused."
         }
       },
       "required": [
@@ -266,35 +307,7 @@
     "verification_claims": {
       "type": "array",
       "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "claim": {
-            "type": "string",
-            "enum": [
-              "domain_control",
-              "legal_identity",
-              "licensing",
-              "insurance"
-            ]
-          },
-          "issuer": {
-            "type": "string"
-          },
-          "evidence_url": {
-            "type": "string",
-            "format": "uri",
-            "pattern": "^https://"
-          },
-          "expires_at": {
-            "type": "string",
-            "format": "date-time"
-          }
-        },
-        "required": [
-          "claim",
-          "issuer"
-        ]
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/verification_claim"
       }
     },
     "human_fallback": {

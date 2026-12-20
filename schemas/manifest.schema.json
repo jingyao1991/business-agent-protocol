@@ -1,1 +1,699 @@
-{"$defs":{"manifest_capability":{"additionalProperties":true,"properties":{"action_type":{"enum":["search","quote","reserve","order","pay","modify","cancel","support","subscribe","claim","return"],"type":"string"},"approval_requirement":{"enum":["none","user_approval","strong_approval"],"type":"string"},"capability_id":{"pattern":"^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$","type":"string"},"commitment":{"additionalProperties":true,"properties":{"binding_quote":{"type":"boolean"},"cancellation_policy":{"type":"string"},"hold_duration_seconds":{"minimum":0,"type":["integer","null"]}},"required":["binding_quote"],"type":"object"},"data_required":{"items":{"$ref":"https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/data_field"},"type":"array"},"deprecated":{"type":"boolean"},"description":{"type":"string"},"error_codes":{"items":{"pattern":"^bap\\.[a-z_]+\\.[a-z_]+$","type":"string"},"type":"array","uniqueItems":true},"examples":{"items":{"type":"string"},"type":"array"},"idempotency":{"additionalProperties":true,"properties":{"key_ttl_seconds":{"minimum":0,"type":["integer","null"]},"required":{"type":"boolean"}},"required":["required"],"type":"object"},"input_schema":{"type":"object"},"output_schema":{"type":"object"},"pricing":{"additionalProperties":true,"properties":{"currency":{"pattern":"^[A-Z]{3}$","type":"string"},"model":{"enum":["free","fixed","quoted","metered","auction"],"type":"string"},"notes":{"type":"string"}},"required":["model"],"type":"object"},"rate_limits":{"additionalProperties":true,"properties":{"burst":{"minimum":1,"type":"integer"},"requests_per_minute":{"minimum":1,"type":"integer"}},"type":"object"},"tags":{"items":{"type":"string"},"type":"array","uniqueItems":true},"title":{"minLength":1,"type":"string"},"version":{"pattern":"^[0-9]+\\.[0-9]+\\.[0-9]+$","type":"string"},"vertical_profiles":{"items":{"type":"string"},"type":"array","uniqueItems":true}},"required":["capability_id","version","action_type","title","input_schema","output_schema","pricing","commitment","approval_requirement","data_required","idempotency"],"type":"object"}},"$id":"https://businessagentprotocol.org/schemas/0.1/manifest.schema.json","$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":true,"description":"One business capability model compiled into many protocol bindings (BAP discovery, PAP poppy.json, A2A agent card, MCP tool list, UCP profile stub). The manifest is authoring input, not a wire protocol and not a competing standard: each generated document is a profile/binding of an existing standard. MUST-IGNORE rule: consumers and compilers MUST ignore unknown fields at every level (top level, business, endpoints, capability, bindings) so newer manifests remain readable by older tooling; unknown fields never affect generated output. Known fields with wrong types are errors, not ignored.","properties":{"base_url":{"description":"Canonical https origin, no path. Defaults to https://<business.domain>. Endpoints are derived from it unless overridden.","format":"uri","pattern":"^https://[^/]+$","type":"string"},"bindings":{"additionalProperties":true,"description":"Optional per-binding hints. Hints tune a generated binding; they never change capability semantics, consent, or pricing. Unknown bindings and fields are ignored.","properties":{"a2a":{"additionalProperties":true,"properties":{"default_input_modes":{"items":{"type":"string"},"type":"array"},"default_output_modes":{"items":{"type":"string"},"type":"array"},"push_notifications":{"type":"boolean"},"streaming":{"type":"boolean"}},"type":"object"},"mcp":{"additionalProperties":true,"properties":{"tool_name_prefix":{"pattern":"^[a-z][a-z0-9_]*$","type":"string"}},"type":"object"},"pap":{"additionalProperties":true,"properties":{"guest_allowed":{"type":"boolean"},"oauth_scopes":{"items":{"type":"string"},"type":"array","uniqueItems":true}},"type":"object"},"ucp":{"additionalProperties":true,"properties":{"checkout_url":{"format":"uri","pattern":"^https://","type":"string"},"currencies":{"items":{"pattern":"^[A-Z]{3}$","type":"string"},"type":"array","uniqueItems":true},"enabled":{"description":"Emit the UCP profile stub. Default: true only when an order/pay capability exists.","type":"boolean"}},"type":"object"}},"type":"object"},"business":{"additionalProperties":true,"properties":{"description":{"type":"string"},"display_name":{"minLength":1,"type":"string"},"domain":{"pattern":"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}$","type":"string"},"identifiers":{"items":{"additionalProperties":true,"properties":{"scheme":{"type":"string"},"value":{"type":"string"}},"required":["scheme","value"],"type":"object"},"type":"array"},"legal_name":{"minLength":1,"type":"string"},"logo_uri":{"format":"uri","pattern":"^https://","type":"string"},"service_areas":{"items":{"type":"string"},"type":"array","uniqueItems":true}},"required":["legal_name","domain"],"type":"object"},"capabilities":{"description":"The single capability model. Each item is a BAP capability (schemas/capability.schema.json) minus the business ref, which the compiler injects. Unknown fields are ignored (must-ignore), so binding-specific hints belong under bindings, not here.","items":{"$ref":"#/$defs/manifest_capability"},"minItems":1,"type":"array"},"conformance_level":{"enum":["L1","L2","L3","L4"],"type":"string"},"discovery_signature":{"$ref":"https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature","description":"Optional pre-computed signature over the generated BAP discovery document. Without it the compiler emits a clearly-marked unsigned placeholder that MUST be replaced by signing before publication."},"endpoints":{"additionalProperties":true,"description":"Optional https URL overrides; omitted endpoints derive from base_url using BAP/PAP/A2A/MCP/UCP well-known conventions.","properties":{"actions":{"format":"uri","pattern":"^https://","type":"string"},"agent":{"format":"uri","pattern":"^https://","type":"string"},"browser_session":{"format":"uri","pattern":"^https://","type":"string"},"capabilities":{"format":"uri","pattern":"^https://","type":"string"},"connect":{"format":"uri","pattern":"^https://","type":"string"},"conversation":{"format":"uri","pattern":"^https://","type":"string"},"keys":{"format":"uri","pattern":"^https://","type":"string"},"mcp":{"format":"uri","pattern":"^https://","type":"string"},"oauth_issuer":{"format":"uri","pattern":"^https://","type":"string"},"openapi":{"format":"uri","pattern":"^https://","type":"string"},"tasks":{"format":"uri","pattern":"^https://","type":"string"},"webhooks":{"format":"uri","pattern":"^https://","type":"string"}},"type":"object"},"extensions":{"$ref":"https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"},"human_fallback":{"additionalProperties":true,"properties":{"support_email":{"format":"email","type":"string"},"support_phone":{"type":"string"},"url":{"format":"uri","pattern":"^https://","type":"string"}},"required":["url"],"type":"object"},"manifest_version":{"enum":["0.1"],"type":"string"},"policies":{"additionalProperties":true,"properties":{"agent_conduct_url":{"format":"uri","pattern":"^https://","type":"string"},"data_use_url":{"format":"uri","pattern":"^https://","type":"string"},"rate_limits":{"additionalProperties":true,"properties":{"burst":{"minimum":1,"type":"integer"},"requests_per_minute":{"minimum":1,"type":"integer"}},"type":"object"},"retention_days":{"minimum":0,"type":"integer"},"terms_url":{"format":"uri","pattern":"^https://","type":"string"}},"required":["data_use_url"],"type":"object"},"signing_keys":{"description":"Public keys only. Private keys never belong in a manifest.","items":{"additionalProperties":true,"properties":{"algorithm":{"enum":["Ed25519","ES256","RS256"],"type":"string"},"key_id":{"minLength":1,"type":"string"},"public_key":{"minLength":1,"type":"string"},"revocation_reason":{"enum":["compromise","loss","superseded","cessation"],"type":"string"},"revoked_at":{"format":"date-time","type":"string"},"status":{"enum":["pending","active","retiring","retired","revoked"],"type":"string"},"use":{"enum":["discovery","quote","receipt","event"],"type":"string"},"valid_from":{"format":"date-time","type":"string"},"valid_until":{"format":"date-time","type":"string"}},"required":["key_id","algorithm","public_key","status"],"type":"object"},"minItems":1,"type":"array"},"updated_at":{"description":"Required for deterministic output: the compiler never reads the wall clock.","format":"date-time","type":"string"},"verification_claims":{"items":{"additionalProperties":true,"properties":{"claim":{"enum":["domain_control","legal_identity","licensing","insurance"],"type":"string"},"evidence_url":{"format":"uri","pattern":"^https://","type":"string"},"expires_at":{"format":"date-time","type":"string"},"issuer":{"type":"string"}},"required":["claim","issuer"],"type":"object"},"type":"array"},"vertical_profiles":{"items":{"type":"string"},"type":"array","uniqueItems":true}},"required":["manifest_version","business","signing_keys","conformance_level","policies","human_fallback","capabilities","updated_at"],"title":"BAP Business Capability Manifest","type":"object"}
+{
+  "$defs": {
+    "manifest_capability": {
+      "additionalProperties": true,
+      "properties": {
+        "action_type": {
+          "enum": [
+            "search",
+            "quote",
+            "reserve",
+            "order",
+            "pay",
+            "modify",
+            "cancel",
+            "support",
+            "subscribe",
+            "claim",
+            "return"
+          ],
+          "type": "string"
+        },
+        "approval_requirement": {
+          "enum": [
+            "none",
+            "user_approval",
+            "strong_approval"
+          ],
+          "type": "string"
+        },
+        "capability_id": {
+          "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+          "type": "string"
+        },
+        "commitment": {
+          "additionalProperties": true,
+          "properties": {
+            "binding_quote": {
+              "type": "boolean"
+            },
+            "cancellation_policy": {
+              "type": "string"
+            },
+            "hold_duration_seconds": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "binding_quote"
+          ],
+          "type": "object"
+        },
+        "data_required": {
+          "items": {
+            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/data_field"
+          },
+          "type": "array"
+        },
+        "deprecated": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "error_codes": {
+          "items": {
+            "pattern": "^bap\\.[a-z_]+\\.[a-z_]+$",
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "examples": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "idempotency": {
+          "additionalProperties": true,
+          "properties": {
+            "key_ttl_seconds": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "required": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "required"
+          ],
+          "type": "object"
+        },
+        "input_schema": {
+          "type": "object"
+        },
+        "output_schema": {
+          "type": "object"
+        },
+        "pricing": {
+          "additionalProperties": true,
+          "properties": {
+            "currency": {
+              "pattern": "^[A-Z]{3}$",
+              "type": "string"
+            },
+            "model": {
+              "enum": [
+                "free",
+                "fixed",
+                "quoted",
+                "metered",
+                "auction"
+              ],
+              "type": "string"
+            },
+            "notes": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "model"
+          ],
+          "type": "object"
+        },
+        "rate_limits": {
+          "additionalProperties": true,
+          "properties": {
+            "burst": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "requests_per_minute": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "title": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "version": {
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "type": "string"
+        },
+        "vertical_profiles": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "capability_id",
+        "version",
+        "action_type",
+        "title",
+        "input_schema",
+        "output_schema",
+        "pricing",
+        "commitment",
+        "approval_requirement",
+        "data_required",
+        "idempotency"
+      ],
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "approval_requirement": {
+                "const": "none"
+              }
+            },
+            "required": [
+              "approval_requirement"
+            ]
+          },
+          "then": {
+            "properties": {
+              "action_type": {
+                "enum": [
+                  "search",
+                  "support"
+                ]
+              },
+              "commitment": {
+                "properties": {
+                  "binding_quote": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "binding_quote"
+                ]
+              },
+              "pricing": {
+                "properties": {
+                  "model": {
+                    "const": "free"
+                  }
+                },
+                "required": [
+                  "model"
+                ]
+              },
+              "data_required": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "required": {
+                          "const": false
+                        }
+                      },
+                      "required": [
+                        "required"
+                      ]
+                    },
+                    {
+                      "properties": {
+                        "field": {
+                          "const": "user.pseudonymous_id"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$id": "https://businessagentprotocol.org/schemas/0.1/manifest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "description": "One business capability model compiled into many protocol bindings (BAP discovery, PAP poppy.json, A2A agent card, MCP tool list, UCP profile stub). The manifest is authoring input, not a wire protocol and not a competing standard: each generated document is a profile/binding of an existing standard. MUST-IGNORE rule: consumers and compilers MUST ignore unknown fields at every level (top level, business, endpoints, capability, bindings) so newer manifests remain readable by older tooling; unknown fields never affect generated output. Known fields with wrong types are errors, not ignored. Unknown descriptive top-level fields are must-ignored; unknown fields inside capabilities/commitment/pricing are consent-bearing and the compiler MUST reject them rather than silently drop a consent condition.",
+  "properties": {
+    "base_url": {
+      "description": "Canonical https origin, no path. Defaults to https://<business.domain>. Endpoints are derived from it unless overridden.",
+      "format": "uri",
+      "pattern": "^https://[^/]+$",
+      "type": "string"
+    },
+    "bindings": {
+      "additionalProperties": true,
+      "description": "Optional per-binding hints. Hints tune a generated binding; they never change capability semantics, consent, or pricing. Unknown bindings and fields are ignored.",
+      "properties": {
+        "a2a": {
+          "additionalProperties": true,
+          "properties": {
+            "default_input_modes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default_output_modes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "push_notifications": {
+              "type": "boolean"
+            },
+            "streaming": {
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "mcp": {
+          "additionalProperties": true,
+          "properties": {
+            "tool_name_prefix": {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pap": {
+          "additionalProperties": true,
+          "properties": {
+            "guest_allowed": {
+              "type": "boolean"
+            },
+            "oauth_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "oauth_scope_details": {
+              "type": "object",
+              "description": "Per-scope description and hints for Poppy auth.scopes/scope_hints, keyed by scope name. changes/personal_data describe the most consequential operation requiring the scope (PAP 1.0 spec 3.1).",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "description",
+                  "changes",
+                  "personal_data"
+                ],
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "changes": {
+                    "enum": [
+                      "none",
+                      "reversible",
+                      "irreversible"
+                    ]
+                  },
+                  "personal_data": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          },
+          "type": "object"
+        },
+        "ucp": {
+          "additionalProperties": true,
+          "properties": {
+            "checkout_url": {
+              "format": "uri",
+              "pattern": "^https://",
+              "type": "string"
+            },
+            "currencies": {
+              "items": {
+                "pattern": "^[A-Z]{3}$",
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "enabled": {
+              "description": "Emit the UCP profile stub. Default: true only when an order/pay capability exists.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "business": {
+      "additionalProperties": true,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "display_name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "domain": {
+          "pattern": "^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}$",
+          "type": "string"
+        },
+        "identifiers": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "scheme": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "scheme",
+              "value"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "legal_name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "logo_uri": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "service_areas": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "legal_name",
+        "domain"
+      ],
+      "type": "object"
+    },
+    "capabilities": {
+      "description": "The single capability model. Each item is a BAP capability (schemas/capability.schema.json) minus the business ref, which the compiler injects. Unknown fields are ignored (must-ignore), so binding-specific hints belong under bindings, not here.",
+      "items": {
+        "$ref": "#/$defs/manifest_capability"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "conformance_level": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/conformance_level"
+    },
+    "discovery_signature": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature",
+      "description": "Optional pre-computed signature over the generated BAP discovery document. Without it the compiler emits a clearly-marked unsigned placeholder that MUST be replaced by signing before publication."
+    },
+    "endpoints": {
+      "additionalProperties": true,
+      "description": "Optional https URL overrides; omitted endpoints derive from base_url using BAP/PAP/A2A/MCP/UCP well-known conventions.",
+      "properties": {
+        "actions": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "agent": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "browser_session": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "capabilities": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "connect": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "conversation": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "events": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "grants": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "keys": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "mcp": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "oauth_issuer": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "openapi": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "tasks": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "webhooks": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    },
+    "human_fallback": {
+      "additionalProperties": true,
+      "properties": {
+        "support_email": {
+          "format": "email",
+          "type": "string"
+        },
+        "support_phone": {
+          "type": "string"
+        },
+        "url": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "manifest_version": {
+      "enum": [
+        "0.1"
+      ],
+      "type": "string"
+    },
+    "policies": {
+      "additionalProperties": true,
+      "properties": {
+        "agent_conduct_url": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "data_use_url": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        },
+        "rate_limits": {
+          "additionalProperties": true,
+          "properties": {
+            "burst": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "requests_per_minute": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "retention_days": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "terms_url": {
+          "format": "uri",
+          "pattern": "^https://",
+          "type": "string"
+        }
+      },
+      "required": [
+        "data_use_url"
+      ],
+      "type": "object"
+    },
+    "signing_keys": {
+      "description": "Public keys only. Private keys never belong in a manifest.",
+      "items": {
+        "additionalProperties": true,
+        "properties": {
+          "algorithm": {
+            "enum": [
+              "Ed25519",
+              "ES256",
+              "RS256"
+            ],
+            "type": "string"
+          },
+          "key_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "public_key": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "revocation_reason": {
+            "enum": [
+              "compromise",
+              "loss",
+              "superseded",
+              "cessation"
+            ],
+            "type": "string"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "active",
+              "retiring",
+              "retired",
+              "revoked"
+            ],
+            "type": "string"
+          },
+          "use": {
+            "enum": [
+              "discovery",
+              "quote",
+              "receipt",
+              "event"
+            ],
+            "type": "string"
+          },
+          "valid_from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "valid_until": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key_id",
+          "algorithm",
+          "public_key",
+          "status"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "updated_at": {
+      "description": "Required for deterministic output: the compiler never reads the wall clock.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "verification_claims": {
+      "type": "array",
+      "items": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/verification_claim"
+      }
+    },
+    "vertical_profiles": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array",
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "manifest_version",
+    "business",
+    "signing_keys",
+    "conformance_level",
+    "policies",
+    "human_fallback",
+    "capabilities",
+    "updated_at"
+  ],
+  "title": "BAP Business Capability Manifest",
+  "type": "object"
+}

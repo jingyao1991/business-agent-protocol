@@ -10,6 +10,7 @@ URIs and resolve locally in the validator (no network needed).
 | `discovery.schema.json` | `/.well-known/business-agent.json` — identity, signing keys, endpoints, policies, conformance level (signed) |
 | `capability.schema.json` | A typed action with input/output schemas, pricing, commitment and approval semantics |
 | `quote.schema.json` | Signed binding commitment: exact price, terms, expiry, cancellation, data required |
+| `grant.schema.json` | Scoped, expiring, revocable standing consent: scopes, capabilities, data fields, spending cap, purpose (signed; revocation cascades) |
 | `approval.schema.json` | User approval/mandate bound to one `commitment_hash`; single-use; payment authorization separate but hash- and cap-bound (token references only, never raw credentials) |
 | `receipt.schema.json` | Signed record of what happened; follow-ups reference `receipt_id` |
 | `lifecycle-event.schema.json` | Hash-chained lifecycle events (quote → approval → execution → receipt → modify/cancel/refund/dispute) |
@@ -21,6 +22,11 @@ URIs and resolve locally in the validator (no network needed).
 Conventions:
 
 - Money is `{amount_minor, currency}` (ISO 4217); never floats.
+- Namespace rule: `conformance_level` is `L1`–`L4` (conformance only);
+  attestation tier is `T0`–`T4` (`common.schema.json#/$defs/attestation_tier`,
+  assessed by PA/registry, never a discovery field). Lifecycle-event
+  `signature` and `previous_event_hash` are required (signature never
+  optional); `sequence` is global per business from 0.
 - Every consequential object carries a `signature`
   (`{algorithm, key_id, value, signed_at}`, value base64url) over its
   canonical form with the `signature` field removed. Canonicalization,
