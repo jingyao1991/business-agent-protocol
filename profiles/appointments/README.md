@@ -13,7 +13,7 @@ or payment rules. Where this profile and the core disagree, the core wins.
 Keywords MUST / SHOULD / MAY are normative (RFC 2119).
 
 Examples in this directory are the worked reference for this profile:
-[`capabilities.example.json`](capabilities.example.json) (the five
+[`capabilities.example.json`](capabilities.example.json) (the eight
 capabilities below, for the fictional Northwind Studio) and
 [`quote.example.json`](quote.example.json) (a binding reserve quote with
 deposit, late-cancel, and no-show terms). Both validate against
@@ -29,11 +29,11 @@ A business claiming this profile MUST:
 
 - list `"appointments"` in `vertical_profiles` in its discovery document
   and on every capability below;
-- advertise all five capabilities in §2 (a business that cannot reschedule
+- advertise all eight capabilities in §2 (a business that cannot reschedule
   online is not conforming at L4 — see §7);
-- publish its services (ids, durations, indicative prices) through
-  `appointment.search_availability` results and capability descriptions,
-  so a personal agent (PA) never has to guess a `service_id`.
+- publish its service catalog through `appointment.list_services`
+  (ids, durations, indicative prices, intake requirements), so a
+  personal agent (PA) never has to guess a `service_id`.
 
 ## 2. Capabilities
 
@@ -44,8 +44,11 @@ A business claiming this profile MUST:
 | `appointment.reschedule` | `modify` | `user_approval` | Yes, new slot held | Required |
 | `appointment.cancel` | `cancel` | `user_approval` | Yes (exact refund/fee) | Required |
 | `appointment.status` | `support` | `none` (authenticated) | No | Not required |
+| `appointment.list_services` | `search` | `none` | No | Not required |
+| `appointment.request_quote` | `quote` | `user_approval` | Yes (may be async) | Required |
+| `appointment.request_handoff` | `support` | `none` (authenticated) | No | Not required |
 
-All five follow the core action lifecycle (CORE §7) where they commit:
+Committing capabilities follow the core action lifecycle (CORE §7) where they commit:
 Propose → Quote → Approve (exact `commitment_hash`) → Execute
 (idempotent) → signed Receipt → follow-up referencing the receipt.
 
@@ -148,6 +151,44 @@ Parameters: `receipt_id` (required), optional `booking_reference`.
 - Status MUST reflect reality promptly: a business-side cancellation or
   delay that only appears in status polling, with no lifecycle event
   (§6), is non-conforming at L4.
+
+### 2.6 `appointment.list_services` (service catalog)
+
+Anonymous, no user data, no approval — signed-out operation with zero
+OAuth setup. Returns `services[]` (`service_id`, `name`,
+`duration_minutes`, `indicative_price` + `price_model`
+fixed/from/quoted, locations/providers, `party_size_max`,
+`intake_fields`, `bookable_online`), `catalog_version`, `updated_at`.
+Indicative prices MUST NOT be presented as final; only a signed quote
+binds. Services not bookable online MUST say so (`bookable_online:
+false`) and route via `appointment.request_quote` or handoff — the
+graceful-gaps rule, not a dead end.
+
+### 2.7 `appointment.request_quote` (quote request)
+
+For custom/intake services where price cannot be quoted from a slot
+alone (repair, consultation, events). Parameters: `service_id`
+(required), optional `description`, preferred window, `location_id`,
+`party_size`, declared `intake` fields only (§5). The business returns
+`quote_issued`, `pending_review` (with `respond_by`; the signed quote
+arrives via lifecycle event / status poll), or `refused` with reason and
+alternatives. An issued quote is a normal binding BAP quote stating
+total price, deposit, free-cancel deadline, late-cancel/no-show fees,
+and `amount_cap` (§4); nothing is booked or charged until the user
+approves its exact `commitment_hash`. Intake data MUST NOT be used to
+expand consent or retained beyond the declared purpose if refused.
+
+### 2.8 `appointment.request_handoff` (human handoff)
+
+Parameters: `reason_code` (required), optional `receipt_id` /
+`booking_reference`, `preferred_contact`, `summary`. Returns
+`ticket_id`, disclosed `participant.kind` (`ai_agent`/`human`), status
+(`pending_human`/`with_human`/`callback_scheduled`), and a callback
+window when scheduled — owner-operated businesses declare realistic
+windows, never instant-human theatre. Handoff is a disclosed state
+transition (support-message schema), never expands consent, and a human
+in the loop still cannot approve a commitment on the user's behalf:
+commitments return through Quote → Approve → Execute.
 
 ## 3. Parameters and time
 
@@ -293,8 +334,9 @@ Profile conformance layers on core levels (DISCOVERY-AND-VERIFICATION
 §6); a claim reads e.g. "L3 + appointments profile v0.1, validator
 x.y.z, verified <date>".
 
-- **L1 + appointments**: discovery declares the profile; all five
-  capabilities listed, schema-valid, with typed input/output schemas.
+- **L1 + appointments**: discovery declares the profile; all eight
+  capabilities listed, schema-valid, with typed input/output schemas;
+  catalog and availability work anonymously with no user data.
 - **L2 + appointments**: search returns slots without demanding user
   data; reserve quotes are binding, hold the slot, and state deposit /
   late-cancel / no-show terms exactly (prose + extension, no conflict);

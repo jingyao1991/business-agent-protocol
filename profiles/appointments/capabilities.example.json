@@ -689,5 +689,457 @@
         }
       }
     }
+  },
+  {
+    "capability_id": "appointment.list_services",
+    "version": "0.1.0",
+    "action_type": "search",
+    "title": "List services (service catalog)",
+    "description": "Publish the service catalog: ids, names, durations, indicative prices, locations/providers, intake requirements. Anonymous, no user data. Indicative prices do not bind; only a signed quote binds.",
+    "business": {
+      "domain": "northwind-studio.example.com",
+      "legal_name": "Northwind Studio LLC (example)"
+    },
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "location_id": {
+          "type": "string"
+        },
+        "provider_id": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "service_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "duration_minutes": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "indicative_price": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "amount_minor": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "currency": {
+                    "type": "string",
+                    "pattern": "^[A-Z]{3}$"
+                  }
+                },
+                "required": [
+                  "amount_minor",
+                  "currency"
+                ]
+              },
+              "price_model": {
+                "type": "string",
+                "enum": [
+                  "fixed",
+                  "from",
+                  "quoted"
+                ]
+              },
+              "location_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "provider_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "party_size_max": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "intake_fields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "bookable_online": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "service_id",
+              "name",
+              "duration_minutes",
+              "bookable_online"
+            ]
+          }
+        },
+        "catalog_version": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "services",
+        "updated_at"
+      ]
+    },
+    "pricing": {
+      "model": "free",
+      "notes": "Catalog is public and never charged."
+    },
+    "commitment": {
+      "binding_quote": false,
+      "hold_duration_seconds": null,
+      "cancellation_policy": "Not applicable: catalog creates no booking or hold."
+    },
+    "approval_requirement": "none",
+    "data_required": [],
+    "idempotency": {
+      "required": false
+    },
+    "rate_limits": {
+      "requests_per_minute": 60,
+      "burst": 10
+    },
+    "sla": {
+      "response_time_ms_p95": 2000,
+      "availability_percent": 99
+    },
+    "error_codes": [
+      "bap.validation.unknown_location",
+      "bap.validation.unknown_provider"
+    ],
+    "vertical_profiles": [
+      "appointments"
+    ],
+    "extensions": {
+      "org.businessagentprotocol.appointments": {
+        "profile_version": "0.1",
+        "catalog": true
+      }
+    }
+  },
+  {
+    "capability_id": "appointment.request_quote",
+    "version": "0.1.0",
+    "action_type": "quote",
+    "title": "Request a binding quote",
+    "description": "Request a signed binding quote for a service needing intake or custom pricing (e.g. repair, consultation). Returns a quote (possibly asynchronously via lifecycle event) or a refusal with exact terms/alternatives; approval of the exact commitment_hash is still required before any charge or booking.",
+    "business": {
+      "domain": "northwind-studio.example.com",
+      "legal_name": "Northwind Studio LLC (example)"
+    },
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "preferred_window_start": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "preferred_window_end": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "location_id": {
+          "type": "string"
+        },
+        "party_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "intake": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "service_id"
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "quote_request_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "quote_issued",
+            "pending_review",
+            "refused"
+          ]
+        },
+        "quote_id": {
+          "type": "string"
+        },
+        "respond_by": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "refusal_reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote_request_id",
+        "status"
+      ]
+    },
+    "pricing": {
+      "model": "quoted",
+      "currency": "USD",
+      "notes": "Exact price, deposit, and fees are fixed in the signed quote; deposit is credited against the price."
+    },
+    "commitment": {
+      "binding_quote": true,
+      "hold_duration_seconds": 300,
+      "cancellation_policy": "Free cancellation until 2 hours before start; then a late-cancel/no-show fee of 50% of the quoted price, as stated exactly in the quote."
+    },
+    "approval_requirement": "user_approval",
+    "data_required": [
+      {
+        "field": "user.pseudonymous_id",
+        "purpose": "Identify the booking without raw user identity",
+        "required": true,
+        "retention_days": 90
+      },
+      {
+        "field": "contact.email",
+        "purpose": "Optional appointment reminders and change notices",
+        "required": false,
+        "retention_days": 90
+      }
+    ],
+    "idempotency": {
+      "required": true,
+      "key_ttl_seconds": 86400
+    },
+    "rate_limits": {
+      "requests_per_minute": 60,
+      "burst": 10
+    },
+    "sla": {
+      "response_time_ms_p95": 2000,
+      "availability_percent": 99
+    },
+    "error_codes": [
+      "bap.validation.unknown_service",
+      "bap.validation.intake_incomplete",
+      "bap.policy.quote_refused"
+    ],
+    "vertical_profiles": [
+      "appointments"
+    ],
+    "extensions": {
+      "org.businessagentprotocol.appointments": {
+        "profile_version": "0.1",
+        "async_quote_allowed": true,
+        "quote_must_state": [
+          "total_price",
+          "deposit",
+          "free_cancel_deadline",
+          "late_cancel_fee",
+          "no_show_fee",
+          "amount_cap"
+        ]
+      }
+    }
+  },
+  {
+    "capability_id": "appointment.request_handoff",
+    "version": "0.1.0",
+    "action_type": "support",
+    "title": "Request human handoff",
+    "description": "Request handoff to a human (owner/operator) with disclosed AI-vs-human state, callback window, and ticket reference. Handoff never expands consent and cannot approve commitments.",
+    "business": {
+      "domain": "northwind-studio.example.com",
+      "legal_name": "Northwind Studio LLC (example)"
+    },
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "user_request",
+            "complaint",
+            "accessibility",
+            "complex_intake",
+            "other"
+          ]
+        },
+        "receipt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "booking_reference": {
+          "type": "string"
+        },
+        "preferred_contact": {
+          "type": "string",
+          "enum": [
+            "email",
+            "phone",
+            "in_conversation"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 2000
+        }
+      },
+      "required": [
+        "reason_code"
+      ]
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ticket_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending_human",
+            "with_human",
+            "callback_scheduled"
+          ]
+        },
+        "callback_window": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "earliest": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "latest": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "required": [
+            "earliest",
+            "latest"
+          ]
+        },
+        "participant": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "ai_agent",
+                "human"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      },
+      "required": [
+        "ticket_id",
+        "status",
+        "participant"
+      ]
+    },
+    "pricing": {
+      "model": "free",
+      "notes": "Status queries are never charged."
+    },
+    "commitment": {
+      "binding_quote": false,
+      "hold_duration_seconds": null,
+      "cancellation_policy": "Not applicable: status is read-only."
+    },
+    "approval_requirement": "none",
+    "data_required": [
+      {
+        "field": "user.pseudonymous_id",
+        "purpose": "Route handoff without raw identity",
+        "required": true,
+        "retention_days": 90
+      },
+      {
+        "field": "contact.email",
+        "purpose": "Optional callback contact",
+        "required": false,
+        "retention_days": 90
+      },
+      {
+        "field": "contact.phone",
+        "purpose": "Optional callback contact",
+        "required": false,
+        "retention_days": 90
+      }
+    ],
+    "idempotency": {
+      "required": false
+    },
+    "rate_limits": {
+      "requests_per_minute": 60,
+      "burst": 10
+    },
+    "sla": {
+      "response_time_ms_p95": 2000,
+      "availability_percent": 99
+    },
+    "error_codes": [
+      "bap.policy.handoff_unavailable"
+    ],
+    "vertical_profiles": [
+      "appointments"
+    ],
+    "extensions": {
+      "org.businessagentprotocol.appointments": {
+        "profile_version": "0.1",
+        "handoff_disclosure_required": true
+      }
+    }
   }
 ]
