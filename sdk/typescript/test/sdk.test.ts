@@ -14,10 +14,13 @@ import {
   generateKeyPair,
   isKeyUsableForDocument,
   keyPolicyViolation,
+  paymentPurposeForQuote,
+  quoteTermsViolation,
   sign,
+  signingKey,
   verify,
 } from "../src/index.ts";
-import type { SigningKey } from "../src/index.ts";
+import type { Quote, SigningKey } from "../src/index.ts";
 
 let passed = 0;
 function assert(cond: boolean, message: string): void {
@@ -63,6 +66,58 @@ function unitChecks(): void {
   const doc = sign({ hello: "world", n: 42 }, key);
   assert(verify(doc, key.public_key), "sign/verify round-trip (Ed25519)");
   assert(!verify({ ...doc, n: 43 }, key.public_key), "tampered document fails verification");
+
+  // Cycle-2 quote terms: canonical cap, silent commitment, unknown fields.
+  const quoteLike = (over: Record<string, unknown>): Quote =>
+    ({
+      quote_id: "11111111-1111-4111-8111-111111111111",
+      capability_id: "product.order",
+      business: { domain: "shop.example", legal_name: "Shop LLC" },
+      status: "quoted",
+      issued_at: "2026-06-01T00:00:00.000Z",
+      expires_at: "2026-06-01T00:15:00.000Z",
+      parameters: { payment_plan: "full" },
+      price: { amount_minor: 4500, currency: "USD" },
+      line_items: [],
+      commitment_hash: { algorithm: "sha-256", value: "0".repeat(64) },
+      terms: { summary: "s", cancellation_policy: "c" },
+      data_required: [],
+      payment: {
+        required: true, methods: ["card_wallet"],
+        amount_cap: { amount_minor: 4500, currency: "USD" }, timing: "on_execute",
+      },
+      approval_requirement: "user_approval",
+      signature: { algorithm: "Ed25519", key_id: "k", value: "v", signed_at: "2026-06-01T00:00:00.000Z" },
+      ...over,
+    }) as Quote;
+  assert(quoteTermsViolation(quoteLike({})) === null, "quote terms: well-formed quote passes");
+  assert(quoteTermsViolation(quoteLike({ approval_requirement: "none" })) !== null,
+    "quote terms: approval_requirement none with price/cap/payment is a silent commitment, refused");
+  assert(quoteTermsViolation(quoteLike({
+    approval_requirement: "none",
+    price: { amount_minor: 0, currency: "USD" },
+    payment: { required: false, methods: ["none"], amount_cap: { amount_minor: 0, currency: "USD" }, timing: "on_execute" },
+  })) === null, "quote terms: approval_requirement none on a genuinely free quote passes");
+  assert(quoteTermsViolation(quoteLike({
+    payment: { required: true, methods: ["card"], amount_cap: { amount_minor: 4499, currency: "USD" }, timing: "on_execute" },
+  })) !== null, "quote terms: cap below price refused");
+  assert(quoteTermsViolation(quoteLike({
+    payment: { required: true, methods: ["card"], amount_cap: { amount_minor: 4500, currency: "EUR" }, timing: "on_execute" },
+  })) !== null, "quote terms: cap currency mismatch refused");
+  assert(quoteTermsViolation(quoteLike({ surprise_fee: { amount_minor: 1, currency: "USD" } })) !== null,
+    "quote terms: unknown critical quote field refused");
+  assert(quoteTermsViolation(quoteLike({
+    payment: { required: true, methods: ["card"], amount_cap: { amount_minor: 4500, currency: "USD" }, timing: "on_execute", auto_renew: true },
+  })) !== null, "quote terms: unknown critical payment field refused");
+  assert(quoteTermsViolation(quoteLike({ price: { amount_minor: 4500, currency: "USD", plus_tax: true } })) !== null,
+    "quote terms: unknown critical price field refused");
+  assert(paymentPurposeForQuote(quoteLike({ parameters: { payment_plan: "deposit" } })) === "deposit",
+    "payment purpose: payment_plan deposit -> deposit");
+  assert(paymentPurposeForQuote(quoteLike({
+    payment: { required: true, methods: ["card"], amount_cap: { amount_minor: 4500, currency: "USD" }, timing: "deposit_then_balance" },
+  })) === "deposit", "payment purpose: deposit_then_balance timing -> deposit");
+  assert(paymentPurposeForQuote(quoteLike({})) === "full_payment",
+    "payment purpose: default full_payment");
 }
 
 function keyPolicyChecks(): void {
@@ -115,6 +170,120 @@ function keyPolicyChecks(): void {
     "keyPolicyViolation explains the rejection");
 }
 
+async function endpointContainmentChecks(): Promise<void> {
+  console.log("Unit: endpoint-origin containment (fake fetch, no server)");
+  const bizKey = generateKeyPair("biz-containment-1");
+  const discoveryWith = (capabilities: string, actions: string) =>
+    sign(
+      {
+        bap_version: "0.1",
+        protocol_versions: ["0.1"],
+        business: { legal_name: "Containment Test LLC", domain: "shop.example" },
+        signing_keys: [signingKey(bizKey)],
+        endpoints: { capabilities, actions },
+        supported_action_types: ["order"],
+        conformance_level: "L4",
+        policies: {},
+        human_fallback: { url: "https://shop.example/book" },
+        updated_at: "2026-06-01T00:00:00.000Z",
+      },
+      bizKey,
+    );
+  type Call = { url: string; authorization?: string; redirect?: string };
+  const fakeFetch = (doc: unknown, calls: Call[]): typeof fetch =>
+    (async (url: string, init: RequestInit = {}) => {
+      calls.push({
+        url: String(url),
+        authorization: (init.headers as Record<string, string>)?.authorization,
+        redirect: init.redirect,
+      });
+      const body = String(url).includes("/.well-known/")
+        ? doc
+        : { capabilities: [{ capability_id: "product.order" }] };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+  const throwsVerification = (fn: () => unknown): boolean => {
+    try {
+      fn();
+      return false;
+    } catch (err) {
+      return err instanceof BapVerificationError;
+    }
+  };
+  const rejectsVerification = async (fn: () => Promise<unknown>): Promise<boolean> => {
+    try {
+      await fn();
+      return false;
+    } catch (err) {
+      return err instanceof BapVerificationError;
+    }
+  };
+
+  // Base URL policy: https for non-loopback, no embedded credentials.
+  assert(throwsVerification(() => new BapClient({ baseUrl: "http://shop.example" })),
+    "http non-loopback baseUrl is refused (https required)");
+  assert(throwsVerification(() => new BapClient({ baseUrl: "https://user:pass@shop.example" })),
+    "credentialed baseUrl is refused");
+  assert(!throwsVerification(() => new BapClient({ baseUrl: "http://127.0.0.1:8787" })),
+    "http loopback baseUrl is accepted for development");
+
+  // Cross-origin discovery endpoint: refused at discover(), the evil
+  // origin is never fetched, and the bearer token only went to the base.
+  for (const [label, caps] of [
+    ["cross-origin", "https://evil.example/bap/capabilities"],
+    ["subdomain", "https://api.shop.example/bap/capabilities"],
+    ["other-port", "https://shop.example:8443/bap/capabilities"],
+    ["http downgrade", "http://shop.example/bap/capabilities"],
+    ["credentialed", "https://user:pass@shop.example/bap/capabilities"],
+  ] as const) {
+    const calls: Call[] = [];
+    const client = new BapClient({
+      baseUrl: "https://shop.example",
+      bearerToken: "secret-token",
+      fetch: fakeFetch(discoveryWith(caps, "https://shop.example/bap/actions"), calls),
+    });
+    assert(await rejectsVerification(() => client.discover()),
+      `${label} discovery endpoint is refused at discover()`);
+    assert(calls.length === 1 && calls[0].url.startsWith("https://shop.example/"),
+      `${label}: only the base origin was fetched (auth never sent cross-origin)`);
+    assert(calls[0].authorization === "Bearer secret-token" && calls[0].redirect === "error",
+      `${label}: bearer sent same-origin only, redirects refused`);
+  }
+
+  // Same-origin https endpoints (absolute + relative) work.
+  {
+    const calls: Call[] = [];
+    const client = new BapClient({
+      baseUrl: "https://shop.example",
+      bearerToken: "secret-token",
+      fetch: fakeFetch(discoveryWith("/bap/capabilities", "https://shop.example/bap/actions"), calls),
+    });
+    const caps = await client.capabilities();
+    assert(caps[0]?.capability_id === "product.order", "same-origin/relative endpoints are accepted");
+    assert(calls.every((c) => c.url.startsWith("https://shop.example/") && c.authorization === "Bearer secret-token"),
+      "same-origin requests carry the bearer token");
+  }
+
+  // Loopback dev exception: canonical public-host endpoints are rewritten
+  // onto the loopback base (same host/port); the named host is never hit.
+  {
+    const calls: Call[] = [];
+    const client = new BapClient({
+      baseUrl: "http://127.0.0.1:9999",
+      bearerToken: "secret-token",
+      fetch: fakeFetch(
+        discoveryWith("https://shop.example/bap/capabilities?x=1", "https://evil.example/bap/actions"),
+        calls,
+      ),
+    });
+    await client.capabilities();
+    assert(calls[1]?.url === "http://127.0.0.1:9999/bap/capabilities?x=1",
+      `loopback base rewrites canonical endpoint onto base origin (${calls[1]?.url})`);
+    assert(calls.every((c) => c.url.startsWith("http://127.0.0.1:9999/")),
+      "loopback rewrite never contacts the named public/evil host");
+  }
+}
+
 async function lifecycle(base: string): Promise<void> {
   console.log("Lifecycle: BapClient against the reference server");
   const client = new BapClient({ baseUrl: base });
@@ -158,6 +327,33 @@ async function lifecycle(base: string): Promise<void> {
   }
   assert(tamperRefused, "verifyQuote: tampered price fails signature/hash verification");
 
+  // Negative: caps other than the canonical quote cap are refused locally.
+  const approver = { type: "user", pseudonymous_id: "user_sdk_test", platform: "sdk-test" };
+  const overCap = {
+    amount_minor: quote.payment.amount_cap.amount_minor + 1,
+    currency: quote.payment.amount_cap.currency,
+  };
+  let scopeCapRefused = false;
+  try {
+    await client.approve({ quote, commitmentHash: quote.commitment_hash, approver, maxAmount: overCap });
+  } catch (err) {
+    scopeCapRefused = err instanceof BapVerificationError;
+  }
+  assert(scopeCapRefused, "approve: maxAmount above quote payment amount_cap is refused");
+  let paymentCapRefused = false;
+  try {
+    await client.approve({
+      quote, commitmentHash: quote.commitment_hash, approver,
+      paymentAuthorization: {
+        authorization_id: `auth_${Date.now()}`, method: "card_wallet",
+        token_reference: "tok_sdk_test_only", amount_cap: overCap, status: "authorized",
+      },
+    });
+  } catch (err) {
+    paymentCapRefused = err instanceof BapVerificationError;
+  }
+  assert(paymentCapRefused, "approve: payment amount_cap above quote cap is refused");
+
   const approval = await client.approve({
     quote,
     commitmentHash: quote.commitment_hash,
@@ -168,11 +364,23 @@ async function lifecycle(base: string): Promise<void> {
       method: "card_wallet",
       provider: "sdk-test-wallet",
       token_reference: "tok_sdk_test_only",
-      amount_cap: quote.price,
+      amount_cap: quote.payment.amount_cap,
       status: "authorized",
     },
   });
   assert(approval.single_use === true, "approve: single-use approval recorded, bound to commitment hash");
+  assert(
+    approval.business.domain === quote.business.domain &&
+    approval.scope.max_amount.amount_minor === quote.payment.amount_cap.amount_minor &&
+    approval.payment_authorization?.amount_cap.amount_minor === quote.payment.amount_cap.amount_minor &&
+    approval.payment_authorization?.quote_id === quote.quote_id &&
+    approval.payment_authorization?.business.domain === quote.business.domain &&
+    approval.payment_authorization?.payer.pseudonymous_id === "user_sdk_test" &&
+    approval.payment_authorization?.payer.platform === "sdk-test" &&
+    approval.payment_authorization?.purpose === "full_payment" &&
+    approval.payment_authorization?.valid_until === quote.expires_at,
+    "approve: business + payment binding fields filled from quote/approver, caps equal quote cap",
+  );
 
   const idempotencyKey = `exec_sdk_${Date.now()}`;
   const receipt = await client.execute({
@@ -211,6 +419,7 @@ async function lifecycle(base: string): Promise<void> {
 async function main(): Promise<void> {
   unitChecks();
   keyPolicyChecks();
+  await endpointContainmentChecks();
   const port = 20000 + Math.floor(Math.random() * 20000);
   const base = `http://127.0.0.1:${port}`;
   const serverPath = fileURLToPath(new URL("../../../reference/typescript/src/server.ts", import.meta.url));
