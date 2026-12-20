@@ -1,5 +1,7 @@
 # Business Agent Protocol (BAP)
 
+[![CI](https://github.com/jingyao1991/business-agent-protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/jingyao1991/business-agent-protocol/actions/workflows/ci.yml)
+
 **A first-party protocol businesses can implement so personal agents can
 transact with them directly — with binding quotes, user approval bound to the
 exact deal, and signed receipts — instead of scraping websites or driving a
