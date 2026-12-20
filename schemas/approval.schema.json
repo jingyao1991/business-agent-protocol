@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/approval.schema.json",
+  "title": "BAP Approval (mandate)",
+  "description": "The user's approval of one exact commitment_hash, recorded on the personal-agent surface. Single-use and bound to the quote; payment authorization is separate but bound to the same hash and amount cap. Raw payment credentials MUST NOT appear here \u2014 only provider token references.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "approval_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "quote_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "capability_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+      "description": "Namespaced id, e.g. restaurant.reserve_table."
+    },
+    "commitment_hash": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+    },
+    "approver": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "user",
+            "delegate"
+          ]
+        },
+        "pseudonymous_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Per-business pseudonymous ID; never raw user identity by default."
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Personal-agent platform presenting the approval."
+        }
+      },
+      "required": [
+        "type",
+        "pseudonymous_id",
+        "platform"
+      ]
+    },
+    "approved_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "single_use": {
+      "const": true
+    },
+    "nonce": {
+      "type": "string",
+      "minLength": 16,
+      "description": "Replay-protection nonce."
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_amount": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        },
+        "data_fields_consented": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "purpose": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "max_amount",
+        "data_fields_consented"
+      ]
+    },
+    "approval_method": {
+      "type": "string",
+      "enum": [
+        "explicit_confirmation",
+        "biometric",
+        "passkey",
+        "delegated_mandate"
+      ]
+    },
+    "payment_authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "authorization_id": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "card_wallet",
+            "card",
+            "bank",
+            "invoice",
+            "escrow"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "token_reference": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Opaque provider token reference. MUST NOT be a card number or bank account number."
+        },
+        "amount_cap": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        },
+        "commitment_hash": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "authorized",
+            "captured",
+            "voided",
+            "expired"
+          ]
+        }
+      },
+      "required": [
+        "authorization_id",
+        "method",
+        "token_reference",
+        "amount_cap",
+        "commitment_hash",
+        "status"
+      ]
+    },
+    "signature": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    }
+  },
+  "required": [
+    "approval_id",
+    "quote_id",
+    "capability_id",
+    "commitment_hash",
+    "approver",
+    "approved_at",
+    "expires_at",
+    "single_use",
+    "nonce",
+    "scope",
+    "approval_method",
+    "signature"
+  ]
+}

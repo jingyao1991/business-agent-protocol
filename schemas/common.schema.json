@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/common.schema.json",
+  "title": "Business Agent Protocol \u2014 Common definitions",
+  "description": "Shared definitions referenced by all BAP 0.1 schemas. Not a standalone message.",
+  "$defs": {
+    "money": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "amount_minor": {
+          "type": "integer",
+          "description": "Amount in the currency's minor unit (e.g. cents). Negative only where the containing schema permits refunds/credits."
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$",
+          "description": "ISO 4217 currency code."
+        }
+      },
+      "required": [
+        "amount_minor",
+        "currency"
+      ]
+    },
+    "hash": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "sha-256"
+          ]
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "Lowercase hex digest."
+        }
+      },
+      "required": [
+        "algorithm",
+        "value"
+      ]
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "Ed25519",
+            "ES256",
+            "RS256"
+          ]
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+={0,2}$",
+          "description": "Base64url-encoded signature over the canonical form of the containing object with the signature field removed (canonicalization: see spec)."
+        },
+        "signed_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "algorithm",
+        "key_id",
+        "value"
+      ]
+    },
+    "business_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "type": "string",
+          "pattern": "^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}$"
+        },
+        "legal_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "domain"
+      ]
+    },
+    "data_field": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+          "description": "Dotted field name, e.g. contact.email."
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "retention_days": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "field",
+        "purpose",
+        "required"
+      ]
+    },
+    "line_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quantity": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "unit_amount": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        },
+        "amount": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        }
+      },
+      "required": [
+        "description",
+        "quantity",
+        "amount"
+      ]
+    },
+    "extensions": {
+      "type": "object",
+      "description": "Namespaced extensions; keys SHOULD be reverse-domain names. Extensions MUST NOT weaken core consent, identity, or receipt rules.",
+      "additionalProperties": true
+    }
+  }
+}

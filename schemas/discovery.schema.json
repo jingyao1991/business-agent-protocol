@@ -1,0 +1,327 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/discovery.schema.json",
+  "title": "BAP Discovery Document (business-agent.json)",
+  "description": "Published by a business at https://<domain>/.well-known/business-agent.json. Signed by a key listed in signing_keys.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "bap_version": {
+      "type": "string",
+      "enum": [
+        "0.1"
+      ]
+    },
+    "protocol_versions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9]+\\.[0-9]+$"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "business": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "legal_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string",
+          "pattern": "^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}$"
+        },
+        "identifiers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "scheme": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "scheme",
+              "value"
+            ]
+          }
+        },
+        "service_areas": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "legal_name",
+        "domain"
+      ]
+    },
+    "signing_keys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "algorithm": {
+            "type": "string",
+            "enum": [
+              "Ed25519",
+              "ES256",
+              "RS256"
+            ]
+          },
+          "public_key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Base64url-encoded raw public key or JWK thumbprint reference; exact encoding per algorithm profile."
+          },
+          "use": {
+            "type": "string",
+            "enum": [
+              "discovery",
+              "quote",
+              "receipt",
+              "event"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "retiring",
+              "revoked"
+            ]
+          },
+          "valid_from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "valid_until": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "key_id",
+          "algorithm",
+          "public_key",
+          "status"
+        ]
+      },
+      "minItems": 1
+    },
+    "endpoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "connect": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "capabilities": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "actions": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "conversation": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "webhooks": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "keys": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        }
+      },
+      "required": [
+        "capabilities",
+        "actions"
+      ]
+    },
+    "supported_action_types": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "search",
+          "quote",
+          "reserve",
+          "order",
+          "pay",
+          "modify",
+          "cancel",
+          "support",
+          "subscribe",
+          "claim",
+          "return"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "vertical_profiles": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true
+    },
+    "conformance_level": {
+      "type": "string",
+      "enum": [
+        "L1",
+        "L2",
+        "L3",
+        "L4"
+      ]
+    },
+    "policies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "data_use_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "agent_conduct_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "terms_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "retention_days": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rate_limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests_per_minute": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "burst": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": []
+        }
+      },
+      "required": [
+        "data_use_url"
+      ]
+    },
+    "verification_claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "claim": {
+            "type": "string",
+            "enum": [
+              "domain_control",
+              "legal_identity",
+              "licensing",
+              "insurance"
+            ]
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "evidence_url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "claim",
+          "issuer"
+        ]
+      }
+    },
+    "human_fallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "support_email": {
+          "type": "string",
+          "format": "email"
+        },
+        "support_phone": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "signature": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    }
+  },
+  "required": [
+    "bap_version",
+    "protocol_versions",
+    "business",
+    "signing_keys",
+    "endpoints",
+    "supported_action_types",
+    "conformance_level",
+    "policies",
+    "human_fallback",
+    "updated_at",
+    "signature"
+  ]
+}

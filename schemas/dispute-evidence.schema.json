@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/dispute-evidence.schema.json",
+  "title": "BAP Dispute Evidence Bundle",
+  "description": "Evidence for a dispute: the discovery document version relied on, plus the signed quote, approval, and receipt, and the lifecycle events. Liability defaults: business bound by signed quotes/receipts; PA platform bound by approval integrity; user bound by approved commitments.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "dispute_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "opened",
+        "under_review",
+        "resolved_business",
+        "resolved_user",
+        "resolved_split",
+        "withdrawn"
+      ]
+    },
+    "opened_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "opened_by": {
+      "type": "string",
+      "enum": [
+        "user",
+        "business",
+        "payment_provider"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "enum": [
+        "not_as_quoted",
+        "not_fulfilled",
+        "charged_incorrectly",
+        "cancellation_refused",
+        "data_misuse",
+        "unauthorized",
+        "other"
+      ]
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "receipt_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "claim_amount": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+    },
+    "requested_resolution": {
+      "type": "string",
+      "enum": [
+        "refund",
+        "partial_refund",
+        "re_fulfillment",
+        "correction",
+        "explanation"
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "discovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bap_version": {
+              "type": "string",
+              "enum": [
+                "0.1"
+              ]
+            },
+            "document_hash": {
+              "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+            },
+            "captured_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "document_url": {
+              "type": "string",
+              "format": "uri",
+              "pattern": "^https://"
+            }
+          },
+          "required": [
+            "bap_version",
+            "document_hash",
+            "captured_at"
+          ]
+        },
+        "quote": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/quote.schema.json"
+        },
+        "approval": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/approval.schema.json"
+        },
+        "receipt": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/receipt.schema.json"
+        },
+        "lifecycle_events": {
+          "type": "array",
+          "items": {
+            "$ref": "https://businessagentprotocol.org/schemas/0.1/lifecycle-event.schema.json"
+          }
+        },
+        "transcript_hash": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+        },
+        "payment_references": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "discovery",
+        "quote",
+        "approval",
+        "receipt"
+      ]
+    },
+    "resolution": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resolved_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "refund_amount": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        }
+      },
+      "required": []
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    }
+  },
+  "required": [
+    "dispute_id",
+    "status",
+    "opened_at",
+    "opened_by",
+    "reason",
+    "description",
+    "receipt_id",
+    "requested_resolution",
+    "evidence"
+  ]
+}

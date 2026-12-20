@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/capability.schema.json",
+  "title": "BAP Capability",
+  "description": "A typed action a business advertises to personal agents, with input/output schemas, pricing, commitment and approval semantics.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "capability_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+      "description": "Namespaced id, e.g. restaurant.reserve_table."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "action_type": {
+      "type": "string",
+      "enum": [
+        "search",
+        "quote",
+        "reserve",
+        "order",
+        "pay",
+        "modify",
+        "cancel",
+        "support",
+        "subscribe",
+        "claim",
+        "return"
+      ]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "business": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/business_ref"
+    },
+    "input_schema": {
+      "type": "object",
+      "description": "JSON Schema (draft 2020-12) for action parameters."
+    },
+    "output_schema": {
+      "type": "object",
+      "description": "JSON Schema (draft 2020-12) for the action result."
+    },
+    "pricing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string",
+          "enum": [
+            "free",
+            "fixed",
+            "quoted",
+            "metered",
+            "auction"
+          ]
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        },
+        "fixed_amount": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ]
+    },
+    "commitment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "binding_quote": {
+          "type": "boolean"
+        },
+        "hold_duration_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cancellation_policy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "binding_quote"
+      ]
+    },
+    "approval_requirement": {
+      "type": "string",
+      "enum": [
+        "none",
+        "user_approval",
+        "strong_approval"
+      ]
+    },
+    "data_required": {
+      "type": "array",
+      "items": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/data_field"
+      }
+    },
+    "idempotency": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "type": "boolean"
+        },
+        "key_ttl_seconds": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "required"
+      ]
+    },
+    "rate_limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests_per_minute": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "burst": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": []
+    },
+    "sla": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "response_time_ms_p95": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "availability_percent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "required": []
+    },
+    "error_codes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^bap\\.[a-z_]+\\.[a-z_]+$"
+      },
+      "uniqueItems": true
+    },
+    "vertical_profiles": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "uniqueItems": true
+    },
+    "deprecated": {
+      "type": "boolean"
+    },
+    "deprecation_date": {
+      "type": "string",
+      "format": "date"
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    }
+  },
+  "required": [
+    "capability_id",
+    "version",
+    "action_type",
+    "title",
+    "business",
+    "input_schema",
+    "output_schema",
+    "pricing",
+    "commitment",
+    "approval_requirement",
+    "data_required",
+    "idempotency"
+  ]
+}

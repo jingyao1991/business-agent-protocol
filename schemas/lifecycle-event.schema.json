@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/lifecycle-event.schema.json",
+  "title": "BAP Lifecycle Event",
+  "description": "An event in an action's lifecycle, delivered via webhook or status query. Events form a hash chain per subject so gaps/tampering are detectable.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "quote.issued",
+        "quote.expired",
+        "approval.recorded",
+        "execution.started",
+        "execution.completed",
+        "execution.failed",
+        "receipt.issued",
+        "modification.requested",
+        "modification.completed",
+        "cancellation.requested",
+        "cancellation.completed",
+        "refund.issued",
+        "dispute.opened",
+        "dispute.resolved",
+        "support.message"
+      ]
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "business",
+            "personal_agent",
+            "user",
+            "payment_provider",
+            "system"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "quote_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "receipt_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "capability_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+          "description": "Namespaced id, e.g. restaurant.reserve_table."
+        },
+        "business": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/business_ref"
+        }
+      },
+      "required": [
+        "business"
+      ]
+    },
+    "previous_event_hash": {
+      "anyOf": [
+        {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "event_hash": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "correlation_id": {
+      "type": "string"
+    },
+    "signature": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    }
+  },
+  "required": [
+    "event_id",
+    "event_type",
+    "occurred_at",
+    "sequence",
+    "actor",
+    "subject",
+    "event_hash",
+    "payload"
+  ]
+}

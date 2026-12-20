@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/receipt.schema.json",
+  "title": "BAP Receipt",
+  "description": "Signed record of what happened, returned after execution. Follow-ups (status, modify, cancel, refund, support, dispute) reference receipt_id.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "receipt_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "quote_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "approval_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "capability_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+      "description": "Namespaced id, e.g. restaurant.reserve_table."
+    },
+    "business": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/business_ref"
+    },
+    "commitment_hash": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "partially_completed",
+        "failed",
+        "cancelled",
+        "refunded"
+      ]
+    },
+    "executed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": [
+        "summary"
+      ]
+    },
+    "amount_charged": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+    },
+    "line_items": {
+      "type": "array",
+      "items": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/line_item"
+      }
+    },
+    "references": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "business_reference": {
+          "type": "string"
+        },
+        "payment_reference": {
+          "type": "string"
+        },
+        "confirmation_code": {
+          "type": "string"
+        }
+      },
+      "required": []
+    },
+    "terms_snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cancellation_policy": {
+          "type": "string"
+        },
+        "refund_policy": {
+          "type": "string"
+        },
+        "terms_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        }
+      },
+      "required": []
+    },
+    "dispute": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "window_ends_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "route_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        }
+      },
+      "required": [
+        "window_ends_at",
+        "route_url"
+      ]
+    },
+    "support": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "email": {
+          "type": "string",
+          "format": "email"
+        }
+      },
+      "required": []
+    },
+    "signature": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    }
+  },
+  "required": [
+    "receipt_id",
+    "quote_id",
+    "approval_id",
+    "capability_id",
+    "business",
+    "commitment_hash",
+    "status",
+    "executed_at",
+    "idempotency_key",
+    "outcome",
+    "amount_charged",
+    "dispute",
+    "signature"
+  ]
+}

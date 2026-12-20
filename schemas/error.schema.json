@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/error.schema.json",
+  "title": "BAP Error",
+  "description": "Standard error taxonomy: validation, consent, payment, capacity, policy, transient, business-fault, agent-fault.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "code": {
+      "type": "string",
+      "pattern": "^bap\\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault)\\.[a-z_]+$"
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "validation",
+        "consent",
+        "payment",
+        "capacity",
+        "policy",
+        "transient",
+        "business_fault",
+        "agent_fault"
+      ]
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable, safe to show the user."
+    },
+    "retryable": {
+      "type": "boolean"
+    },
+    "retry_after_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "http_status": {
+      "type": "integer",
+      "minimum": 400,
+      "maximum": 599
+    },
+    "field_errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "issue": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "issue"
+        ]
+      }
+    },
+    "details": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "correlation_id": {
+      "type": "string"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "documentation_url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://"
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    }
+  },
+  "required": [
+    "code",
+    "category",
+    "message",
+    "retryable",
+    "occurred_at"
+  ]
+}

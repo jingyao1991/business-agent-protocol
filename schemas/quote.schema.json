@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://businessagentprotocol.org/schemas/0.1/quote.schema.json",
+  "title": "BAP Quote (binding commitment)",
+  "description": "A signed, binding commitment from the business: exact price, terms, expiry, cancellation policy, and data required. The user approves commitment_hash; approval cannot be reused for a different payload.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "quote_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "capability_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+      "description": "Namespaced id, e.g. restaurant.reserve_table."
+    },
+    "business": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/business_ref"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "quoted",
+        "expired",
+        "superseded",
+        "withdrawn"
+      ]
+    },
+    "issued_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "parameters": {
+      "type": "object",
+      "description": "Echo of the proposed action parameters this quote commits to.",
+      "additionalProperties": true
+    },
+    "price": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+    },
+    "line_items": {
+      "type": "array",
+      "items": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/line_item"
+      },
+      "minItems": 1
+    },
+    "taxes_included": {
+      "type": "boolean"
+    },
+    "commitment_hash": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+    },
+    "terms": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cancellation_policy": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cancellation_deadline": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "refund_policy": {
+          "type": "string"
+        },
+        "terms_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        }
+      },
+      "required": [
+        "summary",
+        "cancellation_policy"
+      ]
+    },
+    "hold": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hold_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "hold_id",
+        "expires_at"
+      ]
+    },
+    "data_required": {
+      "type": "array",
+      "items": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/data_field"
+      }
+    },
+    "payment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "type": "boolean"
+        },
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "card_wallet",
+              "card",
+              "bank",
+              "invoice",
+              "escrow",
+              "none"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "amount_cap": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+        },
+        "timing": {
+          "type": "string",
+          "enum": [
+            "on_execute",
+            "on_fulfillment",
+            "deposit_then_balance"
+          ]
+        }
+      },
+      "required": [
+        "required",
+        "methods",
+        "amount_cap",
+        "timing"
+      ]
+    },
+    "approval_requirement": {
+      "type": "string",
+      "enum": [
+        "none",
+        "user_approval",
+        "strong_approval"
+      ]
+    },
+    "signature": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+    },
+    "extensions": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    }
+  },
+  "required": [
+    "quote_id",
+    "capability_id",
+    "business",
+    "status",
+    "issued_at",
+    "expires_at",
+    "parameters",
+    "price",
+    "line_items",
+    "commitment_hash",
+    "terms",
+    "data_required",
+    "payment",
+    "approval_requirement",
+    "signature"
+  ]
+}
