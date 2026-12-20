@@ -26,9 +26,11 @@ defaults when something goes wrong. And conformance levels so "we support
 it" is a test result, not a logo.
 
 That's the layer the **Business Agent Protocol (BAP)** is designed to be:
-the general business contract layer that runs *over* PAP sessions, MCP, or
-plain HTTPS, and binds payment authorization to commitments instead of
-replacing payment rails.
+the general business contract layer designed to run *over* PAP sessions
+(mapping specified; no live Poppy session implemented yet), MCP, or
+plain HTTPS, and to bind payment authorization to commitments instead
+of replacing payment rails (payments simulated only today — no live
+rails, no AP2 mandate alignment yet).
 
 The whole lifecycle fits in one line:
 
@@ -52,10 +54,21 @@ expand consent.
 This is **Draft 0.1**, started this month. **There are no adopters yet.**
 No business runs BAP in production and no agent platform has committed to
 it. What exists: a core spec draft, positioning and market research, JSON
-Schemas validated 17/17, a TypeScript reference implementation (business
-server + agent client), and an independently written conformance validator
-passing 27/27 checks at L4 against it — so "we support it" is already a
-test result, not a logo, even at Draft 0.1. The spec *will* change — pre-1.0 minor versions may break, and we
+Schemas validated 22/22, a TypeScript reference implementation (business
+server + agent client; `bash reference/typescript/demo.sh` on Node ≥ 22.6
+runs the whole lifecycle plus validator in about a second), TypeScript
+and Python SDKs (70/70 and 74/74 checks), a capability-manifest compiler
+and hosted-gateway prototype so small businesses don't have to implement
+the protocol themselves, and an in-repo conformance
+validator (shares no code with the reference server; self-tested) passing 31/31 checks at L4 against the reference server — so "we support it" is already a
+test result, not a logo, even at Draft 0.1. That is self-tested,
+not certification: zero independent implementations exist yet.
+Upstream evidence is narrow and dated — generated `poppy.json`
+passes the Poppy kit validator offline (2026-12-20, document shape
+only, no live Poppy surface) and the A2A adapter interoperates with
+the official `@a2a-js/sdk` 1.3.0 client (2026-12-20, conformance
+suite not run); see docs/CONFORMANCE-BY-BINDING.md for claim rules.
+The spec *will* change — pre-1.0 minor versions may break, and we
 say so wherever a version number appears.
 
 We are deliberately not starting with retail checkout, where UCP/ACP already

@@ -11,7 +11,12 @@ you can rotate casually — and never like a config value that lives in the
 repo.
 
 Normative background: `spec/TRUST-AND-IDENTITY.md` §1.3 (key lifecycle),
-`schemas/discovery.schema.json` (`signing_keys[]`).
+`schemas/discovery.schema.json` (`signing_keys[]`). Revocation
+deadlines are the single normative table in
+`spec/GRANTS-AND-REVOCATION.md` §5.1: publish the revocation
+immediately on suspected compromise; verifiers reject
+at/after-`revoked_at` signatures on seeing the update, bounded by the
+1-hour discovery-cache rule.
 
 ## Key lifecycle and what verifiers accept
 

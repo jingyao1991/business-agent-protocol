@@ -62,6 +62,32 @@ Exit: Gate A crypto items pass. Canonicalization maturity M2 → M3.
 
 Exit: idempotency and unknown-outcome move M1/M2 → M3. Gate B core.
 
+State-log compaction (cycle 5, all three servers): the append-only
+`BAP_STATE_FILE` JSONL log is atomically rewritten (0600 tmp file in the
+same directory + fsync + rename + directory fsync) as meta + one
+checksummed snapshot record (gateway: snapshot only) capturing the full
+durable state — signing/delegated keys, receipts, idempotency, consumed
+approvals/nonces, subscriptions/deliveries, grants/cascade/audit,
+events with sequence continuity, inventory/slots/orders, gateway
+tenants/challenges/webhooks and domain-control proof — when it reaches
+`BAP_STATE_COMPACT_BYTES` (default 16 MiB) or `BAP_STATE_COMPACT_RECORDS`
+tail records (default 10000), checked before an append and on startup.
+Snapshot+tail replay equals full-log replay; pre-compaction logs still
+load; a crash before the rename leaves the old log intact (stale tmp
+files are cleaned on startup); a torn/corrupt snapshot fails startup
+loudly and is never truncated away; the byte-cap safety-record rules
+are unchanged. Evidence: `conformance/cycle5-compaction.mjs` (110
+checks, CI). Honest limits: single-process only (no locking; the state
+file must be a regular file, not a symlink), the whole state is held in
+memory and the snapshot is one large JSON line (compaction transiently
+needs ~2x the log size on disk), the snapshot contains secrets (signing
+keys, subscription secrets) so the file stays `0600` with no encryption
+at rest, the checksum detects corruption but is not a MAC (anyone who
+can write the file can forge state, as with the log itself), directory
+fsync is best-effort where the filesystem refuses it, and older
+binaries cannot read a compacted log (back up before downgrading). A
+real database remains the production answer.
+
 ## 4. Test coverage map
 
 ### 4.1 Existing suites (CI, all green at time of writing)

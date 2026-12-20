@@ -198,7 +198,9 @@ carries the delegation. The gateway cannot mint a brand identity, widen
 its own scope, or extend its own delegation — those require a new
 brand-signed document. Revocation is republishing the document without
 the delegation (plus key revocation per spec §1.3); the gateway must
-honour it immediately for new quotes.
+honour it immediately for new quotes once published/seen, under the
+single normative timeline (`spec/GRANTS-AND-REVOCATION.md` §5.1,
+1-hour stale-discovery-cache bound).
 
 PAP coexistence: where a brand also publishes `poppy.json`, the gateway
 can generate both documents from the same source of truth, cross-advertise
@@ -685,7 +687,7 @@ failure. Not lock-in — portability is contractual.
   recommendation data quality programme.
 - Escrow/holds via licensed partner for high-value/services; AP2 mandate
   carrying; wallet integrations as agent platforms standardise.
-- Threshold co-signing; legal-entity/licence attestation tiers;
+- Threshold co-signing; legal_identity/licensing attestation tiers (T2/T3);
   reputation credentials across brands (portable, user-held).
 - Federated registry snapshots / ARD export; multiple independent
   registries listing gateway brands.

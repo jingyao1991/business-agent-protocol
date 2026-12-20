@@ -8,11 +8,21 @@ protocol. One capability manifest compiles to every binding
 means per binding, what we test ourselves, and what still needs the
 upstream projects' own validators.
 
-**Honest status up front:** internal suites below run in CI. **No
-upstream validator (Poppy kit, A2A, UCP) has been run against this
-repo's outputs yet.** Until the test plan in §7 is executed, claim
-only "BAP-conformant (self-tested)" per binding — never "Poppy/A2A/UCP
-certified".
+**Honest status up front:** internal suites below run in CI. On
+2026-12-20, with maintainer approval, the **Poppy upstream kit
+validator was executed offline** (`check --file`, no network) against
+manifest-compiler-generated `poppy.json` for both example manifests:
+**8 passed, 0 failed, 0 warnings, 6 skipped** (network-only checks)
+each, exit 0 (§2, §7). That validates the discovery document's shape
+only — no live Poppy surface, session, or sign-in has been tested.
+Also on 2026-12-20 the **official A2A SDK client**
+(`@a2a-js/sdk` 1.3.0) was driven against the A2A adapter end-to-end
+(1.0 transport and v0.3 compat transport; §3, §7) — that is SDK
+interop, not the A2A conformance suite, and no UCP upstream
+validator has run. Claim only "BAP-conformant (self-tested); Poppy
+1.0 discovery document passes upstream offline check 2026-12-20;
+A2A adapter interoperates with official @a2a-js/sdk 1.3.0 client
+2026-12-20" — never "Poppy/A2A/UCP certified".
 
 Legend: ✅ implemented + internal test in CI · 🟡 implemented,
 partial/manual check · ⬜ not implemented / not yet run.
@@ -61,7 +71,61 @@ Research: [research/pap-deep-dive.md](../research/pap-deep-dive.md)
   session implementation in this repo)
 - [x] 🟡 Operations-extension mapping (refuse-with-terms → approve →
   retry) documented in `adapters/pap/mapping.md`
-- [ ] ⬜ **Upstream kit validator run** — not yet run (see §7)
+- [x] ✅ **Upstream kit validator executed (offline)** 2026-12-20
+  (maintainer-approved): upstream commit `1eef4ec` (2026-12-19),
+  `node kit/company/validate/index.ts check --file <poppy.json>`
+  (offline mode inspected first: discovery-document checks only, no
+  network requests). Generated `poppy.json` from both
+  `examples/manifest/maren-and-oak.manifest.json` and
+  `examples/manifest/northwind-appointments.manifest.json`, plus
+  `adapters/pap/poppy.example.json`: each **8 passed / 0 failed /
+  0 warnings / 6 skipped, exit 0**. Passed: `discovery.json`,
+  `discovery.schema`, `discovery.protocol-version` (1.0),
+  `discovery.interface-present`, `discovery.extension-names`,
+  `discovery.sign-in-disabled`, `discovery.web-disabled`,
+  `discovery.web-unscoped`. Skipped (need network/host):
+  `discovery.https`, `discovery.redirects-https`,
+  `discovery.redirects-well-known`, `discovery.supported-versions`,
+  `discovery.versions-same-company`, `discovery.domain-matches-host`.
+  The run found no defects; reviewing its output against the brief
+  did surface one gap the validator doesn't check: generated
+  `auth` omitted `scopes`/`scope_hints` (PAP 1.0 spec 3.1 recommends
+  describing offered scopes). Compiler now emits both from
+  `bindings.pap.oauth_scope_details` (manifest schema + examples
+  updated, test assertions added); regenerated documents re-ran
+  through the upstream validator same day: still 8/0/0/6, exit 0.
+  Scope limit:
+  document shape only — interfaces/sign-in/extensions milestones
+  were not exercised (offline mode runs discovery checks only).
+  Preceding static pre-check, same date, same commit:
+  (2026-12-19, validator targets PAP 1.0): generated `poppy.json`
+  (Maren & Oak manifest) and `adapters/pap/poppy.example.json` compared
+  field-by-field with the kit's discovery schema and discovery checks.
+  Four defects found in our output and fixed in
+  `tools/compile_manifest.mjs` + example, with regression assertions in
+  `tools/compile_manifest.test.mjs` (20/20):
+  1. `agent.protocols` was a list of URL strings; PAP requires
+     `{type, endpoint, description}` objects.
+  2. `apis` entries lacked the required `description`.
+  3. `extensions` values were objects (operations version a number);
+     PAP requires a list of entries with a string `version` per
+     extension — BAP payload now rides inside the version-1 entry.
+  4. `supported_versions` pointed "1.0" at the spec URL; it maps
+     *other* versions to that version's document on the same host, so
+     the compiler now omits it.
+  Post-fix, the generated document satisfied every statically
+  checkable discovery rule we could read — and then passed the
+  executed offline validator above.
+- [ ] ⬜ **Live seller vs advertised Poppy surface** — the local seller
+  (`examples/independent-seller/`) serves only BAP routes
+  (`/.well-known/business-agent.json`, `/bap/*`); it does not serve
+  `/.well-known/poppy.json`, an OAuth issuer or protected-resource
+  metadata, conversations, tasks/feedback, browser-session, OpenAPI,
+  or a remote MCP endpoint, and does not verify PAP Session JWTs. A
+  live kit run against it today would fail foundation/interface
+  milestones on absence, not shape. Do not publish the generated
+  `poppy.json` for a deployment until the endpoints it advertises
+  exist (claim rule §8).
 - [ ] ⬜ Sign-in / handoff / Direct Conversations checked against a
   real PAP personal agent — manual-only even in the upstream kit
 - [ ] ⬜ PAP 1.1 alignment (draft, not for implementers at research
@@ -78,13 +142,36 @@ Spec: https://a2a-protocol.org/ · Adapter:
 - [x] ✅ Task lifecycle: quote → `TASK_STATE_INPUT_REQUIRED` + signed
   quote artifact; approve+execute → `TASK_STATE_COMPLETED` + signed
   receipt artifact; cancel → `TASK_STATE_CANCELED`
-  (`node adapters/a2a/test.mjs`, 35/35, 1.0 + 0.3 dialects)
+  (`node adapters/a2a/test.mjs`, 37/37, 1.0 + 0.3 dialects)
 - [x] ✅ Never auto-approve: exact commitment hash +
   `user_confirmed` required; refusals keep task input-required
+- [x] 🟡 **Official A2A SDK interop run 2026-12-20** —
+  `@a2a-js/sdk` 1.3.0 (npm, installed in /tmp; adapter stays
+  zero-dependency) driven via `adapters/a2a/interop-sdk.mjs`
+  against seller + adapter: `ClientFactory.createFromUrl` card
+  resolution, `getAgentCard`, quote → `TASK_STATE_INPUT_REQUIRED`
+  + signed quote artifact, unconfirmed approval refused,
+  approve+execute → `TASK_STATE_COMPLETED` + signed receipt
+  artifact, `getTask`, `listTasks` (status/historyLength/
+  includeArtifacts honored), `cancelTask` + cancellation-receipt
+  artifact, unknown-task `JsonRpcTaskNotFoundError` — all pass,
+  on both the 1.0 transport and the SDK's v0.3 compat transport
+  (forced via the card's 0.3 interface). Bugs found by the SDK
+  and fixed: `GetTask`/`CancelTask` must return the bare Task
+  (only `SendMessage` wraps `{task: ...}`); `ListTasks` filters/
+  pagination were ignored and response lacked
+  `nextPageToken`/`pageSize`/`totalSize`; card lacked 1.0
+  `capabilities.extendedAgentCard: false` and empty
+  `securitySchemes`/`securityRequirements`. Observed SDK-side
+  gating consistent with the card: push-config calls fail
+  client-side (`PushNotificationNotSupportedError`),
+  `sendMessageStream` falls back to non-streaming send when
+  `streaming: false`. This is client interop, **not** the
+  official A2A conformance suite.
 - [ ] ⬜ Streaming/SSE, push notifications, JWS-signed cards, gRPC /
   HTTP+JSON bindings (declared `false`/absent on the card)
-- [ ] ⬜ **Official A2A conformance suite / SDK interop run** — not
-  yet run (see §7); wire compatibility is best-effort until then
+- [ ] ⬜ **Official A2A conformance suite run** — not yet run
+  (see §7); SDK interop above covers the JSON-RPC client path only
 
 ## 4. MCP (tools/data binding)
 
@@ -101,6 +188,41 @@ Adapter: [adapters/mcp/](../adapters/mcp/README.md)
   profiles it; current adapter is local stdio
 - [ ] ⬜ MCP 2026-07-28 stateless-core / extensions-framework audit
   against the live spec — see [WATCHLIST.md](WATCHLIST.md)
+
+## 4b. OpenAPI (wire API binding)
+
+- [x] ✅ Manifest compiler emits `openapi.json` (OpenAPI 3.1): core
+  lifecycle paths as the reference servers route them
+  (quote/approve/execute/receipt/cancel/status/events/subscriptions/
+  grants), one operation per capability with its input/output schemas,
+  `$ref`s to the canonical BAP schemas, the error taxonomy, and
+  approval semantics in `x-bap` + descriptions — transactable
+  capability operations return a signed quote, never an execution
+  (`tools/compile_manifest.test.mjs`, `conformance/cycle4-wire-versioning.mjs`)
+- [x] ✅ Discovery advertises `endpoints.openapi`; poppy.json's openapi
+  API entry now points at a document the compiler actually emits
+- [x] ✅ Serving `openapi.json` from the reference/seller/gateway servers
+  themselves (cycle 5): each serves `GET /bap/openapi.json` generated
+  live from its actual `capabilities()` via the compiler's shared
+  `buildOpenApi` (one source of truth — served document cannot drift
+  from the compiler binding) and advertises `endpoints.openapi` inside
+  signed discovery; base URL = public/brand origin, `x-bap`
+  `capability_hash` equals the signed-discovery hash for every
+  capability, approval semantics preserved, read rate-limit bucket.
+  Gateway is tenant-scoped (`/brands/:domain/bap/openapi.json`, no
+  cross-tenant name/domain/hash leakage, unknown tenant 404, suspended
+  410). Proven by `conformance/cycle5-openapi.mjs` (39/39, CI).
+  Caveats, honestly: per-capability OpenAPI operations are still a
+  binding definition for implementers, not a claim that the servers
+  route `POST /bap/capabilities/:id` — the generic lifecycle paths are
+  the ones they implement; the gateway prototype has no Host-based
+  canonical-brand route, so the brand-origin URL advertised in
+  discovery is fetched via the `/brands/:domain/` prefix until a
+  CNAME/reverse proxy maps the brand domain onto the gateway; the
+  shared builder import means copying a server directory standalone now
+  also requires copying `tools/compile_manifest.mjs`. No upstream
+  OpenAPI validator has been run against the served document (§7) —
+  internal harness only.
 
 ## 5. UCP (commerce: catalog/cart/checkout) — stub only
 
@@ -123,7 +245,7 @@ Adapter: [adapters/mcp/](../adapters/mcp/README.md)
 - [ ] ⬜ Any live-money path — gated on hardening Gate C
   ([HARDENING-PLAN.md](HARDENING-PLAN.md))
 
-## 7. Test plan vs public upstream validators (not yet run)
+## 7. Test plan vs public upstream validators (Poppy offline + A2A SDK interop done 2026-12-20; rest not yet run)
 
 Run in this order; record date, upstream version/commit, command, and
 result in this file when done. A failure here downgrades the binding's
@@ -133,20 +255,30 @@ claim above until fixed.
    `github.com/personal-agent-protocol/personal-agent-protocol`,
    `kit/company` (dependency-free Node validator; covers survey +
    foundation + signed-out interfaces, offline `poppy.json` check).
-   Steps: clone at a pinned commit; generate `poppy.json` via
-   `node tools/compile_manifest.mjs examples/manifest/maren-and-oak.manifest.json --out /tmp/bap-bindings`;
-   run the kit's offline discovery check against it, then its
-   signed-out interface checks against a locally served seller +
-   generated `poppy.json`. Expect manual-only gaps: sign-in, handoff,
-   Direct Conversations, extensions. Spec reference:
+   Status 2026-12-20: **offline check executed and passed** (both
+   example manifests + adapter example: 8 pass / 0 fail / 0 warn /
+   6 network-skips, exit 0; §2). Reproduce: generate via
+   `node tools/compile_manifest.mjs examples/manifest/maren-and-oak.manifest.json --out /tmp/bap-bindings`,
+   then in a clone of the PAP repo at `1eef4ec` run
+   `node kit/company/validate/index.ts check --file /tmp/bap-bindings/poppy.json`.
+   Remaining: the live
+   signed-out checks additionally need a deployment that actually
+   serves the advertised Poppy surface over HTTPS on a dotted host
+   (§2 live-seller gap) plus a registered test personal-agent
+   identity; the current seller alone is not that deployment. Expect
+   manual-only gaps: sign-in, handoff, Direct Conversations,
+   extensions. Spec reference:
    https://personalagentprotocol.org/docs/1.0/spec
 2. **A2A conformance / SDK interop.** Source: https://a2a-protocol.org/
-   (spec + SDKs; AAIF/Linux Foundation). Steps: start seller + A2A
-   adapter (`adapters/a2a/README.md` quick start); fetch
-   `/.well-known/agent-card.json`; drive `SendMessage`/`GetTask`/
-   `CancelTask` with an official A2A SDK client (not our test) through
-   quote → approve → receipt; validate card + task shapes against the
-   1.0 schemas. Record dialect mismatches as adapter bugs.
+   (spec + SDKs; AAIF/Linux Foundation).
+   Status 2026-12-20: **SDK interop executed and passed** with
+   official `@a2a-js/sdk` 1.3.0 (1.0 + v0.3 compat transports;
+   §3 lists checks and the three adapter bugs it exposed, all
+   fixed). Reproduce: `npm install @a2a-js/sdk@1.3.0` in a scratch
+   dir, then `A2A_SDK_DIR=<scratch> node adapters/a2a/interop-sdk.mjs`
+   (spawns seller + adapter itself). Remaining: the official A2A
+   conformance suite proper (server-side validation beyond one
+   SDK client), and re-running on SDK/spec minor releases.
 3. **UCP profile check.** Only after a real checkout endpoint exists
    (not the stub). Validate `/.well-known/ucp` against current UCP
    schemas (spec v2026-08-25 at research time; next release was
@@ -164,8 +296,10 @@ claim above until fixed.
 ## 8. Claim rules
 
 - Claim per binding, with level and date: e.g. "BAP L4 (self-tested
-  2026-12-20); Poppy 1.0 discovery generated, upstream validator not
-  yet run".
+  2026-12-20); Poppy 1.0 discovery document passes upstream offline
+  validator 2026-12-20 (live surface untested); A2A adapter
+  interoperates with official @a2a-js/sdk 1.3.0 client 2026-12-20
+  (conformance suite not run); UCP upstream validator not yet run".
 - A binding generated by the compiler advertises; it does not
   implement. Generated `poppy.json`/Agent Card/UCP profile without
   the serving endpoints behind them is not conformance.

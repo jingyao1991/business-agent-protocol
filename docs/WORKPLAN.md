@@ -125,7 +125,7 @@ before anything is posted anywhere.
 - [ ] `spec/PAYMENTS-AND-LIABILITY.md` — payment binding to commitment
       hash/share, holds/escrow, refunds, liability defaults per failure
       mode, dispute evidence rules (gaps #3, #4)
-- [ ] `spec/TRUST-AND-ABUSE.md` — identity tiers T0–T3, attestation,
+- [ ] `spec/TRUST-AND-ABUSE.md` — attestation tiers T0–T4 (canonical ladder, TRUST-AND-IDENTITY §2),
       reputation portability, proof-of-intent/deposits, rate-limit policy
       (gaps #2, #8)
 - [ ] CORE.md updated to reference companion specs; open-questions list
@@ -174,7 +174,7 @@ stable and versioned; no secret tests — registry runs this exact validator.
       entries, profile/service-area search
 - [ ] Badge issuance/expiry (90-day), automatic re-verification,
       lapse/suspension states, public report links
-- [ ] Identity attestation tiers T1/T2 verification workflow
+- [ ] Identity attestation tiers T2/T3 verification workflow (legal entity / licensing)
 - [ ] Dispute-outcome aggregates feeding registry record (privacy-preserving)
 - [ ] Anti-spam: domain proof + live endpoint + re-test; no pay-to-list
 
@@ -246,7 +246,7 @@ uploads.) Exact messages:
 28. `spec(verification): define conformance levels, validator, badges, adversarial tests`
 29. `spec(approval): define approval UX, consent, standing instructions`
 30. `spec(payments): define payment binding, holds, liability defaults`
-31. `spec(trust): define identity tiers, attestation, abuse economics`
+31. `spec(trust): define attestation tiers T0-T4, abuse economics`
 32. `spec(core): cross-reference companion specs and prune open questions`
 
 ### Phase 5 — Adapters
@@ -268,7 +268,7 @@ uploads.) Exact messages:
 ### Phase 7 — Registry
 45. `feat(registry): add verified listing gated on live validator pass`
 46. `feat(registry): add signed badges with expiry and re-verification`
-47. `feat(registry): add identity attestation tiers T1-T2 workflow`
+47. `feat(registry): add identity attestation tiers T2-T3 workflow`
 48. `feat(registry): feed dispute aggregates into registry record`
 
 ### Phase 8 — Partners / profiles / ecosystem

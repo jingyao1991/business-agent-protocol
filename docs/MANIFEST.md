@@ -27,6 +27,7 @@ documents out — safe to diff in code review and CI.
 | `poppy.json` | `/.well-known/poppy.json` | PAP 1.0, BAP riding its domain-namespaced extension ([adapters/pap](../adapters/pap/README.md)) |
 | `agent-card.json` | `/.well-known/agent-card.json` | A2A agent card; capabilities become skills |
 | `mcp-tools.json` | served by your MCP server (`tools/list`) | MCP tool list; one tool per capability |
+| `openapi.json` | `/bap/openapi.json` (advertised as discovery `endpoints.openapi`) | OpenAPI 3.1 wire API: core lifecycle (quote/approve/execute/receipt/cancel/status/events/subscriptions/grants) + one operation per capability, schema refs to the canonical BAP schemas, error taxonomy, approval semantics in `x-bap` + descriptions. The reference/seller/gateway servers also serve this document live at that path (gateway: tenant-scoped `/brands/:domain/bap/openapi.json`), generated from their actual capabilities — see below |
 | `ucp-profile.json` | `/.well-known/ucp` | UCP profile **stub** (see caveats) |
 
 ## The model
@@ -47,17 +48,22 @@ Examples: [Maren & Oak](../examples/manifest/maren-and-oak.manifest.json)
 
 ## Rules the compiler enforces
 
-- **Must-ignore unknown fields.** Unknown fields at every level — top level,
-  business, capability, bindings — are ignored and never affect output, so a
-  newer manifest stays readable by older tooling. Known fields with wrong
-  types are errors. This mirrors how PAP agents ignore unknown extensions:
-  forward compatibility by ignoring, not by versioning everything.
+- **Must-ignore unknown descriptive fields; reject unknown consent-bearing
+  ones.** Unknown top-level/business/bindings fields are ignored and never
+  affect output. Unknown fields inside a capability (or its
+  commitment/pricing/data_required) are consent/price-bearing: the compiler
+  rejects them rather than silently dropping a consent condition
+  (spec/MUST-IGNORE-AND-VERSIONING.md §2.1). Known fields with wrong types
+  are errors.
 - **No silent commitment.** A capability with `binding_quote: true` and
   `approval_requirement: "none"` refuses to compile. An agent must never be
   able to commit the user without approval, in any binding.
-- **Approval semantics are never dropped.** A2A skills and MCP tools carry
-  `approval_requirement` / `binding_quote` in metadata and descriptions,
-  because neither format has a native equivalent. An MCP host must still gate
+- **Approval semantics are never dropped.** A2A skills, MCP tools, and
+  OpenAPI capability operations carry `approval_requirement` /
+  `binding_quote` / `capability_hash` in metadata (`x-bap` in OpenAPI) and
+  descriptions, because none of those formats has a native equivalent.
+  Transactable OpenAPI capability operations return a signed quote, never
+  an execution. An MCP host must still gate
   transactable tools behind a real approval surface; annotations are hints,
   not consent. Silent degradation through adapters is non-conformant
   ([spec/PROFILES-AND-EXTENSIONS.md](../spec/PROFILES-AND-EXTENSIONS.md)).
@@ -66,7 +72,32 @@ Examples: [Maren & Oak](../examples/manifest/maren-and-oak.manifest.json)
   [docs/KEY-CUSTODY.md](KEY-CUSTODY.md).
 - **Identity anchors agree.** Every binding names the same domain and points
   back to the same BAP discovery URL, so an agent arriving via PAP, A2A, MCP,
-  or UCP can cross-check it is talking to the same business.
+  OpenAPI, or UCP can cross-check it is talking to the same business.
+- **Capability semantics are hash-bound.** The compiler computes each
+  capability's `capability_hash` (SHA-256 of the canonical semantic
+  projection, spec/MUST-IGNORE-AND-VERSIONING.md §4.2) into signed
+  discovery `capabilities[]`, A2A/MCP metadata, and OpenAPI `x-bap`; the
+  business's quotes carry the same hash, so approval binds the exact
+  semantics. Advertising `endpoints.openapi` commits the business to
+  serving the generated document — a dead URL is non-conformant. Since
+  cycle 5 the three in-repo servers honour that themselves: each serves
+  `GET /bap/openapi.json` (gateway tenant-scoped at
+  `/brands/:domain/bap/openapi.json`, unknown tenant 404, suspended 410)
+  generated live from its actual `capabilities()` via the compiler's
+  shared `buildOpenApi` — one source of truth, so the served document
+  cannot drift from the compiler binding and its `x-bap`
+  `capability_hash` values equal the signed-discovery hashes — and
+  advertises `endpoints.openapi` in signed discovery, base URL = the
+  public/brand origin, read rate-limit bucket
+  (`conformance/cycle5-openapi.mjs`, 39 checks, CI). Honest caveats:
+  per-capability OpenAPI operations remain a binding definition, not a
+  claim the servers route `POST /bap/capabilities/:id` — the generic
+  lifecycle paths are the ones they implement; the gateway prototype has
+  no Host-based canonical-brand route, so the brand-origin URL in
+  discovery/the document is served via the `/brands/:domain/` prefix
+  until a CNAME/reverse proxy maps the brand domain onto it; and the
+  shared import means copying a server directory standalone now also
+  requires copying `tools/compile_manifest.mjs` (adjusting the import).
 
 ## Signing
 
@@ -95,5 +126,6 @@ private keys.
 
 ```bash
 node tools/compile_manifest.test.mjs   # shape, determinism, must-ignore, validation
+node conformance/cycle5-openapi.mjs    # all three servers serve + advertise openapi.json live
 python3 tools/validate_schemas.py      # manifest schema + generated discovery validate
 ```
