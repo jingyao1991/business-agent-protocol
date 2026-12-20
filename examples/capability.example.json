@@ -88,5 +88,9 @@
       "reversibility": "reversible_with_fee",
       "personal_data": "pseudonymous"
     }
-  ]
+  ],
+  "capability_hash": {
+    "algorithm": "sha-256",
+    "value": "fdb3c490edc80c2808b2ff20be190303f92849dd399c010f97bcf7a4adb889cc"
+  }
 }

@@ -78,5 +78,11 @@
     "key_id": "bistro-2026-01",
     "value": "dGVzdHNpZ25hdHVyZXZhbHVlZm9yZXhhbXBsZW9ubHk",
     "signed_at": "2026-12-19T18:00:00Z"
+  },
+  "protocol_version": "0.1",
+  "capability_version": "1.0.0",
+  "capability_hash": {
+    "algorithm": "sha-256",
+    "value": "fdb3c490edc80c2808b2ff20be190303f92849dd399c010f97bcf7a4adb889cc"
   }
 }

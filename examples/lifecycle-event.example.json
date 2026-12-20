@@ -34,5 +34,6 @@
     "key_id": "bistro-2026-01",
     "value": "dGVzdHNpZ25hdHVyZXZhbHVlZm9yZXhhbXBsZW9ubHk",
     "signed_at": "2026-12-19T18:00:00Z"
-  }
+  },
+  "protocol_version": "0.1"
 }

@@ -28,7 +28,8 @@
     "actions": "https://bistro.example.com/bap/actions",
     "conversation": "https://bistro.example.com/bap/conversation",
     "webhooks": "https://bistro.example.com/bap/webhooks",
-    "keys": "https://bistro.example.com/.well-known/business-agent-keys.json"
+    "keys": "https://bistro.example.com/.well-known/business-agent-keys.json",
+    "openapi": "https://bistro.example.com/bap/openapi.json"
   },
   "supported_action_types": [
     "search",
@@ -120,5 +121,15 @@
       "display_name": "Bistro assistant",
       "disclosure": "AI assistant for Example Bistro"
     }
-  }
+  },
+  "capabilities": [
+    {
+      "capability_id": "restaurant.reserve_table",
+      "version": "1.0.0",
+      "capability_hash": {
+        "algorithm": "sha-256",
+        "value": "fdb3c490edc80c2808b2ff20be190303f92849dd399c010f97bcf7a4adb889cc"
+      }
+    }
+  ]
 }
