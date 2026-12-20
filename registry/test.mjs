@@ -9,7 +9,9 @@
 //   node test.mjs
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { createPublicKey, verify } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createRegistry } from "./server.mjs";
@@ -72,6 +74,212 @@ function verifyBadge(badge, publicKeyB64Url) {
   } catch { return false; }
 }
 
+// --- hardening fixtures -------------------------------------------------------
+// A signed discovery document + a fake validator let the hardening cases run
+// fast and deterministically (the real validator path is covered above).
+const fixtureDir = mkdtempSync(join(tmpdir(), "bap-registry-test-"));
+const fakeValidator = join(fixtureDir, "validator.mjs");
+writeFileSync(fakeValidator,
+  `console.log(JSON.stringify({ achieved: "L1", passed: 1, total: 1, results: [{ level: "L1", name: "fake", pass: true }] }));\n`);
+const floodingValidator = join(fixtureDir, "flooding-validator.mjs");
+writeFileSync(floodingValidator, `process.stdout.write("x".repeat(200000));\n`);
+const registryKeyPair = generateKeyPairSync("ed25519");
+
+function signedDiscovery(domain, mutate) {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const doc = {
+    bap_version: "0.1",
+    business: { legal_name: "Fake Co", display_name: "Fake", domain },
+    signing_keys: [{ key_id: "fake-1", algorithm: "Ed25519", status: "active",
+      public_key: publicKey.export({ format: "jwk" }).x }],
+    endpoints: { capabilities: `https://${domain}/bap/capabilities`, actions: `https://${domain}/bap/actions` },
+    conformance_level: "L1",
+    vertical_profiles: ["appointments"],
+    supported_action_types: ["reserve"],
+  };
+  mutate?.(doc);
+  doc.signature = { algorithm: "Ed25519", key_id: "fake-1", signed_at: new Date().toISOString(),
+    value: sign(null, Buffer.from(canonical(doc), "utf8"), privateKey).toString("base64url") };
+  return doc;
+}
+const closeServer = (server) => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); });
+async function fakeBusiness(domain, opts = {}) {
+  const state = { hits: { discovery: 0, caps: 0 }, hang: false, releases: [],
+    doc: opts.doc ?? signedDiscovery(domain, opts.mutate),
+    caps: opts.caps ?? { capabilities: [{ capability_id: "appointment.reserve", action_type: "reserve", title: "Reserve" }] } };
+  const server = createServer(async (req, res) => {
+    const path = new URL(req.url, "http://fake.local").pathname;
+    if (path === "/.well-known/business-agent.json") {
+      state.hits.discovery++;
+      if (state.hang) await new Promise((r) => state.releases.push(r));
+      if (opts.redirectDiscoveryTo) { res.writeHead(302, { location: opts.redirectDiscoveryTo }); return res.end(); }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(opts.bigDiscovery ? JSON.stringify({ pad: "x".repeat(5000) }) : JSON.stringify(state.doc));
+    }
+    if (path === "/bap/capabilities") {
+      state.hits.caps++;
+      if (opts.redirectCapsTo) { res.writeHead(302, { location: opts.redirectCapsTo }); return res.end(); }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify(state.caps));
+    }
+    res.writeHead(404); res.end();
+  });
+  const port = await listen(server);
+  return { server, state, base: `http://127.0.0.1:${port}`,
+    release: () => { state.hang = false; state.releases.splice(0).forEach((r) => r()); },
+    close: () => closeServer(server) };
+}
+async function startRegistry(opts = {}) {
+  const registry = createRegistry({ registryDomain: "registry.test", allowLocalBaseUrls: true,
+    validatorPath: fakeValidator, keyPair: registryKeyPair, ...opts });
+  const port = await listen(registry.server);
+  return { registry, base: `http://127.0.0.1:${port}`, close: () => closeServer(registry.server) };
+}
+async function waitFor(fn, label) {
+  for (let i = 0; i < 200; i++) { if (fn()) return; await new Promise((r) => setTimeout(r, 10)); }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+async function hardeningTests() {
+  const closers = [];
+  const track = (x) => { closers.push(x.close); return x; };
+  try {
+    console.log("Hardening: redirects are refused, never followed");
+    let targetHits = 0;
+    const target = createServer((req, res) => { targetHits++; res.writeHead(200); res.end("{}"); });
+    const targetPort = await listen(target);
+    closers.push(() => closeServer(target));
+    const targetUrl = `http://127.0.0.1:${targetPort}/internal`;
+    {
+      const reg = track(await startRegistry());
+      const biz = track(await fakeBusiness("redirect.example.com", { redirectDiscoveryTo: targetUrl }));
+      const r = await call(reg.base, "POST", "/listings", { domain: "redirect.example.com", base_url: biz.base });
+      check("discovery 302 -> 422, redirect target never fetched, not listed",
+        r.status === 422 && r.json.error === "discovery_unreachable" && /redirect/.test(r.json.detail) &&
+        targetHits === 0 && (await call(reg.base, "GET", "/listings/redirect.example.com")).status === 404,
+        `${r.status} ${r.json.detail}`);
+      const biz2 = track(await fakeBusiness("caps-redirect.example.com", { redirectCapsTo: targetUrl }));
+      const r2 = await call(reg.base, "POST", "/listings", { domain: "caps-redirect.example.com", base_url: biz2.base });
+      check("capabilities 302 -> listed with empty index, target never fetched",
+        r2.status === 201 && r2.json.capabilities.length === 0 && targetHits === 0);
+    }
+
+    console.log("Hardening: byte caps on response, request, validator output");
+    {
+      const reg = track(await startRegistry({ maxResponseBytes: 1024, maxRequestBytes: 1024 }));
+      const big = track(await fakeBusiness("big.example.com", { bigDiscovery: true }));
+      const r = await call(reg.base, "POST", "/listings", { domain: "big.example.com", base_url: big.base });
+      check("oversized discovery response -> 422 (byte cap), not buffered/listed",
+        r.status === 422 && /exceeded 1024 bytes/.test(r.json.detail), r.json.detail);
+      const bigCaps = track(await fakeBusiness("bigcaps.example.com",
+        { caps: { capabilities: [{ capability_id: "x.y", action_type: "reserve", title: "t" }], pad: "x".repeat(5000) } }));
+      const r2 = await call(reg.base, "POST", "/listings", { domain: "bigcaps.example.com", base_url: bigCaps.base });
+      check("oversized capabilities response -> index dropped, listing still earned",
+        r2.status === 201 && r2.json.capabilities.length === 0);
+      const r3 = await call(reg.base, "POST", "/listings", { domain: "bigcaps.example.com", pad: "x".repeat(5000) });
+      check("oversized request body -> 413 request_too_large",
+        r3.status === 413 && r3.json.error === "request_too_large", `${r3.status}`);
+      const r4 = await call(reg.base, "POST", "/reverify/bigcaps.example.com", { pad: "x".repeat(5000) });
+      const still = await call(reg.base, "GET", "/listings/bigcaps.example.com");
+      check("oversized reverify body -> 413, listing untouched (not suspended)",
+        r4.status === 413 && still.json.status === "verified");
+    }
+    {
+      const reg = track(await startRegistry({ validatorPath: floodingValidator, maxValidatorOutputBytes: 4096 }));
+      const biz = track(await fakeBusiness("flood.example.com"));
+      const r = await call(reg.base, "POST", "/listings", { domain: "flood.example.com", base_url: biz.base });
+      check("validator flooding stdout -> killed at cap, 422 validator_error",
+        r.status === 422 && r.json.error === "validator_error" && /exceeded 4096 bytes/.test(r.json.detail), r.json.detail);
+    }
+
+    console.log("Hardening: listing fields are bounded");
+    {
+      const reg = track(await startRegistry());
+      const longName = track(await fakeBusiness("longname.example.com",
+        { mutate: (d) => { d.business.legal_name = "x".repeat(201); } }));
+      const r = await call(reg.base, "POST", "/listings", { domain: "longname.example.com", base_url: longName.base });
+      check("legal_name over bound -> 422 discovery_fields_too_large, not truncated/listed",
+        r.status === 422 && r.json.error === "discovery_fields_too_large");
+      const manyProfiles = track(await fakeBusiness("profiles.example.com",
+        { mutate: (d) => { d.vertical_profiles = Array.from({ length: 17 }, (_, i) => `p${i}`); } }));
+      const r2 = await call(reg.base, "POST", "/listings", { domain: "profiles.example.com", base_url: manyProfiles.base });
+      check("vertical_profiles over count bound -> 422", r2.status === 422 && r2.json.error === "discovery_fields_too_large");
+      const manyCaps = track(await fakeBusiness("manycaps.example.com", {
+        mutate: (d) => { d.conformance_level = `L9${"x".repeat(500)}`; },
+        caps: { capabilities: [
+          { capability_id: "bad.title", action_type: "reserve", title: "x".repeat(500) },
+          ...Array.from({ length: 200 }, (_, i) => ({ capability_id: `cap.${i}`, action_type: "reserve", title: `Cap ${i}` })),
+        ] },
+      }));
+      const r3 = await call(reg.base, "POST", "/listings", { domain: "manycaps.example.com", base_url: manyCaps.base });
+      check("capability index capped at 128, oversized entries dropped, bogus claimed_level dropped",
+        r3.status === 201 && r3.json.capabilities.length === 128 &&
+        !r3.json.capabilities.some((c) => c.capability_id === "bad.title") && r3.json.claimed_level === null,
+        `caps=${r3.json.capabilities?.length} claimed=${r3.json.claimed_level}`);
+    }
+
+    console.log("Hardening: reverify rate limit (shared with submit)");
+    {
+      const reg = track(await startRegistry({ verificationRateLimit: 2 }));
+      const biz = track(await fakeBusiness("ratelimit.example.com"));
+      const s = await call(reg.base, "POST", "/listings", { domain: "ratelimit.example.com", base_url: biz.base });
+      const v1 = await call(reg.base, "POST", "/reverify/ratelimit.example.com");
+      const v2 = await call(reg.base, "POST", "/reverify/ratelimit.example.com");
+      const still = await call(reg.base, "GET", "/listings/ratelimit.example.com");
+      check("submit + reverify consume one bucket; next reverify -> 429, listing stays verified",
+        s.status === 201 && v1.status === 200 && v2.status === 429 && v2.json.error === "rate_limited" &&
+        still.json.status === "verified", `${s.status}/${v1.status}/${v2.status}`);
+      const s2 = await call(reg.base, "POST", "/listings", { domain: "ratelimit.example.com", base_url: biz.base });
+      check("alternating submit does not bypass the bucket -> 429", s2.status === 429);
+      const bad = await call(reg.base, "POST", "/reverify/not%20a%20domain");
+      check("reverify with malformed domain -> 400", bad.status === 400);
+    }
+
+    console.log("Hardening: verification concurrency cap (global + per-domain)");
+    {
+      const reg = track(await startRegistry({ maxConcurrentVerifications: 2 }));
+      const a = track(await fakeBusiness("conc-a.example.com"));
+      const b = track(await fakeBusiness("conc-b.example.com"));
+      const c = track(await fakeBusiness("conc-c.example.com"));
+      const listed = await call(reg.base, "POST", "/listings", { domain: "conc-a.example.com", base_url: a.base });
+      a.state.hang = true; b.state.hang = true;
+      const reverifyA = call(reg.base, "POST", "/reverify/conc-a.example.com");
+      const submitB = call(reg.base, "POST", "/listings", { domain: "conc-b.example.com", base_url: b.base });
+      await waitFor(() => a.state.hits.discovery >= 2 && b.state.hits.discovery >= 1, "both verifications in flight");
+      const dupA = await call(reg.base, "POST", "/reverify/conc-a.example.com");
+      const submitC = await call(reg.base, "POST", "/listings", { domain: "conc-c.example.com", base_url: c.base });
+      check("same-domain reverify + over-cap submit -> 429 verification_busy while 2 in flight",
+        listed.status === 201 && dupA.status === 429 && dupA.json.error === "verification_busy" &&
+        submitC.status === 429 && submitC.json.error === "verification_busy" &&
+        reg.registry.inFlightVerifications() === 2,
+        `${dupA.status}/${submitC.status} inFlight=${reg.registry.inFlightVerifications()}`);
+      a.release(); b.release();
+      const [ra, rb] = await Promise.all([reverifyA, submitB]);
+      check("in-flight verifications complete once released; slots freed",
+        ra.status === 200 && rb.status === 201 && reg.registry.inFlightVerifications() === 0);
+    }
+
+    console.log("Hardening: rate-limit state expires");
+    {
+      let clock = Date.now();
+      const reg = track(await startRegistry({ now: () => clock }));
+      const a = track(await fakeBusiness("expire-a.example.com"));
+      const b = track(await fakeBusiness("expire-b.example.com"));
+      await call(reg.base, "POST", "/listings", { domain: "expire-a.example.com", base_url: a.base });
+      const sizeBefore = reg.registry.rateLimitStateSize();
+      clock += 61 * 60 * 1000; // past the 1h window
+      await call(reg.base, "POST", "/listings", { domain: "expire-b.example.com", base_url: b.base });
+      check("expired IP:domain bucket is pruned, not retained forever",
+        sizeBefore === 1 && reg.registry.rateLimitStateSize() === 1,
+        `before=${sizeBefore} after=${reg.registry.rateLimitStateSize()}`);
+      const again = await call(reg.base, "POST", "/listings", { domain: "expire-a.example.com", base_url: a.base });
+      check("domain can verify again after its window expires", again.status === 200);
+    }
+  } finally {
+    for (const close of closers.reverse()) await close().catch(() => {});
+  }
+}
+
 async function main() {
   // Reference business on a free port (probe, then hand the port over).
   const probe = createServer();
@@ -102,6 +310,11 @@ async function main() {
     const info = await call(reg, "GET", "/registry.json");
     check("registry publishes signing key + 90d-equivalent TTL policy fields",
       info.ok && info.json.signing_keys?.[0]?.public_key && info.json.validator_version);
+    check("registry publishes hardening limits (caps, rate limit, no redirects)",
+      info.json.limits?.redirects_followed === false && info.json.limits?.max_request_bytes > 0 &&
+      info.json.limits?.max_response_bytes > 0 && info.json.limits?.max_validator_output_bytes > 0 &&
+      info.json.limits?.verification_rate_limit_per_hour_per_ip_domain > 0 &&
+      info.json.limits?.max_concurrent_verifications > 0);
     const registryKey = info.json.signing_keys[0].public_key;
 
     console.log("Registration earns the listing");
@@ -212,6 +425,8 @@ async function main() {
     check("suspended listing excluded from verified search", suspendedSearch.json.count === 0);
     const suspendedSvg = await call(reg, "GET", `/badge/${DOMAIN}.svg`);
     check("badge SVG shows suspended", suspendedSvg.text.includes("suspended"));
+
+    await hardeningTests();
   } finally {
     registry.server.close();
     biz.kill();

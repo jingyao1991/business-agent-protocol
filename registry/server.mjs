@@ -35,6 +35,21 @@ const VALIDATOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "conf
 export const VALIDATOR_VERSION = "0.1.0";
 export const DEFAULT_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 const LEVELS = ["L1", "L2", "L3", "L4"];
+// Hard bounds on every attacker-influenced byte stream and stored field.
+// A submission is {domain, base_url}; a discovery/capabilities document and
+// a validator report are small JSON. Anything larger is refused, never
+// buffered whole (memory DoS) or copied into a listing (storage/response
+// amplification). createRegistry options can shrink these for tests.
+export const MAX_REQUEST_BYTES = 16 * 1024;
+export const MAX_RESPONSE_BYTES = 256 * 1024;
+export const MAX_VALIDATOR_OUTPUT_BYTES = 1024 * 1024;
+export const VERIFICATION_RATE_LIMIT = 10; // attempts/hour/IP/domain (submit + reverify share the bucket)
+export const MAX_CONCURRENT_VERIFICATIONS = 4; // validator subprocesses are the scarce resource
+const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+const MAX_RATE_LIMIT_KEYS = 10_000; // distinct IP:domain buckets retained within a window
+const MAX_HISTORY_ENTRIES = 100;
+const MAX_DETAIL_CHARS = 512;
+const clip = (s, max = MAX_DETAIL_CHARS) => String(s ?? "").slice(0, max);
 
 // --- canonical JSON + signing (spec/CANONICALIZATION.md, independent impl) --
 function canonical(value) {
@@ -168,6 +183,13 @@ export function createRegistry(options = {}) {
   const keyId = options.keyId ?? "registry-2026-1";
   const allowLocalBaseUrls = options.allowLocalBaseUrls ?? false;
   const validatorTimeoutMs = options.validatorTimeoutMs ?? 60_000;
+  const validatorPath = options.validatorPath ?? VALIDATOR_PATH;
+  const positiveInt = (v, fallback) => (Number.isSafeInteger(v) && v > 0 ? v : fallback);
+  const maxRequestBytes = positiveInt(options.maxRequestBytes, MAX_REQUEST_BYTES);
+  const maxResponseBytes = positiveInt(options.maxResponseBytes, MAX_RESPONSE_BYTES);
+  const maxValidatorOutputBytes = positiveInt(options.maxValidatorOutputBytes, MAX_VALIDATOR_OUTPUT_BYTES);
+  const verificationRateLimit = positiveInt(options.verificationRateLimit, VERIFICATION_RATE_LIMIT);
+  const maxConcurrentVerifications = positiveInt(options.maxConcurrentVerifications, MAX_CONCURRENT_VERIFICATIONS);
   const keySet = options.keySet ?? (options.keyPair
     ? { keys: [keyFromPrivate(keyId, options.keyPair.privateKey)], active: null, source: "injected" }
     : loadKeySet({ file: options.keyFile, privateKeyPem: options.privateKeyPem, keyId, label: "registry" }));
@@ -177,8 +199,14 @@ export function createRegistry(options = {}) {
 
   /** domain -> listing record (in-memory; see README for production notes) */
   const listings = new Map();
-  /** `${ip}:${domain}` -> [timestamps] simple anti-spam rate limit */
-  const submissions = new Map();
+  /** `${ip}:${domain}` -> [attempt timestamps] anti-spam rate limit.
+   *  Submit and reverify share one bucket: both spawn the validator, so
+   *  alternating endpoints must not double the allowance. Entries expire
+   *  with the window (lazy sweep on each attempt + periodic sweeper), so
+   *  distinct IP/domain pairs cannot grow this map without bound. */
+  const verificationAttempts = new Map();
+  let inFlightVerifications = 0;
+  const inFlightDomains = new Set(); // one verification per domain at a time (no listing races)
 
   const iso = (ms) => new Date(ms).toISOString();
 
@@ -214,13 +242,55 @@ export function createRegistry(options = {}) {
     };
   }
 
+  function pruneRateLimitState() {
+    const cutoff = now() - RATE_LIMIT_WINDOW_MS;
+    for (const [key, stamps] of verificationAttempts) {
+      const recent = stamps.filter((t) => t > cutoff);
+      if (recent.length) verificationAttempts.set(key, recent);
+      else verificationAttempts.delete(key); // expired state is dropped, not kept forever
+    }
+  }
+  // Periodic sweep so state also expires while the registry is idle.
+  const rateLimitSweeper = setInterval(pruneRateLimitState, 60_000);
+  rateLimitSweeper.unref?.();
+
+  /** True (and records nothing) when this IP+domain is over the hourly
+   *  verification budget; otherwise records the attempt. Rejected attempts
+   *  do not extend their own window. */
   function rateLimited(ip, domain) {
+    pruneRateLimitState();
     const key = `${ip}:${domain}`;
-    const cutoff = now() - 60 * 60 * 1000;
-    const recent = (submissions.get(key) ?? []).filter((t) => t > cutoff);
+    const recent = verificationAttempts.get(key) ?? [];
+    if (recent.length >= verificationRateLimit) return true;
+    if (!verificationAttempts.has(key) && verificationAttempts.size >= MAX_RATE_LIMIT_KEYS) return true;
     recent.push(now());
-    submissions.set(key, recent);
-    return recent.length > 10; // >10 submissions/hour/IP/domain
+    verificationAttempts.set(key, recent);
+    return false;
+  }
+
+  /**
+   * Gate one verification (submit or reverify) on concurrency + rate limit.
+   * Synchronous check-and-increment: no await between check and claim, so
+   * concurrent requests cannot both slip past the cap. Returns
+   * { release } or { httpStatus, body } (429; the caller must not verify,
+   * and a busy/rate-limited reverify must never suspend the listing).
+   */
+  function beginVerification(ip, domain) {
+    if (inFlightDomains.has(domain) || inFlightVerifications >= maxConcurrentVerifications) {
+      return { httpStatus: 429, body: { error: "verification_busy", detail: "a verification is already in flight for this domain or the registry concurrency cap is reached; retry later", domain } };
+    }
+    if (rateLimited(ip, domain)) {
+      return { httpStatus: 429, body: { error: "rate_limited", detail: "too many verification attempts for this domain; retry later", domain } };
+    }
+    inFlightVerifications++;
+    inFlightDomains.add(domain);
+    let released = false;
+    return { release() {
+      if (released) return;
+      released = true;
+      inFlightVerifications--;
+      inFlightDomains.delete(domain);
+    } };
   }
 
   function resolveBase(domain, baseUrl) {
@@ -241,31 +311,138 @@ export function createRegistry(options = {}) {
     return { base: url.origin };
   }
 
+  /**
+   * Fetch JSON from the business origin with redirects refused and the
+   * body byte-capped. A 3xx is a failure, never a hop: following it would
+   * let a submitted domain bounce the registry to an internal service or
+   * another tenant's origin (SSRF), defeating resolveBase's origin pin.
+   * Throws on an over-cap body; returns {status, ok, json, redirect}.
+   */
   async function fetchJson(url) {
-    const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(15_000) });
+    const res = await fetch(url, {
+      headers: { accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      return { status: res.status, ok: false, json: null, redirect: true };
+    }
+    // Defence in depth: even if a fetch implementation followed a hop,
+    // only the pinned origin's answer counts.
+    if (res.url && new URL(res.url).origin !== new URL(url).origin) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`response came from a different origin than ${new URL(url).origin}; refusing`);
+    }
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxResponseBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`response exceeded ${maxResponseBytes} bytes`);
+    }
+    const chunks = [];
+    let total = 0;
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > maxResponseBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`response exceeded ${maxResponseBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    }
     let json = null;
-    try { json = await res.json(); } catch { /* non-JSON */ }
-    return { status: res.status, ok: res.ok, json };
+    try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON */ }
+    return { status: res.status, ok: res.ok, json, redirect: false };
   }
 
-  /** Run the public conformance validator; returns its JSON report. */
+  /** Run the public conformance validator; returns its JSON report.
+   *  Stdout and stderr are each byte-capped: a flooding child is killed
+   *  and reported, never buffered without bound. */
   function runValidator(base) {
     return new Promise((resolve) => {
-      const child = spawn(process.execPath, [VALIDATOR_PATH, base, "--require", "L1", "--json"], {
+      const child = spawn(process.execPath, [validatorPath, base, "--require", "L1", "--json"], {
         stdio: ["ignore", "pipe", "pipe"],
       });
-      let stdout = "";
-      let stderr = "";
+      const stdoutChunks = [];
+      const stderrChunks = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let overflow = false;
+      let settled = false;
+      const settle = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
       const timer = setTimeout(() => child.kill("SIGKILL"), validatorTimeoutMs);
-      child.stdout.on("data", (d) => { stdout += d; });
-      child.stderr.on("data", (d) => { stderr += d; });
-      child.on("error", (err) => { clearTimeout(timer); resolve({ error: `validator failed to start: ${err.message}` }); });
+      child.stdout.on("data", (d) => {
+        stdoutBytes += d.length;
+        if (stdoutBytes > maxValidatorOutputBytes) { overflow = true; child.kill("SIGKILL"); return; }
+        stdoutChunks.push(d);
+      });
+      child.stderr.on("data", (d) => {
+        stderrBytes += d.length;
+        if (stderrBytes > maxValidatorOutputBytes) { overflow = true; child.kill("SIGKILL"); return; }
+        stderrChunks.push(d);
+      });
+      child.on("error", (err) => settle({ error: `validator failed to start: ${err.message}` }));
       child.on("close", () => {
-        clearTimeout(timer);
-        try { resolve({ report: JSON.parse(stdout) }); }
-        catch { resolve({ error: `validator produced no report: ${stderr.trim() || stdout.trim() || "no output"}` }); }
+        if (overflow) return settle({ error: `validator output exceeded ${maxValidatorOutputBytes} bytes` });
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        const stderr = Buffer.concat(stderrChunks).toString("utf8");
+        try { settle({ report: JSON.parse(stdout) }); }
+        catch { settle({ error: `validator produced no report: ${clip(stderr.trim() || stdout.trim() || "no output")}` }); }
       });
     });
+  }
+
+  // --- bounded listing fields -------------------------------------------------
+  // Everything copied from a discovery document into a listing (or signed
+  // into a badge) is count- and length-bounded. Identity fields that exceed
+  // the bounds reject the submission rather than being silently truncated
+  // (a truncated legal_name would misstate who was verified); the
+  // best-effort capability index drops oversized entries instead.
+  const boundedName = (v) => (v === undefined || v === null ? null
+    : typeof v === "string" && v.length <= 200 ? v : undefined);
+  function boundedStringArray(v, maxItems, maxLen) {
+    if (v === undefined || v === null) return [];
+    if (!Array.isArray(v) || v.length > maxItems) return null;
+    if (v.some((s) => typeof s !== "string" || !s.length || s.length > maxLen)) return null;
+    return [...v];
+  }
+  /** Normalized listing fields from a discovery doc, or null if oversized/mistyped. */
+  function listingFields(d) {
+    const legalName = boundedName(d.business?.legal_name);
+    const displayName = boundedName(d.business?.display_name);
+    const profiles = boundedStringArray(d.vertical_profiles, 16, 64);
+    const actionTypes = boundedStringArray(d.supported_action_types, 32, 64);
+    const signingKeys = d.signing_keys ?? [];
+    if (legalName === undefined || displayName === undefined || !profiles || !actionTypes ||
+        !Array.isArray(signingKeys) || signingKeys.length > 16 ||
+        signingKeys.some((k) => typeof k?.key_id !== "string" || !k.key_id.length || k.key_id.length > 128)) {
+      return null;
+    }
+    return {
+      legalName, displayName, profiles, actionTypes,
+      signingKeyIds: signingKeys.map((k) => k.key_id),
+      // Self-declared level is only recorded when it is a real level;
+      // arbitrary strings are dropped, never stored or echoed.
+      claimedLevel: LEVELS.includes(d.conformance_level) ? d.conformance_level : null,
+    };
+  }
+  function boundedCapabilities(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const c of raw) {
+      if (out.length >= 128) break;
+      if (typeof c?.capability_id !== "string" || !c.capability_id.length || c.capability_id.length > 128) continue;
+      if (c.action_type !== undefined && c.action_type !== null &&
+          (typeof c.action_type !== "string" || c.action_type.length > 64)) continue;
+      if (c.title !== undefined && c.title !== null &&
+          (typeof c.title !== "string" || c.title.length > 200)) continue;
+      out.push({ capability_id: c.capability_id, action_type: c.action_type ?? null, title: c.title ?? null });
+    }
+    return out;
   }
 
   /**
@@ -276,13 +453,18 @@ export function createRegistry(options = {}) {
     // 1. Discovery document: domain control + signature (trust layer L1).
     let disc;
     try { disc = await fetchJson(`${base}/.well-known/business-agent.json`); }
-    catch (err) { return { error: "discovery_unreachable", detail: err.message }; }
+    catch (err) { return { error: "discovery_unreachable", detail: clip(err.message) }; }
     const d = disc.json;
-    if (!disc.ok || !d || typeof d !== "object") {
-      return { error: "discovery_unreachable", detail: `GET /.well-known/business-agent.json -> ${disc.status}` };
+    if (!disc.ok || !d || typeof d !== "object" || Array.isArray(d)) {
+      return { error: "discovery_unreachable",
+        detail: `GET /.well-known/business-agent.json -> ${disc.status}${disc.redirect ? " (redirects are not followed; serve the document from the submitted origin)" : ""}` };
     }
     if (d.business?.domain !== domain) {
-      return { error: "identity.domain_mismatch", detail: `document domain ${d.business?.domain ?? "(missing)"} != ${domain}` };
+      return { error: "identity.domain_mismatch", detail: clip(`document domain ${d.business?.domain ?? "(missing)"} != ${domain}`) };
+    }
+    const fields = listingFields(d);
+    if (!fields) {
+      return { error: "discovery_fields_too_large", detail: "discovery document fields exceed registry bounds (names <=200 chars, <=16 profiles/signing keys, <=32 action types)" };
     }
     const matches = (d.signing_keys ?? []).filter((k) => k.key_id === d.signature?.key_id);
     const signingKey = matches.length === 1 && matches[0].algorithm === "Ed25519" && matches[0].status === "active"
@@ -295,35 +477,42 @@ export function createRegistry(options = {}) {
     //    endpoint. The level is what the validator achieved — the business's
     //    self-declared conformance_level is recorded but never trusted.
     const { report, error } = await runValidator(base);
-    if (error) return { error: "validator_error", detail: error };
-    if (!LEVELS.includes(report.achieved)) {
-      const failing = (report.results ?? []).filter((r) => !r.pass).map((r) => `${r.level}: ${r.name}`);
-      return { error: "conformance_failed", detail: `achieved ${report.achieved}; failing: ${failing.join("; ") || "unknown"}` };
+    if (error) return { error: "validator_error", detail: clip(error) };
+    if (!report || typeof report !== "object" || Array.isArray(report) ||
+        !Number.isSafeInteger(report.passed) || report.passed < 0 ||
+        !Number.isSafeInteger(report.total) || report.total < 0 ||
+        (report.results !== undefined && (!Array.isArray(report.results) || report.results.length > 256))) {
+      return { error: "validator_error", detail: "validator report is malformed or oversized" };
     }
+    const failingChecks = (report.results ?? []).filter((r) => !r?.pass)
+      .slice(0, 32).map((r) => clip(`${r?.level}: ${r?.name}`, 200));
+    if (!LEVELS.includes(report.achieved)) {
+      return { error: "conformance_failed", detail: clip(`achieved ${report.achieved}; failing: ${failingChecks.join("; ") || "unknown"}`) };
+    }
+    let reportHash;
+    try { reportHash = { algorithm: "sha-256", value: sha256Hex(report) }; }
+    catch { return { error: "validator_error", detail: "validator report is not canonicalizable JSON" }; }
 
     // 3. Capability index for search (best-effort; validator already proved
-    //    capabilities are listed and typed at L2+).
+    //    capabilities are listed and typed at L2+). Path is mapped onto the
+    //    pinned origin and the fetch refuses redirects / over-cap bodies,
+    //    so this cannot be bounced elsewhere either.
     let capabilities = [];
     try {
       const capsPath = new URL(d.endpoints?.capabilities ?? "").pathname.replace(/\/$/, "");
-      if (capsPath) {
+      if (capsPath && capsPath.length <= 512) {
         const capsRes = await fetchJson(base + capsPath);
-        capabilities = (capsRes.json?.capabilities ?? []).map((c) => ({
-          capability_id: c.capability_id,
-          action_type: c.action_type,
-          title: c.title,
-        })).filter((c) => c.capability_id);
+        capabilities = boundedCapabilities(capsRes.json?.capabilities);
       }
     } catch { /* search index only; verification above is what counts */ }
 
     const verifiedAt = now();
-    const reportHash = { algorithm: "sha-256", value: sha256Hex(report) };
     const badge = signDoc({
       type: "bap.conformance_badge",
       registry: registryDomain,
       domain,
       level: report.achieved,
-      profiles: d.vertical_profiles ?? [],
+      profiles: fields.profiles,
       validator_version: VALIDATOR_VERSION,
       verified_at: iso(verifiedAt),
       expires_at: iso(verifiedAt + ttlMs),
@@ -334,24 +523,24 @@ export function createRegistry(options = {}) {
       listing: {
         domain,
         business: {
-          legal_name: d.business.legal_name ?? null,
-          display_name: d.business.display_name ?? null,
+          legal_name: fields.legalName,
+          display_name: fields.displayName,
         },
         base_url: base,
         discovery_url: `${base}/.well-known/business-agent.json`,
         discovery_hash: { algorithm: "sha-256", value: sha256Hex(d) },
-        signing_key_ids: (d.signing_keys ?? []).map((k) => k.key_id).filter(Boolean),
-        claimed_level: d.conformance_level ?? null, // self-declared; never trusted
-        level: report.achieved,                     // validator-achieved
-        vertical_profiles: d.vertical_profiles ?? [],
-        supported_action_types: d.supported_action_types ?? [],
+        signing_key_ids: fields.signingKeyIds,
+        claimed_level: fields.claimedLevel, // self-declared; never trusted
+        level: report.achieved,             // validator-achieved
+        vertical_profiles: fields.profiles,
+        supported_action_types: fields.actionTypes,
         capabilities,
         validator: {
           version: VALIDATOR_VERSION,
           passed: report.passed,
           total: report.total,
           report_hash: reportHash,
-          failing_checks: (report.results ?? []).filter((r) => !r.pass).map((r) => `${r.level}: ${r.name}`),
+          failing_checks: failingChecks,
         },
         verified_at: iso(verifiedAt),
         expires_at: iso(verifiedAt + ttlMs),
@@ -361,45 +550,59 @@ export function createRegistry(options = {}) {
     };
   }
 
-  async function submit(domain, baseUrl) {
+  async function submit(domain, baseUrl, ip) {
     const { base, error } = resolveBase(domain, baseUrl);
     if (error) return { httpStatus: 400, body: { error: "invalid_base_url", detail: error } };
-    const result = await verifyBusiness(domain, base);
-    if (result.error) {
-      // Verified-only: unverifiable businesses are rejected, not listed.
-      return { httpStatus: 422, body: { error: result.error, detail: result.detail, domain } };
-    }
-    const existing = listings.get(domain);
-    const listing = {
-      ...result.listing,
-      first_listed_at: existing?.first_listed_at ?? result.listing.verified_at,
-      history: [
-        ...(existing?.history ?? []),
-        { event: existing ? "reverified" : "listed", at: result.listing.verified_at, level: result.listing.level },
-      ],
-    };
-    listings.set(domain, listing);
-    return { httpStatus: existing ? 200 : 201, body: publicListing(listing) };
+    const gate = beginVerification(ip, domain);
+    if (!gate.release) return gate; // 429 rate-limited / busy; nothing verified
+    try {
+      const result = await verifyBusiness(domain, base);
+      if (result.error) {
+        // Verified-only: unverifiable businesses are rejected, not listed.
+        return { httpStatus: 422, body: { error: result.error, detail: clip(result.detail), domain } };
+      }
+      const existing = listings.get(domain);
+      const listing = {
+        ...result.listing,
+        first_listed_at: existing?.first_listed_at ?? result.listing.verified_at,
+        history: [
+          ...(existing?.history ?? []),
+          { event: existing ? "reverified" : "listed", at: result.listing.verified_at, level: result.listing.level },
+        ].slice(-MAX_HISTORY_ENTRIES),
+      };
+      listings.set(domain, listing);
+      return { httpStatus: existing ? 200 : 201, body: publicListing(listing) };
+    } finally { gate.release(); }
   }
 
-  async function reverify(domain) {
+  async function reverify(domain, ip) {
     const existing = listings.get(domain);
     if (!existing) return { httpStatus: 404, body: { error: "not_listed", domain } };
-    const result = await verifyBusiness(domain, existing.base_url);
-    if (result.error) {
-      // Material failure on re-test: suspend immediately, badge withdrawn,
-      // public incident note in history (DISCOVERY-AND-VERIFICATION §8).
-      existing.suspended = { at: iso(now()), reason: result.error, detail: result.detail };
-      existing.history.push({ event: "suspended", at: iso(now()), reason: result.error });
-      return { httpStatus: 200, body: publicListing(existing) };
-    }
-    const listing = {
-      ...result.listing,
-      first_listed_at: existing.first_listed_at,
-      history: [...existing.history, { event: "reverified", at: result.listing.verified_at, level: result.listing.level }],
-    };
-    listings.set(domain, listing);
-    return { httpStatus: 200, body: publicListing(listing) };
+    // Same rate limit + concurrency cap as submit: reverify spawns the
+    // validator against a third party, so an unauthenticated caller must
+    // not be able to drive it in a loop (registry/business DoS, forced
+    // suspension churn). A 429 here changes no listing state.
+    const gate = beginVerification(ip, domain);
+    if (!gate.release) return gate;
+    try {
+      const result = await verifyBusiness(domain, existing.base_url);
+      if (result.error) {
+        // Material failure on re-test: suspend immediately, badge withdrawn,
+        // public incident note in history (DISCOVERY-AND-VERIFICATION §8).
+        existing.suspended = { at: iso(now()), reason: result.error, detail: clip(result.detail) };
+        existing.history = [...existing.history,
+          { event: "suspended", at: iso(now()), reason: result.error }].slice(-MAX_HISTORY_ENTRIES);
+        return { httpStatus: 200, body: publicListing(existing) };
+      }
+      const listing = {
+        ...result.listing,
+        first_listed_at: existing.first_listed_at,
+        history: [...existing.history,
+          { event: "reverified", at: result.listing.verified_at, level: result.listing.level }].slice(-MAX_HISTORY_ENTRIES),
+      };
+      listings.set(domain, listing);
+      return { httpStatus: 200, body: publicListing(listing) };
+    } finally { gate.release(); }
   }
 
   function badgeSvg(listing) {
@@ -424,10 +627,21 @@ export function createRegistry(options = {}) {
     res.writeHead(status, { "content-type": contentType, "cache-control": "no-store" });
     res.end(contentType === "application/json" ? JSON.stringify(body, null, 2) : body);
   }
+  /** Read a JSON request body under a hard byte cap. Bytes past the cap
+   *  are counted and discarded (never buffered), then the request is
+   *  refused 413 — memory stays bounded however large the body is. */
   async function readJson(req) {
     const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    if (!chunks.length) return {};
+    let total = 0;
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total <= maxRequestBytes) chunks.push(chunk);
+    }
+    if (total > maxRequestBytes) {
+      throw Object.assign(new Error(`request body exceeded ${maxRequestBytes} bytes`),
+        { httpStatus: 413, errorCode: "request_too_large" });
+    }
+    if (!total) return {};
     try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return null; }
   }
   const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
@@ -443,6 +657,14 @@ export function createRegistry(options = {}) {
           description: "Verified-only Business Agent Protocol registry (prototype). Listings are earned by passing the public conformance validator; badges expire and must be re-proven. Conformance proves protocol behaviour, not business quality.",
           badge_ttl_days: Math.round(ttlMs / 86400000),
           validator_version: VALIDATOR_VERSION,
+          limits: {
+            max_request_bytes: maxRequestBytes,
+            max_response_bytes: maxResponseBytes,
+            max_validator_output_bytes: maxValidatorOutputBytes,
+            verification_rate_limit_per_hour_per_ip_domain: verificationRateLimit,
+            max_concurrent_verifications: maxConcurrentVerifications,
+            redirects_followed: false,
+          },
           signing_keys: publicSigningKeys(keySet.keys),
           endpoints: {
             submit: "POST /listings {domain}",
@@ -460,10 +682,7 @@ export function createRegistry(options = {}) {
           return send(res, 400, { error: "invalid_domain", detail: "POST {domain: \"business.example.com\"}" });
         }
         const domain = body.domain.toLowerCase();
-        if (rateLimited(req.socket.remoteAddress ?? "unknown", domain)) {
-          return send(res, 429, { error: "rate_limited", detail: "too many submissions for this domain; retry later" });
-        }
-        const { httpStatus, body: out } = await submit(domain, body.base_url);
+        const { httpStatus, body: out } = await submit(domain, body.base_url, req.socket.remoteAddress ?? "unknown");
         return send(res, httpStatus, out);
       }
 
@@ -501,18 +720,29 @@ export function createRegistry(options = {}) {
 
       const reverifyMatch = path.match(/^\/reverify\/(.+)$/);
       if (req.method === "POST" && reverifyMatch) {
+        await readJson(req); // body is ignored, but still byte-capped (413 if oversized)
         const domain = decodeURIComponent(reverifyMatch[1]).toLowerCase();
-        const { httpStatus, body } = await reverify(domain);
+        if (!DOMAIN_RE.test(domain)) {
+          return send(res, 400, { error: "invalid_domain", detail: "POST /reverify/business.example.com" });
+        }
+        const { httpStatus, body } = await reverify(domain, req.socket.remoteAddress ?? "unknown");
         return send(res, httpStatus, body);
       }
 
       return send(res, 404, { error: "not_found", path, correlation_id: `corr_${randomUUID()}` });
     } catch (err) {
-      return send(res, 500, { error: "registry_error", detail: err.message });
+      if (err.httpStatus) return send(res, err.httpStatus, { error: err.errorCode ?? "bad_request", detail: clip(err.message) });
+      return send(res, 500, { error: "registry_error", detail: clip(err.message) });
     }
   });
+  server.on("close", () => clearInterval(rateLimitSweeper));
 
-  return { server, listings, registryDomain, keyId: keySet.active.key_id, registryPublicKey, signingKeys: publicSigningKeys(keySet.keys), keySource: keySet.source, statusOf };
+  return { server, listings, registryDomain, keyId: keySet.active.key_id, registryPublicKey,
+    signingKeys: publicSigningKeys(keySet.keys), keySource: keySet.source, statusOf,
+    // Introspection for tests/ops: proves rate-limit state expires and
+    // verification concurrency is capped, without exposing the maps.
+    rateLimitStateSize: () => verificationAttempts.size,
+    inFlightVerifications: () => inFlightVerifications };
 }
 
 // --- main ----------------------------------------------------------------------

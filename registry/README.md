@@ -48,11 +48,11 @@ this off, see "Anti-spam" below).
 
 | Endpoint | Behaviour |
 |----------|-----------|
-| `POST /listings` `{domain}` | Verify + list. `201` new, `200` re-verified existing, `422` unverifiable (not listed), `400` malformed, `429` rate-limited |
+| `POST /listings` `{domain}` | Verify + list. `201` new, `200` re-verified existing, `422` unverifiable (not listed), `400` malformed, `413` body over 16 KiB, `429` rate-limited / verification busy |
 | `GET /listings?capability=&action_type=&level=&status=` | Search. Default `status=verified` only; `level` is cumulative (L2 matches L2–L4). Alphabetical by domain, always |
 | `GET /listings/:domain` | Full listing record, or `404` |
 | `GET /badge/:domain.svg` | Dynamic badge: `BAP L4 verified` / `lapsed` / `suspended` / `not listed` |
-| `POST /reverify/:domain` | Re-run verification now; renews on pass, suspends on material failure |
+| `POST /reverify/:domain` | Re-run verification now; renews on pass, suspends on material failure; same rate limit + concurrency cap as submit (`429` changes no state) |
 | `GET /registry.json` | Registry domain, validator version, badge TTL, signing keys |
 
 A listing record carries: domain, business names, discovery URL + hash,
@@ -76,8 +76,15 @@ verified results.
 **Anti-spam is structural, not editorial** (the MCP registry's spam
 problem is the cautionary tale): listing requires domain control (signed
 discovery document whose `business.domain` matches the submitted domain),
-a live conforming endpoint, and periodic re-test. Submissions are
-rate-limited per IP + domain. `base_url` overrides must be
+a live conforming endpoint, and periodic re-test. Submit and reverify
+share one verification budget (10 attempts/hour/IP/domain, at most 4
+verifications in flight registry-wide and 1 per domain; rate-limit state
+expires with its window). Request bodies are capped at 16 KiB, business
+responses at 256 KiB, validator output at 1 MiB, and listing fields
+(names, profiles, action types, signing-key IDs, capability index,
+history) are count/length-bounded. Redirects are never followed — by the
+registry or by the validator it spawns — so a submitted domain cannot
+bounce verification to another origin. `base_url` overrides must be
 `https://<domain>` — anything else would let a submitter list someone
 else's domain or point the registry at internal services (SSRF); the
 localhost exception exists only behind `REGISTRY_ALLOW_LOCAL=1` for
@@ -138,9 +145,11 @@ protocol surface. The registry says so in its own `/registry.json`.
   sandbox capability DISCOVERY-AND-VERIFICATION §7 requires. The registry
   spawns `conformance/validate.mjs` as a subprocess with a timeout; it
   shares no code with the business being checked.
-- **No identity tiers beyond conformance.** Legal-entity / licence /
-  insurance attestation (T2/T3) and reputation aggregates are spec'd but
-  not implemented; this registry issues conformance claims only.
+- **No attestation tiers beyond conformance.** Legal-entity / licence /
+  insurance attestation (tiers T2/T3, TRUST-AND-IDENTITY.md §2) and
+  reputation aggregates are spec'd but not implemented; this registry
+  issues conformance claims only (the evidence for tier T4). Listing
+  `level` is the validator-achieved conformance level L1–L4, never a tier.
 - **No auth on submit/reverify** beyond rate limiting — acceptable because
   both operations only ever *re-prove* a public claim, but a production
   registry should authenticate operators for suspension appeals.
