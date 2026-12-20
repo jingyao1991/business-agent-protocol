@@ -6,10 +6,21 @@ discoverable and transactable by personal agents (Muse, and any agent that
 speaks BAP) — without implementing the protocol themselves, and without
 selling through Amazon or any marketplace.
 
-> **Status: prototype.** In-memory state, ephemeral keys, simulated
+> **Status: prototype.** Tenant state is in-memory by default; set
+> `BAP_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
+> (fsynced transaction per mutation, replayed on startup — tenants,
+> delegated keys, quotes, approvals/consumed, receipts, orders,
+> idempotency, inventory, events and webhook log survive SIGKILL; torn
+> final line truncated; file is `0600` and holds delegated private keys,
+> protect like a secret; single-process only, no compaction). Simulated
 > payments. It demonstrates the multi-tenant semantics end-to-end and passes
 > the public conformance validator at **L4 per hosted brand**. Production
 > gaps are listed honestly below.
+
+Tenant delegated keys persist via `GATEWAY_KEY_FILE` (`0600`, generated
+once; re-onboarding a domain after restart reuses its keys), with
+`POST /admin/brands/:domain/rotate-key` and `/revoke-key` admin endpoints.
+Unset = ephemeral dev keys. See [`docs/KEY-CUSTODY.md`](../docs/KEY-CUSTODY.md).
 
 ## Why a gateway, not a connector
 
@@ -165,9 +176,12 @@ What stands between this prototype and a real gateway business:
    rotation/revocation per `spec/TRUST-AND-IDENTITY.md`, key-history
    retention for the dispute window, break-glass and offboarding (brand
    leaves with its identity intact — the anti-lock-in promise).
-3. **Persistence & scale.** In-memory maps → durable per-tenant storage,
+3. **Persistence & scale.** Optional single-process JSONL store
+   (`BAP_STATE_FILE`) → durable per-tenant database storage with locking/
+   multi-writer safety, compaction, backups and encryption at rest;
    quote-hold expiry jobs, idempotency retention, multi-region serving,
-   custom-domain TLS for brand endpoints.
+   custom-domain TLS for brand endpoints. Pending webhook deliveries are
+   restored as `pending` but not redelivered on startup.
 4. **Real catalog/inventory sync.** Onboarding payload → Shopify/WooCommerce
    connectors and webhooks keeping price/inventory truthful; oversell
    protection across the brand's own storefront and agent channel.

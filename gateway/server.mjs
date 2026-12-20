@@ -33,11 +33,32 @@
 // Delegation does not transfer liability: the brand remains bound by
 // quotes/receipts issued under its delegation.
 //
-// State is in-memory and keys are ephemeral per process: this demonstrates
-// multi-tenant protocol semantics, not production custody/storage/payments.
-// See README.md for the production gap list.
+// Persistence (opt-in): when BAP_STATE_FILE is set, every state change
+// (tenant onboarded/status/keys, quote, approval, execution, cancellation,
+// webhook log + delivery outcome) is appended to that file as one JSON
+// line (JSONL) and fsynced BEFORE the success response is sent; a failed
+// append fails the request with 500 and leaves in-memory state unchanged.
+// On startup the file is replayed to rebuild all tenants in isolation
+// (delegated keys, catalog inventory, quotes, approvals, receipts, orders,
+// idempotency keys, events/sequences, webhook log). A torn/partial final
+// line (crash mid-append) is truncated before replay and ignored; a
+// corrupt non-final line fails startup; a valid final line missing its
+// trailing newline is replayed and the newline is supplied on next append.
+// The file is created 0600 (parent directories are created as needed) and
+// contains delegated private keys (PKCS8 PEM) — protect it like a secret.
+// When BAP_STATE_FILE is unset, state is purely in-memory, exactly as
+// before. Delegated keys also persist via GATEWAY_KEY_FILE
+// (docs/KEY-CUSTODY.md); when both are set the state file is authoritative
+// for tenant keys and the key file is kept in sync best-effort.
+// This demonstrates multi-tenant protocol semantics, not production
+// custody/payments. See README.md for the production gap list.
 import { createServer } from "node:http";
-import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import {
+  chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  renameSync, statSync, truncateSync, writeFileSync, writeSync,
+} from "node:fs";
+import { dirname, resolve } from "node:path";
 
 const PORT = Number(process.env.PORT ?? 8792);
 const PROTOCOL_VERSION = "0.1";
@@ -49,6 +70,9 @@ const ADMIN_TOKEN = process.env.GATEWAY_ADMIN_TOKEN ?? null; // if set, /admin/*
 const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 15 * 60 * 1000) || 15 * 60 * 1000);
 const MAX_BODY_BYTES = 256 * 1024;
 const DELEGATION_TTL_MS = 365 * 86400_000;
+// Append-only JSONL state store (see header). Unset/empty = in-memory only.
+const STATE_FILE = process.env.BAP_STATE_FILE ? resolve(process.env.BAP_STATE_FILE) : null;
+let stateNeedsLeadingNewline = false; // replayed file lacked a trailing "\n"
 
 // ------------------------------------------------------- protocol helpers
 // Canonical JSON + signing per spec/CANONICALIZATION.md (JCS subset:
@@ -94,9 +118,170 @@ const money = (amount_minor, currency = "USD") => ({ amount_minor, currency });
 const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-function makeKey(keyId) {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x };
+
+// --- persistent signing keys (docs/KEY-CUSTODY.md) -------------------------
+// Key file JSON: {version:1, keys:[{key_id, algorithm:"Ed25519",
+// status:"active"|"retiring"|"retired"|"revoked"|"pending", public_key,
+// private_key_pem (active signer; omit for public-only history),
+// valid_from, valid_until, revoked_at, revocation_reason}]}
+// Env private key (PEM, \n-escaped ok) overrides file; key file is
+// generated once (0600) if named but absent; neither => ephemeral dev key.
+function keyFromPrivate(keyId, privateKey, meta = {}) {
+  const publicKey = createPublicKey(privateKey);
+  return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x,
+    status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
+    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
+}
+function parsePrivateKey(material, label) {
+  const text = String(material).replace(/\\n/g, "\n").trim();
+  try {
+    return text.includes("BEGIN") ? createPrivateKey(text)
+      : createPrivateKey({ key: Buffer.from(text, "base64"), format: "der", type: "pkcs8" });
+  } catch { throw new Error(`${label}: private key material is not a valid Ed25519 PKCS8 PEM/DER key`); }
+}
+function serializeKeys(keys) {
+  return { version: 1, keys: keys.map((k) => ({
+    key_id: k.key_id, algorithm: "Ed25519", status: k.status, public_key: k.public_key,
+    ...(k.privateKey ? { private_key_pem: k.privateKey.export({ format: "pem", type: "pkcs8" }) } : {}),
+    ...(k.valid_from ? { valid_from: k.valid_from } : {}),
+    ...(k.valid_until ? { valid_until: k.valid_until } : {}),
+    ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),
+    ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+  })) };
+}
+function writeKeyFile(file, data) {
+  mkdirSync(dirname(resolve(file)), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, file); chmodSync(file, 0o600);
+}
+function keysFromEntries(entries, label) {
+  if (!Array.isArray(entries) || !entries.length) throw new Error(`${label}: key file has no keys[]`);
+  const seen = new Set();
+  const keys = entries.map((e) => {
+    if (!e?.key_id || seen.has(e.key_id)) throw new Error(`${label}: duplicate/missing key_id in key file`);
+    seen.add(e.key_id);
+    if (e.private_key_pem) {
+      const k = keyFromPrivate(e.key_id, parsePrivateKey(e.private_key_pem, label), e);
+      if (e.public_key && e.public_key !== k.public_key) throw new Error(`${label}: public_key mismatch for ${e.key_id}`);
+      return k;
+    }
+    if (!e.public_key) throw new Error(`${label}: key ${e.key_id} has neither private_key_pem nor public_key`);
+    return { key_id: e.key_id, privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
+      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
+  });
+  const actives = keys.filter((k) => k.status === "active");
+  if (actives.length !== 1 || !actives[0].privateKey) throw new Error(`${label}: exactly one active key with private material required`);
+  return keys;
+}
+function loadKeySet({ file, privateKeyPem, keyId, label }) {
+  if (privateKeyPem) {
+    const keys = [keyFromPrivate(keyId, parsePrivateKey(privateKeyPem, label), { valid_from: new Date().toISOString() })];
+    return { keys, active: keys[0], source: "env" };
+  }
+  if (file) {
+    if (!existsSync(file)) {
+      const { privateKey } = generateKeyPairSync("ed25519");
+      const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
+      writeKeyFile(file, serializeKeys(keys));
+      console.error(`[${label}] generated persistent signing key ${keyId} at ${file} (0600) — back it up, never commit it`);
+      return { keys, active: keys[0], source: "file-generated" };
+    }
+    const mode = statSync(file).mode & 0o777;
+    if (mode & 0o077) console.error(`[${label}] WARNING: key file ${file} mode ${mode.toString(8)} is group/world accessible; chmod 600`);
+    const keys = keysFromEntries(JSON.parse(readFileSync(file, "utf8")).keys, label);
+    return { keys, active: keys.find((k) => k.status === "active"), source: "file" };
+  }
+  const { privateKey } = generateKeyPairSync("ed25519");
+  console.error(`[${label}] WARNING: ephemeral signing key (set a key file/env for persistence; see docs/KEY-CUSTODY.md)`);
+  const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
+  return { keys, active: keys[0], source: "ephemeral" };
+}
+const publicSigningKeys = (keys, use) => keys.map((k) => ({
+  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(use ? { use } : {}), status: k.status,
+  ...(k.valid_from ? { valid_from: k.valid_from } : {}), ...(k.valid_until ? { valid_until: k.valid_until } : {}),
+  ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}), ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+}));
+
+// Tenant delegated keys persist in one gateway key file (0600):
+// {version:1, tenants:{<domain>:{keys:[...key-file entries...]}}}
+// GATEWAY_KEY_FILE unset => ephemeral per-process tenant keys (dev only).
+const GATEWAY_KEY_FILE = process.env.GATEWAY_KEY_FILE ?? process.env.BAP_GATEWAY_KEY_FILE;
+let tenantKeyStore = { version: 1, tenants: {} };
+if (GATEWAY_KEY_FILE && existsSync(GATEWAY_KEY_FILE)) {
+  const mode = statSync(GATEWAY_KEY_FILE).mode & 0o777;
+  if (mode & 0o077) console.error(`[gateway] WARNING: key file mode ${mode.toString(8)} group/world accessible; chmod 600`);
+  tenantKeyStore = JSON.parse(readFileSync(GATEWAY_KEY_FILE, "utf8"));
+  tenantKeyStore.tenants ??= {};
+} else if (!GATEWAY_KEY_FILE) {
+  console.error("[gateway] WARNING: ephemeral tenant signing keys (set GATEWAY_KEY_FILE for persistence; see docs/KEY-CUSTODY.md)");
+}
+function persistTenantKeys(t, keys = t.keys) {
+  if (!GATEWAY_KEY_FILE) return;
+  tenantKeyStore.tenants[t.domain] = serializeKeys(keys);
+  writeKeyFile(GATEWAY_KEY_FILE, tenantKeyStore);
+}
+// Commit a staged key set: state-file append first (a failed append throws
+// before anything changes), then the key file (fatal only when it is the
+// sole persistence; with BAP_STATE_FILE set it is a best-effort mirror),
+// then apply in memory.
+function commitTenantKeys(t, newKeys) {
+  persistState({
+    type: "tenant_keys_changed", domain: t.domain, recorded_at: new Date().toISOString(),
+    keys: serializeKeys(newKeys).keys,
+  });
+  try {
+    persistTenantKeys(t, newKeys);
+  } catch (err) {
+    if (!STATE_FILE) throw err;
+    console.error(`[gateway] WARNING: key file sync failed for ${t.domain} (state file is authoritative): ${err.message}`);
+  }
+  t.keys = newKeys;
+  t.key = activeKey(t);
+}
+function loadTenantKeys(domain) {
+  const stored = tenantKeyStore.tenants[domain];
+  if (stored) return keysFromEntries(stored.keys, `gateway:${domain}`);
+  const { privateKey } = generateKeyPairSync("ed25519");
+  return [keyFromPrivate(`${domain.replace(/[^a-z0-9]+/g, "-")}-gateway-1`, privateKey, { valid_from: new Date().toISOString() })];
+}
+const activeKey = (t) => t.keys.find((k) => k.status === "active");
+// Stage a rotation on cloned key objects; nothing in t changes until
+// commitTenantKeys applies the staged set after durable append.
+function stageRotation(t, keys, newKeyId) {
+  const now = new Date().toISOString();
+  const staged = keys.map((k) => ({ ...k }));
+  const old = staged.find((k) => k.status === "active");
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const fresh = keyFromPrivate(newKeyId ?? `${t.domain.replace(/[^a-z0-9]+/g, "-")}-gateway-${staged.length + 1}`,
+    privateKey, { valid_from: now });
+  if (staged.some((k) => k.key_id === fresh.key_id)) throw new Error(`key_id ${fresh.key_id} already exists`);
+  old.status = "retiring"; old.valid_until = now;
+  staged.push(fresh);
+  return { keys: staged, retired: old, active: fresh };
+}
+function rotateTenantKey(t, newKeyId) {
+  const { keys, retired, active } = stageRotation(t, t.keys, newKeyId);
+  commitTenantKeys(t, keys);
+  return { retired, active };
+}
+function revokeTenantKey(t, keyId, reason = "compromise") {
+  const existing = t.keys.find((k) => k.key_id === keyId);
+  if (!existing) throw new Error(`unknown key_id ${keyId}`);
+  if (existing.status === "revoked") throw new Error(`key ${keyId} already revoked`);
+  let staged = t.keys.map((k) => ({ ...k }));
+  let replacement = null;
+  if (existing.status === "active") {
+    const rotation = stageRotation(t, staged); // discovery must stay signable
+    staged = rotation.keys;
+    replacement = rotation.active;
+  }
+  const target = staged.find((k) => k.key_id === keyId);
+  target.status = "revoked"; target.revoked_at = new Date().toISOString();
+  target.revocation_reason = reason; target.valid_until = target.revoked_at;
+  target.privateKey = null; // destroy compromised material in-process
+  commitTenantKeys(t, staged);
+  return { revoked: target, active: activeKey(t), replacement };
 }
 function signWith(key, doc) {
   const { signature: _prior, ...unsigned } = doc;
@@ -133,18 +318,55 @@ const DEFAULTS = {
   refund_policy: "Refunds go to the original payment method within 5 business days of cancellation or return receipt.",
 };
 
+// Build a tenant silo from normalized config. Does not register it in
+// `tenants` and does not persist anything: callers append the durable
+// record first, then register (failed append = no state change).
+function buildTenant(config, keys, delegation) {
+  const catalog = config.catalog.map((p) => ({ ...p, tags: [...(p.tags ?? [])] }));
+  const tenant = {
+    domain: config.domain,
+    name: config.name,
+    legal_name: config.legal_name,
+    status: config.status,
+    onboarded_at: config.onboarded_at,
+    vertical_profiles: [...config.vertical_profiles],
+    support_email: config.support_email,
+    webhook_url: config.webhook_url,
+    currency: config.currency,
+    shipping_minor: { ...config.shipping_minor },
+    free_shipping_threshold_minor: config.free_shipping_threshold_minor,
+    cancellation_policy: config.cancellation_policy,
+    refund_policy: config.refund_policy,
+    catalog,
+    bySku: new Map(catalog.map((p) => [p.sku, p])),
+    // Delegated signing keys: held by the gateway under the brand's
+    // delegation. Production: KMS/HSM custody, brand countersigns
+    // delegation after proving domain control (DNS TXT).
+    keys,
+    key: null, // set to active below
+    delegation: { ...delegation, scope: [...delegation.scope] },
+    quotes: new Map(),
+    approvals: new Map(),
+    approvalNonces: new Set(), // replay protection (recorded approvals only)
+    approvalByQuote: new Map(), // quote_id -> approval_id (one approval per quote)
+    consumedApprovals: new Set(), // single-use: an approval executes at most once
+    receipts: new Map(),
+    orders: new Map(),
+    cancellations: new Map(),
+    idempotency: new Map(),
+    eventsByReceipt: new Map(),
+    eventSequence: 0,
+    webhookLog: [], // order webhook deliveries (and would-be deliveries)
+    orderCounter: 0,
+  };
+  tenant.key = activeKey(tenant);
+  return tenant;
+}
+
 function createTenant(input) {
   const domain = String(input.domain).toLowerCase();
   const now = new Date();
-  const catalog = input.catalog.map((p) => ({
-    sku: String(p.sku),
-    name: String(p.name),
-    description: String(p.description ?? ""),
-    price_minor: p.price_minor,
-    inventory: p.inventory,
-    tags: Array.isArray(p.tags) ? p.tags.map(String) : [],
-  }));
-  const tenant = {
+  const config = {
     domain,
     name: String(input.name),
     legal_name: String(input.legal_name ?? input.name),
@@ -161,39 +383,273 @@ function createTenant(input) {
       input.free_shipping_threshold_minor ?? DEFAULTS.free_shipping_threshold_minor,
     cancellation_policy: String(input.cancellation_policy ?? DEFAULTS.cancellation_policy),
     refund_policy: String(input.refund_policy ?? DEFAULTS.refund_policy),
-    catalog,
-    bySku: new Map(catalog.map((p) => [p.sku, p])),
-    // Delegated signing key: generated and held by the gateway under the
-    // brand's delegation. Production: KMS/HSM custody, brand countersigns
-    // the delegation after proving domain control (DNS TXT).
-    key: makeKey(`${domain.replace(/[^a-z0-9]+/g, "-")}-gateway-1`),
-    delegation: {
-      delegate_domain: GATEWAY_DOMAIN,
-      scope: ["capabilities:read", "search", "quote", "approve", "execute", "receipt", "cancel", "support"],
-      valid_from: now.toISOString(),
-      valid_until: new Date(now.getTime() + DELEGATION_TTL_MS).toISOString(),
-    },
-    quotes: new Map(),
-    approvals: new Map(),
-    approvalNonces: new Set(), // replay protection (recorded approvals only)
-    approvalByQuote: new Map(), // quote_id -> approval_id (one approval per quote)
-    consumedApprovals: new Set(), // single-use: an approval executes at most once
-    receipts: new Map(),
-    orders: new Map(),
-    cancellations: new Map(),
-    idempotency: new Map(),
-    eventsByReceipt: new Map(),
-    eventSequence: 0,
-    webhookLog: [], // order webhook deliveries (and would-be deliveries)
-    orderCounter: 0,
+    catalog: input.catalog.map((p) => ({
+      sku: String(p.sku),
+      name: String(p.name),
+      description: String(p.description ?? ""),
+      price_minor: p.price_minor,
+      inventory: p.inventory,
+      tags: Array.isArray(p.tags) ? p.tags.map(String) : [],
+    })),
   };
-  tenants.set(domain, tenant);
-  return tenant;
+  const delegation = {
+    delegate_domain: GATEWAY_DOMAIN,
+    scope: ["capabilities:read", "search", "quote", "approve", "execute", "receipt", "cancel", "support"],
+    valid_from: now.toISOString(),
+    valid_until: new Date(now.getTime() + DELEGATION_TTL_MS).toISOString(),
+  };
+  // Keys persisted in GATEWAY_KEY_FILE when set (re-onboarding the same
+  // domain after restart reuses them); with BAP_STATE_FILE they are also
+  // recorded in the tenant_onboarded record (see tenantOnboardedRecord).
+  return buildTenant(config, loadTenantKeys(domain), delegation);
+}
+
+// ------------------------------------------------- state store (JSONL)
+// One record per state change, appended + fsynced before the success
+// response. Handlers stage their mutation, call persistState, and only
+// then apply it in memory, so a failed append (500) changes nothing.
+function tenantOnboardedRecord(t) {
+  const active = activeKey(t);
+  return {
+    type: "tenant_onboarded",
+    domain: t.domain,
+    recorded_at: t.onboarded_at,
+    tenant: {
+      domain: t.domain,
+      name: t.name,
+      legal_name: t.legal_name,
+      status: t.status,
+      onboarded_at: t.onboarded_at,
+      vertical_profiles: [...t.vertical_profiles],
+      support_email: t.support_email,
+      webhook_url: t.webhook_url,
+      currency: t.currency,
+      shipping_minor: { ...t.shipping_minor },
+      free_shipping_threshold_minor: t.free_shipping_threshold_minor,
+      cancellation_policy: t.cancellation_policy,
+      refund_policy: t.refund_policy,
+      // Full catalog with initial inventory; later records carry the
+      // post-execution/cancellation inventory snapshots.
+      catalog: t.catalog.map((p) => ({ ...p, tags: [...p.tags] })),
+    },
+    delegation: { ...t.delegation, scope: [...t.delegation.scope] },
+    delegated_key: {
+      key_id: active.key_id,
+      algorithm: "Ed25519",
+      public_key: active.public_key,
+      private_key_pkcs8_pem: active.privateKey.export({ format: "pem", type: "pkcs8" }),
+    },
+    keys: serializeKeys(t.keys).keys, // all delegated keys incl. PKCS8 PEMs
+  };
+}
+const inventorySnapshot = (t, deltas = new Map()) =>
+  Object.fromEntries(t.catalog.map((p) => [p.sku, p.inventory + (deltas.get(p.sku) ?? 0)]));
+
+function persistState(record) {
+  if (!STATE_FILE) return;
+  let originalSize = null;
+  try {
+    originalSize = statSync(STATE_FILE).size;
+  } catch { /* absent (or unstatable): append below surfaces real errors */ }
+  const prefix = stateNeedsLeadingNewline && originalSize > 0 ? "\n" : "";
+  const buf = Buffer.from(prefix + JSON.stringify(record) + "\n", "utf8");
+  let fd;
+  try {
+    fd = openSync(STATE_FILE, "a", 0o600);
+    let written = 0;
+    while (written < buf.length) written += writeSync(fd, buf, written, buf.length - written);
+    fsyncSync(fd);
+  } catch (err) {
+    // Best effort: roll back a partial append so it cannot become a
+    // corrupt non-final line for the next append/restart.
+    if (originalSize !== null) {
+      try { truncateSync(STATE_FILE, originalSize); } catch { /* keep original error */ }
+    }
+    const wrapped = new Error(`failed to persist state record ${record.type}: ${err.message}`);
+    wrapped.statePersist = true;
+    throw wrapped;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  stateNeedsLeadingNewline = false;
+}
+
+function applyInventory(t, inventory) {
+  for (const [sku, units] of Object.entries(inventory ?? {})) {
+    const product = t.bySku.get(sku);
+    if (!product || !Number.isInteger(units)) {
+      throw new Error(`corrupt state record for ${t.domain}: bad inventory entry ${sku}`);
+    }
+    product.inventory = units;
+  }
+}
+function applyEvents(t, receiptId, events) {
+  const prior = t.eventsByReceipt.get(receiptId) ?? [];
+  for (const event of events ?? []) {
+    prior.push(event);
+    if (Number.isInteger(event.sequence)) {
+      t.eventSequence = Math.max(t.eventSequence, event.sequence + 1);
+    }
+  }
+  t.eventsByReceipt.set(receiptId, prior);
+}
+
+// Replay one record into memory. Throws on anything malformed: a record
+// that parsed as JSON but is semantically invalid is corruption, not a
+// torn write, and must fail startup wherever it appears.
+function applyStateRecord(record) {
+  if (!record || typeof record !== "object" || Array.isArray(record) ||
+      typeof record.type !== "string" || typeof record.domain !== "string") {
+    throw new Error("corrupt state record: missing type/domain");
+  }
+  if (record.type === "tenant_onboarded") {
+    if (tenants.has(record.domain)) {
+      throw new Error(`corrupt state file: duplicate tenant_onboarded for ${record.domain}`);
+    }
+    const entries = Array.isArray(record.keys) && record.keys.length
+      ? record.keys
+      : [{
+          key_id: record.delegated_key?.key_id, status: "active",
+          public_key: record.delegated_key?.public_key,
+          private_key_pem: record.delegated_key?.private_key_pkcs8_pem,
+        }];
+    const keys = keysFromEntries(entries, `state:${record.domain}`);
+    const tenant = buildTenant(record.tenant, keys, record.delegation);
+    tenants.set(record.domain, tenant);
+    return;
+  }
+  const t = tenants.get(record.domain);
+  if (!t) throw new Error(`corrupt state file: ${record.type} for unknown tenant ${record.domain}`);
+  switch (record.type) {
+    case "tenant_status_changed":
+      if (!["active", "suspended"].includes(record.status)) {
+        throw new Error(`corrupt state record for ${t.domain}: bad status ${record.status}`);
+      }
+      t.status = record.status;
+      break;
+    case "tenant_keys_changed":
+      t.keys = keysFromEntries(record.keys, `state:${t.domain}`);
+      t.key = activeKey(t);
+      break;
+    case "quote_issued":
+      t.quotes.set(record.quote.quote_id, record.quote);
+      break;
+    case "approval_recorded":
+      t.approvals.set(String(record.approval.approval_id), record.approval);
+      t.approvalNonces.add(String(record.approval.nonce));
+      t.approvalByQuote.set(record.approval.quote_id, String(record.approval.approval_id));
+      break;
+    case "execution_completed": {
+      const quote = t.quotes.get(record.quote_id);
+      if (quote) quote.executed = true;
+      t.consumedApprovals.add(String(record.approval_id));
+      t.receipts.set(record.receipt.receipt_id, record.receipt);
+      t.orders.set(record.receipt.receipt_id, record.order);
+      t.idempotency.set(record.idempotency_key, {
+        payload_hash: record.payload_hash, receipt_id: record.receipt.receipt_id,
+      });
+      t.orderCounter = record.order_counter;
+      applyInventory(t, record.inventory);
+      applyEvents(t, record.receipt.receipt_id, record.events);
+      if (record.webhook_entry) t.webhookLog.push(record.webhook_entry);
+      break;
+    }
+    case "cancellation_completed": {
+      const order = t.orders.get(record.receipt_id);
+      if (order) order.status = "cancelled";
+      t.cancellations.set(record.receipt_id, record.cancellation);
+      t.receipts.set(record.cancellation.receipt_id, record.cancellation);
+      applyInventory(t, record.inventory);
+      applyEvents(t, record.receipt_id, record.events);
+      if (record.webhook_entry) t.webhookLog.push(record.webhook_entry);
+      break;
+    }
+    case "webhook_delivery": {
+      const entry = t.webhookLog.find((e) => e.event_id === record.event_id);
+      if (!entry) {
+        throw new Error(`corrupt state file: webhook_delivery for unknown event ${record.event_id}`);
+      }
+      entry.status = record.status;
+      entry.attempts = record.attempts;
+      entry.response_status = record.response_status;
+      entry.error = record.error;
+      break;
+    }
+    default:
+      throw new Error(`corrupt state file: unknown record type ${record.type}`);
+  }
+}
+
+// Startup replay. Creates the parent directory and the 0600 file when
+// absent. A torn final line is truncated from the file before any new
+// append can turn it into a corrupt non-final line; corruption anywhere
+// else throws and the process exits without listening.
+function loadState() {
+  if (!STATE_FILE) return;
+  mkdirSync(dirname(STATE_FILE), { recursive: true });
+  if (!existsSync(STATE_FILE)) {
+    closeSync(openSync(STATE_FILE, "a", 0o600));
+    chmodSync(STATE_FILE, 0o600);
+    // Make the new directory entry itself durable.
+    try {
+      const dirFd = openSync(dirname(STATE_FILE), "r");
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    } catch { /* directory fsync unsupported on some filesystems */ }
+    return;
+  }
+  if (!statSync(STATE_FILE).isFile()) return; // e.g. /dev/full: appends will fail per-request
+  chmodSync(STATE_FILE, 0o600);
+  const buf = readFileSync(STATE_FILE);
+  if (buf.length === 0) return;
+  // Split into lines with byte offsets so a torn tail can be truncated
+  // exactly, whatever multi-byte UTF-8 the records contain.
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0x0a) {
+      lines.push({ start, text: buf.toString("utf8", start, i) });
+      start = i + 1;
+    }
+  }
+  const hasTrailingNewline = start === buf.length;
+  if (!hasTrailingNewline) lines.push({ start, text: buf.toString("utf8", start) });
+  const records = [];
+  let tornAt = null;
+  lines.forEach((line, index) => {
+    if (line.text.trim() === "") return; // tolerate blank lines
+    try {
+      records.push(JSON.parse(line.text));
+    } catch {
+      const isFinalContentLine = lines.slice(index + 1).every((l) => l.text.trim() === "");
+      if (!isFinalContentLine) {
+        throw new Error(`corrupt state file ${STATE_FILE}: line ${index + 1} is not valid JSON`);
+      }
+      tornAt = line.start; // torn/partial final line: drop it below
+    }
+  });
+  if (tornAt !== null) {
+    truncateSync(STATE_FILE, tornAt);
+    const fd = openSync(STATE_FILE, "r+");
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    console.error(`[gateway] WARNING: truncated torn final line in state file ${STATE_FILE} at byte ${tornAt}`);
+  } else if (!hasTrailingNewline) {
+    stateNeedsLeadingNewline = true; // valid last record, missing "\n"
+  }
+  for (const record of records) applyStateRecord(record);
+  // State file is authoritative for tenant keys; mirror into the key file.
+  if (GATEWAY_KEY_FILE) {
+    for (const t of tenants.values()) {
+      try { persistTenantKeys(t); } catch (err) {
+        console.error(`[gateway] WARNING: key file sync failed for ${t.domain}: ${err.message}`);
+      }
+    }
+  }
+  console.error(`[gateway] replayed ${records.length} state record(s) from ${STATE_FILE}; ${tenants.size} tenant(s) restored`);
 }
 
 const businessRef = (t) => ({ domain: t.domain, legal_name: t.legal_name });
 const brandOrigin = (t) => `https://${t.domain}`;
-const signDoc = (t, doc) => signWith(t.key, doc);
+const signDoc = (t, doc) => signWith(activeKey(t), doc);
 
 function heldUnits(t, sku, now = Date.now()) {
   let held = 0;
@@ -205,33 +661,40 @@ function heldUnits(t, sku, now = Date.now()) {
 }
 const availableUnits = (t, product) => product.inventory - heldUnits(t, product.sku);
 
-function recordEvent(t, eventType, subject, payload, receiptId) {
-  const prior = receiptId ? t.eventsByReceipt.get(receiptId) ?? [] : [];
-  const previous = prior[prior.length - 1];
-  const unsigned = {
-    event_id: randomUUID(),
-    event_type: eventType,
-    occurred_at: new Date().toISOString(),
-    sequence: t.eventSequence++,
-    actor: { type: "business", id: t.domain },
-    subject: { ...subject, capability_id: "product.order", business: businessRef(t) },
-    previous_event_hash: previous ? previous.event_hash : null,
-    payload,
-  };
-  unsigned.event_hash = sha256Hash(unsigned);
-  const event = signDoc(t, unsigned);
-  if (receiptId) {
+// Build (but do not record) a batch of lifecycle events for a receipt,
+// chained onto the receipt's existing events with consecutive sequences.
+// The caller persists them inside its state record, then applyEvents
+// commits them — a failed append leaves sequences/events untouched.
+function buildEvents(t, receiptId, specs) {
+  const prior = [...(t.eventsByReceipt.get(receiptId) ?? [])];
+  return specs.map(([eventType, subject, payload], i) => {
+    const previous = prior[prior.length - 1];
+    const unsigned = {
+      event_id: randomUUID(),
+      event_type: eventType,
+      occurred_at: new Date().toISOString(),
+      sequence: t.eventSequence + i,
+      actor: { type: "business", id: t.domain },
+      subject: { ...subject, capability_id: "product.order", business: businessRef(t) },
+      previous_event_hash: previous ? previous.event_hash : null,
+      payload,
+    };
+    unsigned.event_hash = sha256Hash(unsigned);
+    const event = signDoc(t, unsigned);
     prior.push(event);
-    t.eventsByReceipt.set(receiptId, prior);
-  }
-  return event;
+    return event;
+  });
 }
 
 // ------------------------------------------------------------ order webhooks
 // The brand's own systems (fulfillment, CRM, email) learn about agent orders
 // via signed webhooks. Every order event is appended to the tenant's log
 // whether or not a webhook_url is configured, so the log is the audit trail.
-function emitOrderWebhook(t, type, data) {
+// Build the initial webhook log entry without recording or delivering it:
+// the caller persists it inside its execution/cancellation record (so the
+// entry is durable before the response), applies it to t.webhookLog, and
+// only then starts delivery via startOrderWebhookDelivery.
+function makeOrderWebhookEntry(t, type, data) {
   const unsigned = {
     event_id: randomUUID(),
     type,
@@ -240,7 +703,7 @@ function emitOrderWebhook(t, type, data) {
     data,
   };
   const payload = signDoc(t, unsigned); // brand can verify with the delegated public key
-  const entry = {
+  return {
     event_id: unsigned.event_id,
     type,
     brand_domain: t.domain,
@@ -252,32 +715,66 @@ function emitOrderWebhook(t, type, data) {
     error: null,
     payload,
   };
-  t.webhookLog.push(entry);
-  if (t.webhook_url) {
-    // Fire-and-forget with the log entry updated in place; production uses a
-    // durable queue with retries/backoff and a dead-letter view.
-    void (async () => {
-      entry.attempts++;
-      try {
-        const res = await fetch(t.webhook_url, {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-bap-event": type, "x-bap-brand": t.domain },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(3000),
-        });
-        entry.response_status = res.status;
-        entry.status = res.ok ? "delivered" : "failed";
-        if (!res.ok) entry.error = `webhook endpoint returned ${res.status}`;
-      } catch (err) {
-        entry.status = "failed";
-        entry.error = err instanceof Error ? err.message : String(err);
-      }
-    })();
-  }
-  return entry;
+}
+function startOrderWebhookDelivery(t, entry) {
+  if (!entry.webhook_url) return;
+  // Fire-and-forget with the log entry updated in place; production uses a
+  // durable queue with retries/backoff and a dead-letter view. The outcome
+  // is appended as a webhook_delivery record so replay restores it; if
+  // that append fails the in-memory entry still reflects the delivery that
+  // actually happened (there is no response left to fail) and a restart
+  // reverts the entry to "pending".
+  void (async () => {
+    const outcome = { attempts: entry.attempts + 1, status: "failed", response_status: null, error: null };
+    try {
+      const res = await fetch(entry.webhook_url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-bap-event": entry.type, "x-bap-brand": t.domain },
+        body: JSON.stringify(entry.payload),
+        signal: AbortSignal.timeout(3000),
+      });
+      outcome.response_status = res.status;
+      outcome.status = res.ok ? "delivered" : "failed";
+      if (!res.ok) outcome.error = `webhook endpoint returned ${res.status}`;
+    } catch (err) {
+      outcome.error = err instanceof Error ? err.message : String(err);
+    }
+    try {
+      persistState({
+        type: "webhook_delivery", domain: t.domain, recorded_at: new Date().toISOString(),
+        event_id: entry.event_id, ...outcome,
+      });
+    } catch (err) {
+      console.error(`[gateway] WARNING: failed to persist webhook delivery outcome for ${t.domain}: ${err.message}`);
+    }
+    Object.assign(entry, outcome);
+  })();
 }
 
 // ---------------------------------------------------------------- plumbing
+
+// Extension negotiation (spec/MUST-IGNORE-AND-VERSIONING.md): unknown
+// optional extensions ignored; unknown required extensions refused.
+const SUPPORTED_EXTENSIONS = ["org.businessagentprotocol.reference"];
+function negotiateExtensions(req, res) {
+  res.setHeader("bap-protocol-version", PROTOCOL_VERSION);
+  const raw = req.headers["bap-extensions"];
+  if (!raw) return true;
+  const accepted = [];
+  for (const part of String(raw).split(",")) {
+    const [id, ...params] = part.trim().split(";").map((x) => x.trim());
+    if (!id) continue;
+    if (SUPPORTED_EXTENSIONS.includes(id)) { accepted.push(id); continue; }
+    if (params.includes("required")) {
+      fail(res, 400, "validation", "unsupported_extension",
+        `Required extension ${id} is not supported. Supported: ${SUPPORTED_EXTENSIONS.join(", ")}`);
+      return false;
+    }
+  }
+  if (accepted.length) res.setHeader("bap-extensions-accepted", accepted.join(", "));
+  return true;
+}
+
 function send(res, status, body, contentType = "application/json") {
   res.writeHead(status, { "content-type": contentType });
   res.end(contentType === "application/json" ? JSON.stringify(body, null, 2) : body);
@@ -365,7 +862,10 @@ function validateApproval(t, body, quote) {
   if (t.approvals.has(body.approval_id) || (typeof body.nonce === "string" && t.approvalNonces.has(body.nonce))) {
     return problem(409, "consent", "approval_replay", "Approval id/nonce was already recorded; approvals are single-use.");
   }
-  if (t.approvalByQuote.has(quote.quote_id)) {
+  // One live approval per quote; an expired recorded approval may be
+  // superseded (see seller example / conformance/faults.mjs).
+  const priorApproval = t.approvals.get(t.approvalByQuote.get(quote.quote_id));
+  if (priorApproval && Date.parse(priorApproval.expires_at) > Date.now()) {
     return problem(409, "consent", "approval_already_recorded", "This quote already has a recorded approval.");
   }
   if (!hashesEqual(body.commitment_hash, quote.commitment_hash)) {
@@ -389,8 +889,10 @@ function validateApproval(t, body, quote) {
   const now = Date.now();
   const approvedAt = Date.parse(body.approved_at ?? "");
   const expiresAt = Date.parse(body.expires_at ?? "");
-  if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000) {
-    return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time not in the future.");
+  // Symmetric ±5min clock-skew tolerance; backdated approvals rejected.
+  if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000 ||
+      approvedAt < Date.parse(quote.issued_at) - 5 * 60_000) {
+    return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time within clock-skew tolerance of the quote and not in the future.");
   }
   if (Number.isNaN(expiresAt) || expiresAt <= now) {
     return problem(410, "consent", "approval_expired", "Approval has expired.");
@@ -479,9 +981,7 @@ function discoveryDoc(t) {
       domain: t.domain,
       service_areas: ["US"],
     },
-    signing_keys: [
-      { key_id: t.key.key_id, algorithm: "Ed25519", public_key: t.key.public_key, use: "discovery", status: "active" },
-    ],
+    signing_keys: publicSigningKeys(t.keys, "discovery"),
     endpoints: {
       capabilities: `${origin}/bap/capabilities`,
       actions: `${origin}/bap/actions`,
@@ -499,6 +999,20 @@ function discoveryDoc(t) {
     },
     verification_claims: [{ claim: "domain_control", issuer: GATEWAY_DOMAIN, subject: t.domain }],
     human_fallback: { url: `${origin}/`, support_email: t.support_email },
+    scopes_supported: [
+      { id: "orders.create", change: "write", reversibility: "reversible_with_fee", personal_data: "contact" },
+      { id: "orders.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" },
+      { id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" },
+    ],
+    extensions_supported: [{ id: "org.businessagentprotocol.reference", version: "1", required: false }],
+    graceful_gaps: t.graceful_gaps ?? {
+      unsupported: [{ action: "in_person_services", reason: "Not offered via agents", alternative: `${origin}/` }],
+      feedback_endpoint: `${origin}/bap/feedback`,
+    },
+    conversation_policy: {
+      ai_disclosure_required: true, human_handoff_available: true,
+      participant: { kind: "ai_agent", role: "business_agent", display_name: `${t.name} assistant`, disclosure: `AI assistant for ${t.name}` },
+    },
     updated_at: new Date().toISOString(),
     extensions: {
       "org.businessagentprotocol.gateway": {
@@ -507,7 +1021,7 @@ function discoveryDoc(t) {
         delegations: [
           {
             delegate_domain: t.delegation.delegate_domain,
-            delegate_keys: [{ key_id: t.key.key_id, algorithm: "Ed25519", public_key: t.key.public_key }],
+            delegate_keys: publicSigningKeys(t.keys),
             scope: t.delegation.scope,
             valid_from: t.delegation.valid_from,
             valid_until: t.delegation.valid_until,
@@ -537,6 +1051,10 @@ function capabilities(t) {
     description,
     business: businessRef(t),
     vertical_profiles: t.vertical_profiles,
+    scopes: ({ search: [{ id: "orders.read", change: "read", reversibility: "fully_reversible", personal_data: "none" }],
+      order: [{ id: "orders.create", change: "write", reversibility: "reversible_with_fee", personal_data: "contact" }],
+      cancel: [{ id: "orders.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" }],
+      support: [{ id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" }] })[actionType] ?? [],
     rate_limits: { requests_per_minute: 120, burst: 20 },
     sla: { response_time_ms_p95: 2000, availability_percent: 99 },
   });
@@ -709,7 +1227,8 @@ function tenantSummary(t) {
       capabilities: `${brandOrigin(t)}/bap/capabilities`,
       actions: `${brandOrigin(t)}/bap/actions`,
     },
-    delegated_key: { key_id: t.key.key_id, algorithm: "Ed25519", public_key: t.key.public_key },
+    delegated_key: { key_id: activeKey(t).key_id, algorithm: "Ed25519", public_key: activeKey(t).public_key },
+    signing_keys: publicSigningKeys(t.keys),
     delegation: t.delegation,
     webhook_url: t.webhook_url,
     catalog_size: t.catalog.length,
@@ -730,6 +1249,16 @@ async function handleOnboard(req, res) {
     return fail(res, 409, "validation", "brand_already_onboarded", `${domain} is already onboarded on this gateway.`);
   }
   const t = createTenant(body);
+  // Durable before visible: append first (failed append = 500, tenant not
+  // registered), then mirror keys to GATEWAY_KEY_FILE, then register.
+  persistState(tenantOnboardedRecord(t));
+  try {
+    persistTenantKeys(t);
+  } catch (err) {
+    if (!STATE_FILE) throw err;
+    console.error(`[gateway] WARNING: key file sync failed for ${t.domain} (state file is authoritative): ${err.message}`);
+  }
+  tenants.set(domain, t);
   send(res, 201, {
     ...tenantSummary(t),
     next_steps: [
@@ -957,6 +1486,9 @@ async function handleQuote(t, req, res) {
   };
   quote.commitment_hash = commitmentHash(quote);
   const signed = signDoc(t, quote);
+  persistState({
+    type: "quote_issued", domain: t.domain, recorded_at: new Date().toISOString(), quote: signed,
+  });
   t.quotes.set(signed.quote_id, signed);
   send(res, 200, signed);
 }
@@ -984,6 +1516,9 @@ async function handleApprove(t, req, res) {
   ) {
     return fail(res, 403, "consent", "invalid_approval_signature", "Approval signature does not verify against the agent signing key.");
   }
+  persistState({
+    type: "approval_recorded", domain: t.domain, recorded_at: new Date().toISOString(), approval: body,
+  });
   t.approvals.set(String(body.approval_id), body);
   t.approvalNonces.add(String(body.nonce));
   t.approvalByQuote.set(quote.quote_id, String(body.approval_id));
@@ -1022,15 +1557,15 @@ async function handleExecute(t, req, res) {
   if (!hashesEqual(payment.commitment_hash, quote.commitment_hash) || !cap || cap.currency !== t.currency || cap.amount_minor < quote.price.amount_minor) {
     return fail(res, 402, "payment", "payment_authorization_invalid", "Payment authorization must be bound to the commitment hash with a cap >= quote total.");
   }
-  for (const { sku, quantity } of quote.parameters.items) t.bySku.get(sku).inventory -= quantity;
-  quote.executed = true;
-  t.consumedApprovals.add(String(approval.approval_id));
-
+  // Stage every mutation; nothing in t changes until the execution record
+  // (receipt/order/idempotency/events/order counter/inventory/webhook
+  // entry) is durably appended below.
   const ext = quote.extensions["org.businessagentprotocol.gateway"];
   const charged = ext.amount_due_on_execute;
   const receiptId = randomUUID();
   const prefix = t.name.replace(/[^A-Za-z]/g, "").slice(0, 2).toUpperCase() || "GW";
-  const orderReference = `${prefix}-${(++t.orderCounter).toString().padStart(4, "0")}-${randomUUID().slice(0, 4).toUpperCase()}`;
+  const orderCounter = t.orderCounter + 1;
+  const orderReference = `${prefix}-${orderCounter.toString().padStart(4, "0")}-${randomUUID().slice(0, 4).toUpperCase()}`;
   const executedAt = new Date();
   const estimatedShipDate = new Date(executedAt.getTime() + 2 * 86400_000).toISOString().slice(0, 10);
   const receipt = signDoc(t, {
@@ -1072,14 +1607,14 @@ async function handleExecute(t, req, res) {
     },
     support: { url: `${brandOrigin(t)}/support`, email: t.support_email },
   });
-  t.receipts.set(receiptId, receipt);
-  t.orders.set(receiptId, { status: "processing", items: quote.parameters.items, estimated_ship_date: estimatedShipDate });
-  t.idempotency.set(idempotencyKey, { payload_hash: payloadHash, receipt_id: receiptId });
-  recordEvent(t, "quote.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { price: quote.price }, receiptId);
-  recordEvent(t, "approval.recorded", { quote_id: quote.quote_id, receipt_id: receiptId }, { approval_id: approval.approval_id }, receiptId);
-  recordEvent(t, "execution.completed", { quote_id: quote.quote_id, receipt_id: receiptId }, { status: "processing", order_reference: orderReference }, receiptId);
-  recordEvent(t, "receipt.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { receipt_id: receiptId, status: "completed" }, receiptId);
-  emitOrderWebhook(t, "order.created", {
+  const order = { status: "processing", items: quote.parameters.items, estimated_ship_date: estimatedShipDate };
+  const events = buildEvents(t, receiptId, [
+    ["quote.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { price: quote.price }],
+    ["approval.recorded", { quote_id: quote.quote_id, receipt_id: receiptId }, { approval_id: approval.approval_id }],
+    ["execution.completed", { quote_id: quote.quote_id, receipt_id: receiptId }, { status: "processing", order_reference: orderReference }],
+    ["receipt.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { receipt_id: receiptId, status: "completed" }],
+  ]);
+  const webhookEntry = makeOrderWebhookEntry(t, "order.created", {
     order_reference: orderReference,
     receipt_id: receiptId,
     quote_id: quote.quote_id,
@@ -1092,6 +1627,25 @@ async function handleExecute(t, req, res) {
     estimated_ship_date: estimatedShipDate,
     pseudonymous_id: approval.approver.pseudonymous_id,
   });
+  const inventory = inventorySnapshot(t,
+    new Map(quote.parameters.items.map(({ sku, quantity }) => [sku, -quantity])));
+  persistState({
+    type: "execution_completed", domain: t.domain, recorded_at: executedAt.toISOString(),
+    quote_id: quote.quote_id, approval_id: approval.approval_id,
+    receipt, order, idempotency_key: idempotencyKey, payload_hash: payloadHash,
+    order_counter: orderCounter, inventory, events, webhook_entry: webhookEntry,
+  });
+  // Durable: now apply in memory, start webhook delivery, respond.
+  for (const { sku, quantity } of quote.parameters.items) t.bySku.get(sku).inventory -= quantity;
+  quote.executed = true;
+  t.consumedApprovals.add(String(approval.approval_id));
+  t.orderCounter = orderCounter;
+  t.receipts.set(receiptId, receipt);
+  t.orders.set(receiptId, order);
+  t.idempotency.set(idempotencyKey, { payload_hash: payloadHash, receipt_id: receiptId });
+  applyEvents(t, receiptId, events);
+  t.webhookLog.push(webhookEntry);
+  startOrderWebhookDelivery(t, webhookEntry);
   send(res, 201, receipt);
 }
 
@@ -1111,8 +1665,7 @@ async function handleCancel(t, req, res) {
   const existing = t.cancellations.get(receipt.receipt_id);
   if (existing) return send(res, 200, existing);
   const order = t.orders.get(receipt.receipt_id);
-  for (const { sku, quantity } of order.items) t.bySku.get(sku).inventory += quantity;
-  order.status = "cancelled";
+  // Stage restock/status change until the cancellation record is durable.
   const executedAt = new Date();
   const cancellation = signDoc(t, {
     receipt_id: randomUUID(),
@@ -1137,19 +1690,32 @@ async function handleCancel(t, req, res) {
     },
     support: { url: `${brandOrigin(t)}/support`, email: t.support_email },
   });
-  t.cancellations.set(receipt.receipt_id, cancellation);
-  t.receipts.set(cancellation.receipt_id, cancellation);
-  recordEvent(t, "cancellation.completed", { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
-    { cancellation_receipt_id: cancellation.receipt_id, status: "cancelled", refund: receipt.amount_charged }, receipt.receipt_id);
-  recordEvent(t, "refund.issued", { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
-    { refund: receipt.amount_charged }, receipt.receipt_id);
-  emitOrderWebhook(t, "order.cancelled", {
+  const events = buildEvents(t, receipt.receipt_id, [
+    ["cancellation.completed", { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
+      { cancellation_receipt_id: cancellation.receipt_id, status: "cancelled", refund: receipt.amount_charged }],
+    ["refund.issued", { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
+      { refund: receipt.amount_charged }],
+  ]);
+  const webhookEntry = makeOrderWebhookEntry(t, "order.cancelled", {
     order_reference: receipt.references.business_reference,
     receipt_id: receipt.receipt_id,
     cancellation_receipt_id: cancellation.receipt_id,
     refund: receipt.amount_charged,
     restocked: order.items,
   });
+  const inventory = inventorySnapshot(t,
+    new Map(order.items.map(({ sku, quantity }) => [sku, quantity])));
+  persistState({
+    type: "cancellation_completed", domain: t.domain, recorded_at: executedAt.toISOString(),
+    receipt_id: receipt.receipt_id, cancellation, inventory, events, webhook_entry: webhookEntry,
+  });
+  for (const { sku, quantity } of order.items) t.bySku.get(sku).inventory += quantity;
+  order.status = "cancelled";
+  t.cancellations.set(receipt.receipt_id, cancellation);
+  t.receipts.set(cancellation.receipt_id, cancellation);
+  applyEvents(t, receipt.receipt_id, events);
+  t.webhookLog.push(webhookEntry);
+  startOrderWebhookDelivery(t, webhookEntry);
   send(res, 201, cancellation);
 }
 
@@ -1198,9 +1764,15 @@ async function handleSupport(t, req, res) {
   if (message.length > 4000) return fail(res, 400, "validation", "invalid_message", "message must be at most 4000 characters.");
   if (!message) return fail(res, 400, "validation", "invalid_message", "message is required.");
   const order = body.receipt_id ? t.orders.get(String(body.receipt_id)) : undefined;
+  const wantsHuman = /\b(human|person|damage|complaint|allergy)\b/i.test(message);
   send(res, 201, {
     ticket_id: `ticket_${randomUUID().slice(0, 8)}`,
-    status: "open",
+    status: wantsHuman ? "pending_human" : "open",
+    participant: { kind: "ai_agent", role: "business_agent", display_name: `${t.name} assistant`, disclosure: `AI assistant for ${t.name}` },
+    handoff: wantsHuman
+      ? { state: "requested", from_kind: "ai_agent", to_kind: "human", reason: "User request or sensitive topic", human_fallback_url: `${brandOrigin(t)}/support` }
+      : { state: "offered", from_kind: "ai_agent", to_kind: "human", human_fallback_url: `${brandOrigin(t)}/support` },
+    message: `I'm an AI assistant for ${t.name}` + (wantsHuman ? " and I've handed this to a human on the team." : "; a human can join this thread on request."),
     reply:
       `Thanks for writing to ${t.name}. ` +
       (order ? `Your order is ${order.status} and estimated to ship by ${order.estimated_ship_date}. ` : "") +
@@ -1256,7 +1828,7 @@ const server = createServer((req, res) => {
         return send(res, 200, { brands: [...tenants.values()].map(tenantSummary) });
       }
 
-      const adminMatch = path.match(/^\/admin\/brands\/([^/]+)(\/webhooks|\/suspend|\/activate)?$/);
+      const adminMatch = path.match(/^\/admin\/brands\/([^/]+)(\/webhooks|\/suspend|\/activate|\/rotate-key|\/revoke-key)?$/);
       if (adminMatch) {
         if (!requireAdmin(req, res)) return;
         const domain = decodeURIComponent(adminMatch[1]).toLowerCase();
@@ -1273,13 +1845,39 @@ const server = createServer((req, res) => {
         if (req.method === "GET" && sub === "/webhooks") {
           return send(res, 200, { domain: t.domain, count: t.webhookLog.length, webhooks: t.webhookLog });
         }
-        if (req.method === "POST" && sub === "/suspend") {
-          t.status = "suspended";
+        if (req.method === "POST" && (sub === "/suspend" || sub === "/activate")) {
+          const status = sub === "/suspend" ? "suspended" : "active";
+          persistState({
+            type: "tenant_status_changed", domain: t.domain,
+            recorded_at: new Date().toISOString(), status,
+          });
+          t.status = status;
           return send(res, 200, tenantSummary(t));
         }
-        if (req.method === "POST" && sub === "/activate") {
-          t.status = "active";
-          return send(res, 200, tenantSummary(t));
+        if (req.method === "POST" && sub === "/rotate-key") {
+          const body = await readJson(req).catch(() => ({}));
+          try {
+            const { retired, active } = rotateTenantKey(t, body?.new_key_id);
+            return send(res, 200, { domain: t.domain, retired_key_id: retired.key_id,
+              active_key: { key_id: active.key_id, public_key: active.public_key },
+              signing_keys: publicSigningKeys(t.keys) });
+          } catch (err) {
+            if (err.statePersist) throw err; // failed append = 500, no state change
+            return fail(res, 409, "validation", "key_rotation_failed", err.message);
+          }
+        }
+        if (req.method === "POST" && sub === "/revoke-key") {
+          const body = await readJson(req).catch(() => ({}));
+          if (!body?.key_id) return fail(res, 400, "validation", "key_id_required", "POST {key_id, reason?}");
+          try {
+            const { revoked, active } = revokeTenantKey(t, body.key_id, body.reason ?? "compromise");
+            return send(res, 200, { domain: t.domain, revoked_key_id: revoked.key_id, revoked_at: revoked.revoked_at,
+              active_key: { key_id: active.key_id, public_key: active.public_key },
+              signing_keys: publicSigningKeys(t.keys) });
+          } catch (err) {
+            if (err.statePersist) throw err; // failed append = 500, no state change
+            return fail(res, 409, "validation", "key_revocation_failed", err.message);
+          }
         }
         return fail(res, 404, "validation", "unknown_route", `No route for ${req.method} ${path}`);
       }
@@ -1291,6 +1889,7 @@ const server = createServer((req, res) => {
         const t = requireActiveTenant(res, domain);
         if (!t) return;
         const route = `${req.method} ${rest}`;
+        if (!negotiateExtensions(req, res)) return;
         if (route === "GET /" || route === "GET ") return send(res, 200, storefrontHtml(t), "text/html; charset=utf-8");
         if (route === "GET /.well-known/business-agent.json") return send(res, 200, discoveryDoc(t));
         if (route === "GET /bap/capabilities") return send(res, 200, capabilities(t));
@@ -1336,8 +1935,13 @@ const server = createServer((req, res) => {
   })();
 });
 
+// Replay durable state before accepting traffic; corruption (other than a
+// torn final line, truncated in loadState) throws here and exits nonzero.
+loadState();
+
 server.listen(PORT, () => {
   console.log(`BAP hosted gateway listening on http://127.0.0.1:${server.address().port}`);
+  if (STATE_FILE) console.log(`State persistence: append-only JSONL at ${STATE_FILE} (${tenants.size} tenant(s) restored)`);
   console.log(`Onboard a brand:  POST http://127.0.0.1:${server.address().port}/admin/brands`);
   console.log(`Discover brands:  GET  http://127.0.0.1:${server.address().port}/discover?capability=product.order`);
   if (!ADMIN_TOKEN) console.log("WARNING: GATEWAY_ADMIN_TOKEN unset — /admin/* is open (prototype only).");
