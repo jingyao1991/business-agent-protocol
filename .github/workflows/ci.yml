@@ -49,3 +49,6 @@ jobs:
 
       - name: Verified registry tests
         run: node registry/test.mjs
+
+      - name: Independent seller example tests
+        run: node examples/independent-seller/test.mjs
