@@ -18,7 +18,9 @@ point at GitHub.
 
 The output includes a landing page (`index.html`), grouped sidebar
 navigation, light/dark themes, a simple client-side search over
-`search-index.json`, and a copy of the repository-root `llms.txt`.
+`search-index.json`, and the repository-root `llms.txt` with its repo-relative links rewritten
+for serving (converted pages → relative `.html`, everything else → GitHub;
+a dead llms.txt source link fails the build — `node site/build.test.mjs`).
 
 ## Deploy (GitHub Pages)
 

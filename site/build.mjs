@@ -4,7 +4,9 @@
  *
  * Converts a curated set of repository Markdown files to HTML in site/dist/.
  * Run from anywhere:  node site/build.mjs
- * The build fails if any generated internal link (or #anchor) does not resolve.
+ * The build fails if any generated internal link (or #anchor) does not resolve,
+ * including links in the served llms.txt (rewritten from repo-relative to
+ * site/GitHub URLs; a dead source link fails the build).
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, relative, resolve } from "node:path";
@@ -110,6 +112,40 @@ function rewriteLink(href, page) {
   const abs = join(ROOT, target);
   const isDir = decoded.endsWith("/") || (existsSync(abs) && statSync(abs).isDirectory());
   return `${REPO}/${isDir ? "tree" : "blob"}/main/${target}${anchor}`;
+}
+
+/**
+ * Rewrite repo-root llms.txt for serving from the site root (cycle 4).
+ * The source file uses repo-relative Markdown links, which resolve on
+ * GitHub but 404 in site/dist (only converted pages are served). Links to
+ * converted pages become relative .html links; everything else (schemas,
+ * code, directories, unconverted docs) becomes an absolute GitHub URL.
+ * A link whose target does not exist in the repo at all is reported in
+ * `broken` so the build fails instead of shipping a dead link.
+ */
+export function rewriteLlmsTxt(text, exists = (target) => existsSync(join(ROOT, target))) {
+  const page = { src: "llms.txt", out: "llms.txt" };
+  const broken = [];
+  const rewritten = text.replace(
+    /\[([^\]]+)\]\(([^)\s]+)(\s+"[^"]*")?\)/g,
+    (whole, label, href, title = "") => {
+      if (!href || href.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("//"))
+        return whole;
+      const hashAt = href.indexOf("#");
+      const pathPart = hashAt === -1 ? href : href.slice(0, hashAt);
+      if (!pathPart) return whole;
+      let decoded;
+      try { decoded = decodeURIComponent(pathPart); } catch { decoded = pathPart; }
+      const target = posix.normalize(decoded.replace(/\/$/, ""));
+      if (target.startsWith("../") || target === ".." ||
+          (!BY_SRC.has(target) && target !== "llms.txt" && !exists(target))) {
+        broken.push(`llms.txt: ${href} -> no such file in repo`);
+        return whole;
+      }
+      return `[${label}](${rewriteLink(href, page)}${title})`;
+    },
+  );
+  return { text: rewritten, broken };
 }
 
 // ---------------------------------------------------------------------------
@@ -641,7 +677,12 @@ function landingHtml() {
   <h2>Conformance you can test, not a logo</h2>
   <p class="sub">“We support BAP” is a claim the public validator checks against a live endpoint —
   including signature verification, wrong-hash approval rejection, and idempotent replay.
-  The reference implementation passes 27/27 checks at L4.</p>
+  The reference implementation passes 31/31 checks at L4; schemas validate 22/22 and the
+  TypeScript / Python SDKs pass 70/70 and 74/74 lifecycle checks. Self-tested:
+  zero independent implementations, simulated payments only. Generated poppy.json
+  passes Poppy's offline kit validator (2026-12-20, document shape only) and the
+  A2A adapter interoperates with the official @a2a-js/sdk 1.3.0 client — neither
+  is certification; see docs/CONFORMANCE-BY-BINDING.md.</p>
   <div class="cards">
     ${levels.map(([l, t, d]) => `<div class="card"><div class="level">${l}</div><h3>${t}</h3><p>${d}</p></div>`).join("")}
   </div>
@@ -651,28 +692,55 @@ function landingHtml() {
 
 <section class="band">
   <h2>Quickstart</h2>
-  <p class="sub">BAP composes with what already exists — PAP/OAuth for session and identity,
-  MCP/OpenAPI/HTTPS for transport, AP2-style mandates and wallets for payment authorization.
-  It replaces none of them. The first vertical profile is appointments and reservations.</p>
+  <p class="sub">See the whole lifecycle run in about a second. Requires <strong>Node ≥ 22.6</strong>
+  (native TypeScript type stripping) — no <code>npm install</code>, no dependencies. The demo starts
+  the reference business server, drives discover → quote → approve → execute → receipt with the agent
+  client, then runs the in-repo conformance validator (shares no code with
+  the reference server; self-tested) against it (31/31 at L4).</p>
   <div class="quickstart">
+    <pre><code>git clone https://github.com/jingyao1991/business-agent-protocol
+cd business-agent-protocol
+bash reference/typescript/demo.sh</code></pre>
     <ol>
-      <li><strong>Implementing a business?</strong> Hand your coding agent the
+      <li><strong>Small business?</strong> Don't implement the protocol yourself. Describe your
+        business once in a <a href="${REPO}/blob/main/docs/MANIFEST.md">capability manifest</a> and
+        compile the discovery documents agents look for (BAP, PAP, A2A, MCP) from it — or onboard
+        with a <a href="${REPO}/tree/main/gateway">hosted gateway</a> that operates your business
+        agent on your own domain under your terms
+        (<a href="${REPO}/blob/main/docs/GATEWAY.md">gateway design</a>). Both are prototypes today:
+        Draft 0.1, no adopters, simulated payments — a design-partner proposition, not a service
+        you can sign up for yet.</li>
+      <li><strong>No OAuth server required to start.</strong> Account linking (OAuth-style) is
+        optional and capability-scoped; <strong>anonymous/guest mode is first-class</strong> —
+        discovery and search need no identity, and guest transactions use a per-business
+        pseudonymous ID plus signed, hash-bound approval. Add PAP/OAuth sign-in only for account
+        access; a session is never consent. BAP composes with PAP/OAuth, MCP/OpenAPI/HTTPS, and
+        AP2-style payment mandates — it replaces none of them.</li>
+      <li><strong>Implementing a business or vertical SaaS?</strong> Hand your coding agent the
         <a href="./kit.html">implementation kit</a> — survey, choose a conformance level,
         publish signed discovery, implement quote → approve → execute → receipt, then
         <a href="./conformance.html">validate</a>.</li>
       <li><strong>Building an agent?</strong> Start with the
         <a href="./spec/core.html">core specification</a> and
-        <a href="./spec/canonicalization.html">canonicalization &amp; signing</a>, or bridge an
-        existing BAP business into MCP hosts with the <a href="./adapters/mcp.html">MCP adapter</a>.</li>
-      <li><strong>Already on PAP?</strong> BAP runs over PAP sessions and adds the contract layer —
-        see the <a href="./adapters/pap.html">PAP adapter</a> and
+        <a href="./spec/canonicalization.html">canonicalization &amp; signing</a>, use the
+        TypeScript (70/70 checks) or Python (74/74 checks) SDKs in the
+        <a href="${REPO}">repository</a>, or bridge an existing BAP business into MCP hosts with the
+        <a href="./adapters/mcp.html">MCP adapter</a>.</li>
+      <li><strong>Already on PAP?</strong> BAP is designed to run over PAP sessions and add the
+        contract layer — see the <a href="./adapters/pap.html">PAP adapter mapping</a> (spec only,
+        no runnable adapter code yet) and
         <a href="./spec/positioning-vs-pap.html">positioning</a>.</li>
       <li><strong>Appointments / reservations?</strong> Implement the
         <a href="./profiles/appointments.html">appointments profile</a> on top of the general core —
         profiles add capability schemas and policies, never weaken the core.</li>
     </ol>
+    <p><strong>“Binding” is a protocol commitment, not yet a legal conclusion.</strong> A signed
+       quote binds the business as a matter of BAP conformance; whether it is a legally enforceable
+       offer (and hash-bound approval a legal acceptance) by jurisdiction is an open legal-review
+       item blocking 1.0 — see <a href="./spec/payments-and-liability.html">payments &amp; liability</a>.
+       Nothing here is legal advice.</p>
     <p>Machine-readable summary for agents: <a href="./llms.txt">llms.txt</a> ·
-       Schemas, examples, SDKs, and reference implementation live in the
+       Schemas (22/22 validated), examples, SDKs, and reference implementation live in the
        <a href="${REPO}">repository</a>.</p>
   </div>
 </section>`;
@@ -695,7 +763,7 @@ function writeOut(rel, content) {
   writeFileSync(abs, content);
 }
 
-function verifyLinks() {
+export function verifyLinks() {
   const htmlFiles = [];
   (function walk(dir) {
     for (const name of readdirSync(dir)) {
@@ -733,6 +801,29 @@ function verifyLinks() {
         if (ids && !ids.has(decodeURIComponent(anchor))) {
           broken.push(`${rel}: ${href} -> missing #${anchor}`);
         }
+      }
+    }
+  }
+  // The served llms.txt is part of the site: its relative links must
+  // resolve in dist exactly like HTML links (cycle 4; previously copied
+  // verbatim, so every repo-relative link 404ed and nothing checked it).
+  const llmsAbs = join(DIST, "llms.txt");
+  if (existsSync(llmsAbs)) {
+    const llms = readFileSync(llmsAbs, "utf8");
+    for (const m of llms.matchAll(/\[[^\]]+\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+      const href = m[1];
+      if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("//")) continue; // external
+      checked++;
+      const [pathPart, anchor] = href.split("#");
+      const targetAbs = pathPart ? resolve(DIST, decodeURIComponent(pathPart)) : llmsAbs;
+      if (!existsSync(targetAbs)) {
+        broken.push(`llms.txt: ${href} -> missing file`);
+        continue;
+      }
+      if (anchor && targetAbs.endsWith(".html")) {
+        const ids = idsByFile.get(targetAbs);
+        if (ids && !ids.has(decodeURIComponent(anchor)))
+          broken.push(`llms.txt: ${href} -> missing #${anchor}`);
       }
     }
   }
@@ -780,10 +871,13 @@ function main() {
   writeOut("assets/style.css", CSS.trim() + "\n");
   writeOut("assets/app.js", JS.trim() + "\n");
   writeOut("search-index.json", JSON.stringify(searchIndex, null, 2) + "\n");
-  writeOut("llms.txt", readFileSync(join(ROOT, "llms.txt"), "utf8"));
+  const llms = rewriteLlmsTxt(readFileSync(join(ROOT, "llms.txt"), "utf8"));
+  writeOut("llms.txt", llms.text);
   writeOut(".nojekyll", "");
 
-  const { checked, broken, pages } = verifyLinks();
+  const verified = verifyLinks();
+  const { checked, pages } = verified;
+  const broken = [...llms.broken, ...verified.broken];
   console.log(`Built ${pages} HTML pages (${PAGES.length} from Markdown + landing) into ${relative(ROOT, DIST)}/`);
   console.log(`Search index: ${searchIndex.length} entries`);
   console.log(`Internal links checked: ${checked}`);
@@ -795,4 +889,5 @@ function main() {
   console.log("All internal links resolve.");
 }
 
-main();
+export { PAGES };
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
