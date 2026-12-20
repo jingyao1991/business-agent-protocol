@@ -78,7 +78,14 @@ cancellation = client.cancel(receipt["receipt_id"])
 For a real business, pass its origin instead:
 `BapClient("https://bistro.example")` — discovery is fetched from
 `/.well-known/business-agent.json` and endpoints are taken from the
-verified discovery document.
+verified discovery document under endpoint-origin containment:
+`base_url` must use https unless it is a loopback development base,
+and discovery endpoints must be https and same-origin with it
+(cross-origin/downgrade endpoints raise `BapVerificationError` even
+when validly signed). Against a loopback base, canonical endpoint
+pathnames are rewritten onto the base origin (same host/port) and the
+named public host is never contacted. Auth headers are sent only to
+the base origin, and redirects are refused rather than followed.
 
 ## API
 
@@ -94,7 +101,8 @@ platform=..., timeout=10.0, headers=None)`
 | `execute(quote_id, approval_id, *, idempotency_key=None)` | Idempotent execution; verifies receipt signature + hash |
 | `receipt(receipt_id)` | Fetch + verify a signed receipt |
 | `status(receipt_id)` | Follow-up status; verifies signed lifecycle events |
-| `cancel(receipt_id, *, idempotency_key=None)` | Idempotent cancellation; verifies signed cancellation receipt |
+| `cancel(receipt_id, idempotency_key=None, approver=None, *, reason=None)` | Signed-ownership-proof cancellation (approver stored from `approve()` when available); verifies signed cancellation receipt |
+| `dispute(receipt_id, idempotency_key=None, approver=None, *, reason=None, description=None)` | Signed-ownership-proof dispute; returns dispute/evidence response |
 
 Errors: business error objects raise `BapError` (with `.status`,
 `.code` like `bap.consent.commitment_hash_mismatch`, `.category`,
