@@ -61,28 +61,43 @@ async function main(): Promise<void> {
   assert(verifyDoc(quote, businessKey), "quote signature verifies");
   assert(hashesEqual(quote.commitment_hash, commitmentHash(quote)), "commitment_hash = SHA-256 of canonical quote minus signature/commitment_hash");
   const price = quote.price as { amount_minor: number; currency: string };
+  // Canonical cap: scope.max_amount and payment amount_cap must each
+  // exactly equal quote.payment.amount_cap.
+  const cap = (quote.payment as Record<string, unknown>).amount_cap as typeof price;
+  const paymentPurpose =
+    (quote.parameters as Record<string, unknown>)?.payment_plan === "deposit" ||
+    (quote.payment as Record<string, unknown>).timing === "deposit_then_balance"
+      ? "deposit"
+      : "full_payment";
   console.log(`  quote ${String(quote.quote_id)}: ${price.amount_minor} ${price.currency} minor units, expires ${String(quote.expires_at)}`);
 
   console.log("4. User approves the exact commitment hash (simulated PA surface)");
   const approval = signDoc(
     {
+      protocol_version: "0.1",
       approval_id: randomUUID(),
       quote_id: quote.quote_id,
       capability_id: capability.capability_id,
+      business: quote.business,
       commitment_hash: quote.commitment_hash,
       approver: { type: "user", pseudonymous_id: pseudonymousId, platform: "reference-agent" },
       approved_at: new Date().toISOString(),
       expires_at: quote.expires_at,
       single_use: true,
       nonce: `nonce-${randomUUID()}`,
-      scope: { max_amount: price, data_fields_consented: ["user.pseudonymous_id"], purpose: "Reserve appointment" },
+      scope: { max_amount: cap, data_fields_consented: ["user.pseudonymous_id"], purpose: "Reserve appointment" },
       approval_method: "explicit_confirmation",
       payment_authorization: {
         authorization_id: `auth_${randomUUID()}`,
+        quote_id: quote.quote_id,
+        business: quote.business,
+        payer: { pseudonymous_id: pseudonymousId, platform: "reference-agent" },
+        purpose: paymentPurpose,
+        valid_until: quote.expires_at,
         method: "card_wallet",
         provider: "reference-test-wallet",
         token_reference: "tok_reference_test_only",
-        amount_cap: price,
+        amount_cap: cap,
         commitment_hash: quote.commitment_hash,
         status: "authorized",
       },
