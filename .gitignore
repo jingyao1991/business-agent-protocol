@@ -1,0 +1,35 @@
+# Signing-key material must never be committed (docs/KEY-CUSTODY.md).
+# This is a seatbelt, not a guarantee: still check `git status` and run
+# secret scanning. A private key that lands in history is compromised.
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.pkcs8
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+.bap-keys/
+**/.bap-keys/
+*-key.json
+*_key.json
+*-keys.json
+*_keys.json
+*signing-key*.json
+*private-key*.json
+*tenant-keys*.json
+
+# Local secrets / environment
+.env
+.env.*
+!.env.example
+
+# Example documents are public test fixtures, never key material:
+# keep them trackable even if a name happens to match a pattern above.
+!examples/*.example.json
+!examples/**/*.example.json
