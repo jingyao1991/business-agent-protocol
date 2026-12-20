@@ -57,6 +57,26 @@ export function commitmentHash(quote: Record<string, unknown>): Hash {
   return sha256Hash(rest);
 }
 
+/**
+ * capability_hash = SHA-256 of the canonical capability semantic projection
+ * (cycle 4; spec/MUST-IGNORE-AND-VERSIONING.md §4.2). Descriptive/volatile
+ * fields (title, description, tags, examples, rate_limits, sla, extensions)
+ * are excluded; price/consent/identity-bearing fields are included. The hash
+ * is bound in signed discovery and inside the signed quote.
+ */
+export const CAPABILITY_SEMANTIC_FIELDS = [
+  "capability_id", "version", "action_type", "business", "input_schema",
+  "output_schema", "pricing", "commitment", "approval_requirement",
+  "data_required", "idempotency", "scopes", "vertical_profiles",
+  "error_codes", "deprecated", "deprecation_date",
+] as const;
+export function capabilityHash(capability: Record<string, unknown>): Hash {
+  const projection = Object.fromEntries(
+    CAPABILITY_SEMANTIC_FIELDS.filter((k) => capability[k] !== undefined)
+      .map((k) => [k, capability[k]]));
+  return sha256Hash(projection);
+}
+
 export function hashesEqual(a: unknown, b: unknown): boolean {
   const ha = a as Hash | undefined;
   const hb = b as Hash | undefined;

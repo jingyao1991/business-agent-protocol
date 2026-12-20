@@ -80,6 +80,10 @@ export interface LineItem {
 }
 
 export type ConformanceLevel = "L1" | "L2" | "L3" | "L4";
+/** Canonical attestation tier (TRUST-AND-IDENTITY.md §2), assessed by the
+ * PA/registry from evidence — never self-declared in discovery. The L
+ * namespace is conformance only; the T namespace is attestation only. */
+export type AttestationTier = "T0" | "T1" | "T2" | "T3" | "T4";
 export type ActionType =
   | "search" | "quote" | "reserve" | "order" | "pay" | "modify"
   | "cancel" | "support" | "subscribe" | "claim" | "return";
@@ -91,6 +95,7 @@ export interface Discovery {
   business: BusinessRef;
   signing_keys: SigningKey[];
   endpoints: { capabilities: string; actions: string; [key: string]: string };
+  capabilities?: Array<{ capability_id: string; version: string; capability_hash: Hash }>;
   supported_action_types: ActionType[];
   vertical_profiles?: string[];
   conformance_level: ConformanceLevel;
@@ -115,6 +120,7 @@ export interface Capability {
   pricing: Record<string, unknown>;
   commitment: Record<string, unknown>;
   approval_requirement: ApprovalRequirement;
+  capability_hash?: Hash;
   data_required: DataField[];
   idempotency: { required: boolean; key_ttl_seconds?: number; [key: string]: unknown };
   rate_limits?: Record<string, unknown>;
@@ -126,7 +132,10 @@ export interface Capability {
 }
 
 export interface Quote {
+  protocol_version?: string;
   quote_id: string;
+  capability_version?: string;
+  capability_hash?: Hash;
   capability_id: string;
   business: BusinessRef;
   status: "quoted" | "expired" | "superseded" | "withdrawn";
@@ -149,8 +158,13 @@ export interface Quote {
   payment: {
     required: boolean;
     methods: string[];
-    amount_cap?: Money;
-    timing?: string;
+    /**
+     * Canonical cap (cycle-2 cap-equality rule): approval
+     * scope.max_amount and payment_authorization.amount_cap must each
+     * exactly equal this amount (same minor units and currency).
+     */
+    amount_cap: Money;
+    timing: "on_execute" | "on_fulfillment" | "deposit_then_balance";
     [key: string]: unknown;
   };
   approval_requirement: ApprovalRequirement;
@@ -167,22 +181,109 @@ export interface Approver {
   [key: string]: unknown;
 }
 
+export type PaymentPurpose =
+  | "full_payment" | "deposit" | "hold" | "no_show_fee" | "subscription";
+
 export interface PaymentAuthorization {
   authorization_id: string;
+  /** Quote this authorization pays for; must equal the approval quote_id. */
+  quote_id: string;
+  /** Payee; must equal approval.business / quote.business. */
+  business: BusinessRef;
+  /** Payer; must match the approver's pseudonymous_id/platform. */
+  payer: { pseudonymous_id: string; platform: string; [key: string]: unknown };
+  /**
+   * "deposit" when the quote is a deposit plan
+   * (parameters.payment_plan "deposit" or payment.timing
+   * "deposit_then_balance"), otherwise "full_payment".
+   */
+  purpose: PaymentPurpose;
+  /** Authorization expiry; the SDK sets it to the quote's expires_at. */
+  valid_until: string;
   method: string;
-  provider: string;
+  provider?: string;
   /** Token reference only. Raw credentials must never appear here. */
   token_reference: string;
+  /** Must exactly equal quote.payment.amount_cap and scope.max_amount. */
   amount_cap: Money;
   commitment_hash: Hash;
   status: string;
+  /** Standing grant this authorization is made under, if any. */
+  grant_id?: string;
+  [key: string]: unknown;
+}
+
+/** Scoped, expiring, revocable standing consent (schemas/grant.schema.json). */
+export interface Grant {
+  grant_id: string;
+  status: "active" | "revoked" | "expired";
+  grantor: { pseudonymous_id: string; platform: string; [key: string]: unknown };
+  business: BusinessRef;
+  scopes: string[];
+  capability_ids: string[];
+  data_fields: string[];
+  spending_cap: Money | null;
+  purpose: string;
+  issued_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  revocation_reason: string | null;
+  agent_key_id: string;
+  usage: {
+    spent_minor: number;
+    reserved_minor: number;
+    remaining_minor: number | null;
+    currency: string | null;
+    [key: string]: unknown;
+  };
+  signature: Signature;
+  extensions?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+/** Signer authority binding (TRUST-AND-IDENTITY.md §4.4). */
+export interface SignerAuthority {
+  authority: "self_asserted" | "platform_cimd" | "web_bot_auth";
+  platform_domain: string;
+  client_id?: string;
+  key_id: string;
+  algorithm: "Ed25519";
+  public_key?: string;
+  [key: string]: unknown;
+}
+
+/** Principal-signed mandate/delegation (APPROVAL-UX.md §§5-6). */
+export interface Mandate {
+  mandate_id: string;
+  kind: "standing_mandate" | "delegation";
+  principal: { pseudonymous_id: string; platform: string; [key: string]: unknown };
+  delegate?: { pseudonymous_id: string; platform: string; relationship: string; [key: string]: unknown };
+  scope: {
+    capability_ids: string[];
+    business_domains: string[];
+    max_amount: Money;
+    data_fields: string[];
+    conditions?: { free_cancellation_required?: boolean; no_recurrence?: boolean };
+    [key: string]: unknown;
+  };
+  valid_from: string;
+  valid_until: string;
+  sub_delegation_allowed: false;
+  principal_signing_key: SigningKey;
+  principal_signature: Signature;
+  mandate_hash: Hash;
   [key: string]: unknown;
 }
 
 export interface Approval {
+  protocol_version?: string;
   approval_id: string;
   quote_id: string;
   capability_id: string;
+  /** Business this approval is for; must equal quote.business. */
+  business: BusinessRef;
+  /** Standing grant this approval is made under, if any. */
+  grant_id?: string;
   commitment_hash: Hash;
   approver: Approver;
   approved_at: string;
@@ -196,6 +297,8 @@ export interface Approval {
     [key: string]: unknown;
   };
   approval_method: "explicit_confirmation" | "biometric" | "passkey" | "delegated_mandate";
+  signer?: SignerAuthority;
+  mandate?: Mandate;
   payment_authorization?: PaymentAuthorization;
   signature: Signature;
   extensions?: Record<string, unknown>;
@@ -203,6 +306,7 @@ export interface Approval {
 }
 
 export interface Receipt {
+  protocol_version?: string;
   receipt_id: string;
   quote_id: string;
   approval_id: string;
@@ -224,12 +328,38 @@ export interface Receipt {
   [key: string]: unknown;
 }
 
+/**
+ * Signed ownership proof for cancel/dispute: signed by the same agent
+ * key (carried in the reference extension) and for the same approver
+ * (requester) as the approval that produced the receipt. Unsigned or
+ * wrong-key/wrong-requester cancel/dispute requests must be rejected.
+ */
+export interface ReceiptActionRequest {
+  receipt_id: string;
+  idempotency_key: string;
+  action: "cancel" | "dispute";
+  requester: { type: "user"; pseudonymous_id: string; platform: string };
+  nonce: string;
+  requested_at: string;
+  reason?: string;
+  description?: string;
+  extensions: {
+    "org.businessagentprotocol.reference": { agent_signing_key: SigningKey };
+    [key: string]: unknown;
+  };
+  signature: Signature;
+  [key: string]: unknown;
+}
+
 export type LifecycleEventType =
   | "quote.issued" | "quote.expired" | "approval.recorded"
   | "execution.started" | "execution.completed" | "execution.failed"
-  | "receipt.issued" | "modification.requested" | "modification.completed"
+  | "payment.captured" | "receipt.issued" | "modification.requested" | "modification.completed"
   | "cancellation.requested" | "cancellation.completed" | "refund.issued"
-  | "dispute.opened" | "dispute.resolved" | "support.message";
+  | "subscription.cancelled" | "dispute.opened" | "dispute.resolved" | "support.message"
+  | "business.grant_issued" | "business.grant_revoked"
+  | "business.grant_cascade_completed" | "business.key_rotated"
+  | "business.subscription_challenge";
 
 export interface LifecycleEvent {
   event_id: string;
@@ -238,11 +368,12 @@ export interface LifecycleEvent {
   sequence: number;
   actor: { type: string; id: string; [key: string]: unknown };
   subject: Record<string, unknown>;
-  previous_event_hash?: Hash | null;
+  previous_event_hash: Hash | null;
   event_hash: Hash;
   payload: Record<string, unknown>;
   correlation_id?: string;
-  signature?: Signature;
+  /** Required: an unsigned event is not a BAP event (EVENTS §2). */
+  signature: Signature;
   extensions?: Record<string, unknown>;
   [key: string]: unknown;
 }
