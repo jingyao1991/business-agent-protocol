@@ -14,7 +14,13 @@ from .canonical import (
     sign_document,
     verify_document,
 )
-from .client import BapClient, BapError, BapVerificationError
+from .client import (
+    BapClient,
+    BapError,
+    BapVerificationError,
+    is_key_usable_for_document,
+    key_policy_violation,
+)
 from .ed25519 import (
     USING_CRYPTOGRAPHY,
     Ed25519KeyPair,
@@ -42,6 +48,8 @@ __all__ = [
     "ed25519_verify",
     "generate_keypair",
     "hashes_equal",
+    "is_key_usable_for_document",
+    "key_policy_violation",
     "sha256_hash",
     "sign_document",
     "verify_document",

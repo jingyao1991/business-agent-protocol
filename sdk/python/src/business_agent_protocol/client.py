@@ -27,7 +27,19 @@ from typing import Any, Mapping, Optional
 from .canonical import commitment_hash, hashes_equal, sign_document, verify_document
 from .ed25519 import Ed25519KeyPair
 
-__all__ = ["BapClient", "BapError", "BapVerificationError"]
+__all__ = [
+    "BapClient",
+    "BapError",
+    "BapVerificationError",
+    "is_key_usable_for_document",
+    "key_policy_violation",
+]
+
+#: Document classes for the signing-key status policy. "discovery" and
+#: "quote" are live documents; "receipt" and "lifecycle" are archival
+#: documents that may legitimately outlive the key that signed them.
+LIVE_DOCUMENT_KINDS = ("discovery", "quote")
+ARCHIVAL_DOCUMENT_KINDS = ("receipt", "lifecycle")
 
 
 class BapError(Exception):
@@ -53,6 +65,101 @@ class BapVerificationError(Exception):
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso(value: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 date-time; None when missing/unparseable.
+
+    Naive timestamps are treated as UTC (BAP timestamps are UTC).
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def key_policy_violation(
+    key: Mapping[str, Any], signed_at: Any, kind: str
+) -> Optional[str]:
+    """Signing-key status policy (docs/KEY-CUSTODY.md, discovery schema).
+
+    - ``pending``: never verifies anything (published ahead of
+      activation so agents can cache it; must not sign yet).
+    - ``active``: verifies live and archival documents.
+    - ``retiring`` / ``retired``: archival only (``receipt`` /
+      ``lifecycle``), and only when signed at or before ``valid_until``
+      when one is published. A retiring/retired key signing a fresh
+      discovery or quote is a rotation bug or an attacker with an old
+      key -- reject either way.
+    - ``revoked``: archival only, and only when signed strictly before
+      ``revoked_at``. A revoked key with no (or an unparseable)
+      ``revoked_at`` verifies nothing: without the timestamp there is
+      no way to show the signature predates the revocation.
+    - unknown status: verifies nothing (fail closed).
+
+    ``key`` is a discovery ``signing_keys`` entry, ``signed_at`` the
+    document signature's ``signed_at``, ``kind`` one of ``discovery``,
+    ``quote``, ``receipt``, ``lifecycle``. Returns a human-readable
+    violation reason, or None when the key is usable.
+    """
+    key_id = key.get("key_id")
+    status = key.get("status")
+    live = kind in LIVE_DOCUMENT_KINDS
+    if status == "active":
+        return None
+    if status == "pending":
+        return f"signing key {key_id} is pending (published but not yet active)"
+    if status in ("retiring", "retired"):
+        if live:
+            return (
+                f"signing key {key_id} is {status} and must not sign "
+                f"live {kind} documents"
+            )
+        if key.get("valid_until") is not None:
+            valid_until = _parse_iso(key.get("valid_until"))
+            if valid_until is None:
+                return f"signing key {key_id} has an unparseable valid_until"
+            signed = _parse_iso(signed_at)
+            if signed is None or signed > valid_until:
+                return (
+                    f"signing key {key_id} is {status} and the {kind} "
+                    "was signed after its valid_until"
+                )
+        return None
+    if status == "revoked":
+        if live:
+            return (
+                f"signing key {key_id} is revoked and must not sign "
+                f"live {kind} documents"
+            )
+        if not key.get("revoked_at"):
+            return (
+                f"signing key {key_id} is revoked with no revoked_at; "
+                f"cannot show the {kind} predates revocation"
+            )
+        revoked_at = _parse_iso(key.get("revoked_at"))
+        if revoked_at is None:
+            return f"signing key {key_id} has an unparseable revoked_at"
+        signed = _parse_iso(signed_at)
+        if signed is None or signed >= revoked_at:
+            return (
+                f"signing key {key_id} was revoked at "
+                f"{key.get('revoked_at')}, at or before the {kind} was signed"
+            )
+        return None
+    return f"signing key {key_id} has unknown status {status!r}"
+
+
+def is_key_usable_for_document(
+    key: Mapping[str, Any], signed_at: Any, kind: str
+) -> bool:
+    """Boolean form of :func:`key_policy_violation`."""
+    return key_policy_violation(key, signed_at, kind) is None
 
 
 class BapClient:
@@ -85,6 +192,9 @@ class BapClient:
         self.headers = dict(headers or {})
         self.discovery: Optional[dict] = None
         self._business_keys: dict[str, str] = {}
+        # Full signing_keys entries by key_id: status/valid_until/
+        # revoked_at drive the verification policy, not just the key.
+        self._business_key_entries: dict[str, dict] = {}
         self._capabilities_url: Optional[str] = None
         self._actions_url: Optional[str] = None
         self._quote_hashes: dict[str, dict] = {}
@@ -131,15 +241,29 @@ class BapClient:
 
     # -- verification --------------------------------------------------------
 
-    def _verify_business_doc(self, doc: Mapping[str, Any], what: str) -> None:
+    def _verify_business_doc(
+        self, doc: Mapping[str, Any], what: str, kind: str
+    ) -> None:
+        """Verify a business-signed document under the key-status policy.
+
+        ``kind`` is the policy class: live kinds (discovery, quote)
+        require an active key; archival kinds (receipt, lifecycle)
+        also accept retiring/retired/revoked keys within their
+        valid_until/revoked_at bounds. See key_policy_violation.
+        """
         sig = doc.get("signature") if isinstance(doc, Mapping) else None
         key_id = sig.get("key_id") if isinstance(sig, Mapping) else None
-        public_key = self._business_keys.get(key_id) if key_id else None
-        if public_key is None:
+        entry = self._business_key_entries.get(key_id) if key_id else None
+        if entry is None:
             raise BapVerificationError(
                 f"{what}: signature key_id {key_id!r} is not in the discovery signing_keys"
             )
-        if not verify_document(doc, public_key):
+        violation = key_policy_violation(
+            entry, sig.get("signed_at") if isinstance(sig, Mapping) else None, kind
+        )
+        if violation is not None:
+            raise BapVerificationError(f"{what}: {violation}")
+        if not verify_document(doc, entry["public_key"]):
             raise BapVerificationError(f"{what}: signature does not verify")
 
     # -- lifecycle -----------------------------------------------------------
@@ -149,15 +273,31 @@ class BapClient:
         doc = self._request("GET", f"{self.base_url}/.well-known/business-agent.json")
         if not isinstance(doc, dict):
             raise BapVerificationError("discovery document is not a JSON object")
-        keys = {}
+        # Keep every published Ed25519 entry, whatever its status:
+        # pending/retiring/retired/revoked entries still matter for
+        # the verification policy (archival bounds, fail-closed
+        # pending). Only the policy check decides usability, per
+        # document kind. Duplicate key_ids are ambiguous -- reject.
+        entries: dict[str, dict] = {}
         for entry in doc.get("signing_keys") or []:
-            if isinstance(entry, Mapping) and entry.get("algorithm") == "Ed25519":
-                if entry.get("status") != "revoked":
-                    keys[entry.get("key_id")] = entry.get("public_key")
-        self._business_keys = {k: v for k, v in keys.items() if k and v}
-        if not self._business_keys:
-            raise BapVerificationError("discovery document publishes no usable Ed25519 signing_keys")
-        self._verify_business_doc(doc, "discovery document")
+            if not isinstance(entry, Mapping) or entry.get("algorithm") != "Ed25519":
+                continue
+            key_id, public_key = entry.get("key_id"), entry.get("public_key")
+            if not key_id or not public_key:
+                continue
+            if key_id in entries:
+                raise BapVerificationError(
+                    f"discovery document publishes signing key {key_id!r} more than once"
+                )
+            entries[key_id] = dict(entry)
+        self._business_key_entries = entries
+        self._business_keys = {k: v["public_key"] for k, v in entries.items()}
+        if not any(e.get("status") == "active" for e in entries.values()):
+            raise BapVerificationError(
+                "discovery document publishes no active Ed25519 signing_keys"
+            )
+        # Discovery is a live document: its signer must be active.
+        self._verify_business_doc(doc, "discovery document", "discovery")
         endpoints = doc.get("endpoints") or {}
         if not endpoints.get("capabilities") or not endpoints.get("actions"):
             raise BapVerificationError("discovery document lacks capabilities/actions endpoints")
@@ -196,7 +336,7 @@ class BapClient:
             raise BapVerificationError(
                 "quote commitment_hash does not recompute from the quote contents"
             )
-        self._verify_business_doc(quote, "quote")
+        self._verify_business_doc(quote, "quote", "quote")
         if quote.get("quote_id"):
             self._quote_hashes[quote["quote_id"]] = quote["commitment_hash"]
 
@@ -309,7 +449,7 @@ class BapClient:
     def _verify_receipt(self, receipt: Any, expected_hash: Optional[Mapping[str, Any]]) -> None:
         if not isinstance(receipt, Mapping):
             raise BapVerificationError("receipt is not a JSON object")
-        self._verify_business_doc(receipt, "receipt")
+        self._verify_business_doc(receipt, "receipt", "receipt")
         if expected_hash is not None and not hashes_equal(
             receipt.get("commitment_hash"), expected_hash
         ):
@@ -334,7 +474,14 @@ class BapClient:
         )
         if isinstance(status, Mapping):
             for event in status.get("lifecycle_events") or []:
-                self._verify_business_doc(event, f"lifecycle event {event.get('event_type')}")
+                # Archival policy; unsigned events pass through
+                # unverified (event signature is optional in schema).
+                if isinstance(event, Mapping) and event.get("signature"):
+                    self._verify_business_doc(
+                        event,
+                        f"lifecycle event {event.get('event_type')}",
+                        "lifecycle",
+                    )
         return status
 
     def cancel(self, receipt_id: str, *, idempotency_key: Optional[str] = None) -> dict:
