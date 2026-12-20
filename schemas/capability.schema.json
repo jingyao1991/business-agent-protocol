@@ -17,19 +17,8 @@
     },
     "action_type": {
       "type": "string",
-      "enum": [
-        "search",
-        "quote",
-        "reserve",
-        "order",
-        "pay",
-        "modify",
-        "cancel",
-        "support",
-        "subscribe",
-        "claim",
-        "return"
-      ]
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "description": "Known: search quote reserve order pay modify cancel support subscribe claim return. Unknown values must be ignored, capability not invoked."
     },
     "title": {
       "type": "string",
@@ -185,6 +174,12 @@
     },
     "extensions": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    },
+    "scopes": {
+      "type": "array",
+      "items": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/scope"
+      }
     }
   },
   "required": [

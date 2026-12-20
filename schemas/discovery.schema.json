@@ -102,10 +102,13 @@
           "status": {
             "type": "string",
             "enum": [
+              "pending",
               "active",
               "retiring",
+              "retired",
               "revoked"
-            ]
+            ],
+            "description": "Key lifecycle. pending: published ahead of activation, never valid for verification. active: may sign and verify live documents (discovery, quote). retiring: no longer signs new live documents; archival documents (receipt, lifecycle event) signed at or before valid_until may still verify. retired: archival verification only, same valid_until bound. revoked: archival verification only for documents signed strictly before revoked_at."
           },
           "valid_from": {
             "type": "string",
@@ -114,6 +117,21 @@
           "valid_until": {
             "type": "string",
             "format": "date-time"
+          },
+          "revoked_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the key was revoked. Required in practice for status=revoked: verifiers must reject archival documents under a revoked key that lacks revoked_at, and any document signed at or after revoked_at."
+          },
+          "revocation_reason": {
+            "type": "string",
+            "enum": [
+              "compromise",
+              "loss",
+              "superseded",
+              "cessation"
+            ],
+            "description": "Why the key was revoked: compromise (private key known/suspected exposed), loss (private key unavailable), superseded (replaced by a newer key), cessation (business/key use ended)."
           }
         },
         "required": [
@@ -169,19 +187,8 @@
       "type": "array",
       "items": {
         "type": "string",
-        "enum": [
-          "search",
-          "quote",
-          "reserve",
-          "order",
-          "pay",
-          "modify",
-          "cancel",
-          "support",
-          "subscribe",
-          "claim",
-          "return"
-        ]
+        "pattern": "^[a-z][a-z0-9_]*$",
+        "description": "Known: search quote reserve order pay modify cancel support subscribe claim return. Unknown values must be ignored (spec/MUST-IGNORE-AND-VERSIONING.md)."
       },
       "minItems": 1,
       "uniqueItems": true
@@ -309,6 +316,60 @@
     },
     "extensions": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+    },
+    "scopes_supported": {
+      "type": "array",
+      "items": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/scope"
+      },
+      "uniqueItems": true
+    },
+    "extensions_supported": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$"
+          },
+          "version": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean",
+            "description": "Agents not supporting a required extension must not attempt affected capabilities."
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "graceful_gaps": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/graceful_gaps"
+    },
+    "conversation_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ai_disclosure_required": {
+          "type": "boolean"
+        },
+        "human_handoff_available": {
+          "type": "boolean"
+        },
+        "participant": {
+          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/participant"
+        }
+      },
+      "required": [
+        "ai_disclosure_required",
+        "human_handoff_available"
+      ]
     }
   },
   "required": [

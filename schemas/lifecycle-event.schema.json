@@ -12,23 +12,8 @@
     },
     "event_type": {
       "type": "string",
-      "enum": [
-        "quote.issued",
-        "quote.expired",
-        "approval.recorded",
-        "execution.started",
-        "execution.completed",
-        "execution.failed",
-        "receipt.issued",
-        "modification.requested",
-        "modification.completed",
-        "cancellation.requested",
-        "cancellation.completed",
-        "refund.issued",
-        "dispute.opened",
-        "dispute.resolved",
-        "support.message"
-      ]
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+      "description": "Known types in spec/EVENTS-AND-LIFECYCLE.md. Unknown types must be ignored while preserving sequence/hash chain."
     },
     "occurred_at": {
       "type": "string",
@@ -54,6 +39,13 @@
         },
         "id": {
           "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "human",
+            "ai_agent",
+            "system"
+          ]
         }
       },
       "required": [

@@ -14,6 +14,7 @@ URIs and resolve locally in the validator (no network needed).
 | `receipt.schema.json` | Signed record of what happened; follow-ups reference `receipt_id` |
 | `lifecycle-event.schema.json` | Hash-chained lifecycle events (quote → approval → execution → receipt → modify/cancel/refund/dispute) |
 | `error.schema.json` | Standard error taxonomy: validation, consent, payment, capacity, policy, transient, business_fault, agent_fault |
+| `support-message.schema.json` | Conversation/support turn with human/AI participant disclosure and handoff state |
 | `dispute-evidence.schema.json` | Evidence bundle: discovery version relied on + embedded signed quote, approval, receipt, events |
 | `common.schema.json` | Shared definitions (money in minor units, hash, signature, data fields, line items) — not a standalone message |
 

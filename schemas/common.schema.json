@@ -151,6 +151,177 @@
       "type": "object",
       "description": "Namespaced extensions; keys SHOULD be reverse-domain names. Extensions MUST NOT weaken core consent, identity, or receipt rules.",
       "additionalProperties": true
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A grant scope with risk hints (spec/SCOPES.md). Hints are claims the business is held to.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+        },
+        "change": {
+          "enum": [
+            "read",
+            "write",
+            "destructive"
+          ]
+        },
+        "reversibility": {
+          "enum": [
+            "fully_reversible",
+            "reversible_with_fee",
+            "time_limited",
+            "irreversible"
+          ]
+        },
+        "personal_data": {
+          "enum": [
+            "none",
+            "pseudonymous",
+            "contact",
+            "identity",
+            "sensitive"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "change",
+        "reversibility",
+        "personal_data"
+      ]
+    },
+    "graceful_gaps": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "What the business will NOT do via agents, what to do instead, and where to send feedback. Agents must surface alternatives, not retry or scrape around declared gaps.",
+      "properties": {
+        "unsupported": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reason": {
+                "type": "string"
+              },
+              "alternative": {
+                "type": "string",
+                "description": "Human-usable alternative: URL, phone, in-person, or another capability."
+              }
+            },
+            "required": [
+              "action",
+              "alternative"
+            ]
+          }
+        },
+        "feedback_endpoint": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "feedback_email": {
+          "type": "string",
+          "format": "email"
+        },
+        "human_hours": {
+          "type": "string",
+          "description": "When humans are available, e.g. Mon-Fri 9-5 PT."
+        }
+      },
+      "required": [
+        "unsupported"
+      ]
+    },
+    "participant": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Who is speaking in a conversation. AI participants MUST be disclosed as ai_agent; silent human/AI substitution is non-conformant.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "human",
+            "ai_agent",
+            "system"
+          ]
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "user",
+            "personal_agent",
+            "business",
+            "business_agent",
+            "support_human"
+          ]
+        },
+        "disclosure": {
+          "type": "string",
+          "description": "User-visible disclosure, e.g. 'AI assistant for Maren & Oak'."
+        }
+      },
+      "required": [
+        "kind",
+        "role"
+      ]
+    },
+    "handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Conversation handoff between AI and human, disclosed to all parties.",
+      "properties": {
+        "state": {
+          "enum": [
+            "none",
+            "offered",
+            "requested",
+            "in_progress",
+            "completed",
+            "declined"
+          ]
+        },
+        "from_kind": {
+          "enum": [
+            "human",
+            "ai_agent",
+            "system"
+          ]
+        },
+        "to_kind": {
+          "enum": [
+            "human",
+            "ai_agent",
+            "system"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "human_fallback_url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
+        },
+        "estimated_wait_seconds": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "state"
+      ]
     }
   }
 }
