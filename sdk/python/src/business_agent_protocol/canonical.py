@@ -21,6 +21,8 @@ __all__ = [
     "canonical_json",
     "sha256_hash",
     "commitment_hash",
+    "capability_hash",
+    "CAPABILITY_SEMANTIC_FIELDS",
     "hashes_equal",
     "sign_document",
     "verify_document",
@@ -115,6 +117,24 @@ def commitment_hash(quote: Mapping[str, Any]) -> dict:
     """
     rest = {k: v for k, v in quote.items() if k not in ("signature", "commitment_hash")}
     return sha256_hash(rest)
+
+
+CAPABILITY_SEMANTIC_FIELDS = (
+    "capability_id", "version", "action_type", "business", "input_schema",
+    "output_schema", "pricing", "commitment", "approval_requirement",
+    "data_required", "idempotency", "scopes", "vertical_profiles",
+    "error_codes", "deprecated", "deprecation_date",
+)
+
+
+def capability_hash(capability: Mapping[str, Any]) -> dict:
+    """SHA-256 of the canonical capability semantic projection (cycle 4).
+
+    Descriptive/volatile fields are excluded; price/consent/identity-bearing
+    fields are included. Bound in signed discovery and inside the signed quote.
+    """
+    projection = {k: capability[k] for k in CAPABILITY_SEMANTIC_FIELDS if k in capability}
+    return sha256_hash(projection)
 
 
 def hashes_equal(a: Any, b: Any) -> bool:

@@ -16,6 +16,7 @@ spec/APPROVAL-UX.md). Never auto-approve.
 
 from __future__ import annotations
 
+import copy
 import json
 import urllib.error
 import urllib.parse
@@ -24,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
-from .canonical import commitment_hash, hashes_equal, sign_document, verify_document
+from .canonical import capability_hash, commitment_hash, hashes_equal, sign_document, verify_document
 from .ed25519 import Ed25519KeyPair
 
 __all__ = [
@@ -33,6 +34,9 @@ __all__ = [
     "BapVerificationError",
     "is_key_usable_for_document",
     "key_policy_violation",
+    "money_equal",
+    "payment_purpose_for_quote",
+    "quote_terms_violation",
 ]
 
 #: Document classes for the signing-key status policy. "discovery" and
@@ -162,14 +166,187 @@ def is_key_usable_for_document(
     return key_policy_violation(key, signed_at, kind) is None
 
 
+def money_equal(a: Any, b: Any) -> bool:
+    """Exact money equality: same minor units and same currency."""
+    return (
+        isinstance(a, Mapping) and isinstance(b, Mapping)
+        and a.get("amount_minor") == b.get("amount_minor")
+        and a.get("currency") == b.get("currency")
+    )
+
+
+def _is_money(value: Any) -> bool:
+    return (
+        isinstance(value, Mapping)
+        and isinstance(value.get("amount_minor"), int)
+        and not isinstance(value.get("amount_minor"), bool)
+        and 0 <= value["amount_minor"] <= 2**53 - 1
+        and isinstance(value.get("currency"), str)
+        and len(value["currency"]) == 3
+        and value["currency"].isalpha()
+        and value["currency"].isupper()
+    )
+
+
+def payment_purpose_for_quote(quote: Mapping[str, Any]) -> str:
+    """Payment purpose for a quote: ``"deposit"`` for a deposit plan
+    (``parameters.payment_plan == "deposit"`` or
+    ``payment.timing == "deposit_then_balance"``), else
+    ``"full_payment"``."""
+    parameters = quote.get("parameters") if isinstance(quote, Mapping) else None
+    payment = quote.get("payment") if isinstance(quote, Mapping) else None
+    plan = parameters.get("payment_plan") if isinstance(parameters, Mapping) else None
+    timing = payment.get("timing") if isinstance(payment, Mapping) else None
+    return "deposit" if plan == "deposit" or timing == "deposit_then_balance" else "full_payment"
+
+
+# Fields the SDK understands on the quote / payment / money objects.
+# Anything else is an unknown critical field: the business may be
+# committing the user to terms this SDK cannot see (must-ignore does
+# not extend to the money/consent core), so verification fails closed.
+# ``extensions`` remains the sanctioned place for extra data.
+_QUOTE_FIELDS = {
+    "quote_id", "capability_id", "business", "status", "issued_at",
+    "expires_at", "parameters", "price", "line_items", "taxes_included",
+    "commitment_hash", "terms", "hold", "data_required", "payment",
+    "approval_requirement", "signature", "extensions", "protocol_version",
+    "capability_version", "capability_hash",
+}
+_PAYMENT_FIELDS = {"required", "methods", "amount_cap", "timing"}
+_MONEY_FIELDS = {"amount_minor", "currency"}
+
+
+def quote_terms_violation(quote: Any) -> Optional[str]:
+    """Cycle-2 quote-terms policy, checked on every quote before it is
+    presented or approved. Returns a violation reason, or None.
+
+    - Unknown critical fields on the quote, payment, or price/cap
+      money objects are refused (fail closed).
+    - ``approval_requirement == "none"`` combined with a positive
+      price, a positive cap, or ``payment.required`` is a silent
+      commitment -- the business claims no approval is needed while
+      money would move -- and is refused. (``"none"`` is only for
+      genuinely free/no-payment quotes.)
+    - The canonical cap ``quote.payment.amount_cap`` must be present,
+      in the price currency, and at least the price.
+    """
+    if not isinstance(quote, Mapping):
+        return "quote is not an object"
+    unknown = sorted(set(quote) - _QUOTE_FIELDS)
+    if unknown:
+        return f"quote carries unknown critical field(s): {', '.join(unknown)}"
+    payment = quote.get("payment")
+    if not isinstance(payment, Mapping):
+        return "quote.payment is missing"
+    unknown = sorted(set(payment) - _PAYMENT_FIELDS)
+    if unknown:
+        return f"quote.payment carries unknown critical field(s): {', '.join(unknown)}"
+    for label, money in (("price", quote.get("price")),
+                         ("payment.amount_cap", payment.get("amount_cap"))):
+        if isinstance(money, Mapping):
+            unknown = sorted(set(money) - _MONEY_FIELDS)
+            if unknown:
+                return f"quote.{label} carries unknown critical field(s): {', '.join(unknown)}"
+        if not _is_money(money):
+            return f"quote.{label} is not valid money (integer minor units + ISO currency)"
+    price, cap = quote["price"], payment["amount_cap"]
+    if cap["currency"] != price["currency"]:
+        return (
+            f"quote payment amount_cap currency {cap['currency']} does not "
+            f"match price currency {price['currency']}"
+        )
+    if cap["amount_minor"] < price["amount_minor"]:
+        return (
+            f"quote payment amount_cap {cap['amount_minor']} is below the "
+            f"price {price['amount_minor']} {price['currency']}"
+        )
+    if quote.get("approval_requirement") not in ("none", "user_approval", "strong_approval"):
+        return f"quote approval_requirement {quote.get('approval_requirement')!r} is not recognized"
+    if quote["approval_requirement"] == "none" and (
+        price["amount_minor"] > 0 or cap["amount_minor"] > 0
+        or payment.get("required") is True
+    ):
+        return (
+            'quote claims approval_requirement "none" but carries a '
+            "price/cap or requires payment (silent commitment); refusing"
+        )
+    return None
+
+
+def _is_loopback_host(hostname: Optional[str]) -> bool:
+    """Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1."""
+    host = (hostname or "").lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost") or host == "::1":
+        return True
+    parts = host.split(".")
+    return len(parts) == 4 and parts[0] == "127" and all(p.isdigit() for p in parts)
+
+
+def _origin(parsed: urllib.parse.ParseResult) -> tuple:
+    """(scheme, hostname, effective port) origin tuple for a parsed URL."""
+    try:
+        port = parsed.port
+    except ValueError:
+        raise BapVerificationError(f"invalid port in URL: {parsed.geturl()}") from None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return (parsed.scheme, (parsed.hostname or "").lower(), port)
+
+
+def _validate_base_url(base_url: str) -> urllib.parse.ParseResult:
+    """Validate the configured business base URL.
+
+    http(s) only, no embedded credentials, no query/fragment, and https
+    unless the host is loopback (local development). Raises
+    BapVerificationError -- a base the SDK cannot safely talk to is a
+    trust failure, not a transport error.
+    """
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise BapVerificationError(f"base_url is not a valid http(s) URL: {base_url}")
+    if parsed.username or parsed.password:
+        raise BapVerificationError(
+            "base_url must not contain credentials; use headers instead"
+        )
+    if parsed.query or parsed.fragment:
+        raise BapVerificationError("base_url must not contain a query string or fragment")
+    _origin(parsed)  # surface an invalid port now, not mid-lifecycle
+    if not _is_loopback_host(parsed.hostname) and parsed.scheme != "https":
+        raise BapVerificationError(
+            "base_url must use https for a non-loopback business "
+            f"(got {parsed.scheme}://{parsed.netloc}); http is only "
+            "accepted for loopback development bases"
+        )
+    return parsed
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects instead of following them.
+
+    urllib's default redirect handling copies request headers -- including
+    Authorization -- onto the redirected request, so following a 3xx
+    could send auth cross-origin. BAP endpoints are same-origin by
+    containment; a redirect is a misconfiguration or an attack.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise BapVerificationError(
+            f"refusing redirect from {req.full_url} to {newurl}; "
+            "auth is never sent cross-origin"
+        )
+
+
 class BapClient:
     """Client for one business, identified by its base URL.
 
     ``base_url`` is the business origin, e.g. ``https://bistro.example``
     (discovery is fetched from ``/.well-known/business-agent.json``).
-    A fresh ephemeral agent keypair is generated unless ``keypair`` is
-    supplied; ``pseudonymous_id`` defaults to a random pairwise ID --
-    never send raw user identity.
+    Non-loopback bases must use https (http is accepted only for
+    loopback development, e.g. ``http://127.0.0.1:8787``); discovery
+    endpoints must be same-origin with the base, and auth headers are
+    never sent cross-origin. A fresh ephemeral agent keypair is
+    generated unless ``keypair`` is supplied; ``pseudonymous_id``
+    defaults to a random pairwise ID -- never send raw user identity.
     """
 
     def __init__(
@@ -183,6 +360,7 @@ class BapClient:
         timeout: float = 10.0,
         headers: Optional[Mapping[str, str]] = None,
     ):
+        self._base = _validate_base_url(base_url)
         self.base_url = base_url.rstrip("/")
         self.keypair = keypair or Ed25519KeyPair.generate()
         self.agent_key_id = agent_key_id
@@ -198,10 +376,29 @@ class BapClient:
         self._capabilities_url: Optional[str] = None
         self._actions_url: Optional[str] = None
         self._quote_hashes: dict[str, dict] = {}
+        # Approver remembered from approve() so cancel()/dispute() can
+        # sign the ownership proof for the same approver: by approval,
+        # then by receipt once execute() maps it, plus most recent.
+        self._approver_by_approval: dict[str, dict] = {}
+        self._approver_by_receipt: dict[str, dict] = {}
+        self._last_approver: Optional[dict] = None
+        # Signed cancel/dispute bodies by (action, receipt, key),
+        # resent byte-identically on idempotent replay.
+        self._receipt_action_bodies: dict[tuple, dict] = {}
 
     # -- transport ---------------------------------------------------------
 
     def _request(self, method: str, url: str, body: Optional[Mapping[str, Any]] = None) -> Any:
+        # Defense in depth: requests (and therefore any Authorization
+        # header) go to the configured base origin only, and redirects
+        # are refused rather than followed to another origin.
+        target = urllib.parse.urlparse(url)
+        if _origin(target) != _origin(self._base):
+            raise BapVerificationError(
+                f"refusing cross-origin BAP request to {target.scheme}://{target.netloc}; "
+                f"only {self._base.scheme}://{self._base.netloc} is allowed and "
+                "auth is never sent cross-origin"
+            )
         request = urllib.request.Request(
             url,
             method=method,
@@ -209,8 +406,9 @@ class BapClient:
             headers={"content-type": "application/json", "accept": "application/json",
                      **self.headers},
         )
+        opener = urllib.request.build_opener(_RefuseRedirects())
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with opener.open(request, timeout=self.timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             raw = err.read().decode("utf-8", "replace")
@@ -221,23 +419,48 @@ class BapClient:
             raise BapError(err.code, parsed) from None
 
     def _resolve_endpoint(self, endpoint_url: str) -> str:
-        """Map a discovery endpoint URL onto the connected base.
+        """Resolve a discovery endpoint with endpoint-origin containment.
 
-        Discovery URLs are canonical https URLs. When connected to a
-        loopback base (local development / reference server) whose
-        origin differs, only the pathname is used. Otherwise the
-        endpoint URL is used verbatim (relative URLs resolve against
-        the base).
+        A (signed) discovery document must not redirect this client --
+        or its auth headers -- to another origin:
+
+        - Non-loopback base: the endpoint must be https and same-origin
+          with the base (scheme + host + port). Cross-origin, subdomain,
+          other-port, http-downgrade, credentialed, and non-http(s)
+          endpoints raise BapVerificationError. Relative endpoints
+          resolve against the base and are same-origin.
+        - Loopback dev exception: discovery documents carry canonical
+          https endpoint URLs naming the public host even for a local
+          business, so only the pathname+query is taken and the request
+          is rewritten onto the configured base (same host/port/scheme).
+          The named host is never contacted.
         """
+        if not isinstance(endpoint_url, str) or not endpoint_url:
+            raise BapVerificationError("discovery endpoint is missing or not a string")
         absolute = urllib.parse.urljoin(self.base_url + "/", endpoint_url)
-        base = urllib.parse.urlparse(self.base_url)
         target = urllib.parse.urlparse(absolute)
-        loopback = base.hostname in ("127.0.0.1", "localhost", "::1")
-        if loopback and (target.scheme, target.netloc) != (base.scheme, base.netloc):
-            return urllib.parse.urlunparse(
-                (base.scheme, base.netloc, target.path, "", target.query, "")
+        if target.scheme not in ("http", "https") or not target.hostname:
+            raise BapVerificationError(
+                f"refusing discovery endpoint with non-http(s) scheme: {endpoint_url}"
             )
-        return absolute
+        if target.username or target.password:
+            raise BapVerificationError(
+                f"refusing credentialed discovery endpoint: {target.scheme}://{target.netloc}"
+            )
+        if _origin(target) == _origin(self._base):
+            return urllib.parse.urlunparse(target._replace(fragment=""))
+        if _is_loopback_host(self._base.hostname):
+            return urllib.parse.urlunparse(
+                (self._base.scheme, self._base.netloc, target.path, "", target.query, "")
+            )
+        if target.scheme != "https":
+            raise BapVerificationError(
+                f"refusing non-https discovery endpoint for a non-loopback business: {endpoint_url}"
+            )
+        raise BapVerificationError(
+            f"refusing cross-origin discovery endpoint {target.scheme}://{target.netloc}: "
+            f"endpoints must be same-origin with base_url ({self._base.scheme}://{self._base.netloc})"
+        )
 
     # -- verification --------------------------------------------------------
 
@@ -314,9 +537,23 @@ class BapClient:
         """List the business's typed capabilities."""
         self._ensure_discovered()
         result = self._request("GET", self._capabilities_url)
-        if isinstance(result, Mapping):
-            return list(result.get("capabilities") or [])
-        return list(result)
+        caps = list(result.get("capabilities") or []) if isinstance(result, Mapping) else list(result)
+        # Cycle 4: capabilities endpoint is unsigned; signed discovery binds
+        # each capability's semantics hash. Refuse on any mismatch.
+        for listed in (self.discovery or {}).get("capabilities") or []:
+            served = next((c for c in caps if isinstance(c, Mapping)
+                           and c.get("capability_id") == listed.get("capability_id")), None)
+            if served is None:
+                raise BapVerificationError(
+                    f"discovery lists capability {listed.get('capability_id')} "
+                    "but the capabilities endpoint does not serve it")
+            if (served.get("version") != listed.get("version")
+                    or not hashes_equal(served.get("capability_hash"), listed.get("capability_hash"))
+                    or not hashes_equal(capability_hash(served), listed.get("capability_hash"))):
+                raise BapVerificationError(
+                    f"capability {listed.get('capability_id')} semantics hash does not "
+                    "match signed discovery; refusing to transact")
+        return caps
 
     def quote(self, capability_id: str, parameters: Mapping[str, Any]) -> dict:
         """Request a binding quote; verifies hash and signature."""
@@ -324,7 +561,7 @@ class BapClient:
         quote = self._request(
             "POST",
             f"{self._actions_url}/quote",
-            {"capability_id": capability_id, "parameters": dict(parameters)},
+            {"capability_id": capability_id, "parameters": dict(parameters), "protocol_version": "0.1"},
         )
         self._verify_quote(quote)
         return quote
@@ -337,6 +574,25 @@ class BapClient:
                 "quote commitment_hash does not recompute from the quote contents"
             )
         self._verify_business_doc(quote, "quote", "quote")
+        expires = _parse_iso(quote.get("expires_at"))
+        if expires is None or expires < datetime.now(timezone.utc):
+            raise BapVerificationError(
+                f"quote {quote.get('quote_id')} expired at {quote.get('expires_at')}"
+            )
+        violation = quote_terms_violation(quote)
+        if violation is not None:
+            raise BapVerificationError(violation)
+        if quote.get("protocol_version") not in (None, "0.1"):
+            raise BapVerificationError(
+                f"quote protocol_version {quote.get('protocol_version')} is not supported")
+        listed = next((c for c in (self.discovery or {}).get("capabilities") or []
+                       if c.get("capability_id") == quote.get("capability_id")), None)
+        if listed is not None and (
+                not hashes_equal(quote.get("capability_hash"), listed.get("capability_hash"))
+                or quote.get("capability_version") != listed.get("version")):
+            raise BapVerificationError(
+                "quote capability_hash/version does not match signed discovery; "
+                "capability semantics changed since discovery")
         if quote.get("quote_id"):
             self._quote_hashes[quote["quote_id"]] = quote["commitment_hash"]
 
@@ -349,6 +605,8 @@ class BapClient:
         scope: Optional[Mapping[str, Any]] = None,
         payment_authorization: Optional[Mapping[str, Any]] = None,
         approval_method: str = "explicit_confirmation",
+        signer: Optional[Mapping[str, Any]] = None,
+        mandate: Optional[Mapping[str, Any]] = None,
         purpose: Optional[str] = None,
         data_fields_consented: Optional[list] = None,
         expires_at: Optional[str] = None,
@@ -359,10 +617,15 @@ class BapClient:
         it is the hash your approval surface showed the user. If it does
         not equal the verified quote's hash, nothing is signed or sent.
 
-        ``payment_authorization``, when given, may omit
-        ``commitment_hash``/``amount_cap`` (filled from the verified
-        quote); if present they must match. Token references only --
-        never raw payment credentials.
+        The canonical cap is ``quote.payment.amount_cap``:
+        ``scope.max_amount`` and the payment ``amount_cap`` must each
+        exactly equal it; a supplied cap that differs raises
+        :class:`BapVerificationError`. ``payment_authorization``, when
+        given, may omit the binding fields (``commitment_hash``,
+        ``amount_cap``, ``quote_id``, ``business``, ``payer``,
+        ``purpose``, ``valid_until`` -- filled from the verified
+        quote/approver); if present they must match. Token references
+        only -- never raw payment credentials.
         """
         self._ensure_discovered()
         self._verify_quote(quote)
@@ -370,7 +633,30 @@ class BapClient:
             raise BapVerificationError(
                 "explicit commitment_hash does not match the quote; refusing to approve"
             )
-        price = quote.get("price")
+        if expires_at and expires_at != quote["expires_at"]:
+            raise BapVerificationError(
+                "expires_at must equal the quote expires_at "
+                "(payment valid_until is bound to it)"
+            )
+        cap = copy.deepcopy(quote["payment"]["amount_cap"])
+        approver_doc = dict(approver) if approver else {
+            "type": "user",
+            "pseudonymous_id": self.pseudonymous_id,
+            "platform": self.platform,
+        }
+        scope_doc = dict(scope) if scope else {}
+        if "max_amount" in scope_doc and not money_equal(scope_doc["max_amount"], cap):
+            raise BapVerificationError(
+                "scope.max_amount must exactly equal the quote payment "
+                f"amount_cap {cap['amount_minor']} {cap['currency']}"
+            )
+        scope_doc["max_amount"] = cap
+        scope_doc.setdefault(
+            "data_fields_consented",
+            data_fields_consented or ["user.pseudonymous_id"],
+        )
+        if purpose and "purpose" not in scope_doc:
+            scope_doc["purpose"] = purpose
         payment = None
         if payment_authorization is not None:
             payment = dict(payment_authorization)
@@ -380,31 +666,43 @@ class BapClient:
                 raise BapVerificationError(
                     "payment_authorization is bound to a different commitment_hash"
                 )
-            payment.setdefault("commitment_hash", dict(commitment_hash))
-            payment.setdefault("amount_cap", price)
+            binding = {
+                "amount_cap": cap,
+                "quote_id": quote["quote_id"],
+                "business": copy.deepcopy(quote["business"]),
+                "payer": {
+                    "pseudonymous_id": approver_doc["pseudonymous_id"],
+                    "platform": approver_doc["platform"],
+                },
+                "purpose": payment_purpose_for_quote(quote),
+                "valid_until": quote["expires_at"],
+            }
+            for field, expected in binding.items():
+                if field in payment and payment[field] != expected:
+                    raise BapVerificationError(
+                        f"payment_authorization {field} does not match the "
+                        "quote/approver binding; refusing to approve"
+                    )
+                payment[field] = expected
+            payment["commitment_hash"] = dict(commitment_hash)
             payment.setdefault("status", "authorized")
         approval = sign_document(
             {
+                "protocol_version": "0.1",
                 "approval_id": str(uuid.uuid4()),
                 "quote_id": quote["quote_id"],
                 "capability_id": quote["capability_id"],
+                "business": copy.deepcopy(quote["business"]),
                 "commitment_hash": dict(commitment_hash),
-                "approver": dict(approver) if approver else {
-                    "type": "user",
-                    "pseudonymous_id": self.pseudonymous_id,
-                    "platform": self.platform,
-                },
+                "approver": approver_doc,
                 "approved_at": _now_iso(),
                 "expires_at": expires_at or quote["expires_at"],
                 "single_use": True,
                 "nonce": f"nonce-{uuid.uuid4()}",
-                "scope": dict(scope) if scope else {
-                    "max_amount": price,
-                    "data_fields_consented": data_fields_consented
-                    or ["user.pseudonymous_id"],
-                    **({"purpose": purpose} if purpose else {}),
-                },
+                "scope": scope_doc,
                 "approval_method": approval_method,
+                **({"signer": dict(signer)} if signer is not None else {}),
+                **({"mandate": copy.deepcopy(dict(mandate))} if mandate is not None else {}),
                 **({"payment_authorization": payment} if payment is not None else {}),
                 "extensions": {
                     "org.businessagentprotocol.reference": {
@@ -422,6 +720,8 @@ class BapClient:
             raise BapVerificationError("recorded approval is bound to a different commitment_hash")
         if not verify_document(recorded, self.keypair.public_key_b64url):
             raise BapVerificationError("recorded approval signature does not verify")
+        self._approver_by_approval[approval["approval_id"]] = approver_doc
+        self._last_approver = approver_doc
         return dict(recorded)
 
     def execute(
@@ -444,6 +744,9 @@ class BapClient:
             },
         )
         self._verify_receipt(receipt, expected_commitment_hash or self._quote_hashes.get(quote_id))
+        approver = self._approver_by_approval.get(approval_id)
+        if approver is not None and isinstance(receipt, Mapping):
+            self._approver_by_receipt[receipt["receipt_id"]] = approver
         return receipt
 
     def _verify_receipt(self, receipt: Any, expected_hash: Optional[Mapping[str, Any]]) -> None:
@@ -467,33 +770,125 @@ class BapClient:
         return receipt
 
     def status(self, receipt_id: str) -> dict:
-        """Follow-up status; verifies any signed lifecycle events."""
+        """Follow-up status; verifies every lifecycle event signature.
+
+        Event signature is REQUIRED (EVENTS-AND-LIFECYCLE.md section 2):
+        an unsigned event is rejected, never passed through unverified.
+        """
         self._ensure_discovered()
         status = self._request(
             "GET", f"{self._actions_url}/status/{urllib.parse.quote(receipt_id, safe='')}"
         )
         if isinstance(status, Mapping):
             for event in status.get("lifecycle_events") or []:
-                # Archival policy; unsigned events pass through
-                # unverified (event signature is optional in schema).
-                if isinstance(event, Mapping) and event.get("signature"):
-                    self._verify_business_doc(
-                        event,
-                        f"lifecycle event {event.get('event_type')}",
-                        "lifecycle",
+                if not isinstance(event, Mapping) or not event.get("signature"):
+                    raise BapVerificationError(
+                        "lifecycle event "
+                        f"{event.get('event_type') if isinstance(event, Mapping) else '?'}"
+                        " is unsigned; event signature is required"
                     )
+                self._verify_business_doc(
+                    event,
+                    f"lifecycle event {event.get('event_type')}",
+                    "lifecycle",
+                )
         return status
 
-    def cancel(self, receipt_id: str, *, idempotency_key: Optional[str] = None) -> dict:
-        """Cancel idempotently; verifies the signed cancellation receipt."""
+    def _receipt_action_body(
+        self,
+        action: str,
+        receipt_id: str,
+        idempotency_key: Optional[str],
+        approver: Optional[Mapping[str, Any]],
+        reason: Optional[str],
+        description: Optional[str] = None,
+    ) -> dict:
+        """Signed cancel/dispute ownership body (cached for
+        byte-identical idempotent replay). Approver resolution:
+        explicit argument, then the approver stored for this
+        receipt/approval, then the most recent from approve(); with
+        none of those there is no ownership proof to sign, so this
+        raises."""
+        key = idempotency_key or f"{action}_{receipt_id}"
+        cache_key = (action, receipt_id, key)
+        cached = self._receipt_action_bodies.get(cache_key)
+        if cached is not None:
+            return cached
+        resolved = (
+            dict(approver) if approver
+            else self._approver_by_receipt.get(receipt_id) or self._last_approver
+        )
+        if not resolved or not resolved.get("pseudonymous_id") or not resolved.get("platform"):
+            raise BapVerificationError(
+                f"{action} requires the approver who approved this receipt to "
+                "sign the ownership proof; this client has none stored from "
+                "approve(), so pass approver explicitly"
+            )
+        body = sign_document(
+            {
+                "protocol_version": "0.1",
+                "receipt_id": receipt_id,
+                "idempotency_key": key,
+                "action": action,
+                "requester": {
+                    "type": "user",
+                    "pseudonymous_id": resolved["pseudonymous_id"],
+                    "platform": resolved["platform"],
+                },
+                "nonce": f"nonce-{uuid.uuid4()}",
+                "requested_at": _now_iso(),
+                **({"reason": reason} if reason else {}),
+                **({"description": description} if description else {}),
+                "extensions": {
+                    "org.businessagentprotocol.reference": {
+                        "agent_signing_key": self.keypair.signing_key(self.agent_key_id)
+                    }
+                },
+            },
+            self.keypair,
+            self.agent_key_id,
+        )
+        self._receipt_action_bodies[cache_key] = body
+        return body
+
+    def cancel(
+        self,
+        receipt_id: str,
+        idempotency_key: Optional[str] = None,
+        approver: Optional[Mapping[str, Any]] = None,
+        *,
+        reason: Optional[str] = None,
+    ) -> dict:
+        """Cancel with a signed ownership proof (same agent key and
+        approver as the approval; taken from approve()/execute() when
+        stored, else pass ``approver``). Idempotent; verifies the
+        signed cancellation receipt."""
         self._ensure_discovered()
         cancellation = self._request(
             "POST",
             f"{self._actions_url}/cancel",
-            {
-                "receipt_id": receipt_id,
-                "idempotency_key": idempotency_key or f"cancel_{uuid.uuid4()}",
-            },
+            self._receipt_action_body("cancel", receipt_id, idempotency_key, approver, reason),
         )
         self._verify_receipt(cancellation, None)
         return cancellation
+
+    def dispute(
+        self,
+        receipt_id: str,
+        idempotency_key: Optional[str] = None,
+        approver: Optional[Mapping[str, Any]] = None,
+        *,
+        reason: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> dict:
+        """Open a dispute with a signed ownership proof (see
+        :meth:`cancel`). Returns the dispute response/evidence bundle;
+        verify its signed contents before relying on them."""
+        self._ensure_discovered()
+        return self._request(
+            "POST",
+            f"{self._actions_url}/dispute",
+            self._receipt_action_body(
+                "dispute", receipt_id, idempotency_key, approver, reason, description
+            ),
+        )

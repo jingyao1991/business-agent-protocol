@@ -8,6 +8,8 @@ See sdk/python/README.md for a quickstart.
 from .canonical import (
     canonical_json,
     canonicalize,
+    CAPABILITY_SEMANTIC_FIELDS,
+    capability_hash,
     commitment_hash,
     hashes_equal,
     sha256_hash,
@@ -20,6 +22,9 @@ from .client import (
     BapVerificationError,
     is_key_usable_for_document,
     key_policy_violation,
+    money_equal,
+    payment_purpose_for_quote,
+    quote_terms_violation,
 )
 from .ed25519 import (
     USING_CRYPTOGRAPHY,
@@ -43,6 +48,8 @@ __all__ = [
     "b64url_encode",
     "canonical_json",
     "canonicalize",
+    "capability_hash",
+    "CAPABILITY_SEMANTIC_FIELDS",
     "commitment_hash",
     "ed25519_sign",
     "ed25519_verify",
@@ -50,6 +57,9 @@ __all__ = [
     "hashes_equal",
     "is_key_usable_for_document",
     "key_policy_violation",
+    "money_equal",
+    "payment_purpose_for_quote",
+    "quote_terms_violation",
     "sha256_hash",
     "sign_document",
     "verify_document",
