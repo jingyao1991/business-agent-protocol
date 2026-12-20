@@ -58,6 +58,11 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
 - [Contributing](CONTRIBUTING.md): how to implement, report ambiguity, or
   become a design partner.
 - [Launch announcement draft](docs/ANNOUNCE.md)
+- [Conformance by binding](docs/CONFORMANCE-BY-BINDING.md): checklist per
+  binding (Poppy, A2A, MCP, UCP, BAP core) and test plan vs public
+  upstream validators (not yet run — claim self-tested only).
+- [Standards watchlist](docs/WATCHLIST.md): Poppy 1.1/payments, A2A 1.1,
+  UCP next release, IETF agentproto, foundation moves, with re-check dates.
 
 ## Implementation
 

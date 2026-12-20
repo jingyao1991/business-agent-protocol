@@ -11,7 +11,7 @@ browser.**
 > Started 2026-12-19. There are **no adopters yet** and the spec will change.
 > What exists today: a core spec draft, research, JSON Schemas (validated
 > 17/17), a TypeScript reference implementation (business server + agent
-> client), an independent conformance validator passing 30/30 checks
+> client), an independent conformance validator passing 31/31 checks
 > at L4 against it (live responses validated 38/38 against the schemas),
 > TypeScript and Python SDKs, an agent-executable implementation kit,
 > PAP/MCP adapters, and a verified-registry prototype with signed,
@@ -296,6 +296,8 @@ right now.
 | [research/](research/) | PAP deep dive, market landscape, adoption strategy |
 | [ROADMAP.md](ROADMAP.md) | Thesis, wedge, build sequence, risks |
 | [docs/ANNOUNCE.md](docs/ANNOUNCE.md) | Draft launch announcement |
+| [docs/CONFORMANCE-BY-BINDING.md](docs/CONFORMANCE-BY-BINDING.md) | Per-binding conformance checklist (Poppy/A2A/MCP/UCP/BAP core) + upstream validator test plan |
+| [docs/WATCHLIST.md](docs/WATCHLIST.md) | Upstream standards watchlist with re-check dates (Poppy 1.1/payments, A2A 1.1, UCP, IETF agentproto, foundations) |
 | [llms.txt](llms.txt) | Compact protocol summary for agents |
 
 ## Status
@@ -303,7 +305,7 @@ right now.
 - **Draft 0.1, published for discussion.** Core spec, positioning, and
   research are in this repo, along with validated JSON Schemas, a
   TypeScript reference implementation, a conformance validator
-  (30/30 at L4 against the reference server), TypeScript/Python SDKs,
+  (31/31 at L4 against the reference server), TypeScript/Python SDKs,
   an implementation kit, PAP/MCP adapters, and a verified-registry
   prototype. SDKs are not yet published to npm/PyPI, and the registry
   is a prototype (in-memory store), not a hosted service.
