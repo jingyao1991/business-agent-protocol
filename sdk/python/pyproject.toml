@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "business-agent-protocol"
+version = "0.1.0"
+description = "Python SDK for the Business Agent Protocol: stdlib-only personal-agent client, canonicalization, commitment hashing, and Ed25519 signing/verification"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+keywords = ["business-agent-protocol", "agents", "protocol", "ed25519"]
+# No runtime dependencies: the SDK is stdlib-only by default.
+dependencies = []
+
+[project.optional-dependencies]
+# Recommended for production signing: audited, constant-time Ed25519
+# instead of the bundled pure-Python fallback.
+crypto = ["cryptography>=42"]
+
+[project.urls]
+Homepage = "https://github.com/jingyao1991/business-agent-protocol"
+
+[tool.setuptools.packages.find]
+where = ["src"]
