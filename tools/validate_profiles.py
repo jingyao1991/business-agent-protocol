@@ -36,6 +36,23 @@ def canonical(value):
                       ensure_ascii=False)
 
 
+# First-vertical completeness (fundamentals brief): service catalog,
+# availability, booking create/change/cancel, quote request, handoff.
+REQUIRED_CAPABILITIES = {
+    "appointments": {
+        "appointment.list_services", "appointment.search_availability",
+        "appointment.reserve", "appointment.reschedule",
+        "appointment.cancel", "appointment.status",
+        "appointment.request_quote", "appointment.request_handoff",
+    },
+}
+# Anonymous read capabilities must demand no user data / no approval;
+# committing capabilities must require approval + binding quote.
+ANONYMOUS = {"appointment.list_services", "appointment.search_availability"}
+COMMITTING = {"appointment.reserve", "appointment.reschedule",
+              "appointment.cancel", "appointment.request_quote"}
+
+
 def check(validator, instance, label):
     errors = sorted(validator.iter_errors(instance),
                     key=lambda e: list(e.absolute_path))
@@ -100,6 +117,39 @@ def main():
                     print(f"FAIL {profile.name} capability "
                           f"{cap.get('capability_id')} does not declare "
                           f"vertical_profiles=[{profile.name}]")
+                    failures += 1
+
+        required = REQUIRED_CAPABILITIES.get(profile.name, set())
+        if required:
+            total += 1
+            missing = sorted(required - set(cap_ids))
+            if missing:
+                print(f"FAIL {profile.name} missing required capabilities {missing}")
+                failures += 1
+            else:
+                print(f"PASS {profile.name} complete capability set "
+                      f"({len(required)} required, brief coverage)")
+            caps_by_id = {}
+            if caps_file.is_file():
+                caps_by_id = {c.get("capability_id"): c
+                              for c in load_json(caps_file)
+                              if isinstance(c, dict)}
+            for cid in sorted(ANONYMOUS & required):
+                total += 1
+                cap = caps_by_id.get(cid, {})
+                if cap.get("approval_requirement") == "none" and not cap.get("data_required"):
+                    print(f"PASS {cid} anonymous (no approval, no user data)")
+                else:
+                    print(f"FAIL {cid} must be approval-free with empty data_required")
+                    failures += 1
+            for cid in sorted(COMMITTING & required):
+                total += 1
+                cap = caps_by_id.get(cid, {})
+                if (cap.get("approval_requirement") not in (None, "none")
+                        and (cap.get("commitment") or {}).get("binding_quote")):
+                    print(f"PASS {cid} committing (approval + binding quote)")
+                else:
+                    print(f"FAIL {cid} must require approval and a binding quote")
                     failures += 1
 
         quote_file = profile / "quote.example.json"
