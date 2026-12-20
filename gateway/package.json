@@ -1,1 +1,15 @@
-{"description":"Multi-tenant hosted BAP gateway prototype: brands onboard once, personal agents discover and transact via the Business Agent Protocol.","engines":{"node":">=18"},"name":"business-agent-protocol-gateway","private":true,"scripts":{"demo":"node demo.mjs","start":"node server.mjs","test":"node test.mjs && node domain-control.test.mjs"},"type":"module","version":"0.1.0"}
+{
+  "description": "Multi-tenant hosted BAP gateway prototype: brands onboard once, personal agents discover and transact via the Business Agent Protocol.",
+  "engines": {
+    "node": ">=18"
+  },
+  "name": "business-agent-protocol-gateway",
+  "private": true,
+  "scripts": {
+    "demo": "node demo.mjs",
+    "start": "node server.mjs",
+    "test": "node test.mjs && node domain-control.test.mjs && node outbound.test.mjs"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
