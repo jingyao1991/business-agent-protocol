@@ -56,7 +56,9 @@ await new Promise((resolve) => receiver.listen(0, "127.0.0.1", resolve));
 const webhookUrl = `http://127.0.0.1:${receiver.address().port}/orders`;
 
 const server = spawn(process.execPath, [join(here, "server.mjs")], {
-  env: { ...process.env, PORT: "0", GATEWAY_ADMIN_TOKEN: ADMIN_TOKEN },
+  // Fixture brands use example.com domains they cannot prove control of:
+  // explicit dev mode (production proof flow: domain-control.test.mjs).
+  env: { ...process.env, PORT: "0", GATEWAY_ADMIN_TOKEN: ADMIN_TOKEN, GATEWAY_DEV_MODE: "1" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let base;

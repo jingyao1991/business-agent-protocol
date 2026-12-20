@@ -109,15 +109,45 @@ cd gateway
 node demo.mjs    # narrated: onboard 2 beauty brands, Muse discovers + buys
 node test.mjs    # 43 checks: onboarding, discovery, purchase, isolation,
                  # wrong-hash rejection, webhooks, suspension
+node domain-control.test.mjs
+                 # 44 checks: production domain proof (DNS TXT + well-known),
+                 # dev-mode gate, replay/expiry/attempts, restart, migration
 PORT=8792 GATEWAY_ADMIN_TOKEN=secret node server.mjs
 ```
 
-Onboard a brand:
+Production is the default: onboarding requires domain-control proof
+(`docs/GATEWAY.md` §4.8). Issue a challenge, publish the token, verify,
+then onboard with the challenge id:
+
+```bash
+# 1. Issue (token shown once; only its hash is stored)
+curl -X POST localhost:8792/admin/domain-challenges \
+  -H 'x-admin-token: <admin-token>' -H 'content-type: application/json' \
+  -d '{"domain":"brand.example","method":"dns_txt"}'
+#    -> publish TXT _business-agent-challenge.brand.example =
+#       business-agent-domain-verification=<token>
+#       (or method well_known: serve that value at
+#        https://brand.example/.well-known/business-agent-challenge.txt)
+# 2. Verify
+curl -X POST localhost:8792/admin/domain-challenges/<challenge_id>/verify \
+  -H 'x-admin-token: <admin-token>' -H 'content-type: application/json' -d '{}'
+# 3. Onboard with "domain_challenge_id":"<challenge_id>" (consumed atomically)
+```
+
+Local demos/fixtures with fictional domains use the explicit bypass
+`GATEWAY_DEV_MODE=1` (refused under `NODE_ENV=production`; dev tenants are
+marked unverified and carry no verification claim). Tests inject evidence
+via the mock resolver (`GATEWAY_DOMAIN_VERIFICATION_MOCK=1` +
+`GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE`, re-read per verification; also
+refused under `NODE_ENV=production`).
+
+Onboard a brand (production shape; add the verified challenge id):
 
 ```bash
 curl -X POST localhost:8792/admin/brands \
   -H 'x-admin-token: secret' -H 'content-type: application/json' -d '{
   "domain": "lumiere-skin.example.com",
+  "domain_challenge_id": "<verified-challenge-id>",
   "name": "Lumière Skin",
   "webhook_url": "https://lumiere-skin.example.com/hooks/orders",
   "catalog": [
@@ -139,9 +169,13 @@ node ../conformance/validate.mjs \
 
 | Route | Who | What |
 |---|---|---|
-| `POST /admin/brands` | operator | Onboard `{domain, name, catalog[], webhook_url?, …}` → tenant + delegated key |
+| `POST /admin/domain-challenges` | operator | Issue domain-control challenge `{domain, method: dns_txt\|well_known}` → token (once) + publish instructions |
+| `POST /admin/domain-challenges/:id/verify` | operator | Resolve DNS TXT / fetch well-known file; mark verified (or attach to existing unverified tenant) |
+| `POST /admin/brands` | operator | Onboard `{domain, domain_challenge_id, name, catalog[], webhook_url?, …}` → tenant + delegated key (challenge consumed; proof required outside explicit dev mode) |
 | `GET /admin/brands` · `GET /admin/brands/:domain` | operator | List / inspect tenants (catalog, inventory, orders) |
-| `GET /admin/brands/:domain/webhooks` | operator | Order webhook log (payload, status, attempts) |
+| `GET /admin/brands/:domain/webhooks` | operator | Order webhook log (payload, status, attempts, history) |
+| `GET /admin/brands/:domain/webhooks/dead-letter` | operator | Dead-lettered webhooks awaiting redrive |
+| `POST /admin/brands/:domain/webhooks/:event_id/redrive` | operator | Redrive a dead-lettered webhook (fresh attempt budget) |
 | `POST /admin/brands/:domain/suspend` · `/activate` | operator | Remove / restore a brand from discovery + actions |
 | `GET /discover?capability=&action_type=&profile=&q=` | agents | Registry-style directory of hosted brands |
 | `GET /brands/:domain/.well-known/business-agent.json` | agents | Signed discovery (brand identity, delegated key) |
@@ -152,8 +186,8 @@ node ../conformance/validate.mjs \
 | `POST …/cancel` · `…/dispute` · `…/support` | agents | Refund+restock; evidence bundle; support ticket |
 | `GET /brands/:domain/` | humans | Mini storefront from the same catalog |
 
-Admin routes require `x-admin-token` when `GATEWAY_ADMIN_TOKEN` is set
-(always set it outside local demos). Optional brand fields: `legal_name`,
+Admin routes require `x-admin-token`; `GATEWAY_ADMIN_TOKEN` is mandatory
+outside explicit `GATEWAY_DEV_MODE=1`. Optional brand fields: `legal_name`,
 `support_email`, `vertical_profiles` (default `["retail","beauty"]`),
 `currency`, `shipping_minor`, `free_shipping_threshold_minor`,
 `cancellation_policy`, `refund_policy`.
@@ -162,16 +196,37 @@ Order webhooks (`order.created`, `order.cancelled`) are signed with the
 brand's delegated key, so the brand's systems can verify them against the
 public key from onboarding/discovery. Every order event is logged per
 brand whether or not a `webhook_url` is configured (`logged` vs
-`pending`/`delivered`/`failed`).
+`pending`/`delivered`/`dead_letter`).
+
+Delivery follows `spec/EVENTS-AND-LIFECYCLE.md` §5: at-least-once, retry
+with backoff + jitter (default schedule 1m, 5m, 30m, 2h, 6h, 24h, then
+daily ×2 — >72h before giving up), `429` + `Retry-After` honoured as a
+floor, 10s attempt timeout, byte-identical signed payload on every retry
+(receivers dedup by `event_id`; `BAP-Event-Id`/`BAP-Event-Type`/
+`BAP-Signature` headers mirror the envelope). After max attempts the entry
+is **dead-lettered** — parked in the log with full attempt history, listed
+at `GET …/webhooks/dead-letter`, and redrivable via
+`POST …/webhooks/:event_id/redrive` — never silently dropped. With
+`BAP_STATE_FILE`, attempt state persists per attempt and pending retries
+are rescheduled on startup (overdue ones fire immediately); dead-lettered
+entries stay parked across restart. Tuning: `GATEWAY_WEBHOOK_RETRY_DELAYS_MS`
+(comma list), `GATEWAY_WEBHOOK_MAX_ATTEMPTS`, `GATEWAY_WEBHOOK_TIMEOUT_MS`,
+`GATEWAY_WEBHOOK_JITTER_RATIO`. Proven by
+`conformance/webhook-retry.mjs` (18 checks, CI). Note this is the
+gateway→brand order webhook; PA-facing subscription registration/challenge
+(EVENTS §4) is not implemented here.
 
 ## Production gaps
 
 What stands between this prototype and a real gateway business:
 
-1. **Domain-control proof before delegation.** Anyone can currently claim
-   any domain. Production: DNS TXT / well-known challenge, brand
-   countersignature on the delegation, KYC/legal-entity checks, and a
-   signed delegation contract (liability, fees, termination, key handover).
+1. **Delegation authority beyond domain control.** DNS TXT / well-known
+   challenge proof is implemented (production default, §4.8 of
+   `docs/GATEWAY.md`); still missing: brand countersignature on the
+   delegation, KYC/legal-entity and trademark checks, a signed delegation
+   contract (liability, fees, termination, key handover), challenge
+   issuance rate limits/audit, reverify-by alerting, and IP-pinned
+   well-known fetching to close the DNS-rebinding TOCTOU window.
 2. **Key custody.** Ephemeral in-process keys → KMS/HSM per tenant,
    rotation/revocation per `spec/TRUST-AND-IDENTITY.md`, key-history
    retention for the dispute window, break-glass and offboarding (brand
@@ -180,8 +235,8 @@ What stands between this prototype and a real gateway business:
    (`BAP_STATE_FILE`) → durable per-tenant database storage with locking/
    multi-writer safety, compaction, backups and encryption at rest;
    quote-hold expiry jobs, idempotency retention, multi-region serving,
-   custom-domain TLS for brand endpoints. Pending webhook deliveries are
-   restored as `pending` but not redelivered on startup.
+   custom-domain TLS for brand endpoints. (Pending webhook retries do
+   resume on startup from the state file; see webhook delivery above.)
 4. **Real catalog/inventory sync.** Onboarding payload → Shopify/WooCommerce
    connectors and webhooks keeping price/inventory truthful; oversell
    protection across the brand's own storefront and agent channel.
@@ -190,8 +245,11 @@ What stands between this prototype and a real gateway business:
    commitment hash, tax calculation/remittance, shipping-rate engines.
 6. **Fulfillment loop.** Order webhook → brand fulfillment status back into
    lifecycle events (shipped/delivered), returns, address validation.
-7. **Webhook reliability.** Fire-and-forget → durable queue, retries with
-   backoff, dead-letter view, replay protection timestamps.
+7. **Webhook reliability.** Retry/backoff/DLQ/redrive/restart-resume are
+   implemented (above); production still needs a durable multi-process
+   queue, per-endpoint rate limiting/fairness, SSRF guards on webhook URLs
+   (private-IP/redirect policy), and PA subscription registration/challenge
+   with replay endpoint (EVENTS §4/§8).
 8. **Abuse & fairness.** Rate limits per agent/brand, proof-of-intent for
    scarce inventory, spam/fraud screening, suspension appeals; discovery
    ranking policy published and pay-to-rank-free.
@@ -212,5 +270,6 @@ What stands between this prototype and a real gateway business:
 
 - `server.mjs` — the gateway (zero dependencies, Node ≥ 18)
 - `demo.mjs` — narrated operator → Muse → brand demonstration
-- `test.mjs` — end-to-end test (43 checks)
+- `test.mjs` — end-to-end test (43 checks, explicit dev mode fixtures)
+- `domain-control.test.mjs` — domain-control proof test (44 checks, production mode + mock resolver)
 - `package.json` — `npm start` / `npm demo` / `npm test`

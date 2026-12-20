@@ -27,7 +27,9 @@ function verifyDoc(doc, publicKeyB64) {
 const usd = (m) => `$${(m.amount_minor / 100).toFixed(2)}`;
 
 const server = spawn(process.execPath, [join(here, "server.mjs")], {
-  env: { ...process.env, PORT: "0", GATEWAY_ADMIN_TOKEN: ADMIN_TOKEN },
+  // Demo brands are fictional example.com domains: explicit dev mode
+  // bypasses domain-control proof (production requires DNS/well-known).
+  env: { ...process.env, PORT: "0", GATEWAY_ADMIN_TOKEN: ADMIN_TOKEN, GATEWAY_DEV_MODE: "1" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 try {

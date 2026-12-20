@@ -6,10 +6,14 @@
 // BAP-speaking agent) without implementing the protocol themselves and
 // without selling through a marketplace.
 //
-//   Operator:  POST /admin/brands                  onboard a brand tenant
+//   Operator:  POST /admin/domain-challenges       issue domain-control proof
+//              POST /admin/domain-challenges/:id/verify
+//              POST /admin/brands                  onboard a brand tenant
 //              GET  /admin/brands                  list tenants
 //              GET  /admin/brands/:domain          tenant detail + inventory
 //              GET  /admin/brands/:domain/webhooks order webhook log
+//              GET  /admin/brands/:domain/webhooks/dead-letter  DLQ view
+//              POST /admin/brands/:domain/webhooks/:event_id/redrive
 //              POST /admin/brands/:domain/suspend  suspend a tenant
 //              POST /admin/brands/:domain/activate reactivate a tenant
 //   Agents:    GET  /discover?capability=&q=       registry-style discovery
@@ -33,6 +37,17 @@
 // Delegation does not transfer liability: the brand remains bound by
 // quotes/receipts issued under its delegation.
 //
+// Domain control: production is the default. A tenant may claim a domain
+// only after a single-use, expiring challenge token is observed in DNS TXT
+// at _business-agent-challenge.<domain> or in the HTTPS well-known file
+// /.well-known/business-agent-challenge.txt. Only the token hash is stored.
+// GATEWAY_DEV_MODE=1 is the explicit local/demo bypass; it is refused when
+// NODE_ENV=production, and tenants onboarded under it carry no domain-control
+// verification claim and are not served if the gateway later runs without it.
+// Tests may inject a mock resolver file (see docs/GATEWAY.md §4.8); mock
+// resolution is likewise refused under NODE_ENV=production.
+//
+
 // Persistence (opt-in): when BAP_STATE_FILE is set, every state change
 // (tenant onboarded/status/keys, quote, approval, execution, cancellation,
 // webhook log + delivery outcome) is appended to that file as one JSON
@@ -46,6 +61,9 @@
 // trailing newline is replayed and the newline is supplied on next append.
 // The file is created 0600 (parent directories are created as needed) and
 // contains delegated private keys (PKCS8 PEM) — protect it like a secret.
+// Webhook delivery state (attempts, next_attempt_at, dead-letter) is part
+// of that log: on startup, pending/retrying deliveries are rescheduled
+// (immediately if overdue) and dead-lettered ones stay parked for redrive.
 // When BAP_STATE_FILE is unset, state is purely in-memory, exactly as
 // before. Delegated keys also persist via GATEWAY_KEY_FILE
 // (docs/KEY-CUSTODY.md); when both are set the state file is authoritative
@@ -53,7 +71,12 @@
 // This demonstrates multi-tenant protocol semantics, not production
 // custody/payments. See README.md for the production gap list.
 import { createServer } from "node:http";
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import {
+  createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes,
+  randomUUID, sign, timingSafeEqual, verify,
+} from "node:crypto";
+import { resolve4, resolve6, resolveTxt } from "node:dns/promises";
+import { isIP } from "node:net";
 import {
   chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
   renameSync, statSync, truncateSync, writeFileSync, writeSync,
@@ -65,6 +88,38 @@ const PROTOCOL_VERSION = "0.1";
 const GATEWAY_DOMAIN = process.env.GATEWAY_DOMAIN ?? "gateway.businessagentprotocol.example";
 const GATEWAY_ORIGIN = `https://${GATEWAY_DOMAIN}`;
 const ADMIN_TOKEN = process.env.GATEWAY_ADMIN_TOKEN ?? null; // if set, /admin/* requires x-admin-token
+const envFlag = (name) => ["1", "true", "yes"].includes(String(process.env[name] ?? "").toLowerCase());
+// Secure by default: unset means production domain-control enforcement.
+// The bypass must be spelled out, never inferred from NODE_ENV being unset.
+const DEV_MODE = envFlag("GATEWAY_DEV_MODE");
+const DOMAIN_CHALLENGE_TTL_MS = Math.max(
+  1_000,
+  Number(process.env.GATEWAY_DOMAIN_CHALLENGE_TTL_MS ?? 24 * 60 * 60 * 1000) || 24 * 60 * 60 * 1000,
+);
+const DOMAIN_CHALLENGE_MAX_ATTEMPTS = Math.max(
+  1,
+  Number(process.env.GATEWAY_DOMAIN_CHALLENGE_MAX_ATTEMPTS ?? 10) || 10,
+);
+// Test-only resolver injection. The file is re-read on every verification so
+// a test can "publish" DNS/well-known evidence after a challenge is issued:
+// {dns_txt: {"_business-agent-challenge.example.com": [["bap-...=..."]]},
+//  well_known: {"example.com": "bap-...=..." | {status, body}}}.
+const DOMAIN_MOCK_ENABLED = envFlag("GATEWAY_DOMAIN_VERIFICATION_MOCK");
+const DOMAIN_MOCK_FILE = process.env.GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE
+  ? resolve(process.env.GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE)
+  : null;
+if (process.env.NODE_ENV === "production" && DEV_MODE) {
+  throw new Error("GATEWAY_DEV_MODE must not be enabled when NODE_ENV=production");
+}
+if (process.env.NODE_ENV === "production" && DOMAIN_MOCK_ENABLED) {
+  throw new Error("GATEWAY_DOMAIN_VERIFICATION_MOCK must not be enabled when NODE_ENV=production");
+}
+if (DOMAIN_MOCK_ENABLED && !DOMAIN_MOCK_FILE) {
+  throw new Error("GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE is required when mock domain verification is enabled");
+}
+if (!DEV_MODE && !ADMIN_TOKEN) {
+  throw new Error("GATEWAY_ADMIN_TOKEN is required outside explicit GATEWAY_DEV_MODE=1");
+}
 // BAP_QUOTE_TTL_MS is a test hook (conformance/adversarial.mjs spawns a
 // short-TTL twin instance for expired-quote attacks); default 15 minutes.
 const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 15 * 60 * 1000) || 15 * 60 * 1000);
@@ -73,6 +128,34 @@ const DELEGATION_TTL_MS = 365 * 86400_000;
 // Append-only JSONL state store (see header). Unset/empty = in-memory only.
 const STATE_FILE = process.env.BAP_STATE_FILE ? resolve(process.env.BAP_STATE_FILE) : null;
 let stateNeedsLeadingNewline = false; // replayed file lacked a trailing "\n"
+
+// Order-webhook delivery (spec/EVENTS-AND-LIFECYCLE.md §5): at-least-once
+// with exponential backoff + jitter, 429/Retry-After honoured, then a
+// dead-letter state instead of silent loss. Default schedule is the spec's
+// recommended 1m, 5m, 30m, 2h, 6h, 24h, then daily — 8 retries after the
+// first attempt spans >72h before dead-lettering. Env overrides exist for
+// tests/ops tuning; invalid values fall back to the defaults.
+const WEBHOOK_DEFAULT_DELAYS_MS = [60_000, 300_000, 1_800_000, 7_200_000, 21_600_000, 86_400_000, 86_400_000, 86_400_000];
+function parseWebhookDelays(raw) {
+  if (!raw) return WEBHOOK_DEFAULT_DELAYS_MS;
+  const delays = String(raw).split(",").map((x) => Number(x.trim()));
+  return delays.length && delays.every((d) => Number.isFinite(d) && d >= 0)
+    ? delays.map((d) => Math.min(Math.round(d), 7 * 86_400_000))
+    : WEBHOOK_DEFAULT_DELAYS_MS;
+}
+const WEBHOOK_RETRY_DELAYS_MS = parseWebhookDelays(process.env.GATEWAY_WEBHOOK_RETRY_DELAYS_MS);
+const WEBHOOK_MAX_ATTEMPTS = (() => {
+  const n = Number(process.env.GATEWAY_WEBHOOK_MAX_ATTEMPTS);
+  return Number.isInteger(n) && n >= 1 ? n : WEBHOOK_RETRY_DELAYS_MS.length + 1;
+})();
+const WEBHOOK_TIMEOUT_MS = (() => {
+  const n = Number(process.env.GATEWAY_WEBHOOK_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 10_000; // spec §5: 2xx within 10s
+})();
+const WEBHOOK_JITTER_RATIO = (() => {
+  const n = Number(process.env.GATEWAY_WEBHOOK_JITTER_RATIO);
+  return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0.25;
+})();
 
 // ------------------------------------------------------- protocol helpers
 // Canonical JSON + signing per spec/CANONICALIZATION.md (JCS subset:
@@ -305,6 +388,7 @@ function verifyDoc(doc, publicKeyB64) {
 // quotes, approvals, receipts, orders, idempotency keys, events, webhook
 // log. Nothing is shared between brands except this process.
 const tenants = new Map(); // domain -> tenant
+const domainChallenges = new Map(); // challenge_id -> challenge (token hash only)
 
 const TAX_BPS = { CA: 863, NY: 888, WA: 1025, OR: 0, TX: 825 };
 const DEFAULT_TAX_BPS = 600;
@@ -329,6 +413,12 @@ function buildTenant(config, keys, delegation) {
     legal_name: config.legal_name,
     status: config.status,
     onboarded_at: config.onboarded_at,
+    // Absent on pre-proof state records: treat as unverified, never as
+    // implicitly verified. Production serving checks this (see
+    // requireActiveTenant / handleDiscover).
+    domain_control: config.domain_control
+      ? { ...config.domain_control }
+      : { status: "unverified", method: null, verified_at: null, challenge_id: null },
     vertical_profiles: [...config.vertical_profiles],
     support_email: config.support_email,
     webhook_url: config.webhook_url,
@@ -340,8 +430,9 @@ function buildTenant(config, keys, delegation) {
     catalog,
     bySku: new Map(catalog.map((p) => [p.sku, p])),
     // Delegated signing keys: held by the gateway under the brand's
-    // delegation. Production: KMS/HSM custody, brand countersigns
-    // delegation after proving domain control (DNS TXT).
+    // delegation. Domain control is proven before onboarding outside
+    // explicit dev mode; production custody should still be KMS/HSM and
+    // the brand should countersign the delegation (docs/GATEWAY.md §4.8).
     keys,
     key: null, // set to active below
     delegation: { ...delegation, scope: [...delegation.scope] },
@@ -363,7 +454,7 @@ function buildTenant(config, keys, delegation) {
   return tenant;
 }
 
-function createTenant(input) {
+function createTenant(input, domainControl) {
   const domain = String(input.domain).toLowerCase();
   const now = new Date();
   const config = {
@@ -372,6 +463,7 @@ function createTenant(input) {
     legal_name: String(input.legal_name ?? input.name),
     status: "active",
     onboarded_at: now.toISOString(),
+    domain_control: domainControl,
     vertical_profiles: Array.isArray(input.vertical_profiles) && input.vertical_profiles.length
       ? input.vertical_profiles.map(String)
       : ["retail", "beauty"],
@@ -408,7 +500,7 @@ function createTenant(input) {
 // One record per state change, appended + fsynced before the success
 // response. Handlers stage their mutation, call persistState, and only
 // then apply it in memory, so a failed append (500) changes nothing.
-function tenantOnboardedRecord(t) {
+function tenantOnboardedRecord(t, consumedChallenge = null) {
   const active = activeKey(t);
   return {
     type: "tenant_onboarded",
@@ -420,6 +512,7 @@ function tenantOnboardedRecord(t) {
       legal_name: t.legal_name,
       status: t.status,
       onboarded_at: t.onboarded_at,
+      domain_control: { ...t.domain_control },
       vertical_profiles: [...t.vertical_profiles],
       support_email: t.support_email,
       webhook_url: t.webhook_url,
@@ -440,6 +533,9 @@ function tenantOnboardedRecord(t) {
       private_key_pkcs8_pem: active.privateKey.export({ format: "pem", type: "pkcs8" }),
     },
     keys: serializeKeys(t.keys).keys, // all delegated keys incl. PKCS8 PEMs
+    // Atomic with onboarding: replaying this record also marks the proof
+    // challenge consumed, so a crash cannot leave it reusable.
+    ...(consumedChallenge ? { domain_challenge: { ...consumedChallenge } } : {}),
   };
 }
 const inventorySnapshot = (t, deltas = new Map()) =>
@@ -516,6 +612,23 @@ function applyStateRecord(record) {
     const keys = keysFromEntries(entries, `state:${record.domain}`);
     const tenant = buildTenant(record.tenant, keys, record.delegation);
     tenants.set(record.domain, tenant);
+    if (record.domain_challenge?.challenge_id) {
+      domainChallenges.set(record.domain_challenge.challenge_id, { ...record.domain_challenge });
+    }
+    return;
+  }
+  if (record.type.startsWith("domain_challenge_")) {
+    const challenge = record.challenge;
+    if (!challenge || typeof challenge.challenge_id !== "string" ||
+        challenge.domain !== record.domain ||
+        !["dns_txt", "well_known"].includes(challenge.method) ||
+        typeof challenge.token_hash !== "string" ||
+        !["pending", "verified", "consumed"].includes(challenge.status)) {
+      throw new Error(`corrupt state record for ${record.domain}: bad domain challenge`);
+    }
+    // Each transition carries the full challenge snapshot (hash only), so
+    // replay is last-write-wins and a consumed challenge stays consumed.
+    domainChallenges.set(challenge.challenge_id, { ...challenge });
     return;
   }
   const t = tenants.get(record.domain);
@@ -530,6 +643,15 @@ function applyStateRecord(record) {
     case "tenant_keys_changed":
       t.keys = keysFromEntries(record.keys, `state:${t.domain}`);
       t.key = activeKey(t);
+      break;
+    case "tenant_domain_verified":
+      if (record.domain_control?.status !== "verified") {
+        throw new Error(`corrupt state record for ${t.domain}: bad domain_control`);
+      }
+      t.domain_control = { ...record.domain_control };
+      if (record.domain_challenge?.challenge_id) {
+        domainChallenges.set(record.domain_challenge.challenge_id, { ...record.domain_challenge });
+      }
       break;
     case "quote_issued":
       t.quotes.set(record.quote.quote_id, record.quote);
@@ -569,10 +691,20 @@ function applyStateRecord(record) {
       if (!entry) {
         throw new Error(`corrupt state file: webhook_delivery for unknown event ${record.event_id}`);
       }
-      entry.status = record.status;
+      // Full delivery state; fields absent in pre-retry records keep the
+      // entry's defaults. Legacy status "failed" (fire-and-forget era)
+      // normalizes to retryable "pending" unless attempts are exhausted.
+      entry.status = record.status === "failed"
+        ? (record.attempts >= WEBHOOK_MAX_ATTEMPTS ? "dead_letter" : "pending")
+        : record.status;
       entry.attempts = record.attempts;
-      entry.response_status = record.response_status;
-      entry.error = record.error;
+      entry.response_status = record.response_status ?? null;
+      entry.error = record.error ?? null;
+      for (const field of ["first_attempt_at", "last_attempt_at", "delivered_at",
+        "next_attempt_at", "dead_lettered_at", "dead_letter_reason", "redriven_at"]) {
+        if (record[field] !== undefined) entry[field] = record[field];
+      }
+      if (Array.isArray(record.attempt_history)) entry.attempt_history = record.attempt_history;
       break;
     }
     default:
@@ -709,46 +841,199 @@ function makeOrderWebhookEntry(t, type, data) {
     brand_domain: t.domain,
     occurred_at: unsigned.occurred_at,
     webhook_url: t.webhook_url,
+    // logged (no endpoint) | pending (awaiting first attempt or retry) |
+    // delivered | dead_letter (attempts exhausted; parked for redrive)
     status: t.webhook_url ? "pending" : "logged",
     attempts: 0,
+    max_attempts: WEBHOOK_MAX_ATTEMPTS,
     response_status: null,
     error: null,
-    payload,
+    first_attempt_at: null,
+    last_attempt_at: null,
+    delivered_at: null,
+    next_attempt_at: t.webhook_url ? unsigned.occurred_at : null,
+    dead_lettered_at: null,
+    dead_letter_reason: null,
+    redriven_at: null,
+    attempt_history: [],
+    payload, // byte-identical on every retry: receivers dedup by event_id
   };
 }
+
+// Delivery engine. One timer + one in-flight guard per (tenant, event):
+// entries are independent, so a dead endpoint for one brand/event never
+// head-of-line blocks another (spec §5). Timers are process-local; the
+// durable state is the log entry itself (attempts/next_attempt_at/status
+// persisted per attempt), so restart rescheduling is just re-arming timers
+// from the replayed log (resumePendingWebhooks).
+const webhookTimers = new Map(); // `${domain}:${event_id}` -> Timeout
+const webhookInFlight = new Set();
+const webhookKey = (t, entry) => `${t.domain}:${entry.event_id}`;
+
+function webhookBackoffMs(attemptsSoFar, retryAfterMs) {
+  const base = WEBHOOK_RETRY_DELAYS_MS[Math.min(attemptsSoFar - 1, WEBHOOK_RETRY_DELAYS_MS.length - 1)];
+  const jittered = Math.round(base * (1 + Math.random() * WEBHOOK_JITTER_RATIO));
+  // 429 + Retry-After is a floor, never shortened by our schedule (§5).
+  return retryAfterMs !== null && retryAfterMs > jittered ? retryAfterMs : jittered;
+}
+function parseRetryAfterMs(header) {
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(Math.round(seconds * 1000), 7 * 86_400_000);
+  const at = Date.parse(header);
+  if (!Number.isNaN(at)) return Math.min(Math.max(at - Date.now(), 0), 7 * 86_400_000);
+  return null;
+}
+
+function scheduleWebhookDelivery(t, entry, delayMs) {
+  if (!entry.webhook_url || entry.status !== "pending") return;
+  const key = webhookKey(t, entry);
+  const existing = webhookTimers.get(key);
+  if (existing) clearTimeout(existing);
+  const due = delayMs !== undefined
+    ? delayMs
+    : Math.max(0, Date.parse(entry.next_attempt_at ?? "") - Date.now() || 0);
+  const timer = setTimeout(() => {
+    webhookTimers.delete(key);
+    void attemptWebhookDelivery(t, entry);
+  }, Math.min(due, 2_147_483_647)); // setTimeout ceiling; re-armed on fire if still future
+  timer.unref?.();
+  webhookTimers.set(key, timer);
+}
+
+function persistWebhookOutcome(t, entry) {
+  try {
+    persistState({
+      type: "webhook_delivery", domain: t.domain, recorded_at: new Date().toISOString(),
+      event_id: entry.event_id, status: entry.status, attempts: entry.attempts,
+      response_status: entry.response_status, error: entry.error,
+      first_attempt_at: entry.first_attempt_at, last_attempt_at: entry.last_attempt_at,
+      delivered_at: entry.delivered_at, next_attempt_at: entry.next_attempt_at,
+      dead_lettered_at: entry.dead_lettered_at, dead_letter_reason: entry.dead_letter_reason,
+      redriven_at: entry.redriven_at, attempt_history: entry.attempt_history,
+    });
+  } catch (err) {
+    // No response left to fail: in-memory entry reflects what actually
+    // happened; a restart reverts to the last persisted state and
+    // redelivers (at-least-once; receiver dedups by event_id).
+    console.error(`[gateway] WARNING: failed to persist webhook delivery outcome for ${t.domain}: ${err.message}`);
+  }
+}
+
+async function attemptWebhookDelivery(t, entry) {
+  const key = webhookKey(t, entry);
+  if (!entry.webhook_url || entry.status !== "pending" || webhookInFlight.has(key)) return;
+  // Timer may have fired early (setTimeout ceiling on multi-day delays).
+  const waitMs = Date.parse(entry.next_attempt_at ?? "") - Date.now();
+  if (waitMs > 1000) return scheduleWebhookDelivery(t, entry, waitMs);
+  webhookInFlight.add(key);
+  const attemptedAt = new Date().toISOString();
+  let responseStatus = null;
+  let error = null;
+  let retryAfterMs = null;
+  try {
+    const res = await fetch(entry.webhook_url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        // Spec §5 headers; x-bap-* kept for receivers built on the prototype.
+        "bap-event-id": entry.event_id,
+        "bap-event-type": entry.type,
+        "bap-signature": entry.payload.signature.value,
+        "x-bap-event": entry.type,
+        "x-bap-brand": t.domain,
+        "x-bap-attempt": String(entry.attempts + 1),
+      },
+      body: JSON.stringify(entry.payload),
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+    });
+    responseStatus = res.status;
+    if (res.status === 429) retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+    await res.body?.cancel().catch(() => {}); // body ignored (§5); free the socket
+    if (!res.ok) error = `webhook endpoint returned ${res.status}`;
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  } finally {
+    webhookInFlight.delete(key);
+  }
+
+  entry.attempts += 1;
+  entry.first_attempt_at ??= attemptedAt;
+  entry.last_attempt_at = attemptedAt;
+  entry.response_status = responseStatus;
+  entry.error = error;
+  const history = { attempt: entry.attempts, attempted_at: attemptedAt, response_status: responseStatus, error };
+  if (error === null) {
+    entry.status = "delivered";
+    entry.delivered_at = new Date().toISOString();
+    entry.next_attempt_at = null;
+  } else if (entry.attempts >= WEBHOOK_MAX_ATTEMPTS) {
+    // Dead-letter: parked, inspectable, redrivable — never silently dropped.
+    entry.status = "dead_letter";
+    entry.dead_lettered_at = new Date().toISOString();
+    entry.dead_letter_reason = `max_attempts_exceeded (${WEBHOOK_MAX_ATTEMPTS}): ${error}`;
+    entry.next_attempt_at = null;
+    console.error(`[gateway] webhook dead-lettered for ${t.domain} event ${entry.event_id} after ${entry.attempts} attempts: ${error}`);
+  } else {
+    const delayMs = webhookBackoffMs(entry.attempts, retryAfterMs);
+    history.next_delay_ms = delayMs;
+    entry.status = "pending";
+    entry.next_attempt_at = new Date(Date.now() + delayMs).toISOString();
+  }
+  entry.attempt_history = [...(entry.attempt_history ?? []), history];
+  persistWebhookOutcome(t, entry);
+  if (entry.status === "pending") scheduleWebhookDelivery(t, entry);
+}
+
 function startOrderWebhookDelivery(t, entry) {
-  if (!entry.webhook_url) return;
-  // Fire-and-forget with the log entry updated in place; production uses a
-  // durable queue with retries/backoff and a dead-letter view. The outcome
-  // is appended as a webhook_delivery record so replay restores it; if
-  // that append fails the in-memory entry still reflects the delivery that
-  // actually happened (there is no response left to fail) and a restart
-  // reverts the entry to "pending".
-  void (async () => {
-    const outcome = { attempts: entry.attempts + 1, status: "failed", response_status: null, error: null };
-    try {
-      const res = await fetch(entry.webhook_url, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-bap-event": entry.type, "x-bap-brand": t.domain },
-        body: JSON.stringify(entry.payload),
-        signal: AbortSignal.timeout(3000),
-      });
-      outcome.response_status = res.status;
-      outcome.status = res.ok ? "delivered" : "failed";
-      if (!res.ok) outcome.error = `webhook endpoint returned ${res.status}`;
-    } catch (err) {
-      outcome.error = err instanceof Error ? err.message : String(err);
+  scheduleWebhookDelivery(t, entry, 0);
+}
+
+// Startup: re-arm timers for every undelivered entry restored from the
+// state file (overdue retries fire immediately). Legacy entries persisted
+// before retry existed may lack the new fields — normalize in place.
+// Dead-lettered entries stay parked until an operator redrives them.
+function resumePendingWebhooks() {
+  let resumed = 0;
+  for (const t of tenants.values()) {
+    for (const entry of t.webhookLog) {
+      entry.attempt_history ??= [];
+      entry.max_attempts = WEBHOOK_MAX_ATTEMPTS;
+      if (entry.status === "failed") {
+        entry.status = entry.attempts >= WEBHOOK_MAX_ATTEMPTS ? "dead_letter" : "pending";
+      }
+      if (entry.status === "pending" && entry.attempts >= WEBHOOK_MAX_ATTEMPTS) {
+        entry.status = "dead_letter";
+        entry.dead_lettered_at ??= new Date().toISOString();
+        entry.dead_letter_reason ??= `max_attempts_exceeded (${WEBHOOK_MAX_ATTEMPTS}): ${entry.error ?? "attempts exhausted before restart"}`;
+        entry.next_attempt_at = null;
+        persistWebhookOutcome(t, entry);
+      }
+      if (entry.status === "pending" && entry.webhook_url) {
+        scheduleWebhookDelivery(t, entry);
+        resumed++;
+      }
     }
-    try {
-      persistState({
-        type: "webhook_delivery", domain: t.domain, recorded_at: new Date().toISOString(),
-        event_id: entry.event_id, ...outcome,
-      });
-    } catch (err) {
-      console.error(`[gateway] WARNING: failed to persist webhook delivery outcome for ${t.domain}: ${err.message}`);
-    }
-    Object.assign(entry, outcome);
-  })();
+  }
+  if (resumed) console.error(`[gateway] rescheduled ${resumed} pending webhook deliver${resumed === 1 ? "y" : "ies"} from state`);
+  return resumed;
+}
+
+// Operator redrive of a dead-lettered entry: fresh attempt budget, history
+// retained, immediate delivery. Persisted before scheduling so a crash
+// between redrive and delivery still redelivers on restart.
+function redriveWebhook(t, entry) {
+  entry.status = "pending";
+  entry.attempts = 0;
+  entry.error = null;
+  entry.response_status = null;
+  entry.dead_lettered_at = null;
+  entry.dead_letter_reason = null;
+  entry.redriven_at = new Date().toISOString();
+  entry.next_attempt_at = entry.redriven_at;
+  persistWebhookOutcome(t, entry);
+  scheduleWebhookDelivery(t, entry, 0);
+  return entry;
 }
 
 // ---------------------------------------------------------------- plumbing
@@ -966,6 +1251,14 @@ function requireActiveTenant(res, domain) {
     fail(res, 410, "business_fault", "brand_suspended", `${t.name} is suspended on this gateway.`);
     return null;
   }
+  if (!DEV_MODE && !isDomainVerified(t)) {
+    // Covers dev-mode and pre-proof legacy tenants restored from state:
+    // claiming/serving a domain in production requires current proof.
+    fail(res, 403, "consent", "domain_control_unverified",
+      `${t.domain} has no current domain-control proof on this gateway. ` +
+      "Issue and verify a domain challenge to attach proof to the tenant.");
+    return null;
+  }
   return t;
 }
 
@@ -997,7 +1290,16 @@ function discoveryDoc(t) {
       retention_days: 365,
       rate_limits: { requests_per_minute: 120, burst: 20 },
     },
-    verification_claims: [{ claim: "domain_control", issuer: GATEWAY_DOMAIN, subject: t.domain }],
+    // Only claim what was actually proven. Dev-mode/legacy tenants get an
+    // empty list rather than a gateway-asserted domain_control claim.
+    verification_claims: isDomainVerified(t)
+      ? [{
+          claim: "domain_control",
+          issuer: GATEWAY_DOMAIN,
+          ...(t.domain_control.evidence?.url ? { evidence_url: t.domain_control.evidence.url } : {}),
+          ...(t.domain_control.reverify_by ? { expires_at: t.domain_control.reverify_by } : {}),
+        }]
+      : [],
     human_fallback: { url: `${origin}/`, support_email: t.support_email },
     scopes_supported: [
       { id: "orders.create", change: "write", reversibility: "reversible_with_fee", personal_data: "contact" },
@@ -1017,6 +1319,7 @@ function discoveryDoc(t) {
     extensions: {
       "org.businessagentprotocol.gateway": {
         hosted_by: GATEWAY_DOMAIN,
+        domain_control: { ...t.domain_control },
         gateway_discovery_url: `${GATEWAY_ORIGIN}/brands/${t.domain}/.well-known/business-agent.json`,
         delegations: [
           {
@@ -1184,6 +1487,415 @@ function capabilities(t) {
 const DOMAIN_RE = /^(?=.{4,253}$)([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/;
 const SKU_RE = /^[a-z0-9][a-z0-9-_]*$/i;
 
+// ------------------------------------------------------- domain control
+// A challenge proves the operator onboarding a tenant can publish content
+// under the claimed domain. It does not prove legal identity, trademark
+// rights, or that the catalog is truthful; those remain separate tiers.
+// Tokens are 256-bit random, shown once at issuance, stored only as a
+// SHA-256 hash, bound to one domain + method + gateway, expiring, and
+// consumed by the onboarding (or re-verification) that relies on them.
+const DOMAIN_CHALLENGE_PREFIX = "business-agent-domain-verification";
+const DOMAIN_PROOF_TTL_MS = 90 * 86400_000; // re-prove quarterly, like badges
+const isDomainVerified = (t, now = Date.now()) =>
+  t?.domain_control?.status === "verified" &&
+  (!t.domain_control.reverify_by || Date.parse(t.domain_control.reverify_by) > now);
+const domainChallengeHost = (domain) => `_business-agent-challenge.${domain}`;
+const domainChallengeUrl = (domain) => `https://${domain}/.well-known/business-agent-challenge.txt`;
+const domainTokenHash = (token) => createHash("sha256").update(token, "utf8").digest("hex");
+
+function domainChallengeInstructions(challenge, token = null) {
+  const value = token ? `${DOMAIN_CHALLENGE_PREFIX}=${token}` : `${DOMAIN_CHALLENGE_PREFIX}=<token from issuance>`;
+  return challenge.method === "dns_txt"
+    ? {
+        method: "dns_txt",
+        record_type: "TXT",
+        record_name: domainChallengeHost(challenge.domain),
+        record_value: value,
+        note: "Publish exactly this TXT value, wait for DNS propagation, then call the verify endpoint. Remove it after onboarding if you wish; the proof is recorded by the gateway.",
+      }
+    : {
+        method: "well_known",
+        url: domainChallengeUrl(challenge.domain),
+        body: value,
+        note: "Serve exactly this value as the HTTPS response body (200, no redirect), then call the verify endpoint. Remove it after onboarding if you wish; the proof is recorded by the gateway.",
+      };
+}
+function publicDomainChallenge(challenge, token = null) {
+  return {
+    challenge_id: challenge.challenge_id,
+    domain: challenge.domain,
+    method: challenge.method,
+    status: challenge.status,
+    created_at: challenge.created_at,
+    expires_at: challenge.expires_at,
+    attempts: challenge.attempts,
+    attempts_remaining: Math.max(0, DOMAIN_CHALLENGE_MAX_ATTEMPTS - challenge.attempts),
+    verified_at: challenge.verified_at,
+    consumed_at: challenge.consumed_at,
+    ...(token ? { token } : {}),
+    instructions: domainChallengeInstructions(challenge, token),
+    verify_url: `/admin/domain-challenges/${challenge.challenge_id}/verify`,
+  };
+}
+function domainProofFromChallenge(challenge, verifiedAt) {
+  return {
+    status: "verified",
+    method: challenge.method,
+    verified_at: verifiedAt,
+    reverify_by: new Date(Date.parse(verifiedAt) + DOMAIN_PROOF_TTL_MS).toISOString(),
+    challenge_id: challenge.challenge_id,
+    gateway_domain: GATEWAY_DOMAIN,
+    evidence: challenge.method === "dns_txt"
+      ? { type: "dns_txt", record_name: domainChallengeHost(challenge.domain) }
+      : { type: "well_known", url: domainChallengeUrl(challenge.domain) },
+  };
+}
+function persistDomainChallenge(challenge, type) {
+  persistState({
+    type,
+    domain: challenge.domain,
+    recorded_at: new Date().toISOString(),
+    challenge: { ...challenge },
+  });
+}
+
+// Mock resolver (tests only; refused under NODE_ENV=production above). The
+// file is deliberately re-read per verification: a test issues a challenge,
+// then writes the evidence a real brand would publish, then verifies.
+function loadDomainMock() {
+  if (!DOMAIN_MOCK_ENABLED) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(DOMAIN_MOCK_FILE, "utf8"));
+    if (!isPlainObject(parsed)) throw new Error("mock file must contain a JSON object");
+    return parsed;
+  } catch (err) {
+    if (err.code === "ENOENT") return {};
+    throw new Error(`domain verification mock file is unreadable: ${err.message}`);
+  }
+}
+function mockTxtValues(mock, host) {
+  const raw = mock?.dns_txt?.[host];
+  if (raw === undefined) return [];
+  const records = Array.isArray(raw) ? raw : [raw];
+  return records.map((record) => Array.isArray(record) ? record.map(String).join("") : String(record));
+}
+async function dnsTxtEvidence(challenge) {
+  const host = domainChallengeHost(challenge.domain);
+  const mock = loadDomainMock();
+  if (mock) return mockTxtValues(mock, host);
+  try {
+    const records = await resolveTxt(host);
+    return records.map((chunks) => chunks.join(""));
+  } catch (err) {
+    if (["ENOTFOUND", "ENODATA", "NXDOMAIN"].includes(err.code)) return [];
+    throw err;
+  }
+}
+
+function isPrivateIp(ip) {
+  if (isIP(ip) === 4) {
+    const [a, b] = ip.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) || // CGNAT shared address space
+      (a === 169 && b === 254) || // link-local / cloud metadata
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && (b === 0 || b === 168)) ||
+      (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+      (a === 203 && b === 0) || a >= 240;
+  }
+  if (isIP(ip) === 6) {
+    const normalized = ip.toLowerCase();
+    return normalized === "::" || normalized === "::1" ||
+      normalized.startsWith("fc") || normalized.startsWith("fd") || // unique-local
+      /^fe[89ab]/.test(normalized) || // link-local
+      normalized.startsWith("ff") || // multicast
+      normalized.startsWith("2001:db8:") || // documentation
+      normalized.startsWith("::ffff:"); // v4-mapped: refuse rather than decode
+  }
+  return true; // unparseable resolver output is not evidence
+}
+async function assertPublicWellKnownHost(domain) {
+  const results = await Promise.allSettled([resolve4(domain), resolve6(domain)]);
+  const addresses = results.flatMap((r) => r.status === "fulfilled" ? r.value : []);
+  if (!addresses.length) throw new Error(`no A/AAAA records resolved for ${domain}`);
+  // Any private answer poisons the set: a rebinding domain must not get a
+  // second chance through fetch's own resolution. (Residual TOCTOU between
+  // this check and fetch remains; production should pin the validated IP
+  // with SNI/Host preserved — see docs/GATEWAY.md §4.8.)
+  if (addresses.some(isPrivateIp)) {
+    throw new Error(`${domain} resolves to a non-public address; refusing well-known fetch`);
+  }
+}
+async function wellKnownEvidence(challenge) {
+  const url = domainChallengeUrl(challenge.domain);
+  const mock = loadDomainMock();
+  if (mock) {
+    const raw = mock?.well_known?.[challenge.domain] ?? mock?.well_known?.[url];
+    if (raw === undefined) return [];
+    const status = isPlainObject(raw) ? Number(raw.status ?? 200) : 200;
+    const body = isPlainObject(raw) ? String(raw.body ?? "") : String(raw);
+    if (status !== 200) throw new Error(`well-known challenge returned HTTP ${status}`);
+    return [body];
+  }
+  await assertPublicWellKnownHost(challenge.domain);
+  const res = await fetch(url, {
+    redirect: "manual", // proof must be served by the claimed domain itself
+    signal: AbortSignal.timeout(5_000),
+    headers: { accept: "text/plain", "user-agent": `business-agent-gateway/${PROTOCOL_VERSION}` },
+  });
+  if (res.status !== 200) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`well-known challenge returned HTTP ${res.status}`);
+  }
+  const reader = res.body?.getReader();
+  if (!reader) return [await res.text()];
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > 16 * 1024) {
+      await reader.cancel().catch(() => {});
+      throw new Error("well-known challenge body exceeds 16 KiB");
+    }
+    chunks.push(value);
+  }
+  return [Buffer.concat(chunks).toString("utf8")];
+}
+function evidenceContainsToken(values, challenge) {
+  const expected = Buffer.from(challenge.token_hash, "hex");
+  const candidates = [];
+  for (const value of values) {
+    for (const match of String(value).matchAll(new RegExp(`${DOMAIN_CHALLENGE_PREFIX}=([A-Za-z0-9_-]+)`, "g"))) {
+      candidates.push(match[1]);
+    }
+    // A bare token line is accepted for the well-known file (the file's
+    // location is already namespaced); DNS requires the prefixed value.
+    if (challenge.method === "well_known") {
+      for (const line of String(value).split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (/^bap_dcv_[A-Za-z0-9_-]+$/.test(trimmed)) candidates.push(trimmed);
+      }
+    }
+  }
+  return candidates.some((candidate) => {
+    const actual = Buffer.from(domainTokenHash(candidate), "hex");
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  });
+}
+
+async function handleCreateDomainChallenge(req, res) {
+  if (!requireAdmin(req, res)) return;
+  const body = await readJson(req);
+  const domain = String(body.domain ?? "").toLowerCase();
+  const method = String(body.method ?? "dns_txt");
+  if (!DOMAIN_RE.test(domain)) {
+    return fail(res, 400, "validation", "invalid_domain", "domain must be a valid hostname.");
+  }
+  if (!["dns_txt", "well_known"].includes(method)) {
+    return fail(res, 400, "validation", "invalid_challenge_method",
+      "method must be dns_txt or well_known.");
+  }
+  const existing = tenants.get(domain);
+  if (existing && isDomainVerified(existing)) {
+    return fail(res, 409, "validation", "domain_already_verified",
+      `${domain} already has current domain-control proof on this gateway.`);
+  }
+  const now = new Date();
+  const token = `bap_dcv_${randomBytes(32).toString("base64url")}`;
+  const challenge = {
+    challenge_id: randomUUID(),
+    domain,
+    method,
+    token_hash: domainTokenHash(token),
+    gateway_domain: GATEWAY_DOMAIN,
+    status: "pending",
+    created_at: now.toISOString(),
+    expires_at: new Date(now.getTime() + DOMAIN_CHALLENGE_TTL_MS).toISOString(),
+    attempts: 0,
+    verified_at: null,
+    consumed_at: null,
+  };
+  // Durable before visible, like onboarding; only the hash is persisted.
+  persistDomainChallenge(challenge, "domain_challenge_issued");
+  domainChallenges.set(challenge.challenge_id, challenge);
+  send(res, 201, {
+    ...publicDomainChallenge(challenge, token),
+    next_steps: [
+      "Publish the challenge value exactly as instructed.",
+      `POST /admin/domain-challenges/${challenge.challenge_id}/verify`,
+      existing
+        ? "Verification attaches proof to the existing tenant and consumes the challenge."
+        : "Then POST /admin/brands with domain_challenge_id set to this challenge_id; onboarding consumes it.",
+    ],
+  });
+}
+
+async function handleVerifyDomainChallenge(req, res, challengeId) {
+  if (!requireAdmin(req, res)) return;
+  await readJson(req).catch(() => ({})); // body optional; drain if present
+  const challenge = domainChallenges.get(challengeId);
+  if (!challenge) {
+    return fail(res, 404, "validation", "unknown_domain_challenge",
+      `No domain challenge with id: ${challengeId}`);
+  }
+  if (challenge.status === "consumed") {
+    return fail(res, 409, "validation", "domain_challenge_consumed",
+      "This challenge was already consumed; issue a new one.");
+  }
+  if (challenge.status === "verified") {
+    return send(res, 200, {
+      ...publicDomainChallenge(challenge),
+      domain_control: domainProofFromChallenge(challenge, challenge.verified_at),
+      next_step: "POST /admin/brands with domain_challenge_id set to this challenge_id before it expires.",
+    });
+  }
+  if (Date.parse(challenge.expires_at) <= Date.now()) {
+    return fail(res, 410, "validation", "domain_challenge_expired",
+      "This challenge has expired; issue a new one.");
+  }
+  if (challenge.attempts >= DOMAIN_CHALLENGE_MAX_ATTEMPTS) {
+    return fail(res, 429, "capacity", "domain_challenge_attempts_exhausted",
+      "Verification attempt limit reached; issue a new challenge.");
+  }
+
+  let values;
+  let lookupError = null;
+  try {
+    values = challenge.method === "dns_txt"
+      ? await dnsTxtEvidence(challenge)
+      : await wellKnownEvidence(challenge);
+  } catch (err) {
+    values = [];
+    lookupError = err instanceof Error ? err.message : String(err);
+  }
+
+  // Re-read after the await: a concurrent verify/onboard may have moved
+  // this challenge while evidence was being fetched.
+  const current = domainChallenges.get(challengeId);
+  if (!current || current.status === "consumed") {
+    return fail(res, 409, "validation", "domain_challenge_consumed",
+      "This challenge was already consumed; issue a new one.");
+  }
+  if (current.status === "verified") {
+    return send(res, 200, {
+      ...publicDomainChallenge(current),
+      domain_control: domainProofFromChallenge(current, current.verified_at),
+    });
+  }
+  if (Date.parse(current.expires_at) <= Date.now()) {
+    return fail(res, 410, "validation", "domain_challenge_expired",
+      "This challenge has expired; issue a new one.");
+  }
+
+  if (!evidenceContainsToken(values, current)) {
+    const attempted = { ...current, attempts: current.attempts + 1 };
+    persistDomainChallenge(attempted, "domain_challenge_attempt_failed");
+    domainChallenges.set(attempted.challenge_id, attempted);
+    return fail(res, 422, "validation", "domain_control_not_proven",
+      lookupError
+        ? `Challenge evidence could not be read: ${lookupError}`
+        : "Challenge token was not found in the published evidence. Check propagation and exact value.",
+      undefined,
+      {
+        challenge: publicDomainChallenge(attempted),
+        ...(lookupError ? { lookup_error: lookupError } : {}),
+      });
+  }
+
+  const verifiedAt = new Date().toISOString();
+  const proof = domainProofFromChallenge(current, verifiedAt);
+  const existing = tenants.get(current.domain);
+  if (existing && !isDomainVerified(existing)) {
+    // Migration / re-verification: attach + consume in one durable record.
+    const consumed = { ...current, status: "consumed", verified_at: verifiedAt, consumed_at: verifiedAt };
+    persistState({
+      type: "tenant_domain_verified",
+      domain: current.domain,
+      recorded_at: verifiedAt,
+      domain_control: proof,
+      domain_challenge: consumed,
+    });
+    existing.domain_control = proof;
+    domainChallenges.set(consumed.challenge_id, consumed);
+    return send(res, 200, {
+      ...publicDomainChallenge(consumed),
+      domain_control: proof,
+      tenant_attached: true,
+      next_step: "Domain control is proven for the existing tenant; no onboarding step remains.",
+    });
+  }
+  const verified = { ...current, status: "verified", verified_at: verifiedAt };
+  persistDomainChallenge(verified, "domain_challenge_verified");
+  domainChallenges.set(verified.challenge_id, verified);
+  send(res, 200, {
+    ...publicDomainChallenge(verified),
+    domain_control: proof,
+    tenant_attached: false,
+    next_step: "POST /admin/brands with domain_challenge_id set to this challenge_id before it expires; onboarding consumes it.",
+  });
+}
+
+// Resolve the proof an onboarding request relies on. Returns
+// {domainControl, consumedChallenge} or null after sending the error.
+// No await between this check and tenant registration in handleOnboard,
+// so check-and-consume is atomic within the event loop.
+function domainControlForOnboard(body, domain, res) {
+  const challengeId = body.domain_challenge_id ? String(body.domain_challenge_id) : null;
+  if (!challengeId) {
+    if (DEV_MODE) {
+      return {
+        domainControl: { status: "unverified", method: "dev_mode", verified_at: null, challenge_id: null },
+        consumedChallenge: null,
+      };
+    }
+    fail(res, 403, "consent", "domain_control_required",
+      `Production onboarding requires domain-control proof for ${domain}. ` +
+      "Issue a challenge, publish it via DNS TXT or the well-known file, verify it, " +
+      "then retry with domain_challenge_id. (Local demos may set GATEWAY_DEV_MODE=1.)",
+      undefined,
+      {
+        challenge_endpoint: "/admin/domain-challenges",
+        methods: ["dns_txt", "well_known"],
+        dns_record_name: domainChallengeHost(domain),
+        well_known_url: domainChallengeUrl(domain),
+      });
+    return null;
+  }
+  const challenge = domainChallenges.get(challengeId);
+  if (!challenge) {
+    fail(res, 404, "validation", "unknown_domain_challenge",
+      `No domain challenge with id: ${challengeId}`);
+    return null;
+  }
+  if (challenge.status === "consumed") {
+    fail(res, 409, "validation", "domain_challenge_consumed",
+      "This challenge was already consumed; issue a new one.");
+    return null;
+  }
+  if (challenge.domain !== domain) {
+    fail(res, 403, "consent", "domain_challenge_domain_mismatch",
+      `Challenge was issued for ${challenge.domain}, not ${domain}.`);
+    return null;
+  }
+  if (challenge.status !== "verified") {
+    fail(res, 403, "consent", "domain_control_not_proven",
+      "Challenge has not been verified yet; publish the token and call its verify endpoint first.");
+    return null;
+  }
+  if (Date.parse(challenge.expires_at) <= Date.now()) {
+    fail(res, 410, "validation", "domain_challenge_expired",
+      "Verified challenge expired before onboarding; issue and verify a new one.");
+    return null;
+  }
+  const consumedAt = new Date().toISOString();
+  return {
+    domainControl: domainProofFromChallenge(challenge, challenge.verified_at),
+    consumedChallenge: { ...challenge, status: "consumed", consumed_at: consumedAt },
+  };
+}
+
 function validateBrandInput(body) {
   const errors = [];
   if (!body || typeof body !== "object") return ["body must be a JSON object"];
@@ -1220,6 +1932,7 @@ function tenantSummary(t) {
     legal_name: t.legal_name,
     status: t.status,
     onboarded_at: t.onboarded_at,
+    domain_control: { ...t.domain_control },
     vertical_profiles: t.vertical_profiles,
     discovery_url: `${GATEWAY_ORIGIN}/brands/${t.domain}/.well-known/business-agent.json`,
     canonical_discovery_url: `${brandOrigin(t)}/.well-known/business-agent.json`,
@@ -1248,10 +1961,13 @@ async function handleOnboard(req, res) {
   if (tenants.has(domain)) {
     return fail(res, 409, "validation", "brand_already_onboarded", `${domain} is already onboarded on this gateway.`);
   }
-  const t = createTenant(body);
+  const proof = domainControlForOnboard(body, domain, res);
+  if (!proof) return;
+  const t = createTenant(body, proof.domainControl);
   // Durable before visible: append first (failed append = 500, tenant not
-  // registered), then mirror keys to GATEWAY_KEY_FILE, then register.
-  persistState(tenantOnboardedRecord(t));
+  // registered, challenge not consumed), then mirror keys to
+  // GATEWAY_KEY_FILE, then register tenant + consumed challenge together.
+  persistState(tenantOnboardedRecord(t, proof.consumedChallenge));
   try {
     persistTenantKeys(t);
   } catch (err) {
@@ -1259,6 +1975,9 @@ async function handleOnboard(req, res) {
     console.error(`[gateway] WARNING: key file sync failed for ${t.domain} (state file is authoritative): ${err.message}`);
   }
   tenants.set(domain, t);
+  if (proof.consumedChallenge) {
+    domainChallenges.set(proof.consumedChallenge.challenge_id, proof.consumedChallenge);
+  }
   send(res, 201, {
     ...tenantSummary(t),
     next_steps: [
@@ -1279,7 +1998,7 @@ function handleDiscover(res, url) {
   const profile = url.searchParams.get("profile");
   const q = (url.searchParams.get("q") ?? "").toLowerCase().trim();
   const listings = [...tenants.values()]
-    .filter((t) => t.status === "active")
+    .filter((t) => t.status === "active" && (DEV_MODE || isDomainVerified(t)))
     .map((t) => {
       const caps = capabilities(t).capabilities;
       const matchingProducts = q
@@ -1298,6 +2017,7 @@ function handleDiscover(res, url) {
         canonical_discovery_url: `${brandOrigin(t)}/.well-known/business-agent.json`,
         capabilities: caps.map((c) => ({ capability_id: c.capability_id, action_type: c.action_type, title: c.title })),
         hosted_by: GATEWAY_DOMAIN,
+        domain_control: { ...t.domain_control },
         onboarded_at: t.onboarded_at,
         ...(matchingProducts ? { matching_products: matchingProducts } : {}),
         _caps: caps,
@@ -1805,14 +2525,20 @@ const server = createServer((req, res) => {
   const path = url.pathname;
   void (async () => {
     try {
-      if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, brands: tenants.size });
+      if (req.method === "GET" && path === "/health") {
+        return send(res, 200, { ok: true, brands: tenants.size, mode: DEV_MODE ? "development" : "production" });
+      }
       if (req.method === "GET" && path === "/") {
         return send(res, 200, {
           gateway: GATEWAY_DOMAIN,
           protocol: "business-agent-protocol",
           bap_version: PROTOCOL_VERSION,
           description: "Hosted business-agent gateway: brands onboard once, personal agents discover and transact via BAP.",
+          mode: DEV_MODE ? "development" : "production",
+          domain_control_required: !DEV_MODE,
           endpoints: {
+            domain_challenge: "POST /admin/domain-challenges",
+            verify_domain_challenge: "POST /admin/domain-challenges/:challenge_id/verify",
             onboard_brand: "POST /admin/brands",
             discover: "GET /discover?capability=product.order&q=serum",
             brand_discovery: "GET /brands/:domain/.well-known/business-agent.json",
@@ -1822,13 +2548,20 @@ const server = createServer((req, res) => {
         });
       }
       if (req.method === "GET" && path === "/discover") return handleDiscover(res, url);
+      if (req.method === "POST" && path === "/admin/domain-challenges") {
+        return await handleCreateDomainChallenge(req, res);
+      }
+      const challengeMatch = path.match(/^\/admin\/domain-challenges\/([^/]+)\/verify$/);
+      if (req.method === "POST" && challengeMatch) {
+        return await handleVerifyDomainChallenge(req, res, decodeURIComponent(challengeMatch[1]));
+      }
       if (req.method === "POST" && path === "/admin/brands") return await handleOnboard(req, res);
       if (req.method === "GET" && path === "/admin/brands") {
         if (!requireAdmin(req, res)) return;
         return send(res, 200, { brands: [...tenants.values()].map(tenantSummary) });
       }
 
-      const adminMatch = path.match(/^\/admin\/brands\/([^/]+)(\/webhooks|\/suspend|\/activate|\/rotate-key|\/revoke-key)?$/);
+      const adminMatch = path.match(/^\/admin\/brands\/([^/]+)(\/webhooks\/dead-letter|\/webhooks\/[^/]+\/redrive|\/webhooks|\/suspend|\/activate|\/rotate-key|\/revoke-key)?$/);
       if (adminMatch) {
         if (!requireAdmin(req, res)) return;
         const domain = decodeURIComponent(adminMatch[1]).toLowerCase();
@@ -1843,7 +2576,27 @@ const server = createServer((req, res) => {
           });
         }
         if (req.method === "GET" && sub === "/webhooks") {
-          return send(res, 200, { domain: t.domain, count: t.webhookLog.length, webhooks: t.webhookLog });
+          return send(res, 200, {
+            domain: t.domain, count: t.webhookLog.length,
+            pending_count: t.webhookLog.filter((w) => w.status === "pending").length,
+            dead_letter_count: t.webhookLog.filter((w) => w.status === "dead_letter").length,
+            webhooks: t.webhookLog,
+          });
+        }
+        if (req.method === "GET" && sub === "/webhooks/dead-letter") {
+          const dead = t.webhookLog.filter((w) => w.status === "dead_letter");
+          return send(res, 200, { domain: t.domain, count: dead.length, dead_letters: dead });
+        }
+        if (req.method === "POST" && sub.startsWith("/webhooks/") && sub.endsWith("/redrive")) {
+          const eventId = decodeURIComponent(sub.slice("/webhooks/".length, -"/redrive".length));
+          const entry = t.webhookLog.find((w) => w.event_id === eventId);
+          if (!entry) return fail(res, 404, "validation", "unknown_webhook_event", `No webhook event ${eventId} for ${domain}`);
+          if (entry.status !== "dead_letter") {
+            return fail(res, 409, "validation", "webhook_not_dead_lettered",
+              `Webhook ${eventId} is ${entry.status}; only dead_letter entries can be redriven.`);
+          }
+          redriveWebhook(t, entry);
+          return send(res, 202, { domain: t.domain, webhook: entry });
         }
         if (req.method === "POST" && (sub === "/suspend" || sub === "/activate")) {
           const status = sub === "/suspend" ? "suspended" : "active";
@@ -1938,11 +2691,18 @@ const server = createServer((req, res) => {
 // Replay durable state before accepting traffic; corruption (other than a
 // torn final line, truncated in loadState) throws here and exits nonzero.
 loadState();
+resumePendingWebhooks(); // redeliver pending/retrying webhooks restored from state
 
 server.listen(PORT, () => {
   console.log(`BAP hosted gateway listening on http://127.0.0.1:${server.address().port}`);
   if (STATE_FILE) console.log(`State persistence: append-only JSONL at ${STATE_FILE} (${tenants.size} tenant(s) restored)`);
   console.log(`Onboard a brand:  POST http://127.0.0.1:${server.address().port}/admin/brands`);
   console.log(`Discover brands:  GET  http://127.0.0.1:${server.address().port}/discover?capability=product.order`);
-  if (!ADMIN_TOKEN) console.log("WARNING: GATEWAY_ADMIN_TOKEN unset — /admin/* is open (prototype only).");
+  if (DEV_MODE) {
+    console.log("WARNING: GATEWAY_DEV_MODE=1 — domain-control proof bypassed; tenants carry no verification claim.");
+  } else {
+    console.log("Domain control:   production mode — verified DNS TXT / well-known challenge required to claim a domain.");
+  }
+  if (DOMAIN_MOCK_ENABLED) console.log("WARNING: mock domain resolver enabled (tests only).");
+  if (!ADMIN_TOKEN) console.log("WARNING: GATEWAY_ADMIN_TOKEN unset — /admin/* is open (explicit dev mode only).");
 });
