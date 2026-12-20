@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maren &amp; Oak — Handmade Ceramics</title>
+<meta name="description" content="Hand-thrown stoneware and oak goods from a one-person studio. Buy here, or ask your personal agent — this shop speaks the Business Agent Protocol.">
+<!-- Personal agents: start at /.well-known/business-agent.json -->
+<link rel="alternate" type="application/json" href="/.well-known/business-agent.json" title="Business Agent Protocol discovery">
+<style>
+  :root { --ink:#2b2118; --clay:#a15c3b; --cream:#faf5ee; --line:#e5d9c8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:Georgia, "Times New Roman", serif; color:var(--ink); background:var(--cream); }
+  header { padding:3rem 1.5rem 1.5rem; text-align:center; }
+  h1 { font-size:2.6rem; margin:0 0 .4rem; letter-spacing:.02em; }
+  .tagline { font-style:italic; color:#6b5847; margin:0; }
+  .agent-banner { max-width:760px; margin:1.5rem auto 0; padding:1rem 1.25rem; border:1px solid var(--line);
+    border-radius:12px; background:#fff; font-size:.95rem; line-height:1.5; }
+  .agent-banner code { background:var(--cream); padding:.1rem .35rem; border-radius:6px; font-size:.85em; }
+  main { max-width:1020px; margin:0 auto; padding:1.5rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:1.25rem; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:1.25rem; }
+  .card h2 { font-size:1.1rem; margin:.2rem 0 .5rem; }
+  .card p { color:#6b5847; font-size:.92rem; line-height:1.45; margin:.25rem 0 .75rem; }
+  .price { font-size:1.15rem; color:var(--clay); font-weight:bold; }
+  .stock { font-size:.85rem; color:#6b5847; }
+  .sold-out { opacity:.55; }
+  .sold-out .stock { color:#9c3d2e; font-weight:bold; }
+  footer { text-align:center; padding:2.5rem 1.5rem; color:#6b5847; font-size:.9rem; line-height:1.6; }
+  a { color:var(--clay); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Maren &amp; Oak</h1>
+  <p class="tagline">Hand-thrown stoneware &amp; oak goods, made slowly in a one-person studio.</p>
+  <div class="agent-banner">
+    <strong>Shopping with a personal agent?</strong> You don't need a marketplace.
+    This shop is discoverable and transactable directly: your agent (e.g. Muse) reads
+    <code>/.well-known/business-agent.json</code>, searches the same live inventory you see below,
+    gets a signed binding quote, and only orders after <em>you</em> approve the exact total.
+    No scraping, no browser automation, no Amazon cut.
+  </div>
+</header>
+<main>
+  <div class="grid" id="products"><p>Loading the kiln shelves…</p></div>
+</main>
+<footer>
+  <p>Every piece is made by Maren. Free standard shipping over $150 · Free cancellation until your order ships · 30-day returns.</p>
+  <p>Humans: hello@marenandoak.example.com · Agents: <a href="/.well-known/business-agent.json">Business Agent Protocol discovery</a></p>
+</footer>
+<script>
+  // The storefront and the business agent share one catalog/inventory:
+  // this page renders exactly what an agent's product.search returns.
+  const fmt = (minor) => "$" + (minor / 100).toFixed(2);
+  fetch("/api/products")
+    .then((r) => r.json())
+    .then(({ products }) => {
+      document.getElementById("products").innerHTML = products.map((p) => `
+        <article class="card${p.in_stock ? "" : " sold-out"}">
+          <h2>${p.name}</h2>
+          <p>${p.description}</p>
+          <div class="price">${fmt(p.price.amount_minor)}</div>
+          <div class="stock">${p.in_stock ? `${p.inventory_available} available` : "Sold out"}</div>
+        </article>`).join("");
+    })
+    .catch(() => { document.getElementById("products").innerHTML = "<p>The shelves are unreachable right now — please refresh.</p>"; });
+</script>
+</body>
+</html>
