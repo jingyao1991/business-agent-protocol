@@ -176,6 +176,12 @@
           "type": "string",
           "format": "uri",
           "pattern": "^https://"
+        },
+        "events": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "description": "Event replay endpoint (GET ?subject=receipt:<id>&after_sequence=N or ?since=<RFC3339>)."
         }
       },
       "required": [
@@ -246,6 +252,11 @@
             }
           },
           "required": []
+        },
+        "event_retention_days": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Days lifecycle events are retained for replay (EVENTS-AND-LIFECYCLE.md \u00a78); at least 30 or the dispute window, whichever is longer."
         }
       },
       "required": [
