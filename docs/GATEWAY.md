@@ -438,6 +438,55 @@ window between address check and fetch; add challenge-issuance rate
 limits/audit log per operator; alert before `reverify_by`; and treat a
 domain transfer or DNS-provider change as a re-verification trigger.
 
+
+### 4.9 Outbound callback safety (SSRF + fairness)
+
+Every URL the gateway POSTs to on someone else's say-so — the brand's
+order `webhook_url` today, PA subscription endpoints (EVENTS §4) when
+implemented — is attacker-controlled. Without a guard, onboarding a
+brand is a licence to make the gateway POST signed JSON, with retries,
+to cloud-metadata or intranet addresses from inside its network.
+
+Implemented in `gateway/outbound.mjs` (zero-dependency, shared by any
+future callback surface):
+
+- **Registration:** production requires https, port 443, no embedded
+  credentials/fragment, a public DNS name or public IP literal
+  (obfuscated IPv4 — hex/decimal/octal/short forms — and v4-mapped IPv6
+  are normalized before classification), and DNS answers that are all
+  public. Private, loopback, link-local (including
+  `169.254.169.254`), CGNAT, documentation/benchmarking, multicast,
+  reserved, and IPv6 transition ranges embedding an IPv4 address are
+  refused; one non-public answer poisons the set. Rejection is
+  `400 bap.validation.invalid_webhook_url` with a stable code, and runs
+  before the domain-control challenge is consumed.
+- **Every delivery attempt** re-validates and re-resolves (an endpoint
+  that rebinds to a private address after onboarding is blocked as
+  `ssrf_blocked: …` and never connected to), pins the socket to the
+  validated addresses with TLS SNI/certificate verification against
+  the hostname and no connection pooling — so there is no
+  check-then-fetch DNS-rebinding window — and never follows redirects
+  (3xx = failed attempt; a moved endpoint re-registers and is
+  re-validated). Response bodies are drained under a cap; one overall
+  deadline bounds each attempt.
+- **Per-endpoint rate limiting:** token bucket + concurrency cap keyed
+  by endpoint and by tenant+endpoint (defaults 60/min sustained, burst
+  10, 4 concurrent). Deferral reschedules without consuming retry
+  budget, so fairness never dead-letters a legitimate event; a shared
+  receiver cannot be flooded by many tenants and one tenant cannot
+  starve others.
+- **Dev mode** (`GATEWAY_DEV_MODE=1`, refused in production) relaxes
+  scheme/port/address rules for local fixtures only; redirect refusal
+  and rate limiting still apply. Tests inject DNS answers via a mock
+  resolver file re-read per resolution, which is also how rebinding is
+  simulated (`gateway/outbound.test.mjs`, 84 checks).
+
+Residual: rate-limit buckets are process-local (durable queue needed
+at scale), and production should still run behind an egress firewall
+that denies metadata/private destinations as defence-in-depth — the
+guard makes the application correct, the firewall bounds the blast
+radius if it ever isn't.
+
 ## 5. Trust model
 
 Layered per TRUST-AND-IDENTITY: TLS + signed discovery on the brand
