@@ -1,6 +1,21 @@
 # BAP over PAP (Poppy) — Adapter
 
 Status: Draft 0.1. 2026-12-19.
+
+> **Present-tense caveat — read this before the MUSTs.** This adapter is
+> a **specification mapping only**. There is no runnable PAP adapter code
+> in this repo (this directory is this document, [mapping.md](mapping.md),
+> and an illustrative [poppy.example.json](poppy.example.json)), nothing
+> here has been run against a live PAP implementation or PAP's own
+> validator, and no business or agent is known to implement it. The
+> present tense and RFC 2119 keywords below describe the *target*
+> behavior an implementation must have to claim BAP-over-PAP — not
+> behavior that exists today. (Contrast the MCP and A2A adapters in
+> sibling directories, which ship servers and tests.) Treat every field
+> name as unverified against current upstream PAP schemas until someone
+> implements this and reports back; that implementation report is
+> exactly the design-partner contribution BAP is seeking.
+
 Normative companion to [spec/CORE.md](../../spec/CORE.md) and
 [spec/DISCOVERY-AND-VERIFICATION.md](../../spec/DISCOVERY-AND-VERIFICATION.md)
 §3. Keywords MUST / MUST NOT / SHOULD / SHOULD NOT / MAY are per
@@ -62,7 +77,8 @@ Rules:
 - **Cross-advertisement.** `poppy.json` SHOULD advertise the BAP endpoint
   via a domain-namespaced PAP extension (PAP reserves plain extension
   names for official ones; anyone may define `domain/name`), e.g.
-  `extensions: { "businessagentprotocol.org/bap": { ... } }` pointing at
+  `extensions: { "businessagentprotocol.org/bap": [{ "version": "1", ... }] }`
+  (PAP extensions are lists of version entries) pointing at
   the BAP discovery URL, supported BAP versions, conformance level, and
   profiles. See [poppy.example.json](poppy.example.json). Unknown
   extensions are ignored by PAP, so this is safe for PAP-only agents.
@@ -78,7 +94,8 @@ Rules:
   arrived via a trusted PAP session — session trust never upgrades an
   unverified discovery document.
 - **Version negotiation is independent per layer.** PAP same-major
-  compatibility and BAP `bap_versions` negotiation proceed separately; a
+  compatibility and BAP `protocol_versions` negotiation (with
+  `bap_version` as the business's preferred/default) proceed separately; a
   business MUST NOT silently change BAP semantics because the PAP version
   changed, or vice versa. The negotiated pair SHOULD be recorded in the
   dispute evidence bundle.
@@ -212,7 +229,7 @@ retail commerce, and to its roadmap. BAP adds, over the same session:
 - **Lifecycle as protocol objects:** modify/cancel/refund/support
   referencing the receipt; signed lifecycle event webhooks with
   sequencing/replay — PAP roadmap #3 (push) is not started; agents poll.
-- **Trust beyond domain control:** verification tiers, attestation,
+- **Trust beyond domain control:** attestation tiers T0–T4,
   portable reputation, abuse economics (proof-of-intent, deposits for
   scarce inventory).
 - **Conformance levels L1–L4 + public validator + reference

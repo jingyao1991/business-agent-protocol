@@ -1,16 +1,22 @@
 {
-  "_comment": "Illustrative PAP 1.0 poppy.json for a business that also serves BAP. Field names follow the PAP 1.0 discovery shape as researched 2026-12-19 (research/pap-deep-dive.md); verify against current PAP schemas before implementing. The BAP advertisement rides PAP's domain-namespaced extension mechanism; PAP-only agents ignore unknown extensions. Remove _comment in production.",
+  "_comment": "Illustrative PAP 1.0 poppy.json for a business that also serves BAP. Shape statically verified against the upstream kit poppy schema 2026-12-20 (docs/CONFORMANCE-BY-BINDING.md section 2); upstream validator not yet executed. BAP advertisement rides PAP's domain-namespaced extension mechanism (list of version entries); PAP-only agents ignore unknown extensions. Remove _comment in production.",
   "agent": {
     "protocols": [
-      "https://bistro.example.com/agent"
+      {
+        "description": "Example Bistro business agent: availability, reservations, cancellation, support",
+        "endpoint": "https://bistro.example.com/agent",
+        "type": "poppy"
+      }
     ]
   },
   "apis": [
     {
+      "description": "Example Bistro structured actions (BAP capabilities) as OpenAPI",
       "type": "openapi",
       "url": "https://bistro.example.com/bap/openapi.json"
     },
     {
+      "description": "Example Bistro structured actions (BAP capabilities) as MCP tools",
       "type": "mcp",
       "url": "https://bistro.example.com/mcp"
     }
@@ -19,48 +25,54 @@
     "issuer": "https://bistro.example.com/oauth"
   },
   "extensions": {
-    "businessagentprotocol.org/bap": {
-      "approval": {
-        "binding": "commitment_hash",
-        "operations_mapping": true
-      },
-      "bap_versions": [
-        "0.1"
-      ],
-      "capabilities": [
-        "restaurant.search_availability",
-        "restaurant.reserve",
-        "restaurant.cancel",
-        "support.contact"
-      ],
-      "conformance_level": "L3",
-      "discovery_url": "https://bistro.example.com/.well-known/business-agent.json",
-      "endpoints": {
-        "actions": "https://bistro.example.com/bap/actions",
-        "capabilities": "https://bistro.example.com/bap/capabilities"
-      },
-      "session": {
-        "guest_allowed": true,
-        "oauth_scopes": [
-          "reservations:read",
-          "reservations:write"
+    "businessagentprotocol.org/bap": [
+      {
+        "approval": {
+          "binding": "commitment_hash",
+          "operations_mapping": true
+        },
+        "bap_versions": [
+          "0.1"
         ],
-        "pap_session_required": true
-      },
-      "supported_action_types": [
-        "search",
-        "quote",
-        "reserve",
-        "cancel",
-        "support"
-      ],
-      "vertical_profiles": [
-        "restaurant"
-      ]
-    },
-    "operations": {
-      "version": 3
-    }
+        "capabilities": [
+          "restaurant.search_availability",
+          "restaurant.reserve",
+          "restaurant.cancel",
+          "support.contact"
+        ],
+        "conformance_level": "L3",
+        "discovery_url": "https://bistro.example.com/.well-known/business-agent.json",
+        "endpoint": "https://bistro.example.com/.well-known/business-agent.json",
+        "endpoints": {
+          "actions": "https://bistro.example.com/bap/actions",
+          "capabilities": "https://bistro.example.com/bap/capabilities"
+        },
+        "session": {
+          "guest_allowed": true,
+          "oauth_scopes": [
+            "reservations:read",
+            "reservations:write"
+          ],
+          "pap_session_required": true
+        },
+        "supported_action_types": [
+          "search",
+          "quote",
+          "reserve",
+          "cancel",
+          "support"
+        ],
+        "version": "1",
+        "vertical_profiles": [
+          "restaurant"
+        ]
+      }
+    ],
+    "operations": [
+      {
+        "version": "3"
+      }
+    ]
   },
   "organization": {
     "domain": "bistro.example.com",
@@ -68,9 +80,6 @@
     "name": "Example Bistro"
   },
   "protocol_version": "1.0",
-  "supported_versions": {
-    "1.0": "https://personalagentprotocol.org/docs/1.0/spec"
-  },
   "tasks": {
     "endpoint": "https://bistro.example.com/poppy/tasks"
   },

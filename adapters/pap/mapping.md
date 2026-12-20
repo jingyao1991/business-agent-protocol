@@ -8,7 +8,7 @@ are marked *(1.1 draft)* and are not requirements.
 | PAP concept | BAP concept | Relationship / gap BAP fills |
 |---|---|---|
 | `/.well-known/poppy.json` discovery | `/.well-known/business-agent.json` discovery | Coexist on same domain, cross-advertised. PAP says *where* + how to sign in; BAP document is signed and says *what* the business can do, at what commitment terms, with which keys/policies/conformance level |
-| `organization{name,domain,logo_uri}` | Business identity (legal name, domain, signing keys, verification claims) | Same domain anchor. BAP adds signing keys with rotation, verification tiers T0–T3 (legal entity, licensing/insurance, reputation); PAP trust stops at domain control |
+| `organization{name,domain,logo_uri}` | Business identity (legal name, domain, signing keys, verification claims) | Same domain anchor. BAP adds signing keys with rotation, attestation tiers T0–T4 (self-asserted, continuity, legal entity, licensing/insurance, conformance-verified; reputation is a separate signal); PAP trust stops at domain control |
 | `auth{issuer,disabled}` + OAuth protected-resource metadata | Connection/consent (guest or account linking, scoped grants) | PAP OAuth profile is reused as-is for account access. BAP adds per-action consent: capability/data-field/spending-limit/purpose grants, revocable, data minimization per capability |
 | Agent identity via CIMD (`client_id` = HTTPS metadata URL) | PA platform identity | Reused directly. BAP adds conduct policies, reputation both directions, abuse economics on top of the identified agent |
 | Direct / Device Sign-In (+ Mediated, transitional) | Account linking | Reused. BAP adds nothing to sign-in mechanics; guest BAP works with `auth.disabled` businesses |
