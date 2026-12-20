@@ -16,8 +16,95 @@ import type {
   PaymentAuthorization,
   Quote,
   Receipt,
+  SigningKey,
   Status,
 } from "./types.ts";
+
+/**
+ * Which class of signed business document is being verified.
+ * "discovery" and "quote" are live documents; "receipt" and "lifecycle"
+ * are archival documents that may legitimately outlive the key that
+ * signed them (dispute windows run past key rotation).
+ */
+export type SignedDocumentKind = "discovery" | "quote" | "receipt" | "lifecycle";
+
+const LIVE_KINDS = new Set<SignedDocumentKind>(["discovery", "quote"]);
+
+/**
+ * Signing-key status policy (docs/KEY-CUSTODY.md, schemas/discovery):
+ *
+ * - pending: never verifies anything. The key is published ahead of
+ *   activation so agents can cache it; it must not sign yet.
+ * - active: verifies live and archival documents.
+ * - retiring / retired: archival only, and only when the document was
+ *   signed at or before the key's valid_until (when one is published).
+ *   A retiring/retired key signing a fresh discovery or quote is a
+ *   rotation bug or an attacker with an old key — reject either way.
+ * - revoked: archival only, and only when signed strictly before
+ *   revoked_at. A revoked key with no (or an unparseable) revoked_at
+ *   verifies nothing: without the timestamp there is no way to show the
+ *   signature predates the revocation.
+ * - unknown status: verifies nothing (fail closed).
+ *
+ * Returns a human-readable violation reason, or null when usable.
+ * `signedAt` is the document signature's signed_at.
+ */
+export function keyPolicyViolation(
+  key: SigningKey,
+  signedAt: string | undefined,
+  kind: SignedDocumentKind,
+): string | null {
+  const signedMs = signedAt ? Date.parse(signedAt) : Number.NaN;
+  switch (key.status) {
+    case "active":
+      return null;
+    case "pending":
+      return `signing key ${key.key_id} is pending (published but not yet active)`;
+    case "retiring":
+    case "retired": {
+      if (LIVE_KINDS.has(kind)) {
+        return `signing key ${key.key_id} is ${key.status} and must not sign live ${kind} documents`;
+      }
+      if (key.valid_until !== undefined) {
+        const untilMs = Date.parse(key.valid_until);
+        if (Number.isNaN(untilMs)) {
+          return `signing key ${key.key_id} has an unparseable valid_until`;
+        }
+        if (Number.isNaN(signedMs) || signedMs > untilMs) {
+          return `signing key ${key.key_id} is ${key.status} and the ${kind} was signed after its valid_until`;
+        }
+      }
+      return null;
+    }
+    case "revoked": {
+      if (LIVE_KINDS.has(kind)) {
+        return `signing key ${key.key_id} is revoked and must not sign live ${kind} documents`;
+      }
+      if (!key.revoked_at) {
+        return `signing key ${key.key_id} is revoked with no revoked_at; cannot show the ${kind} predates revocation`;
+      }
+      const revokedMs = Date.parse(key.revoked_at);
+      if (Number.isNaN(revokedMs)) {
+        return `signing key ${key.key_id} has an unparseable revoked_at`;
+      }
+      if (Number.isNaN(signedMs) || signedMs >= revokedMs) {
+        return `signing key ${key.key_id} was revoked at ${key.revoked_at}, at or before the ${kind} was signed`;
+      }
+      return null;
+    }
+    default:
+      return `signing key ${key.key_id} has unknown status ${String(key.status)}`;
+  }
+}
+
+/** Boolean form of {@link keyPolicyViolation}. */
+export function isKeyUsableForDocument(
+  key: SigningKey,
+  signedAt: string | undefined,
+  kind: SignedDocumentKind,
+): boolean {
+  return keyPolicyViolation(key, signedAt, kind) === null;
+}
 
 export interface BapClientOptions {
   /** Business base URL, e.g. "https://bistro.example.com". */
@@ -97,7 +184,7 @@ export class BapClient {
   async discover(force = false): Promise<Discovery> {
     if (this.discoveryDoc && !force) return this.discoveryDoc;
     const doc = (await this.request("GET", `${this.baseUrl}/.well-known/business-agent.json`)) as Discovery;
-    const key = this.keyFor(doc, doc);
+    const key = this.keyFor(doc, doc as unknown as Record<string, unknown>, "discovery");
     if (!verify(doc as unknown as Record<string, unknown>, key)) {
       throw new BapVerificationError("discovery document signature does not verify");
     }
@@ -220,10 +307,28 @@ export class BapClient {
     return receipt;
   }
 
-  /** Follow-up status and lifecycle events for a receipt. */
+  /**
+   * Follow-up status and lifecycle events for a receipt. Signed
+   * lifecycle events are verified under the archival key policy
+   * (retiring/retired/revoked keys may verify events signed before
+   * their valid_until/revoked_at); unsigned events are passed through
+   * unverified, matching the schema where event signature is optional.
+   */
   async status(receiptId: string): Promise<Status> {
     const actions = await this.actionsBase();
-    return (await this.request("GET", `${actions}/status/${encodeURIComponent(receiptId)}`)) as Status;
+    const status = (await this.request("GET", `${actions}/status/${encodeURIComponent(receiptId)}`)) as Status;
+    const discovery = await this.discover();
+    for (const event of status.lifecycle_events ?? []) {
+      if (!event.signature) continue;
+      const doc = event as unknown as Record<string, unknown>;
+      const key = this.keyFor(discovery, doc, "lifecycle");
+      if (!verify(doc, key)) {
+        throw new BapVerificationError(
+          `lifecycle event ${event.event_type} signature does not verify`,
+        );
+      }
+    }
+    return status;
   }
 
   /** Cancel by receipt ID. Idempotent; returns the signed cancellation receipt. */
@@ -242,7 +347,7 @@ export class BapClient {
   /** Verify a quote's signature, commitment hash, and expiry. Throws on failure. */
   async verifyQuote(quote: Quote): Promise<void> {
     const discovery = await this.discover();
-    const key = this.keyFor(discovery, quote as unknown as Record<string, unknown>);
+    const key = this.keyFor(discovery, quote as unknown as Record<string, unknown>, "quote");
     if (!verify(quote as unknown as Record<string, unknown>, key)) {
       throw new BapVerificationError("quote signature does not verify");
     }
@@ -256,7 +361,7 @@ export class BapClient {
 
   private async verifyReceipt(receipt: Receipt, expectedCommitmentHash?: Hash): Promise<void> {
     const discovery = await this.discover();
-    const key = this.keyFor(discovery, receipt as unknown as Record<string, unknown>);
+    const key = this.keyFor(discovery, receipt as unknown as Record<string, unknown>, "receipt");
     if (!verify(receipt as unknown as Record<string, unknown>, key)) {
       throw new BapVerificationError("receipt signature does not verify");
     }
@@ -265,12 +370,25 @@ export class BapClient {
     }
   }
 
-  /** Published, non-revoked business key matching a document's signature key_id. */
-  private keyFor(discovery: Discovery, doc: Record<string, unknown>): string {
-    const keyId = (doc.signature as { key_id?: string } | undefined)?.key_id;
-    const key = discovery.signing_keys.find((k) => k.key_id === keyId);
-    if (!key) throw new BapVerificationError(`signing key ${String(keyId)} is not published in discovery`);
-    if (key.status === "revoked") throw new BapVerificationError(`signing key ${key.key_id} is revoked`);
+  /**
+   * Published business key matching a document's signature key_id,
+   * checked against the key-status policy for the document kind
+   * (live kinds require an active key; see keyPolicyViolation).
+   * Duplicate key_id entries are rejected: which entry's status
+   * applies would otherwise be ambiguous.
+   */
+  private keyFor(discovery: Discovery, doc: Record<string, unknown>, kind: SignedDocumentKind): string {
+    const signature = doc.signature as { key_id?: string; signed_at?: string } | undefined;
+    const matches = (discovery.signing_keys ?? []).filter((k) => k.key_id === signature?.key_id);
+    if (matches.length === 0) {
+      throw new BapVerificationError(`signing key ${String(signature?.key_id)} is not published in discovery`);
+    }
+    if (matches.length > 1) {
+      throw new BapVerificationError(`signing key ${String(signature?.key_id)} is published more than once in discovery`);
+    }
+    const key = matches[0];
+    const violation = keyPolicyViolation(key, signature?.signed_at, kind);
+    if (violation) throw new BapVerificationError(violation);
     if (key.algorithm !== "Ed25519") {
       throw new BapVerificationError(`unsupported signing algorithm ${key.algorithm} (SDK verifies Ed25519)`);
     }

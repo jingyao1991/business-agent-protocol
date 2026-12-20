@@ -1,7 +1,7 @@
 // @business-agent-protocol/sdk — Business Agent Protocol Draft 0.1 client SDK.
 // Zero dependencies. Node >= 22.6 (native TypeScript type stripping).
-export { BapClient } from "./client.ts";
-export type { ApproveOptions, BapClientOptions, ExecuteOptions } from "./client.ts";
+export { BapClient, isKeyUsableForDocument, keyPolicyViolation } from "./client.ts";
+export type { ApproveOptions, BapClientOptions, ExecuteOptions, SignedDocumentKind } from "./client.ts";
 export {
   canonical,
   canonicalize,
@@ -38,7 +38,9 @@ export type {
   PaymentAuthorization,
   Quote,
   Receipt,
+  RevocationReason,
   Signature,
   SigningKey,
+  SigningKeyStatus,
   Status,
 } from "./types.ts";

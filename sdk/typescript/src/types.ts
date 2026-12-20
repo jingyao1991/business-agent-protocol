@@ -31,15 +31,28 @@ export interface Money {
   currency: string;
 }
 
+export type SigningKeyStatus = "pending" | "active" | "retiring" | "retired" | "revoked";
+export type RevocationReason = "compromise" | "loss" | "superseded" | "cessation";
+
 export interface SigningKey {
   key_id: string;
   algorithm: "Ed25519" | "ES256" | "RS256";
   /** base64url raw public key (for Ed25519: the 32 raw bytes, JWK `x`). */
   public_key: string;
   use?: "discovery" | "quote" | "receipt" | "event";
-  status: "active" | "retiring" | "revoked";
+  /**
+   * Key lifecycle (see isKeyUsableForDocument in client.ts):
+   * pending never verifies; active verifies live + archival documents;
+   * retiring/retired verify archival documents signed at/before
+   * valid_until; revoked verifies archival documents signed strictly
+   * before revoked_at.
+   */
+  status: SigningKeyStatus;
   valid_from?: string;
   valid_until?: string;
+  /** When the key was revoked; required for a revoked key to verify anything. */
+  revoked_at?: string;
+  revocation_reason?: RevocationReason;
 }
 
 export interface BusinessRef {
