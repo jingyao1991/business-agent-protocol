@@ -1,0 +1,460 @@
+{
+  "manifest_version": "0.1",
+  "business": {
+    "legal_name": "Maren & Oak Studio LLC (example)",
+    "display_name": "Maren & Oak",
+    "description": "Handmade ceramics and oak goods from an independent studio; no marketplace, sold direct.",
+    "domain": "marenandoak.example.com",
+    "service_areas": [
+      "US"
+    ]
+  },
+  "signing_keys": [
+    {
+      "key_id": "maren-oak-2026-01",
+      "algorithm": "Ed25519",
+      "public_key": "dGVzdHB1YmxpY2tleWZvcmV4YW1wbGVvbmx5",
+      "use": "discovery",
+      "status": "active",
+      "valid_from": "2026-12-01T00:00:00Z",
+      "valid_until": "2027-12-01T00:00:00Z"
+    }
+  ],
+  "conformance_level": "L4",
+  "vertical_profiles": [
+    "retail"
+  ],
+  "policies": {
+    "data_use_url": "https://marenandoak.example.com/privacy",
+    "terms_url": "https://marenandoak.example.com/terms",
+    "retention_days": 365,
+    "rate_limits": {
+      "requests_per_minute": 60,
+      "burst": 10
+    }
+  },
+  "human_fallback": {
+    "url": "https://marenandoak.example.com/shop",
+    "support_email": "hello@marenandoak.example.com"
+  },
+  "verification_claims": [
+    {
+      "claim": "domain_control",
+      "issuer": "marenandoak.example.com",
+      "expires_at": "2027-12-01T00:00:00Z"
+    }
+  ],
+  "capabilities": [
+    {
+      "capability_id": "product.order",
+      "version": "1.0.0",
+      "action_type": "order",
+      "title": "Order handmade ceramics",
+      "description": "Binding quote with shipping and tax, inventory held until quote expiry, then hash-bound approval and idempotent execution.",
+      "tags": [
+        "ceramics",
+        "retail",
+        "gift"
+      ],
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "sku",
+                "quantity"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "sku": {
+                  "type": "string"
+                },
+                "quantity": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 20
+                }
+              }
+            }
+          },
+          "shipping_region": {
+            "type": "string"
+          },
+          "shipping_method": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "expedited",
+              "local_pickup"
+            ]
+          },
+          "payment_plan": {
+            "type": "string",
+            "enum": [
+              "full",
+              "deposit"
+            ]
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "order_reference",
+          "estimated_ship_date"
+        ],
+        "properties": {
+          "order_reference": {
+            "type": "string"
+          },
+          "estimated_ship_date": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      },
+      "pricing": {
+        "model": "quoted",
+        "currency": "USD",
+        "notes": "Catalog price + shipping + tax, fixed exactly in the signed quote. Free standard shipping at $150+."
+      },
+      "commitment": {
+        "binding_quote": true,
+        "hold_duration_seconds": 900,
+        "cancellation_policy": "Cancel before shipment for a full refund; idempotent, restocks inventory."
+      },
+      "approval_requirement": "user_approval",
+      "data_required": [
+        {
+          "field": "user.pseudonymous_id",
+          "purpose": "Identify the order without raw user identity",
+          "required": true,
+          "retention_days": 365
+        },
+        {
+          "field": "shipping.address",
+          "purpose": "Deliver the order; released only after approval",
+          "required": false,
+          "retention_days": 365
+        },
+        {
+          "field": "contact.email",
+          "purpose": "Shipping notifications, if the user consents",
+          "required": false,
+          "retention_days": 365
+        }
+      ],
+      "idempotency": {
+        "required": true,
+        "key_ttl_seconds": 86400
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "error_codes": [
+        "bap.validation.unknown_sku",
+        "bap.capacity.insufficient_inventory",
+        "bap.consent.commitment_hash_mismatch"
+      ],
+      "vertical_profiles": [
+        "retail"
+      ]
+    },
+    {
+      "capability_id": "product.search",
+      "version": "1.0.0",
+      "action_type": "search",
+      "title": "Search the catalog",
+      "description": "Search handmade ceramics by keyword, price, and live availability. No identity required.",
+      "tags": [
+        "ceramics",
+        "search"
+      ],
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "max_price_minor": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "in_stock_only": {
+            "type": "boolean"
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "pricing": {
+        "model": "free",
+        "currency": "USD"
+      },
+      "commitment": {
+        "binding_quote": false,
+        "hold_duration_seconds": null,
+        "cancellation_policy": "Search is informational; only a signed quote binds price and inventory."
+      },
+      "approval_requirement": "none",
+      "data_required": [],
+      "idempotency": {
+        "required": false,
+        "key_ttl_seconds": 0
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "error_codes": [
+        "bap.validation.unknown_capability"
+      ],
+      "vertical_profiles": [
+        "retail"
+      ]
+    },
+    {
+      "capability_id": "order.cancel",
+      "version": "1.0.0",
+      "action_type": "cancel",
+      "title": "Cancel an order",
+      "description": "Cancel before shipment for a full refund; idempotent, restocks inventory.",
+      "tags": [
+        "orders"
+      ],
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "receipt_id"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "idempotency_key": {
+            "type": "string"
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "pricing": {
+        "model": "free",
+        "currency": "USD"
+      },
+      "commitment": {
+        "binding_quote": false,
+        "hold_duration_seconds": null,
+        "cancellation_policy": "Cancel before shipment for a full refund; idempotent, restocks inventory."
+      },
+      "approval_requirement": "user_approval",
+      "data_required": [
+        {
+          "field": "user.pseudonymous_id",
+          "purpose": "Match the order to its buyer",
+          "required": false,
+          "retention_days": 365
+        }
+      ],
+      "idempotency": {
+        "required": true,
+        "key_ttl_seconds": 86400
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "error_codes": [
+        "bap.validation.unknown_receipt"
+      ],
+      "vertical_profiles": [
+        "retail"
+      ]
+    },
+    {
+      "capability_id": "order.status",
+      "version": "1.0.0",
+      "action_type": "support",
+      "title": "Order status",
+      "description": "Fulfillment status and signed lifecycle events for an order receipt.",
+      "tags": [
+        "orders"
+      ],
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "receipt_id"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "pricing": {
+        "model": "free",
+        "currency": "USD"
+      },
+      "commitment": {
+        "binding_quote": false,
+        "hold_duration_seconds": null,
+        "cancellation_policy": "Cancel before shipment for a full refund; idempotent, restocks inventory."
+      },
+      "approval_requirement": "none",
+      "data_required": [],
+      "idempotency": {
+        "required": false,
+        "key_ttl_seconds": 0
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "error_codes": [
+        "bap.validation.unknown_receipt"
+      ],
+      "vertical_profiles": [
+        "retail"
+      ]
+    },
+    {
+      "capability_id": "shop.support",
+      "version": "1.0.0",
+      "action_type": "support",
+      "title": "Message the studio",
+      "description": "Support conversation with the seller's business agent; a human (Maren) can join. Conversation never expands consent.",
+      "tags": [
+        "support"
+      ],
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "ticket_id",
+          "reply"
+        ],
+        "properties": {
+          "ticket_id": {
+            "type": "string"
+          },
+          "reply": {
+            "type": "string"
+          }
+        }
+      },
+      "pricing": {
+        "model": "free",
+        "currency": "USD"
+      },
+      "commitment": {
+        "binding_quote": false,
+        "hold_duration_seconds": null,
+        "cancellation_policy": "Cancel before shipment for a full refund; idempotent, restocks inventory."
+      },
+      "approval_requirement": "none",
+      "data_required": [
+        {
+          "field": "user.pseudonymous_id",
+          "purpose": "Thread the conversation without raw identity",
+          "required": false,
+          "retention_days": 365
+        }
+      ],
+      "idempotency": {
+        "required": false,
+        "key_ttl_seconds": 0
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "error_codes": [
+        "bap.validation.invalid_message"
+      ],
+      "vertical_profiles": [
+        "retail"
+      ]
+    }
+  ],
+  "bindings": {
+    "pap": {
+      "guest_allowed": true,
+      "oauth_scopes": [
+        "orders:read",
+        "orders:write"
+      ]
+    },
+    "mcp": {
+      "tool_name_prefix": "maren_oak"
+    },
+    "ucp": {
+      "enabled": true,
+      "currencies": [
+        "USD"
+      ]
+    }
+  },
+  "updated_at": "2026-12-20T00:00:00Z"
+}

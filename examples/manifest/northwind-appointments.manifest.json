@@ -1,0 +1,688 @@
+{
+  "manifest_version": "0.1",
+  "business": {
+    "legal_name": "Northwind Studio LLC (example)",
+    "display_name": "Northwind Studio",
+    "description": "Haircuts and consultations, bookable by personal agents.",
+    "domain": "northwind-studio.example.com",
+    "service_areas": [
+      "US-CA-SF"
+    ]
+  },
+  "signing_keys": [
+    {
+      "key_id": "northwind-2026-01",
+      "algorithm": "Ed25519",
+      "public_key": "dGVzdHB1YmxpY2tleWZvcmV4YW1wbGVvbmx5",
+      "use": "discovery",
+      "status": "active",
+      "valid_from": "2026-12-01T00:00:00Z",
+      "valid_until": "2027-12-01T00:00:00Z"
+    }
+  ],
+  "conformance_level": "L3",
+  "vertical_profiles": [
+    "appointments"
+  ],
+  "policies": {
+    "data_use_url": "https://northwind-studio.example.com/privacy",
+    "terms_url": "https://northwind-studio.example.com/terms",
+    "retention_days": 365,
+    "rate_limits": {
+      "requests_per_minute": 60,
+      "burst": 10
+    }
+  },
+  "human_fallback": {
+    "url": "https://northwind-studio.example.com/book",
+    "support_email": "hello@northwind-studio.example.com"
+  },
+  "verification_claims": [
+    {
+      "claim": "domain_control",
+      "issuer": "northwind-studio.example.com",
+      "expires_at": "2027-12-01T00:00:00Z"
+    }
+  ],
+  "capabilities": [
+    {
+      "capability_id": "appointment.search_availability",
+      "version": "0.1.0",
+      "action_type": "search",
+      "title": "Search appointment availability",
+      "description": "List bookable slots for a service in a time window. Results are indicative only; only a signed quote from appointment.reserve binds price and holds a slot.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "service_id": {
+            "type": "string"
+          },
+          "window_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "window_end": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "party_size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "location_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "window_start",
+          "window_end"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "slots": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "slot_id": {
+                  "type": "string"
+                },
+                "service_id": {
+                  "type": "string"
+                },
+                "provider_id": {
+                  "type": "string"
+                },
+                "location_id": {
+                  "type": "string"
+                },
+                "starts_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "ends_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "timezone": {
+                  "type": "string"
+                },
+                "party_size_max": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "indicative_price": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "amount_minor": {
+                      "type": "integer"
+                    },
+                    "currency": {
+                      "type": "string",
+                      "pattern": "^[A-Z]{3}$"
+                    }
+                  },
+                  "required": [
+                    "amount_minor",
+                    "currency"
+                  ]
+                }
+              },
+              "required": [
+                "slot_id",
+                "service_id",
+                "starts_at",
+                "ends_at",
+                "timezone"
+              ]
+            }
+          },
+          "searched_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "slots",
+          "searched_at"
+        ]
+      },
+      "pricing": {
+        "model": "free",
+        "notes": "Availability search is never charged and creates no commitment."
+      },
+      "commitment": {
+        "binding_quote": false,
+        "hold_duration_seconds": null,
+        "cancellation_policy": "Not applicable: search creates no booking or hold."
+      },
+      "approval_requirement": "none",
+      "data_required": [],
+      "idempotency": {
+        "required": false
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "sla": {
+        "response_time_ms_p95": 2000,
+        "availability_percent": 99
+      },
+      "error_codes": [
+        "bap.validation.unknown_service",
+        "bap.validation.invalid_window",
+        "bap.capacity.no_availability"
+      ],
+      "vertical_profiles": [
+        "appointments"
+      ],
+      "tags": [
+        "appointments"
+      ]
+    },
+    {
+      "capability_id": "appointment.reserve",
+      "version": "0.1.0",
+      "action_type": "reserve",
+      "title": "Reserve an appointment",
+      "description": "Reserve an appointment slot. Quote is binding until expiry and holds the slot; deposit, late-cancel, and no-show terms are stated in the signed quote.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "service_id": {
+            "type": "string",
+            "enum": [
+              "haircut",
+              "consultation"
+            ]
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "slot_id": {
+            "type": "string"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "location_id": {
+            "type": "string"
+          },
+          "party_size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4
+          }
+        },
+        "required": [
+          "service_id",
+          "starts_at"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "booking_reference": {
+            "type": "string"
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ends_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "booking_reference",
+          "starts_at",
+          "service_id"
+        ]
+      },
+      "pricing": {
+        "model": "quoted",
+        "currency": "USD",
+        "notes": "Exact price, deposit, and fees are fixed in the signed quote; deposit is credited against the price."
+      },
+      "commitment": {
+        "binding_quote": true,
+        "hold_duration_seconds": 300,
+        "cancellation_policy": "Free cancellation until 2 hours before start; then a late-cancel/no-show fee of 50% of the quoted price, as stated exactly in the quote."
+      },
+      "approval_requirement": "user_approval",
+      "data_required": [
+        {
+          "field": "user.pseudonymous_id",
+          "purpose": "Identify the booking without raw user identity",
+          "required": true,
+          "retention_days": 90
+        },
+        {
+          "field": "contact.email",
+          "purpose": "Optional appointment reminders and change notices",
+          "required": false,
+          "retention_days": 90
+        }
+      ],
+      "idempotency": {
+        "required": true,
+        "key_ttl_seconds": 86400
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "sla": {
+        "response_time_ms_p95": 2000,
+        "availability_percent": 99
+      },
+      "error_codes": [
+        "bap.validation.unknown_capability",
+        "bap.validation.unknown_service",
+        "bap.validation.invalid_starts_at",
+        "bap.validation.invalid_party_size",
+        "bap.capacity.slot_unavailable",
+        "bap.consent.commitment_hash_mismatch",
+        "bap.payment.payment_authorization_invalid"
+      ],
+      "vertical_profiles": [
+        "appointments"
+      ],
+      "tags": [
+        "appointments"
+      ]
+    },
+    {
+      "capability_id": "appointment.reschedule",
+      "version": "0.1.0",
+      "action_type": "modify",
+      "title": "Reschedule an appointment",
+      "description": "Move an existing booking to a new slot. Runs as a new quote/approve/execute cycle referencing the original receipt; the original slot is released only after the new slot is confirmed.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "booking_reference": {
+            "type": "string"
+          },
+          "new_starts_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "new_slot_id": {
+            "type": "string"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "location_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt_id",
+          "new_starts_at"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "booking_reference": {
+            "type": "string"
+          },
+          "previous_starts_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ends_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "price_delta": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "amount_minor": {
+                "type": "integer"
+              },
+              "currency": {
+                "type": "string",
+                "pattern": "^[A-Z]{3}$"
+              }
+            },
+            "required": [
+              "amount_minor",
+              "currency"
+            ]
+          }
+        },
+        "required": [
+          "booking_reference",
+          "previous_starts_at",
+          "starts_at",
+          "price_delta"
+        ]
+      },
+      "pricing": {
+        "model": "quoted",
+        "currency": "USD",
+        "notes": "Quote states the exact price delta (which may be zero) and any reschedule fee before approval."
+      },
+      "commitment": {
+        "binding_quote": true,
+        "hold_duration_seconds": 300,
+        "cancellation_policy": "Rescheduling inside the free-cancel window is free; later reschedules may carry the late-cancel fee declared in the original quote, restated exactly in the reschedule quote."
+      },
+      "approval_requirement": "user_approval",
+      "data_required": [
+        {
+          "field": "user.pseudonymous_id",
+          "purpose": "Identify the booking without raw user identity",
+          "required": true,
+          "retention_days": 90
+        }
+      ],
+      "idempotency": {
+        "required": true,
+        "key_ttl_seconds": 86400
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "sla": {
+        "response_time_ms_p95": 2000,
+        "availability_percent": 99
+      },
+      "error_codes": [
+        "bap.validation.unknown_receipt",
+        "bap.validation.invalid_starts_at",
+        "bap.capacity.slot_unavailable",
+        "bap.policy.reschedule_not_allowed",
+        "bap.consent.commitment_hash_mismatch",
+        "bap.payment.payment_authorization_invalid"
+      ],
+      "vertical_profiles": [
+        "appointments"
+      ],
+      "tags": [
+        "appointments"
+      ]
+    },
+    {
+      "capability_id": "appointment.cancel",
+      "version": "0.1.0",
+      "action_type": "cancel",
+      "title": "Cancel an appointment",
+      "description": "Cancel an existing booking. The quote states the exact refund and any late-cancel fee before approval; cancellation issues a signed cancellation receipt.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "booking_reference": {
+            "type": "string"
+          },
+          "reason_code": {
+            "type": "string",
+            "enum": [
+              "user_request",
+              "schedule_change",
+              "illness",
+              "other"
+            ]
+          }
+        },
+        "required": [
+          "receipt_id"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "booking_reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "cancelled"
+            ]
+          },
+          "refund": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "amount_minor": {
+                "type": "integer"
+              },
+              "currency": {
+                "type": "string",
+                "pattern": "^[A-Z]{3}$"
+              }
+            },
+            "required": [
+              "amount_minor",
+              "currency"
+            ]
+          },
+          "fee_charged": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "amount_minor": {
+                "type": "integer"
+              },
+              "currency": {
+                "type": "string",
+                "pattern": "^[A-Z]{3}$"
+              }
+            },
+            "required": [
+              "amount_minor",
+              "currency"
+            ]
+          }
+        },
+        "required": [
+          "booking_reference",
+          "status",
+          "refund",
+          "fee_charged"
+        ]
+      },
+      "pricing": {
+        "model": "quoted",
+        "currency": "USD",
+        "notes": "No charge beyond the fee declared in the original quote; exact refund/fee fixed in the cancellation quote."
+      },
+      "commitment": {
+        "binding_quote": true,
+        "hold_duration_seconds": null,
+        "cancellation_policy": "Free cancellation until 2 hours before start (full refund of deposit and amounts captured); after that, a fee of 50% of the quoted price may be kept, as declared in the original quote."
+      },
+      "approval_requirement": "user_approval",
+      "data_required": [
+        {
+          "field": "user.pseudonymous_id",
+          "purpose": "Identify the booking without raw user identity",
+          "required": true,
+          "retention_days": 90
+        }
+      ],
+      "idempotency": {
+        "required": true,
+        "key_ttl_seconds": 86400
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "sla": {
+        "response_time_ms_p95": 2000,
+        "availability_percent": 99
+      },
+      "error_codes": [
+        "bap.validation.unknown_receipt",
+        "bap.policy.already_cancelled",
+        "bap.policy.cancellation_not_allowed",
+        "bap.consent.commitment_hash_mismatch"
+      ],
+      "vertical_profiles": [
+        "appointments"
+      ],
+      "tags": [
+        "appointments"
+      ]
+    },
+    {
+      "capability_id": "appointment.status",
+      "version": "0.1.0",
+      "action_type": "support",
+      "title": "Appointment status",
+      "description": "Status follow-up for an existing booking by receipt id, including signed lifecycle events. Read-only; never expands consent.",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "receipt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "booking_reference": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt_id"
+        ]
+      },
+      "output_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "booking_reference": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "rescheduled",
+              "cancelled",
+              "checked_in",
+              "completed",
+              "no_show"
+            ]
+          },
+          "service_id": {
+            "type": "string"
+          },
+          "starts_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ends_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "timezone": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "booking_reference",
+          "status",
+          "starts_at"
+        ]
+      },
+      "pricing": {
+        "model": "free",
+        "notes": "Status queries are never charged."
+      },
+      "commitment": {
+        "binding_quote": false,
+        "hold_duration_seconds": null,
+        "cancellation_policy": "Not applicable: status is read-only."
+      },
+      "approval_requirement": "none",
+      "data_required": [
+        {
+          "field": "user.pseudonymous_id",
+          "purpose": "Identify the booking without raw user identity",
+          "required": true,
+          "retention_days": 90
+        }
+      ],
+      "idempotency": {
+        "required": false
+      },
+      "rate_limits": {
+        "requests_per_minute": 60,
+        "burst": 10
+      },
+      "sla": {
+        "response_time_ms_p95": 2000,
+        "availability_percent": 99
+      },
+      "error_codes": [
+        "bap.validation.unknown_receipt",
+        "bap.policy.receipt_not_owned"
+      ],
+      "vertical_profiles": [
+        "appointments"
+      ],
+      "tags": [
+        "appointments"
+      ]
+    }
+  ],
+  "bindings": {
+    "pap": {
+      "guest_allowed": true,
+      "oauth_scopes": [
+        "appointments:read",
+        "appointments:write"
+      ]
+    },
+    "ucp": {
+      "enabled": false
+    }
+  },
+  "updated_at": "2026-12-20T00:00:00Z"
+}
