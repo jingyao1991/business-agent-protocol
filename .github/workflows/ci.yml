@@ -100,3 +100,36 @@ jobs:
 
       - name: Event subscriptions (challenge, scopes, delivery, expiry, restart)
         run: node conformance/event-subscriptions.mjs
+
+      - name: Grants + revocation cascade (binding, cap, cascade, audit, restart)
+        run: node conformance/grants.mjs
+
+      - name: Cycle-2 global rules (cap equality, payment binding, must-ignore, receipt ownership)
+        run: node conformance/cycle2-global-rules.mjs
+
+      - name: Cycle-3 authority (signer binding, mandates, grant consent, canonical floats, authenticated reads)
+        run: node conformance/cycle3-authority.mjs
+
+      - name: Cycle-4 inbound (rate limiting, state eviction, challenge SSRF)
+        run: node conformance/cycle4-inbound.mjs
+
+      - name: Cycle-4 consistency (tier/level namespaces, event envelope + required signature, revocation timelines)
+        run: node conformance/cycle4-consistency.mjs
+
+      - name: Cycle-4 wire + versioning (OpenAPI binding, protocol_version instances, capability hash binding)
+        run: node conformance/cycle4-wire-versioning.mjs
+
+      - name: Cycle-5 OpenAPI serving (all three servers serve + advertise openapi.json, tenant isolation, read bucket)
+        run: node conformance/cycle5-openapi.mjs
+
+      - name: Cycle-5 reserved event types (payment.captured, quote.expired exactly-once, subscription.cancelled, gateway key_rotated)
+        run: node conformance/cycle5-events.mjs
+
+      - name: Cycle-5 JSONL compaction (snapshot+tail replay, crash safety, corrupt/torn snapshot, old logs, byte cap)
+        run: node conformance/cycle5-compaction.mjs
+
+      - name: Docs site build (internal links + served llms.txt links resolve, dead links fail)
+        run: node site/build.mjs
+
+      - name: Docs site llms.txt rewrite tests
+        run: node site/build.test.mjs
