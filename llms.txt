@@ -1,0 +1,82 @@
+# Business Agent Protocol (BAP)
+
+> BAP is a draft (0.1) open protocol that lets a business expose itself to
+> personal agents as a first-class counterparty: signed discovery, typed
+> capabilities, binding quotes, user approval bound to the exact commitment
+> hash, idempotent execution, signed receipts, and modify/cancel/dispute as
+> protocol operations. It is the business contract layer above session/
+> identity (PAP/OAuth), tool transport (MCP/OpenAPI/HTTPS), and payment
+> mandates (AP2/wallets). It does not replace any of those. Status: design
+> draft, no production adopters yet, seeking design partners in
+> appointment/reservation software and agent builders. Apache-2.0.
+
+## Core lifecycle
+
+Propose → Quote → Approve → Execute → Receipt → Follow-up
+
+- Discovery: business publishes signed
+  https://<domain>/.well-known/business-agent.json (identity, signing keys,
+  endpoints, policies, capabilities, vertical profiles, human fallback).
+- Quote: signed binding commitment — exact price, terms, expiry,
+  cancellation policy, data required.
+- Approve: user approves the commitment hash on the personal agent's
+  surface; approval cannot be reused for a different payload.
+- Execute: approval + payment authorization bound to same hash/amount cap;
+  idempotency key required.
+- Receipt: signed record (what happened, amount, terms, references, dispute
+  window, support route). Modify/cancel/refund/dispute reference the receipt.
+- Conversation (optional business-agent channel) cannot expand consent;
+  commitments always go through Quote → Approve → Execute.
+- Consent: scoped (capability, data fields, spending limits, expiry,
+  purpose), revocable; data minimization; businesses never receive raw user
+  identity by default (per-user pseudonymous ID).
+
+## Conformance levels
+
+- L1 Discoverable: signed discovery doc, identity/keys, capability schemas.
+- L2 Quotable: binding signed quotes, standard error taxonomy.
+- L3 Transactable: approval-hash verification, idempotent execute, payment
+  bound to commitment, signed receipts.
+- L4 Full lifecycle: modify/cancel/refund/dispute, lifecycle webhooks,
+  support conversation, abuse/reputation policies.
+
+## Docs
+
+- [README](README.md): problem, what BAP is/isn't, layer diagram, 60-second
+  JSON flow example, conformance, status, governance.
+- [Core specification, Draft 0.1](spec/CORE.md): normative spec — actors,
+  discovery, identity/trust, consent, capabilities, lifecycle, conversation,
+  payments, errors/disputes/liability, abuse/reputation, versioning.
+- [Overview](spec/OVERVIEW.md): actors and end-to-end flow at a glance.
+- [Positioning vs PAP](spec/POSITIONING-VS-PAP.md): BAP interoperates over
+  Personal Agent Protocol sessions; it does not fork the session layer.
+- [Roadmap](ROADMAP.md): thesis, wedge (appointments/reservations first),
+  build sequence, risks.
+- [Governance](GOVERNANCE.md): proposal process, versioning, neutrality and
+  foundation intent.
+- [Security](SECURITY.md): threat model summary and vulnerability disclosure.
+- [Contributing](CONTRIBUTING.md): how to implement, report ambiguity, or
+  become a design partner.
+- [Launch announcement draft](docs/ANNOUNCE.md)
+
+## Implementation
+
+- [schemas/](schemas/): JSON Schemas — capability, quote/commitment,
+  approval, receipt, lifecycle events, dispute evidence bundle.
+- [reference/typescript/](reference/typescript/): reference implementation,
+  business server + agent client.
+- [conformance/](conformance/): public conformance suite/validator, L1–L4.
+- [examples/](examples/): example discovery documents and action flows.
+- [research/](research/): PAP deep dive, market landscape, adoption strategy.
+
+## Notes for agents implementing BAP
+
+- Verify discovery, quote, and receipt signatures before acting.
+- Never execute without user approval of the exact commitment hash;
+  any term change requires a new quote and new approval.
+- Always send an idempotency key on execute; treat unknown-outcome as a
+  first-class state and query status rather than retrying blindly.
+- Release only the data fields declared by the capability and covered by
+  the user's grant + approval.
+- Draft 0.1 interfaces will change; negotiate via advertised bap_versions
+  and do not assume unadvertised features.
