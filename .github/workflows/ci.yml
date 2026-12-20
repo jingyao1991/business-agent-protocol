@@ -34,11 +34,17 @@ jobs:
       - name: Validate vertical profiles
         run: python tools/validate_profiles.py
 
+      - name: Capability manifest compiler (bindings, determinism, must-ignore)
+        run: node tools/compile_manifest.test.mjs
+
       - name: Reference implementation demo (L4 conformance)
         run: bash reference/typescript/demo.sh
 
       - name: MCP adapter end-to-end test
         run: node adapters/mcp/test.mjs
+
+      - name: A2A adapter end-to-end test
+        run: node adapters/a2a/test.mjs
 
       - name: TypeScript SDK tests
         working-directory: sdk/typescript
@@ -56,5 +62,17 @@ jobs:
       - name: Adversarial robustness harness (reference + seller)
         run: node conformance/adversarial.mjs --self-test
 
+      - name: Fault-injection harness (dropped responses, races, clock skew, webhooks, restart)
+        run: node conformance/faults.mjs
+
       - name: Cross-implementation interop + canonicalization fuzz
         run: python tools/interop_test.py
+
+      - name: Key lifecycle drill (persistence, rotation, revocation)
+        run: node conformance/key-lifecycle.mjs
+
+      - name: Persistence crash-recovery (reference + seller + gateway)
+        run: node conformance/persistence-test.mjs
+
+      - name: Fundamentals (must-ignore, scopes, graceful gaps, disclosure)
+        run: node conformance/fundamentals.mjs
