@@ -37,6 +37,8 @@ from business_agent_protocol import (  # noqa: E402
     commitment_hash,
     ed25519_sign,
     ed25519_verify,
+    is_key_usable_for_document,
+    key_policy_violation,
     sign_document,
     verify_document,
 )
@@ -124,6 +126,53 @@ def test_ed25519():
     tampered = {**doc, "price": {"amount_minor": 1}}
     check("tampered document rejected",
           not verify_document(tampered, keypair.public_key_b64url))
+
+
+def test_key_policy():
+    """Signing-key status policy, no server needed."""
+    base = {
+        "key_id": "biz-2026-01",
+        "algorithm": "Ed25519",
+        "public_key": "A" * 43,
+        "status": "active",
+    }
+    signed_at = "2026-06-01T00:00:00Z"
+    usable = lambda key, kind, at=signed_at: is_key_usable_for_document(key, at, kind)  # noqa: E731
+
+    check("active key verifies live and archival documents",
+          usable(base, "discovery") and usable(base, "quote") and usable(base, "receipt"))
+    pending = {**base, "status": "pending"}
+    check("pending key verifies nothing",
+          not any(usable(pending, k) for k in ("discovery", "quote", "receipt", "lifecycle")))
+    for status in ("retiring", "retired"):
+        key = {**base, "status": status, "valid_until": signed_at}
+        check(f"{status} key must not sign live discovery/quote",
+              not usable(key, "discovery") and not usable(key, "quote"))
+        check(f"{status} key verifies archival docs signed at valid_until",
+              usable(key, "receipt") and usable(key, "lifecycle"))
+        check(f"{status} key rejects archival docs signed after valid_until",
+              not usable(key, "receipt", "2026-06-01T00:00:01Z"))
+        check(f"{status} key without valid_until verifies archival docs",
+              usable({**base, "status": status}, "receipt", "2030-01-01T00:00:00Z"))
+    revoked = {
+        **base,
+        "status": "revoked",
+        "revoked_at": "2026-06-02T00:00:00Z",
+        "revocation_reason": "compromise",
+    }
+    check("revoked key must not sign live discovery/quote",
+          not usable(revoked, "discovery") and not usable(revoked, "quote"))
+    check("revoked key verifies archival docs signed before revoked_at",
+          usable(revoked, "receipt") and usable(revoked, "lifecycle"))
+    check("revoked key rejects archival docs signed at/after revoked_at",
+          not usable(revoked, "receipt", "2026-06-02T00:00:00Z")
+          and not usable(revoked, "receipt", "2026-06-03T00:00:00Z"))
+    check("revoked key without revoked_at verifies nothing",
+          not usable({**base, "status": "revoked"}, "receipt"))
+    check("revoked key rejects archival docs with no signed_at",
+          not is_key_usable_for_document(revoked, None, "receipt"))
+    check("key_policy_violation explains the rejection",
+          "pending" in (key_policy_violation(pending, signed_at, "quote") or ""))
 
 
 def _free_port():
@@ -243,6 +292,7 @@ def test_lifecycle_against_reference_server():
 def main():
     test_canonicalization_vector()
     test_ed25519()
+    test_key_policy()
     test_lifecycle_against_reference_server()
     passed = sum(1 for _name, ok in CHECKS if ok)
     print(f"\n{passed}/{len(CHECKS)} checks passed — Python SDK lifecycle green.")
