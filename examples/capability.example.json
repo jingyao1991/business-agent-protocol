@@ -80,5 +80,13 @@
   ],
   "vertical_profiles": [
     "restaurant"
+  ],
+  "scopes": [
+    {
+      "id": "bookings.create",
+      "change": "write",
+      "reversibility": "reversible_with_fee",
+      "personal_data": "pseudonymous"
+    }
   ]
 }

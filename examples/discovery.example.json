@@ -67,5 +67,58 @@
     "key_id": "bistro-2026-01",
     "value": "dGVzdHNpZ25hdHVyZXZhbHVlZm9yZXhhbXBsZW9ubHk",
     "signed_at": "2026-12-19T18:00:00Z"
+  },
+  "scopes_supported": [
+    {
+      "id": "bookings.create",
+      "change": "write",
+      "reversibility": "reversible_with_fee",
+      "personal_data": "pseudonymous"
+    },
+    {
+      "id": "bookings.cancel",
+      "change": "destructive",
+      "reversibility": "time_limited",
+      "personal_data": "pseudonymous"
+    },
+    {
+      "id": "messages.send",
+      "change": "write",
+      "reversibility": "irreversible",
+      "personal_data": "pseudonymous"
+    }
+  ],
+  "extensions_supported": [
+    {
+      "id": "org.businessagentprotocol.reference",
+      "version": "1",
+      "required": false
+    }
+  ],
+  "graceful_gaps": {
+    "unsupported": [
+      {
+        "action": "large_party_booking",
+        "reason": "Parties over 8 need a human to plan seating",
+        "alternative": "https://bistro.example.com/reservations"
+      },
+      {
+        "action": "allergy_guarantee",
+        "reason": "Kitchen cannot guarantee allergen-free via agent booking",
+        "alternative": "Call the bistro: see human_fallback"
+      }
+    ],
+    "feedback_endpoint": "https://bistro.example.com/bap/feedback",
+    "human_hours": "Tue-Sun 15:00-22:00 PT"
+  },
+  "conversation_policy": {
+    "ai_disclosure_required": true,
+    "human_handoff_available": true,
+    "participant": {
+      "kind": "ai_agent",
+      "role": "business_agent",
+      "display_name": "Bistro assistant",
+      "disclosure": "AI assistant for Example Bistro"
+    }
   }
 }

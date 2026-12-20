@@ -1,0 +1,23 @@
+{
+  "ticket_id": "ticket_1234abcd",
+  "status": "pending_human",
+  "message": "Thanks \u2014 I've passed this to a human on the team; I'm an AI assistant and can't change your booking here. Changes go through a new quote you approve.",
+  "participant": {
+    "kind": "ai_agent",
+    "role": "business_agent",
+    "display_name": "Bistro assistant",
+    "disclosure": "AI assistant for Example Bistro"
+  },
+  "handoff": {
+    "state": "requested",
+    "from_kind": "ai_agent",
+    "to_kind": "human",
+    "reason": "Allergy question needs kitchen staff",
+    "human_fallback_url": "https://bistro.example.com/reservations",
+    "estimated_wait_seconds": 3600
+  },
+  "human_fallback": {
+    "url": "https://bistro.example.com/reservations",
+    "email": "support@bistro.example.com"
+  }
+}
