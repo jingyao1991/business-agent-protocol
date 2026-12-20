@@ -79,7 +79,7 @@ Quote -> Approve -> Execute. Humans may join; transcript is auditable.
 
 ## 10. Errors, disputes, liability
 - Standard error taxonomy: validation, consent, payment, capacity, policy,
-  transient, business-fault, agent-fault.
+  transient, business_fault, agent_fault.
 - Dispute flow with evidence: discovery doc version, quote, approval, receipt.
 - Liability defaults: business bound by signed quotes/receipts; PA platform
   bound by approval integrity; user bound by approved commitments.
