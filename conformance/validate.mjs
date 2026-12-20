@@ -1,0 +1,267 @@
+#!/usr/bin/env node
+// Business Agent Protocol conformance validator.
+// Zero dependencies: Node.js builtins only. This is an independent
+// implementation of the checking side — it shares no code with the
+// reference server, so a pass means the wire protocol agrees, not the code.
+// Object shapes checked are those of the normative schemas in schemas/.
+//
+// Usage:
+//   node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json]
+//
+// Levels (spec/CORE.md section 12):
+//   L1 discoverable   signed discovery document, identity, endpoints, policies
+//   L2 quotable       typed capabilities, binding signed quote, approval hash binding
+//   L3 transactable   idempotent execute, signed receipt, error taxonomy
+//   L4 full lifecycle status follow-up, idempotent cancel, dispute evidence bundle
+//
+// Exit code: 0 if the achieved level meets --require (default L4), else 1.
+import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+
+const args = process.argv.slice(2);
+const base = (args.find((a) => !a.startsWith("--")) ?? "").replace(/\/$/, "");
+const requireLevel = (args[args.indexOf("--require") + 1] ?? "L4").toUpperCase();
+const asJson = args.includes("--json");
+if (!base) {
+  console.error("usage: node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json]");
+  process.exit(2);
+}
+
+const ERROR_CATEGORIES = new Set([
+  "validation", "consent", "payment", "capacity",
+  "policy", "transient", "business_fault", "agent_fault",
+]);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// --- independent canonical-JSON + signature verification -------------------
+// BAP canonical form (spec/CANONICALIZATION.md): RFC 8785 (JCS) restricted
+// to the subset signed objects use — sorted keys, no whitespace, integers.
+function canonical(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
+  return "{" + Object.entries(v).filter(([, x]) => x !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, x]) => JSON.stringify(k) + ":" + canonical(x)).join(",") + "}";
+}
+const sha256Hex = (v) => createHash("sha256").update(canonical(v), "utf8").digest("hex");
+// commitment_hash = {algorithm:"sha-256", value: SHA-256 hex of canonical
+// quote minus signature/commitment_hash} (spec/CANONICALIZATION.md).
+const commitmentHash = (quote) => {
+  const { signature, commitment_hash, ...rest } = quote ?? {};
+  return { algorithm: "sha-256", value: sha256Hex(rest) };
+};
+const hashesEqual = (a, b) => Boolean(a && b && a.algorithm === "sha-256" && b.algorithm === "sha-256" && a.value === b.value);
+function verifyDoc(doc, publicKeyB64Url) {
+  const sig = doc?.signature;
+  if (!sig?.value || sig.algorithm !== "Ed25519" || typeof sig.key_id !== "string") return false;
+  const { signature, ...unsigned } = doc;
+  try {
+    const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKeyB64Url }, format: "jwk" });
+    return verify(null, Buffer.from(canonical(unsigned), "utf8"), key, Buffer.from(sig.value, "base64url"));
+  } catch { return false; }
+}
+function signDoc(doc, keyId, privateKey) {
+  const { signature, ...unsigned } = doc;
+  return {
+    ...unsigned,
+    signature: {
+      algorithm: "Ed25519",
+      key_id: keyId,
+      value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
+      signed_at: new Date().toISOString(),
+    },
+  };
+}
+
+// --- harness ----------------------------------------------------------------
+const results = []; // {level, name, pass, detail}
+function check(level, name, pass, detail = "") {
+  results.push({ level, name, pass: Boolean(pass), detail });
+  return Boolean(pass);
+}
+async function call(method, path, body) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let json = null;
+  try { json = await res.json(); } catch { /* non-JSON body */ }
+  return { status: res.status, ok: res.ok, json };
+}
+// Schema-shaped error object, unwrapped: {code:"bap.<category>.<code>", ...}
+const isError = (r) =>
+  r.json && ERROR_CATEGORIES.has(r.json.category) &&
+  typeof r.json.code === "string" && r.json.code.startsWith(`bap.${r.json.category}.`) &&
+  typeof r.json.message === "string" && typeof r.json.retryable === "boolean" &&
+  typeof r.json.occurred_at === "string";
+
+async function main() {
+  // ---- L1: discoverable ----------------------------------------------------
+  const disc = await call("GET", "/.well-known/business-agent.json");
+  const d = disc.json ?? {};
+  check("L1", "discovery document served at /.well-known/business-agent.json (bap_version 0.1)",
+    disc.ok && d.bap_version === "0.1");
+  check("L1", "protocol_versions declared", Array.isArray(d.protocol_versions) && d.protocol_versions.length > 0, (d.protocol_versions ?? []).join(","));
+  const signingKey = (d.signing_keys ?? []).find((k) => k.status === "active") ?? d.signing_keys?.[0] ?? {};
+  check("L1", "business identity with top-level signing_keys (key_id/algorithm/public_key/status)",
+    Boolean(d.business?.legal_name && d.business?.domain && signingKey.key_id && signingKey.algorithm === "Ed25519" && signingKey.public_key && signingKey.status));
+  check("L1", "endpoints declared (capabilities + actions, https URLs)",
+    ["capabilities", "actions"].every((k) => typeof d.endpoints?.[k] === "string" && d.endpoints[k].startsWith("https://")));
+  check("L1", "policies + human fallback declared", Boolean(d.policies?.data_use_url && d.human_fallback?.url));
+  const businessKey = signingKey.public_key ?? "";
+  check("L1", "discovery signature {algorithm,key_id,value} verifies against published key",
+    d.signature?.key_id === signingKey.key_id && verifyDoc(d, businessKey));
+  // Endpoint URLs are canonical https; map their pathnames onto the base URL.
+  const pathOf = (u) => { try { return new URL(u).pathname.replace(/\/$/, ""); } catch { return ""; } };
+  const capabilitiesPath = pathOf(d.endpoints?.capabilities);
+  const actionsPath = pathOf(d.endpoints?.actions);
+
+  // ---- L2: quotable ---------------------------------------------------------
+  const capsRes = capabilitiesPath ? await call("GET", capabilitiesPath) : { json: null };
+  const capabilities = capsRes.json?.capabilities ?? [];
+  check("L2", "capabilities listed", capabilities.length > 0, `${capabilities.length} capability(ies)`);
+  const cap = capabilities.find((c) => c.action_type === "reserve") ?? capabilities[0] ?? {};
+  check("L2", "capability is typed (capability_id, title, business, input/output JSON Schemas)",
+    Boolean(/^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$/.test(cap.capability_id ?? "") && cap.title && cap.business?.domain && cap.input_schema?.type && cap.output_schema?.type),
+    cap.capability_id ?? "");
+  check("L2", "capability declares pricing, commitment, approval, data_required, idempotency",
+    Boolean(cap.pricing?.model && typeof cap.commitment?.binding_quote === "boolean" && cap.approval_requirement && Array.isArray(cap.data_required) && cap.idempotency?.required));
+
+  const exampleInput = cap.extensions?.["org.businessagentprotocol.reference"]?.example_input ?? { service_id: "haircut", party_size: 1 };
+  const parameters = { ...exampleInput };
+  if ("starts_at" in parameters) parameters.starts_at = new Date(Date.now() + (7 + Math.random() * 60) * 86400_000).toISOString();
+  const quoteRes = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: cap.capability_id, parameters }) : { json: null };
+  const quote = quoteRes.json ?? {};
+  check("L2", "quote issued for example parameters", quoteRes.ok && UUID.test(quote.quote_id ?? ""), quote.quote_id ?? JSON.stringify(quote).slice(0, 120));
+  check("L2", "quote carries parameters, exact price, line_items, terms, future expiry",
+    Boolean(quote.parameters && Number.isInteger(quote.price?.amount_minor) && Array.isArray(quote.line_items) && quote.terms?.summary && quote.terms?.cancellation_policy && Date.parse(quote.expires_at) > Date.now()),
+    quote.price ? `${quote.price.amount_minor} ${quote.price.currency}, expires ${quote.expires_at}` : "");
+  check("L2", "commitment_hash = {sha-256, SHA-256 of canonical quote minus signature/commitment_hash}",
+    hashesEqual(quote.commitment_hash, commitmentHash(quote)));
+  check("L2", "quote signature verifies", verifyDoc(quote, businessKey));
+
+  // Approval bound to the exact commitment hash (agent-signed, schema-shaped).
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const agentPublicKey = publicKey.export({ format: "jwk" }).x;
+  const makeApproval = (hash) => signDoc({
+    approval_id: randomUUID(),
+    quote_id: quote.quote_id,
+    capability_id: cap.capability_id,
+    commitment_hash: hash,
+    approver: { type: "user", pseudonymous_id: `validator_${randomUUID().slice(0, 8)}`, platform: "conformance-validator" },
+    approved_at: new Date().toISOString(),
+    expires_at: quote.expires_at,
+    single_use: true,
+    nonce: `nonce-${randomUUID()}`,
+    scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id"], purpose: "conformance check" },
+    approval_method: "explicit_confirmation",
+    payment_authorization: {
+      authorization_id: `auth_${randomUUID()}`,
+      method: "card_wallet",
+      provider: "conformance-validator",
+      token_reference: "tok_validator_test_only",
+      amount_cap: quote.price,
+      commitment_hash: hash,
+      status: "authorized",
+    },
+    extensions: {
+      "org.businessagentprotocol.reference": {
+        agent_signing_key: { key_id: "validator-1", algorithm: "Ed25519", public_key: agentPublicKey, status: "active" },
+      },
+    },
+  }, "validator-1", privateKey);
+  const badApproval = actionsPath
+    ? await call("POST", `${actionsPath}/approve`, makeApproval({ algorithm: "sha-256", value: "0".repeat(64) }))
+    : { json: null };
+  check("L2", "approval with wrong commitment hash is rejected (consent error)",
+    !badApproval.ok && badApproval.json?.category === "consent", badApproval.json?.code ?? "");
+  const approvalRes = actionsPath ? await call("POST", `${actionsPath}/approve`, makeApproval(quote.commitment_hash)) : { json: null };
+  const approval = approvalRes.json ?? {};
+  check("L2", "approval bound to commitment hash accepted (schema-shaped, signature intact)",
+    approvalRes.ok && UUID.test(approval.approval_id ?? "") && hashesEqual(approval.commitment_hash, quote.commitment_hash) && verifyDoc(approval, agentPublicKey),
+    approval.approval_id ?? "");
+
+  // ---- L3: transactable -------------------------------------------------------
+  const executeBody = {
+    quote_id: quote.quote_id,
+    approval_id: approval.approval_id,
+    idempotency_key: `validator_${randomUUID()}`,
+  };
+  const execRes = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody) : { json: null };
+  const receipt = execRes.json ?? {};
+  check("L3", "execute succeeds with approval + payment authorization",
+    execRes.ok && UUID.test(receipt.receipt_id ?? "") && receipt.status === "completed",
+    receipt.references?.confirmation_code ?? "");
+  check("L3", "receipt signature verifies", verifyDoc(receipt, businessKey));
+  check("L3", "receipt amount_charged, commitment_hash, dispute window match the quote",
+    receipt.amount_charged?.amount_minor === quote.price?.amount_minor &&
+    hashesEqual(receipt.commitment_hash, quote.commitment_hash) &&
+    Boolean(receipt.dispute?.window_ends_at && receipt.dispute?.route_url));
+  const replay = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody) : { json: null };
+  check("L3", "idempotent execute replay returns same receipt",
+    replay.ok && replay.json?.receipt_id === receipt.receipt_id);
+  const fetched = actionsPath && receipt.receipt_id
+    ? await call("GET", `${actionsPath}/receipts/${receipt.receipt_id}`) : { json: null };
+  check("L3", "receipt retrievable by id and signature verifies",
+    fetched.ok && verifyDoc(fetched.json ?? {}, businessKey));
+  const badCap = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: "does.not_exist", parameters: {} }) : { json: null };
+  check("L3", "errors use the standard taxonomy (bap.<category>.<code>, unwrapped)",
+    !badCap.ok && isError(badCap), badCap.json?.code ?? "");
+  const noKey = actionsPath ? await call("POST", `${actionsPath}/execute`, { quote_id: quote.quote_id, approval_id: approval.approval_id }) : { json: null };
+  check("L3", "execute without idempotency key is rejected", !noKey.ok && isError(noKey), noKey.json?.code ?? "");
+
+  // ---- L4: full lifecycle -------------------------------------------------------
+  const status = actionsPath && receipt.receipt_id
+    ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`) : { json: null };
+  const events = status.json?.lifecycle_events ?? [];
+  check("L4", "status follow-up by receipt id with signed lifecycle events",
+    status.ok && typeof status.json?.status === "string" && events.length > 0 &&
+    events.every((e) => UUID.test(e.event_id ?? "") && e.event_hash?.algorithm === "sha-256" && verifyDoc(e, businessKey)),
+    `${status.json?.status ?? ""}, ${events.length} events`);
+  const dispute = actionsPath && receipt.receipt_id
+    ? await call("POST", `${actionsPath}/dispute`, { receipt_id: receipt.receipt_id, reason: "charged_incorrectly", description: "conformance check" })
+    : { json: null };
+  const evidence = dispute.json?.evidence ?? {};
+  check("L4", "dispute returns evidence bundle (discovery hash + signed quote/approval/receipt)",
+    dispute.ok && dispute.json?.status === "opened" && Boolean(evidence.discovery?.document_hash) &&
+    hashesEqual(evidence.quote?.commitment_hash, quote.commitment_hash) && verifyDoc(evidence.quote ?? {}, businessKey) &&
+    hashesEqual(evidence.approval?.commitment_hash, quote.commitment_hash) &&
+    evidence.receipt?.receipt_id === receipt.receipt_id && verifyDoc(evidence.receipt ?? {}, businessKey));
+  const cancelBody = { receipt_id: receipt.receipt_id, idempotency_key: `validator_cancel_${randomUUID()}` };
+  const cancel = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
+  check("L4", "cancel issues signed cancellation receipt",
+    cancel.ok && cancel.json?.status === "cancelled" && verifyDoc(cancel.json ?? {}, businessKey));
+  const cancelReplay = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
+  check("L4", "cancel is idempotent", cancelReplay.ok && cancelReplay.json?.receipt_id === cancel.json?.receipt_id);
+  const statusAfter = actionsPath && receipt.receipt_id
+    ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`) : { json: null };
+  check("L4", "status reflects cancellation", statusAfter.json?.status === "cancelled");
+
+  // ---- report ------------------------------------------------------------------
+  const levels = ["L1", "L2", "L3", "L4"];
+  let achieved = "none";
+  for (const level of levels) {
+    if (results.filter((r) => r.level === level).every((r) => r.pass)) achieved = level;
+    else break;
+  }
+  const passed = results.filter((r) => r.pass).length;
+  if (asJson) {
+    console.log(JSON.stringify({ base, achieved, required: requireLevel, passed, total: results.length, results }, null, 2));
+  } else {
+    console.log(`Business Agent Protocol conformance — ${base}\n`);
+    for (const level of levels) {
+      console.log(`${level}`);
+      for (const r of results.filter((x) => x.level === level)) {
+        console.log(`  ${r.pass ? "PASS" : "FAIL"}  ${r.name}${r.detail ? `  (${r.detail})` : ""}`);
+      }
+    }
+    console.log(`\n${passed}/${results.length} checks passed — level achieved: ${achieved} (required: ${requireLevel})`);
+  }
+  const rank = (l) => levels.indexOf(l);
+  process.exit(rank(achieved) >= rank(requireLevel) && achieved !== "none" ? 0 : 1);
+}
+
+main().catch((err) => {
+  console.error(`validator error: ${err.message} (is the business server running at ${base}?)`);
+  process.exit(1);
+});
