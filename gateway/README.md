@@ -10,7 +10,8 @@ selling through Amazon or any marketplace.
 > `BAP_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
 > (fsynced transaction per mutation, replayed on startup — tenants,
 > delegated keys, quotes, approvals/consumed, receipts, orders,
-> idempotency, inventory, events and webhook log survive SIGKILL; torn
+> idempotency, inventory, events, webhook log, PA event subscriptions
+> and their deliveries survive SIGKILL; torn
 > final line truncated; file is `0600` and holds delegated private keys,
 > protect like a secret; single-process only, no compaction). Simulated
 > payments. It demonstrates the multi-tenant semantics end-to-end and passes
@@ -42,6 +43,9 @@ margin. The gateway provides:
   agents can always go straight to a brand's own well-known document;
 - signed order webhooks into the brand's own systems (fulfillment, CRM,
   email), with a per-brand delivery log;
+- PA event subscriptions (EVENTS §4): a personal agent registers an
+  endpoint per brand, proves ownership via a signed challenge, and
+  receives that brand's signed lifecycle events for its own approvals;
 - the approval/receipt/dispute plumbing, inventory holds, and error
   taxonomy, identical for every tenant.
 
@@ -64,6 +68,8 @@ be first discoverable and help set the standard — not live Muse traffic.
                         │                                            │
    order webhooks ◄─────┼─  signed order.created / order.cancelled   │
    (brand's systems)    │                                            │
+   PA event subs  ◄─────┼─  signed lifecycle events (EVENTS §4)       │
+   (agent endpoint)     │                                            │
                         │   GET /discover?capability=&q=             │
    Personal agent ──────┼─► GET /brands/:domain/.well-known/         │
    (Muse)               │        business-agent.json   (signed)      │
@@ -90,7 +96,7 @@ the brand under their contract and to agents for misrepresenting scope.
 
 **Tenant isolation** is structural: each brand is a separate silo (catalog,
 inventory, key, quotes, approvals, receipts, orders, idempotency keys,
-events, webhook log). A quote issued for brand A cannot be approved or
+events, webhook log, event subscriptions/deliveries). A quote issued for brand A cannot be approved or
 executed at brand B; brand A's receipt is invisible at brand B; identical
 SKUs in two catalogs have independent price and inventory. The test suite
 probes all of these.
@@ -112,6 +118,9 @@ node test.mjs    # 43 checks: onboarding, discovery, purchase, isolation,
 node domain-control.test.mjs
                  # 44 checks: production domain proof (DNS TXT + well-known),
                  # dev-mode gate, replay/expiry/attempts, restart, migration
+node outbound.test.mjs
+                 # 84 checks: webhook SSRF guard (https/public-DNS/pinned/
+                 # no-redirect, mock resolver) + per-endpoint rate limiting
 PORT=8792 GATEWAY_ADMIN_TOKEN=secret node server.mjs
 ```
 
@@ -182,8 +191,12 @@ node ../conformance/validate.mjs \
 | `GET /brands/:domain/bap/capabilities` | agents | Typed capabilities (`product.order` first) |
 | `POST /brands/:domain/bap/actions/search` | agents | Catalog search, no identity required |
 | `POST …/quote` → `…/approve` → `…/execute` | agents | Binding signed quote → hash-bound approval → idempotent order |
-| `GET …/receipts/:id` · `GET …/status/:id` | agents | Signed receipt; status + signed lifecycle events |
+| `GET …/receipts/:id` · `GET …/status/:id` | agents | Signed receipt; status + signed lifecycle events + `last_sequence` |
+| `GET /brands/:domain/bap/events?subject=receipt:<id>` | agents | Event replay (§8), tenant-isolated. Event replay (EVENTS §8): `GET /bap/events?subject=receipt:<id>&after_sequence=N` or `?since=<RFC3339>`, cursor pagination, 30-day retention (`policies.event_retention_days`) with explicit gap reporting and dedup guidance. Set `BAP_EVENTS_TOKEN` to require bearer + `events.read` scope; without it, subject replay uses the receipt-ID capability and cross-subject `since` fails closed. |
 | `POST …/cancel` · `…/dispute` · `…/support` | agents | Refund+restock; evidence bundle; support ticket |
+| `POST /brands/:domain/bap/events/subscriptions` | agents | Register a PA event subscription (EVENTS §4): signed registration, synchronous ownership challenge, `201` + one-time `management_token` |
+| `GET /brands/:domain/bap/events/subscriptions?subscriber_id=&platform=` | agents | List the subscriber's subscriptions (Bearer management token of any of them, this tenant) with delivery counts |
+| `POST …/events/subscriptions/:id/renew` · `DELETE …/events/subscriptions/:id` | agents | Renew (re-challenge if expired) / delete a subscription (Bearer management token) |
 | `GET /brands/:domain/` | humans | Mini storefront from the same catalog |
 
 Admin routes require `x-admin-token`; `GATEWAY_ADMIN_TOKEN` is mandatory
@@ -213,8 +226,81 @@ entries stay parked across restart. Tuning: `GATEWAY_WEBHOOK_RETRY_DELAYS_MS`
 (comma list), `GATEWAY_WEBHOOK_MAX_ATTEMPTS`, `GATEWAY_WEBHOOK_TIMEOUT_MS`,
 `GATEWAY_WEBHOOK_JITTER_RATIO`. Proven by
 `conformance/webhook-retry.mjs` (18 checks, CI). Note this is the
-gateway→brand order webhook; PA-facing subscription registration/challenge
-(EVENTS §4) is not implemented here.
+gateway→brand order webhook; PA-facing subscriptions are the separate
+engine below — the two share neither timers, retry state, nor rate
+limiter, and a failing PA endpoint never blocks or fails execute/cancel.
+
+**PA event subscriptions** (`spec/EVENTS-AND-LIFECYCLE.md` §4, per brand
+at `/brands/:domain/bap/events/subscriptions`, advertised as
+`endpoints.webhooks` in the brand's discovery document): registration is
+signed like an approval (agent key in the reference extension, canonical
+body, `signed_at` ±5 min, single-use nonce per tenant), scoped
+(`events.read` required, `receipts.read` optional, nothing else),
+pattern-filtered (`*`, `<namespace>.*`, or exact type in the
+quote/approval/execution/receipt/cancellation/order/business
+namespaces), and optionally subject-filtered to receipts whose approval
+names this subscriber and was signed by the registration key — delivery
+matching applies that same approval binding, so a subscription only ever
+observes its own approver's subjects in that tenant, with no
+pre-activation backfill. The pending subscription is persisted first,
+then ownership is proven synchronously: a signed
+`business.subscription_challenge` event whose nonce the endpoint must
+echo exactly in a 2xx JSON body (`{challenge_nonce}` or `{nonce}`,
+16 KiB cap, no redirects, `BAP_EVENT_CHALLENGE_TIMEOUT_MS`, default 5s);
+failure persists `challenge_failed`, returns `422
+bap.policy.subscription_challenge_failed`, and never delivers. Success
+returns `201` with a `management_token` shown once (only its SHA-256
+hash is stored) for list/renew/delete; subscriptions expire (default
+30 days, max 90), renewal of an expired subscription re-challenges
+before delivery resumes, and deletion tombstones + cancels timers.
+Delivery POSTs the signed lifecycle envelope as-is with
+`BAP-Event-Id`/`BAP-Event-Type`/`BAP-Signature`/`BAP-Subscription-Id`
+(plus `BAP-Subscription-Secret` when registered), retries on the §5
+schedule (`BAP_EVENT_DELIVERY_RETRY_DELAYS_MS` comma list,
+`BAP_EVENT_DELIVERY_TIMEOUT_MS` default 10s, `429` + `Retry-After` as a
+floor), then dead-letters; entries and outcomes persist in the state
+log, pending deliveries resume on startup, and a startup scan recreates
+deliveries for post-activation events that lack a record (crash between
+commit and delivery record) without backfilling earlier or
+expired-gap events. Suspended/unverified tenants gate these routes
+exactly like the action routes.
+
+**Outbound SSRF guard + fairness** (`outbound.mjs`, EVENTS §4.1/§5):
+`webhook_url` is attacker-controlled input, so production onboarding
+requires https on port 443, no embedded credentials, a public DNS name
+or public IP literal (obfuscated IPv4 and v4-mapped IPv6 forms are
+normalized before classification), and DNS answers that are *all*
+public — private/loopback/link-local (incl. `169.254.169.254`
+metadata)/CGNAT/multicast/reserved answers reject the URL with
+`400 bap.validation.invalid_webhook_url` (stable `code` in
+`field_errors`), before the domain-control challenge is consumed.
+Every delivery attempt re-resolves and re-checks, pins the socket to
+the validated addresses (TLS SNI/certificate still verified against
+the hostname, no connection pooling, no DNS-rebinding window), and
+never follows redirects — a 3xx is a failed attempt, and an endpoint
+that rebinds to a private address after onboarding is blocked as
+`ssrf_blocked: …` without ever connecting. Deliveries are rate-limited
+per endpoint (token bucket + concurrency cap, keyed by endpoint and by
+tenant+endpoint so a shared receiver can't be flooded and one tenant
+can't starve others; defaults 60/min sustained, burst 10, 4 concurrent;
+`GATEWAY_WEBHOOK_RATE_LIMIT`, `GATEWAY_WEBHOOK_RATE_WINDOW_MS`,
+`GATEWAY_WEBHOOK_RATE_BURST`,
+`GATEWAY_WEBHOOK_MAX_CONCURRENT_PER_ENDPOINT`). Deferral reschedules
+without consuming a retry attempt (`deferrals`/`deferral_reason` in the
+webhook log). Explicit `GATEWAY_DEV_MODE=1` relaxes scheme/port/address
+rules for local `http://127.0.0.1:<port>` fixtures only; redirect
+refusal and rate limiting still apply. Tests inject DNS via
+`GATEWAY_OUTBOUND_DNS_MOCK=1` + `GATEWAY_OUTBOUND_DNS_MOCK_FILE`
+(`{"hooks.example.com": ["93.184.216.34"]}`, re-read per resolution so
+rebinding can be simulated; refused under `NODE_ENV=production`).
+Proven by `outbound.test.mjs` (84 checks, CI). PA subscription endpoints
+(EVENTS §4) share this public-address policy, DNS mock, pinned-socket
+delivery, redirect refusal, and per-endpoint rate limiting, with their
+contract shape instead of the brand-webhook one: https (http only for a
+loopback endpoint), no credentials/fragment, private/reserved literals
+and DNS answers rejected as `400 bap.validation.invalid_endpoint`, no
+port-443-only rule and no dev-mode relaxation, re-resolved and
+re-checked before the challenge and every delivery attempt.
 
 ## Production gaps
 
@@ -245,11 +331,14 @@ What stands between this prototype and a real gateway business:
    commitment hash, tax calculation/remittance, shipping-rate engines.
 6. **Fulfillment loop.** Order webhook → brand fulfillment status back into
    lifecycle events (shipped/delivered), returns, address validation.
-7. **Webhook reliability.** Retry/backoff/DLQ/redrive/restart-resume are
-   implemented (above); production still needs a durable multi-process
-   queue, per-endpoint rate limiting/fairness, SSRF guards on webhook URLs
-   (private-IP/redirect policy), and PA subscription registration/challenge
-   with replay endpoint (EVENTS §4/§8).
+7. **Webhook reliability.** Retry/backoff/DLQ/redrive/restart-resume,
+   SSRF guard (https/public-DNS/pinned/no-redirect), per-endpoint rate
+   limiting, and PA subscription registration/challenge/delivery
+   (EVENTS §4) are implemented (above); production still needs a
+   durable multi-process queue (rate-limit buckets are process-local),
+   egress firewalling as defence-in-depth, a redrive/operator surface
+   for dead-lettered subscription deliveries, and challenge-issuance
+   rate limits.
 8. **Abuse & fairness.** Rate limits per agent/brand, proof-of-intent for
    scarce inventory, spam/fraud screening, suspension appeals; discovery
    ranking policy published and pay-to-rank-free.
@@ -269,6 +358,8 @@ What stands between this prototype and a real gateway business:
 ## Files
 
 - `server.mjs` — the gateway (zero dependencies, Node ≥ 18)
+- `outbound.mjs` — SSRF guard + per-endpoint rate limiter for callbacks
+- `outbound.test.mjs` — outbound guard test (84 checks, mock resolver)
 - `demo.mjs` — narrated operator → Muse → brand demonstration
 - `test.mjs` — end-to-end test (43 checks, explicit dev mode fixtures)
 - `domain-control.test.mjs` — domain-control proof test (44 checks, production mode + mock resolver)

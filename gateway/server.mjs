@@ -23,6 +23,11 @@
 //                   execute|cancel|dispute|support
 //              GET  /brands/:domain/bap/actions/receipts/:id
 //              GET  /brands/:domain/bap/actions/status/:receiptId
+//              GET  /brands/:domain/bap/events?subject=receipt:<id>  replay
+//              POST /brands/:domain/bap/events/subscriptions  PA event subs
+//              GET  /brands/:domain/bap/events/subscriptions?subscriber_id=&platform=
+//              POST /brands/:domain/bap/events/subscriptions/:id/renew
+//              DELETE /brands/:domain/bap/events/subscriptions/:id
 //   Humans:    GET  /brands/:domain/               mini storefront
 //
 // Delegation model (spec/TRUST-AND-IDENTITY.md §1.4): each tenant gets a
@@ -47,15 +52,28 @@
 // Tests may inject a mock resolver file (see docs/GATEWAY.md §4.8); mock
 // resolution is likewise refused under NODE_ENV=production.
 //
+// Outbound callback safety (gateway/outbound.mjs): webhook URLs are
+// attacker-controlled, so production requires https on port 443 to a
+// public DNS name/IP, re-resolves and re-checks every address before
+// every delivery attempt, pins the connection to the validated
+// addresses (no DNS-rebinding window), never follows redirects, and
+// rate-limits per endpoint. Dev mode relaxes scheme/port/address rules
+// for local fixtures only; redirect refusal and rate limits still apply.
+// PA event subscription endpoints (EVENTS §4) share the public-address
+// policy and pinned delivery, with their contract shape instead: https
+// (http only for loopback), no port-443 rule, no dev-mode relaxation.
+//
 
 // Persistence (opt-in): when BAP_STATE_FILE is set, every state change
 // (tenant onboarded/status/keys, quote, approval, execution, cancellation,
-// webhook log + delivery outcome) is appended to that file as one JSON
+// webhook log + delivery outcome, PA event subscriptions + deliveries)
+// is appended to that file as one JSON
 // line (JSONL) and fsynced BEFORE the success response is sent; a failed
 // append fails the request with 500 and leaves in-memory state unchanged.
 // On startup the file is replayed to rebuild all tenants in isolation
 // (delegated keys, catalog inventory, quotes, approvals, receipts, orders,
-// idempotency keys, events/sequences, webhook log). A torn/partial final
+// idempotency keys, events/sequences, webhook log, subscriptions and
+// their deliveries). A torn/partial final
 // line (crash mid-append) is truncated before replay and ignored; a
 // corrupt non-final line fails startup; a valid final line missing its
 // trailing newline is replayed and the newline is supplied on next append.
@@ -70,7 +88,8 @@
 // for tenant keys and the key file is kept in sync best-effort.
 // This demonstrates multi-tenant protocol semantics, not production
 // custody/payments. See README.md for the production gap list.
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import {
   createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes,
   randomUUID, sign, timingSafeEqual, verify,
@@ -82,6 +101,10 @@ import {
   renameSync, statSync, truncateSync, writeFileSync, writeSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
+import {
+  OutboundUrlError, createEndpointRateLimiter, endpointRateLimitKey,
+  isPublicIp, postOutboundJson, validateOutboundUrl,
+} from "./outbound.mjs";
 
 const PORT = Number(process.env.PORT ?? 8792);
 const PROTOCOL_VERSION = "0.1";
@@ -156,6 +179,95 @@ const WEBHOOK_JITTER_RATIO = (() => {
   const n = Number(process.env.GATEWAY_WEBHOOK_JITTER_RATIO);
   return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0.25;
 })();
+// Per-endpoint delivery fairness (spec §5: MUST rate-limit per endpoint).
+// Defaults: sustained 60/min per endpoint, burst 10, 4 concurrent. Two
+// buckets guard each delivery — one keyed by endpoint alone (a shared
+// receiver cannot be flooded by many tenants) and one by tenant+endpoint
+// (one tenant cannot starve others sharing that receiver). Deferral by
+// either bucket reschedules without consuming a retry attempt.
+const webhookRateEnv = (name, fallback, min = 1) => {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= min ? n : fallback;
+};
+const WEBHOOK_RATE_LIMIT = webhookRateEnv("GATEWAY_WEBHOOK_RATE_LIMIT", 60);
+const WEBHOOK_RATE_WINDOW_MS = webhookRateEnv("GATEWAY_WEBHOOK_RATE_WINDOW_MS", 60_000, 10);
+const WEBHOOK_RATE_BURST = webhookRateEnv("GATEWAY_WEBHOOK_RATE_BURST", 10);
+const WEBHOOK_MAX_CONCURRENT = webhookRateEnv("GATEWAY_WEBHOOK_MAX_CONCURRENT_PER_ENDPOINT", 4);
+const webhookEndpointLimiter = createEndpointRateLimiter({
+  limit: WEBHOOK_RATE_LIMIT, windowMs: WEBHOOK_RATE_WINDOW_MS,
+  burst: WEBHOOK_RATE_BURST, maxConcurrent: WEBHOOK_MAX_CONCURRENT,
+});
+const webhookTenantLimiter = createEndpointRateLimiter({
+  limit: WEBHOOK_RATE_LIMIT, windowMs: WEBHOOK_RATE_WINDOW_MS,
+  burst: WEBHOOK_RATE_BURST, maxConcurrent: WEBHOOK_MAX_CONCURRENT,
+});
+// Test-only outbound DNS mock, same discipline as the domain-control
+// mock: explicit flag + file, re-read on every resolution (so a test
+// can flip answers between registration and delivery to simulate DNS
+// rebinding), refused under NODE_ENV=production. File shape:
+// {"hooks.example.com": ["93.184.216.34", "2606:4700:4700::1111"]}
+const OUTBOUND_DNS_MOCK_ENABLED = envFlag("GATEWAY_OUTBOUND_DNS_MOCK");
+const OUTBOUND_DNS_MOCK_FILE = process.env.GATEWAY_OUTBOUND_DNS_MOCK_FILE
+  ? resolve(process.env.GATEWAY_OUTBOUND_DNS_MOCK_FILE)
+  : null;
+if (process.env.NODE_ENV === "production" && OUTBOUND_DNS_MOCK_ENABLED) {
+  throw new Error("GATEWAY_OUTBOUND_DNS_MOCK must not be enabled when NODE_ENV=production");
+}
+if (OUTBOUND_DNS_MOCK_ENABLED && !OUTBOUND_DNS_MOCK_FILE) {
+  throw new Error("GATEWAY_OUTBOUND_DNS_MOCK_FILE is required when mock outbound DNS is enabled");
+}
+async function outboundResolver(hostname) {
+  if (!OUTBOUND_DNS_MOCK_ENABLED) return undefined; // outbound.mjs default
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(OUTBOUND_DNS_MOCK_FILE, "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") parsed = {};
+    else throw new Error(`outbound DNS mock file is unreadable: ${err.message}`);
+  }
+  const answers = parsed?.[hostname];
+  if (!Array.isArray(answers) || !answers.length) {
+    const err = new Error(`mock DNS: no records for ${hostname}`);
+    err.code = "ENOTFOUND";
+    throw err;
+  }
+  return answers;
+}
+// Validation options for every outbound callback this gateway makes.
+// Production (the default) is strict; explicit dev mode is the only
+// relaxation, for local http://127.0.0.1 fixtures.
+function outboundOptions(label) {
+  return {
+    label,
+    allowInsecureHttp: DEV_MODE,
+    allowPrivateAddresses: DEV_MODE,
+    ...(OUTBOUND_DNS_MOCK_ENABLED ? { resolver: outboundResolver } : {}),
+  };
+}
+
+// PA event subscriptions (spec/EVENTS-AND-LIFECYCLE.md §4): synchronous
+// endpoint-ownership challenge, then at-least-once lifecycle delivery on
+// the spec §5 retry schedule (1m, 5m, 30m, 2h, 6h, 24h, then daily x2),
+// 429/Retry-After as a floor, then dead-letter. Env overrides are the
+// test/ops tuning hooks; invalid values fall back to the defaults.
+const EVENT_SUBSCRIPTION_CHALLENGE_TIMEOUT_MS = (() => {
+  const n = Number(process.env.BAP_EVENT_CHALLENGE_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 300_000) : 5_000;
+})();
+const EVENT_DELIVERY_TIMEOUT_MS = (() => {
+  const n = Number(process.env.BAP_EVENT_DELIVERY_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.round(n), 300_000) : 10_000;
+})();
+const EVENT_DELIVERY_RETRY_DELAYS_MS =
+  parseWebhookDelays(process.env.BAP_EVENT_DELIVERY_RETRY_DELAYS_MS);
+const EVENT_DELIVERY_MAX_ATTEMPTS = EVENT_DELIVERY_RETRY_DELAYS_MS.length + 1;
+// Per-endpoint delivery fairness (§5), independent of the brand webhook
+// limiter so the two engines cannot starve each other.
+const EVENT_DELIVERY_RATE_LIMIT = webhookRateEnv("BAP_EVENT_DELIVERY_RATE_LIMIT", 600);
+const EVENT_DELIVERY_RATE_WINDOW_MS = webhookRateEnv("BAP_EVENT_DELIVERY_RATE_WINDOW_MS", 60_000, 10);
+const EVENT_DELIVERY_RATE_BURST = webhookRateEnv("BAP_EVENT_DELIVERY_RATE_BURST", 100);
+const EVENT_DELIVERY_MAX_CONCURRENT =
+  webhookRateEnv("BAP_EVENT_DELIVERY_MAX_CONCURRENT_PER_ENDPOINT", 16);
 
 // ------------------------------------------------------- protocol helpers
 // Canonical JSON + signing per spec/CANONICALIZATION.md (JCS subset:
@@ -448,6 +560,9 @@ function buildTenant(config, keys, delegation) {
     eventsByReceipt: new Map(),
     eventSequence: 0,
     webhookLog: [], // order webhook deliveries (and would-be deliveries)
+    subscriptions: new Map(), // PA event subscriptions (EVENTS §4), by id
+    deliveries: new Map(), // subscription deliveries, by `${subscription_id}:${event_id}`
+    subscriptionNonceReservations: new Set(), // in-flight registration nonces
     orderCounter: 0,
   };
   tenant.key = activeKey(tenant);
@@ -701,10 +816,30 @@ function applyStateRecord(record) {
       entry.response_status = record.response_status ?? null;
       entry.error = record.error ?? null;
       for (const field of ["first_attempt_at", "last_attempt_at", "delivered_at",
-        "next_attempt_at", "dead_lettered_at", "dead_letter_reason", "redriven_at"]) {
+        "next_attempt_at", "dead_lettered_at", "dead_letter_reason", "redriven_at",
+        "deferrals", "last_deferred_at", "deferral_reason"]) {
         if (record[field] !== undefined) entry[field] = record[field];
       }
       if (Array.isArray(record.attempt_history)) entry.attempt_history = record.attempt_history;
+      break;
+    }
+    case "event_subscription_registered":
+    case "event_subscription_activated":
+    case "event_subscription_challenge_failed":
+    case "event_subscription_renewed":
+    case "event_subscription_renewal_challenge_failed":
+    case "event_subscription_deleted": {
+      // Full subscription snapshot per transition, last-write-wins;
+      // tombstones (deleted) and challenge_failed records replay too,
+      // so nonces/tokens stay burned and delivery never resurrects.
+      const sub = validateSubscriptionSnapshot(record);
+      t.subscriptions.set(sub.subscription_id, sub);
+      break;
+    }
+    case "event_subscription_delivery_created":
+    case "event_subscription_delivery_outcome": {
+      const entry = validateDeliverySnapshot(record);
+      t.deliveries.set(deliveryKey(entry.subscription_id, entry.event_id), entry);
       break;
     }
     default:
@@ -855,6 +990,9 @@ function makeOrderWebhookEntry(t, type, data) {
     dead_lettered_at: null,
     dead_letter_reason: null,
     redriven_at: null,
+    deferrals: 0, // rate-limit deferrals; never consume retry attempts
+    last_deferred_at: null,
+    deferral_reason: null,
     attempt_history: [],
     payload, // byte-identical on every retry: receivers dedup by event_id
   };
@@ -911,6 +1049,8 @@ function persistWebhookOutcome(t, entry) {
       delivered_at: entry.delivered_at, next_attempt_at: entry.next_attempt_at,
       dead_lettered_at: entry.dead_lettered_at, dead_letter_reason: entry.dead_letter_reason,
       redriven_at: entry.redriven_at, attempt_history: entry.attempt_history,
+      deferrals: entry.deferrals ?? 0, last_deferred_at: entry.last_deferred_at ?? null,
+      deferral_reason: entry.deferral_reason ?? null,
     });
   } catch (err) {
     // No response left to fail: in-memory entry reflects what actually
@@ -925,15 +1065,40 @@ async function attemptWebhookDelivery(t, entry) {
   if (!entry.webhook_url || entry.status !== "pending" || webhookInFlight.has(key)) return;
   // Timer may have fired early (setTimeout ceiling on multi-day delays).
   const waitMs = Date.parse(entry.next_attempt_at ?? "") - Date.now();
-  if (waitMs > 1000) return scheduleWebhookDelivery(t, entry, waitMs);
+  if (waitMs > 25) return scheduleWebhookDelivery(t, entry, waitMs);
+  // Per-endpoint fairness first: a rate-limited delivery is deferred,
+  // not attempted — it consumes no retry budget and records no failure.
+  const endpointKey = endpointRateLimitKey(entry.webhook_url);
+  const endpointGrant = webhookEndpointLimiter.acquire(endpointKey);
+  const tenantGrant = endpointGrant.allowed
+    ? webhookTenantLimiter.acquire(`${t.domain}|${endpointKey}`)
+    : null;
+  const denial = !endpointGrant.allowed ? endpointGrant
+    : !tenantGrant.allowed ? tenantGrant : null;
+  if (denial) {
+    if (endpointGrant.allowed) endpointGrant.release();
+    entry.deferrals = (entry.deferrals ?? 0) + 1;
+    entry.last_deferred_at = new Date().toISOString();
+    entry.deferral_reason = `rate_limited (${denial.reason})`;
+    entry.next_attempt_at = new Date(Date.now() + Math.max(denial.retryAfterMs, 10)).toISOString();
+    persistWebhookOutcome(t, entry);
+    scheduleWebhookDelivery(t, entry, Math.max(denial.retryAfterMs, 10));
+    return;
+  }
   webhookInFlight.add(key);
   const attemptedAt = new Date().toISOString();
   let responseStatus = null;
   let error = null;
   let retryAfterMs = null;
   try {
-    const res = await fetch(entry.webhook_url, {
-      method: "POST",
+    // SSRF guard on every attempt, not just registration: the URL is
+    // re-validated and DNS re-resolved, the socket is pinned to the
+    // validated public addresses, and redirects are refused — an
+    // endpoint that rebinds to a private/metadata address after
+    // onboarding is blocked here and never connected to.
+    const res = await postOutboundJson(entry.webhook_url, {
+      ...outboundOptions("webhook_url"),
+      timeoutMs: WEBHOOK_TIMEOUT_MS,
       headers: {
         "content-type": "application/json",
         // Spec §5 headers; x-bap-* kept for receivers built on the prototype.
@@ -945,16 +1110,22 @@ async function attemptWebhookDelivery(t, entry) {
         "x-bap-attempt": String(entry.attempts + 1),
       },
       body: JSON.stringify(entry.payload),
-      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
     });
     responseStatus = res.status;
-    if (res.status === 429) retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
-    await res.body?.cancel().catch(() => {}); // body ignored (§5); free the socket
-    if (!res.ok) error = `webhook endpoint returned ${res.status}`;
+    if (res.status === 429) retryAfterMs = parseRetryAfterMs(res.headers["retry-after"]);
+    if (res.redirect) {
+      error = `webhook endpoint redirect rejected (${res.status}); re-register the final URL`;
+    } else if (res.status < 200 || res.status >= 300) {
+      error = `webhook endpoint returned ${res.status}`;
+    }
   } catch (err) {
-    error = err instanceof Error ? err.message : String(err);
+    error = err instanceof OutboundUrlError
+      ? `ssrf_blocked: ${err.code}: ${err.message}`
+      : err instanceof Error ? err.message : String(err);
   } finally {
     webhookInFlight.delete(key);
+    endpointGrant.release();
+    tenantGrant.release();
   }
 
   entry.attempts += 1;
@@ -998,6 +1169,9 @@ function resumePendingWebhooks() {
   for (const t of tenants.values()) {
     for (const entry of t.webhookLog) {
       entry.attempt_history ??= [];
+      entry.deferrals ??= 0;
+      entry.last_deferred_at ??= null;
+      entry.deferral_reason ??= null;
       entry.max_attempts = WEBHOOK_MAX_ATTEMPTS;
       if (entry.status === "failed") {
         entry.status = entry.attempts >= WEBHOOK_MAX_ATTEMPTS ? "dead_letter" : "pending";
@@ -1036,7 +1210,1221 @@ function redriveWebhook(t, entry) {
   return entry;
 }
 
+
+// ------------------------------------------------- PA event subscriptions
+// Spec/EVENTS-AND-LIFECYCLE.md §4: a personal agent registers an endpoint
+// per brand tenant, proves endpoint ownership by echoing a signed
+// business.subscription_challenge nonce, and then receives the tenant's
+// signed lifecycle events for subjects its own approval created. This is
+// independent of the gateway->brand order webhook engine above: separate
+// timers, retry schedule, rate limiter, and state records, so a failing
+// PA endpoint never blocks or fails execute/cancel (or vice versa).
+//
+// Tenant isolation is structural (subscriptions/deliveries live in the
+// tenant silo) and delivery matching is approval-bound: an event is sent
+// only when the approval behind its receipt names this subscriber
+// (pseudonymous_id + platform) and was signed by the same agent key that
+// signed the registration. There is no implicit subscription from having
+// transacted, and no backfill of events from before (re)activation.
+//
+// Persistence: every transition appends a domain-scoped state record
+// carrying the full subscription/delivery snapshot (last-write-wins on
+// replay), fsynced before the response like every other mutation. The
+// management token is returned once at registration and stored only as
+// a SHA-256 hash; the optional subscription_secret must be stored to be
+// sent as a header, so the state file holds it (it already holds
+// delegated private keys — protect it like a secret).
+const SUBSCRIPTION_FIELDS = new Set([
+  "endpoint", "event_types", "subject_filter", "scopes", "subscriber",
+  "expires_at", "subscription_secret", "nonce", "signature", "extensions",
+]);
+const SUBSCRIPTION_SCOPES = new Set(["events.read", "receipts.read"]);
+const SUBSCRIPTION_EVENT_NAMESPACES = new Set([
+  "quote", "approval", "execution", "receipt", "cancellation", "order", "business",
+]);
+const SUBSCRIPTION_STATUSES = new Set(["pending", "active", "challenge_failed", "deleted"]);
+const DELIVERY_STATUSES = new Set(["pending", "delivered", "dead_letter"]);
+const subscriptionTimers = new Map(); // `${domain}:${subscription_id}:${event_id}` -> Timeout
+const subscriptionInFlight = new Set();
+const subscriptionEndpointLimiter = createEndpointRateLimiter({
+  limit: EVENT_DELIVERY_RATE_LIMIT, windowMs: EVENT_DELIVERY_RATE_WINDOW_MS,
+  burst: EVENT_DELIVERY_RATE_BURST, maxConcurrent: EVENT_DELIVERY_MAX_CONCURRENT,
+});
+const sha256Hex = (value) => createHash("sha256").update(value, "utf8").digest("hex");
+const cloneJson = (value) => JSON.parse(JSON.stringify(value));
+const deliveryKey = (subscriptionId, eventId) => `${subscriptionId}:${eventId}`;
+const subscriptionTimerKey = (t, entry) => `${t.domain}:${entry.subscription_id}:${entry.event_id}`;
+
+function subscriptionComputedStatus(sub, now = Date.now()) {
+  if (sub.status === "active" && Date.parse(sub.expires_at) <= now) return "expired";
+  return sub.status;
+}
+function publicSubscriptionView(t, sub) {
+  const deliveries = { pending: 0, delivered: 0, dead_letter: 0 };
+  for (const entry of t.deliveries.values()) {
+    if (entry.subscription_id === sub.subscription_id && deliveries[entry.status] !== undefined) {
+      deliveries[entry.status] += 1;
+    }
+  }
+  return {
+    id: sub.subscription_id,
+    subscription_id: sub.subscription_id,
+    status: subscriptionComputedStatus(sub),
+    endpoint: sub.endpoint,
+    event_types: [...sub.event_types],
+    scopes: [...sub.scopes],
+    subject_filter: sub.subject_filter ? cloneJson(sub.subject_filter) : null,
+    subscriber: { ...sub.subscriber },
+    expires_at: sub.expires_at,
+    created_at: sub.created_at,
+    activated_at: sub.activated_at ?? null,
+    signing_kid: activeKey(t).key_id,
+    deliveries,
+  };
+}
+function persistSubscription(t, sub, type) {
+  persistState({
+    type, domain: t.domain, recorded_at: new Date().toISOString(),
+    subscription: cloneJson(sub),
+  });
+}
+function validateSubscriptionSnapshot(record) {
+  const sub = record.subscription;
+  if (!isPlainObject(sub) || typeof sub.subscription_id !== "string" ||
+      !SUBSCRIPTION_STATUSES.has(sub.status) || typeof sub.endpoint !== "string" ||
+      typeof sub.nonce !== "string" || !isPlainObject(sub.subscriber) ||
+      !Array.isArray(sub.event_types) || !Array.isArray(sub.scopes) ||
+      typeof sub.expires_at !== "string" || typeof sub.created_at !== "string") {
+    throw new Error(`corrupt state record for ${record.domain}: bad event subscription`);
+  }
+  return sub;
+}
+function validateDeliverySnapshot(record) {
+  const entry = record.delivery;
+  if (!isPlainObject(entry) || typeof entry.subscription_id !== "string" ||
+      typeof entry.event_id !== "string" || !DELIVERY_STATUSES.has(entry.status) ||
+      !Number.isInteger(entry.attempts) || !isPlainObject(entry.event)) {
+    throw new Error(`corrupt state record for ${record.domain}: bad event delivery`);
+  }
+  return entry;
+}
+
+// Management-token auth: Bearer token issued once at registration,
+// stored only as a SHA-256 hash, compared timing-safe. Unknown id,
+// another tenant's id, a deleted subscription, and a wrong token are
+// indistinguishable — all 403 invalid_management_token, no existence leak.
+function managementToken(req) {
+  const match = String(req.headers.authorization ?? "").match(/^Bearer[ \t]+([^ \t]+)$/i);
+  return match ? match[1] : null;
+}
+function tokenHashMatches(storedHash, presentedToken) {
+  const presented = Buffer.from(sha256Hex(presentedToken ?? ""), "utf8");
+  const stored = Buffer.from(
+    typeof storedHash === "string" && /^[0-9a-f]{64}$/.test(storedHash)
+      ? storedHash
+      : "0".repeat(64),
+    "utf8");
+  return presented.length === stored.length && timingSafeEqual(presented, stored) &&
+    typeof storedHash === "string";
+}
+function subscriptionForToken(t, subscriptionId, presentedToken) {
+  const sub = t.subscriptions.get(subscriptionId);
+  if (!sub || sub.status === "deleted" || !presentedToken ||
+      !tokenHashMatches(sub.management_token_hash, presentedToken)) {
+    return null;
+  }
+  return sub;
+}
+const invalidManagementToken = (res) => fail(res, 403, "policy", "invalid_management_token",
+  "A valid Bearer management_token for this subscription is required.");
+
+// ------------------------------------------------------- endpoint policy
+// Contract shape: https, except http to a loopback endpoint (a PA running
+// on the user's own machine / local fixtures); no credentials, no
+// fragment; private/reserved IP literals and DNS answers are rejected
+// with the same public-address policy as outbound callbacks
+// (isPublicIp in gateway/outbound.mjs). Unlike brand webhook_url there
+// is no port-443-only rule and no dev-mode relaxation: the contract
+// above is the policy in every mode. DNS is re-resolved and re-checked
+// before the challenge and before every delivery attempt, and the
+// socket is pinned to the validated addresses (Host/SNI still name the
+// original hostname), so an endpoint that rebinds to a private address
+// after registration is blocked without ever connecting to it.
+const SUBSCRIPTION_NON_PUBLIC_SUFFIXES = [".local", ".home.arpa", ".internal", ".intranet", ".corp", ".lan"];
+function isLoopbackHost(host, literal) {
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (isIP(literal) === 4) return Number(literal.split(".")[0]) === 127;
+  if (isIP(literal) === 6) return literal === "::1";
+  return false;
+}
+function parseSubscriptionEndpoint(raw) {
+  const reject = (message) => { throw new OutboundUrlError("invalid_endpoint", message); };
+  if (typeof raw !== "string" || !raw || raw.length > 2048) {
+    reject("endpoint must be a URL of at most 2048 characters");
+  }
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    reject("endpoint must be a valid URL");
+  }
+  if (url.username || url.password) reject("endpoint must not embed credentials");
+  if (url.hash) reject("endpoint must not contain a fragment");
+  if (url.port === "0") reject("endpoint port must not be 0");
+  let host = url.hostname.toLowerCase();
+  if (host.endsWith(".")) host = host.slice(0, -1); // FQDN root dot
+  if (!host) reject("endpoint must contain a host");
+  const literal = host.startsWith("[") ? host.slice(1, -1) : host;
+  const loopback = isLoopbackHost(host, literal);
+  if (url.protocol === "http:") {
+    if (!loopback) reject("endpoint must use https (http is allowed only for loopback endpoints)");
+  } else if (url.protocol === "https:") {
+    if (loopback) reject("endpoint host is loopback; use http for a loopback endpoint");
+  } else {
+    reject("endpoint must use https (http is allowed only for loopback endpoints)");
+  }
+  if (isIP(literal)) {
+    if (!(url.protocol === "http:" && loopback) && !isPublicIp(literal)) {
+      reject(`endpoint host ${literal} is not a public address`);
+    }
+  } else {
+    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(host)) {
+      reject(`endpoint host ${host} is not a valid DNS name`);
+    }
+    if (!loopback) {
+      if (SUBSCRIPTION_NON_PUBLIC_SUFFIXES.some((s) => host.endsWith(s)) || !host.includes(".")) {
+        reject(`endpoint host ${host} is not a public DNS name`);
+      }
+    }
+    if (url.hostname !== host) url.hostname = host;
+  }
+  return { url, host, literal, loopbackHttp: url.protocol === "http:" && loopback };
+}
+function withTimeout(promise, ms, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, rejectPromise) => {
+      timer = setTimeout(() => rejectPromise(new Error(message)), ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+async function resolveSubscriptionAddresses(parsed, timeoutMs) {
+  const { host, literal, loopbackHttp } = parsed;
+  if (isIP(literal)) return [{ address: literal, family: isIP(literal) }];
+  if (loopbackHttp) return [{ address: "127.0.0.1", family: 4 }]; // localhost/.localhost
+  let raw;
+  if (OUTBOUND_DNS_MOCK_ENABLED) {
+    // Same test-only mock as brand webhooks, so rebinding between
+    // registration and delivery can be simulated without real DNS.
+    raw = await withTimeout(outboundResolver(host), timeoutMs, `DNS lookup for ${host} timed out`);
+  } else {
+    const results = await withTimeout(
+      Promise.allSettled([resolve4(host), resolve6(host)]),
+      timeoutMs, `DNS lookup for ${host} timed out`);
+    raw = results.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+    if (!raw.length) {
+      const failure = results.find((r) => r.status === "rejected");
+      const err = new Error(`endpoint host ${host} did not resolve` +
+        (failure ? ` (${failure.reason?.code ?? failure.reason?.message ?? "DNS error"})` : ""));
+      err.code = failure?.reason?.code ?? "ENOTFOUND";
+      throw err;
+    }
+  }
+  const addresses = (Array.isArray(raw) ? raw : [raw])
+    .map((entry) => (typeof entry === "string" ? entry : entry?.address))
+    .filter((address) => isIP(String(address)))
+    .map((address) => ({ address: String(address), family: isIP(String(address)) }));
+  if (!addresses.length) {
+    const err = new Error(`no A/AAAA records resolved for ${host}`);
+    err.code = "ENOTFOUND";
+    throw err;
+  }
+  if (addresses.length > 32) {
+    throw new OutboundUrlError("invalid_endpoint", `too many A/AAAA records for ${host}`);
+  }
+  const bad = addresses.find((e) => !isPublicIp(e.address));
+  if (bad) {
+    throw new OutboundUrlError("invalid_endpoint",
+      `endpoint host ${host} resolves to non-public address ${bad.address}; refusing`);
+  }
+  return addresses;
+}
+// Registration-time validation: shape + literal policy + DNS answers.
+// A host that simply does not resolve yet is not rejected here — the
+// synchronous challenge below will fail and the subscription is
+// persisted challenge_failed, never delivered to. A host that resolves
+// to a private/reserved address is rejected outright (invalid_endpoint).
+async function validateSubscriptionEndpoint(raw) {
+  const parsed = parseSubscriptionEndpoint(raw);
+  try {
+    await resolveSubscriptionAddresses(parsed, 5_000);
+  } catch (err) {
+    if (err instanceof OutboundUrlError) throw err;
+    // Unresolvable for now: challenge decides (422), not registration.
+  }
+  return parsed;
+}
+// POST JSON to a subscription endpoint: re-validates + re-resolves on
+// every call, pins the socket to the validated addresses, never follows
+// redirects (a 3xx is returned to the caller as a failure), caps the
+// response body, and enforces one overall deadline including DNS.
+// Returns {status, headers, body, bodyTooLarge}; body is null when the
+// cap was exceeded. (postOutboundJson in outbound.mjs discards bodies
+// and enforces the brand-webhook port/dev policy, so the challenge —
+// which must read the echoed nonce — cannot reuse it; the address
+// policy and DNS mock above are shared.)
+async function postSubscriptionJson(endpoint, { headers = {}, body = "", timeoutMs, maxResponseBytes }) {
+  const startedAt = Date.now();
+  const parsed = parseSubscriptionEndpoint(endpoint);
+  const addresses = await resolveSubscriptionAddresses(parsed, timeoutMs);
+  const { url, host, literal } = parsed;
+  const payload = Buffer.from(String(body), "utf8");
+  const transport = url.protocol === "https:" ? httpsRequest : httpRequest;
+  const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      fn(value);
+    };
+    const req = transport(url, {
+      method: "POST",
+      agent: false, // no pooling: a reused socket would skip re-validation
+      lookup: (_hostname, options, callback) => {
+        if (options?.all) callback(null, addresses);
+        else callback(null, addresses[0].address, addresses[0].family);
+      },
+      ...(url.protocol === "https:" && !isIP(literal) ? { servername: host } : {}),
+      headers: {
+        "user-agent": `business-agent-gateway/${PROTOCOL_VERSION}`,
+        ...headers,
+        "content-length": String(payload.length),
+        connection: "close",
+      },
+    }, (res) => {
+      const chunks = [];
+      let total = 0;
+      let bodyTooLarge = false;
+      res.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > maxResponseBytes) {
+          bodyTooLarge = true;
+          res.destroy(); // cap exceeded: stop reading; status already known
+        } else {
+          chunks.push(chunk);
+        }
+      });
+      const done = () => settle(resolvePromise, {
+        status: res.statusCode,
+        headers: res.headers,
+        body: bodyTooLarge ? null : Buffer.concat(chunks).toString("utf8"),
+        bodyTooLarge,
+      });
+      res.on("end", done);
+      res.on("close", done);
+      res.on("error", done);
+    });
+    const deadline = setTimeout(() => {
+      req.destroy(new Error(`subscription callback timed out after ${timeoutMs}ms`));
+    }, remainingMs);
+    deadline.unref?.();
+    req.on("error", (err) => settle(rejectPromise, err));
+    req.end(payload);
+  });
+}
+function subscriptionHeaders(sub, event) {
+  return {
+    "content-type": "application/json",
+    "bap-event-id": event.event_id,
+    "bap-event-type": event.event_type,
+    "bap-signature": event.signature.value,
+    "bap-subscription-id": sub.subscription_id,
+    ...(sub.subscription_secret
+      ? { "bap-subscription-secret": sub.subscription_secret }
+      : {}),
+  };
+}
+// Synchronous endpoint-ownership challenge (§4.1): POST a signed
+// business.subscription_challenge lifecycle event; the endpoint must
+// echo the nonce exactly in a 2xx JSON body. Anything else — non-2xx,
+// redirect, timeout, oversized or non-JSON body, wrong nonce, DNS now
+// private — fails closed and the subscription is never delivered to.
+async function runSubscriptionChallenge(t, sub) {
+  const challengeNonce = randomBytes(32).toString("base64url");
+  const now = new Date();
+  const unsigned = {
+    event_id: randomUUID(),
+    event_type: "business.subscription_challenge",
+    occurred_at: now.toISOString(),
+    sequence: 0,
+    actor: { type: "business", id: t.domain },
+    subject: { business: businessRef(t) },
+    previous_event_hash: null,
+    payload: {
+      subscription_id: sub.subscription_id,
+      challenge_nonce: challengeNonce,
+      endpoint: sub.endpoint,
+      challenge_expires_at: new Date(now.getTime() + 5 * 60_000).toISOString(),
+    },
+  };
+  unsigned.event_hash = sha256Hash(unsigned);
+  const event = signDoc(t, unsigned);
+  let res;
+  try {
+    res = await postSubscriptionJson(sub.endpoint, {
+      headers: subscriptionHeaders(sub, event),
+      body: JSON.stringify(event),
+      timeoutMs: EVENT_SUBSCRIPTION_CHALLENGE_TIMEOUT_MS,
+      maxResponseBytes: 16 * 1024,
+    });
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  if (res.status < 200 || res.status >= 300) {
+    return { ok: false, error: `challenge endpoint returned ${res.status}` };
+  }
+  if (res.bodyTooLarge) return { ok: false, error: "challenge response exceeds 16 KiB" };
+  let parsed;
+  try {
+    parsed = JSON.parse(res.body ?? "");
+  } catch {
+    return { ok: false, error: "challenge response is not JSON" };
+  }
+  const echoed = isPlainObject(parsed) ? (parsed.challenge_nonce ?? parsed.nonce) : null;
+  const echoedHash = Buffer.from(sha256Hex(typeof echoed === "string" ? echoed : ""), "utf8");
+  const expectedHash = Buffer.from(sha256Hex(challengeNonce), "utf8");
+  if (typeof echoed !== "string" || !timingSafeEqual(echoedHash, expectedHash)) {
+    return { ok: false, error: "challenge nonce was not echoed exactly" };
+  }
+  return { ok: true, error: null };
+}
+
+// ---------------------------------------------------- registration input
+function validateSubscriptionScopes(scopes) {
+  if (scopes === undefined) {
+    return problem(403, "policy", "subscription_scope_exceeded",
+      "scopes is required and must include events.read.");
+  }
+  if (!Array.isArray(scopes) || scopes.some((s) => typeof s !== "string") ||
+      new Set(scopes).size !== scopes.length) {
+    return problem(400, "validation", "invalid_scopes",
+      "scopes must be an array of unique scope strings.");
+  }
+  if (!scopes.includes("events.read") || scopes.some((s) => !SUBSCRIPTION_SCOPES.has(s))) {
+    return problem(403, "policy", "subscription_scope_exceeded",
+      "scopes must include events.read and may include only events.read and receipts.read.");
+  }
+  return null;
+}
+function validateSubscriptionEventTypes(eventTypes) {
+  if (!Array.isArray(eventTypes) || eventTypes.length === 0 ||
+      eventTypes.some((type) => typeof type !== "string") ||
+      new Set(eventTypes).size !== eventTypes.length) {
+    return problem(400, "validation", "invalid_event_types",
+      "event_types must be a non-empty array of unique event type patterns.");
+  }
+  for (const type of eventTypes) {
+    if (type === "*") continue;
+    const match = type.match(/^([a-z][a-z0-9_-]*)\.(\*|[a-z][a-z0-9_-]*)$/);
+    if (!match) {
+      return problem(400, "validation", "invalid_event_types",
+        `event_types entry ${JSON.stringify(type)} must be "*", "<namespace>.*", or "<namespace>.<name>".`);
+    }
+    if (!SUBSCRIPTION_EVENT_NAMESPACES.has(match[1])) {
+      return problem(403, "policy", "subscription_scope_exceeded",
+        `event_types namespace ${match[1]} is not subscribable; allowed namespaces: ` +
+        [...SUBSCRIPTION_EVENT_NAMESPACES].join(", ") + ".");
+    }
+  }
+  return null;
+}
+const approvalAgentPublicKey = (approval) =>
+  approval?.extensions?.["org.businessagentprotocol.reference"]?.agent_signing_key?.public_key;
+// The approval behind a receipt, when it belongs to this subscriber and
+// was signed by this agent key. This is the subject-scope test for both
+// subject_filter registration and delivery matching: a subscription can
+// only ever observe its own approver's subjects, in this tenant.
+function approvalMatchesSubscriber(t, receiptId, subscriber, agentPublicKey) {
+  const receipt = t.receipts.get(receiptId);
+  const approval = receipt ? t.approvals.get(String(receipt.approval_id)) : null;
+  return Boolean(approval &&
+    approval.approver?.pseudonymous_id === subscriber.pseudonymous_id &&
+    approval.approver?.platform === subscriber.platform &&
+    approvalAgentPublicKey(approval) === agentPublicKey);
+}
+function parseSubscriptionExpiry(value, nowMs) {
+  if (value === undefined) return nowMs + 30 * 86400_000;
+  if (typeof value !== "string") return null;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed) || parsed <= nowMs || parsed > nowMs + 90 * 86400_000) {
+    return null;
+  }
+  return parsed;
+}
+
+async function handleCreateEventSubscription(t, req, res) {
+  const body = await readJson(req);
+  for (const field of Object.keys(body)) {
+    if (!SUBSCRIPTION_FIELDS.has(field)) {
+      return fail(res, 400, "validation", "unknown_field",
+        `Unknown subscription field: ${field}`);
+    }
+  }
+  // Signed like approvals: the agent signing key travels in the
+  // reference extension and the signature covers the canonical body
+  // minus signature, with signed_at within ±5 minutes.
+  const agentKey = isPlainObject(body.extensions)
+    ? body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key
+    : null;
+  const signature = body.signature;
+  const signedAt = isPlainObject(signature) ? Date.parse(signature.signed_at ?? "") : NaN;
+  if (!isPlainObject(agentKey) || agentKey.algorithm !== "Ed25519" ||
+      typeof agentKey.key_id !== "string" || !agentKey.key_id || agentKey.key_id.length > 256 ||
+      typeof agentKey.public_key !== "string" ||
+      Buffer.from(agentKey.public_key, "base64url").length !== 32 ||
+      !isPlainObject(signature) || signature.algorithm !== "Ed25519" ||
+      signature.key_id !== agentKey.key_id ||
+      typeof signature.value !== "string" || !signature.value ||
+      !Number.isFinite(signedAt) || Math.abs(Date.now() - signedAt) > 5 * 60_000 ||
+      !verifyDoc(body, agentKey.public_key)) {
+    return fail(res, 403, "consent", "invalid_subscription_signature",
+      "Subscription signature does not verify against the agent signing key " +
+      "(extensions[\"org.businessagentprotocol.reference\"].agent_signing_key), " +
+      "or signed_at is outside ±5 minutes.");
+  }
+  if (typeof body.nonce !== "string" || body.nonce.length < 16 || body.nonce.length > 256) {
+    return fail(res, 400, "validation", "invalid_nonce",
+      "nonce must be a replay-protection string of 16-256 characters.");
+  }
+  // Replay protection per tenant, persisted via the subscription
+  // snapshot (pending/challenge_failed/deleted subscriptions still burn
+  // their nonce). The in-memory reservation closes the concurrent-
+  // registration race across the async endpoint validation + challenge;
+  // it is released if validation fails before anything is persisted, so
+  // a corrected registration may reuse the nonce.
+  if (t.subscriptionNonceReservations.has(body.nonce) ||
+      [...t.subscriptions.values()].some((sub) => sub.nonce === body.nonce)) {
+    return fail(res, 409, "consent", "subscription_replay",
+      "Subscription nonce was already recorded for this brand; registrations are single-use.");
+  }
+  t.subscriptionNonceReservations.add(body.nonce);
+  try {
+    const scopeIssue = validateSubscriptionScopes(body.scopes);
+    if (scopeIssue) return fail(res, scopeIssue.status, scopeIssue.category, scopeIssue.code, scopeIssue.message);
+    const typeIssue = validateSubscriptionEventTypes(body.event_types);
+    if (typeIssue) return fail(res, typeIssue.status, typeIssue.category, typeIssue.code, typeIssue.message);
+    const subscriber = body.subscriber;
+    if (isPlainObject(subscriber)) {
+      for (const field of Object.keys(subscriber)) {
+        if (!["pseudonymous_id", "platform"].includes(field)) {
+          return fail(res, 400, "validation", "unknown_field",
+            `Unknown subscriber field: ${field}`);
+        }
+      }
+    }
+    if (!isPlainObject(subscriber) ||
+        typeof subscriber.pseudonymous_id !== "string" ||
+        !subscriber.pseudonymous_id.trim() || subscriber.pseudonymous_id.length > 256 ||
+        typeof subscriber.platform !== "string" ||
+        !subscriber.platform.trim() || subscriber.platform.length > 256) {
+      return fail(res, 400, "validation", "invalid_subscriber",
+        "subscriber.pseudonymous_id and subscriber.platform are required strings.");
+    }
+    let subjectFilter = null;
+    if (body.subject_filter !== undefined) {
+      const filter = body.subject_filter;
+      if (isPlainObject(filter)) {
+        for (const field of Object.keys(filter)) {
+          if (field !== "receipt_ids") {
+            return fail(res, 400, "validation", "unknown_field",
+              `Unknown subject_filter field: ${field}`);
+          }
+        }
+      }
+      if (!isPlainObject(filter) || !Array.isArray(filter.receipt_ids) ||
+          filter.receipt_ids.length === 0 ||
+          filter.receipt_ids.some((id) => typeof id !== "string" || !id || id.length > 256) ||
+          new Set(filter.receipt_ids).size !== filter.receipt_ids.length) {
+        return fail(res, 400, "validation", "invalid_subject_filter",
+          "subject_filter must be {receipt_ids: [<receipt_id>, ...]} with unique receipt ids.");
+      }
+      subjectFilter = { receipt_ids: [...filter.receipt_ids] };
+      for (const receiptId of subjectFilter.receipt_ids) {
+        if (!approvalMatchesSubscriber(t, receiptId, subscriber, agentKey.public_key)) {
+          return fail(res, 403, "policy", "subject_not_in_scope",
+            "Every subject_filter receipt must belong to this brand and to an approval " +
+            "by this subscriber signed with the registration agent key.");
+        }
+      }
+    }
+    try {
+      await validateSubscriptionEndpoint(body.endpoint);
+    } catch (err) {
+      return fail(res, 400, "validation", "invalid_endpoint",
+        err instanceof Error ? err.message : "endpoint is invalid.",
+        [{ field: "endpoint", issue: err instanceof Error ? err.message : "invalid endpoint" }]);
+    }
+    const nowMs = Date.now();
+    const expiresMs = parseSubscriptionExpiry(body.expires_at, nowMs);
+    if (expiresMs === null) {
+      return fail(res, 400, "validation", "invalid_expires_at",
+        "expires_at must be a future date-time at most 90 days from now (default: 30 days).");
+    }
+    if (body.subscription_secret !== undefined &&
+        (typeof body.subscription_secret !== "string" ||
+         body.subscription_secret.length < 16 || body.subscription_secret.length > 256)) {
+      return fail(res, 400, "validation", "invalid_subscription_secret",
+        "subscription_secret must be a string of 16-256 characters when present.");
+    }
+    const sub = {
+      subscription_id: `sub_${randomUUID()}`,
+      status: "pending",
+      endpoint: body.endpoint,
+      event_types: [...body.event_types],
+      scopes: [...body.scopes],
+      subject_filter: subjectFilter,
+      subscriber: {
+        pseudonymous_id: subscriber.pseudonymous_id,
+        platform: subscriber.platform,
+      },
+      agent_signing_key: {
+        algorithm: "Ed25519", key_id: agentKey.key_id, public_key: agentKey.public_key,
+      },
+      subscription_secret: body.subscription_secret ?? null,
+      nonce: body.nonce,
+      created_at: new Date(nowMs).toISOString(),
+      activated_at: null,
+      expires_at: new Date(expiresMs).toISOString(),
+      signing_kid: activeKey(t).key_id,
+      management_token_hash: null,
+      challenge_failed_at: null,
+      challenge_error: null,
+      renewed_at: null,
+      deleted_at: null,
+    };
+    // Pending first, durable before the challenge is sent: a crash
+    // mid-challenge leaves a pending subscription that is never
+    // delivered to and whose nonce stays burned.
+    persistSubscription(t, sub, "event_subscription_registered");
+    t.subscriptions.set(sub.subscription_id, sub);
+    const challenge = await runSubscriptionChallenge(t, sub);
+    if (!challenge.ok) {
+      const failed = {
+        ...sub, status: "challenge_failed",
+        challenge_failed_at: new Date().toISOString(), challenge_error: challenge.error,
+      };
+      persistSubscription(t, failed, "event_subscription_challenge_failed");
+      t.subscriptions.set(failed.subscription_id, failed);
+      return fail(res, 422, "policy", "subscription_challenge_failed",
+        "Endpoint did not echo the subscription challenge nonce; " +
+        "the subscription was not activated and will not receive events.",
+        undefined, { subscription_id: sub.subscription_id, status: "challenge_failed" });
+    }
+    const managementToken = randomBytes(32).toString("base64url");
+    const activated = {
+      ...sub, status: "active", activated_at: new Date().toISOString(),
+      signing_kid: activeKey(t).key_id,
+      management_token_hash: sha256Hex(managementToken),
+    };
+    persistSubscription(t, activated, "event_subscription_activated");
+    t.subscriptions.set(activated.subscription_id, activated);
+    return send(res, 201, {
+      subscription_id: activated.subscription_id,
+      status: "active",
+      endpoint: activated.endpoint,
+      event_types: [...activated.event_types],
+      scopes: [...activated.scopes],
+      subject_filter: activated.subject_filter ? cloneJson(activated.subject_filter) : null,
+      subscriber: { ...activated.subscriber },
+      expires_at: activated.expires_at,
+      signing_kid: activated.signing_kid,
+      management_token: managementToken, // shown once; only its hash is stored
+    });
+  } finally {
+    t.subscriptionNonceReservations.delete(body.nonce);
+  }
+}
+
+function handleListEventSubscriptions(t, req, res, url) {
+  const subscriberId = url.searchParams.get("subscriber_id");
+  const platform = url.searchParams.get("platform");
+  if (!subscriberId || !platform) {
+    return fail(res, 400, "validation", "invalid_subscriber_query",
+      "subscriber_id and platform query parameters are required.");
+  }
+  const presented = managementToken(req);
+  const mine = [...t.subscriptions.values()].filter((sub) =>
+    sub.status === "active" &&
+    sub.subscriber.pseudonymous_id === subscriberId &&
+    sub.subscriber.platform === platform);
+  // Any one of this subscriber's subscriptions (active or expired) in
+  // this tenant authenticates the list; a deleted subscription's token
+  // does not.
+  if (!presented || !mine.some((sub) => tokenHashMatches(sub.management_token_hash, presented))) {
+    return invalidManagementToken(res);
+  }
+  const subscriptions = mine
+    .sort((a, b) => a.created_at.localeCompare(b.created_at) ||
+      a.subscription_id.localeCompare(b.subscription_id))
+    .map((sub) => publicSubscriptionView(t, sub));
+  return send(res, 200, { subscriptions });
+}
+
+async function handleRenewEventSubscription(t, req, res, subscriptionId) {
+  const body = await readJson(req);
+  const sub = subscriptionForToken(t, subscriptionId, managementToken(req));
+  if (!sub || sub.status !== "active") return invalidManagementToken(res);
+  for (const field of Object.keys(body)) {
+    if (field !== "expires_at") {
+      return fail(res, 400, "validation", "unknown_field",
+        `Unknown renew field: ${field}`);
+    }
+  }
+  const nowMs = Date.now();
+  const currentExpiryMs = Date.parse(sub.expires_at);
+  const expired = currentExpiryMs <= nowMs;
+  let expiresMs;
+  if (body.expires_at === undefined) {
+    expiresMs = Math.min(nowMs + 90 * 86400_000,
+      Math.max(nowMs, currentExpiryMs) + 30 * 86400_000);
+  } else {
+    expiresMs = parseSubscriptionExpiry(body.expires_at, nowMs);
+    if (expiresMs === null || (!expired && expiresMs <= currentExpiryMs)) {
+      return fail(res, 400, "validation", "invalid_expires_at",
+        "expires_at must be in the future, at most 90 days from now, " +
+        "and later than the current expiry while the subscription is active.");
+    }
+  }
+  if (!expired) {
+    const renewed = {
+      ...sub, expires_at: new Date(expiresMs).toISOString(),
+      renewed_at: new Date(nowMs).toISOString(), signing_kid: activeKey(t).key_id,
+    };
+    persistSubscription(t, renewed, "event_subscription_renewed");
+    t.subscriptions.set(renewed.subscription_id, renewed);
+    resumeSubscriptionDeliveries(t, renewed);
+    return send(res, 200, publicSubscriptionView(t, renewed));
+  }
+  // Expired: endpoint ownership is re-proven before delivery resumes.
+  // A failed re-challenge leaves the subscription expired (retryable),
+  // never active, and no events from the expired gap are backfilled —
+  // activated_at moves to the reactivation time on success.
+  const challenge = await runSubscriptionChallenge(t, sub);
+  const current = subscriptionForToken(t, subscriptionId, managementToken(req));
+  if (!current || current.status !== "active") return invalidManagementToken(res);
+  if (Date.parse(current.expires_at) > Date.now()) {
+    // A concurrent renew already reactivated it; do not shorten it.
+    return send(res, 200, publicSubscriptionView(t, current));
+  }
+  if (!challenge.ok) {
+    const failed = {
+      ...current,
+      challenge_failed_at: new Date().toISOString(), challenge_error: challenge.error,
+    };
+    persistSubscription(t, failed, "event_subscription_renewal_challenge_failed");
+    t.subscriptions.set(failed.subscription_id, failed);
+    return fail(res, 422, "policy", "subscription_challenge_failed",
+      "Endpoint did not echo the subscription challenge nonce; " +
+      "the subscription remains expired and will not receive events.",
+      undefined, { subscription_id: sub.subscription_id, status: "expired" });
+  }
+  const reactivatedAt = new Date();
+  const renewed = {
+    ...current, status: "active",
+    expires_at: new Date(expiresMs).toISOString(),
+    activated_at: reactivatedAt.toISOString(),
+    renewed_at: reactivatedAt.toISOString(),
+    signing_kid: activeKey(t).key_id,
+    challenge_failed_at: null, challenge_error: null,
+  };
+  persistSubscription(t, renewed, "event_subscription_renewed");
+  t.subscriptions.set(renewed.subscription_id, renewed);
+  resumeSubscriptionDeliveries(t, renewed);
+  return send(res, 200, publicSubscriptionView(t, renewed));
+}
+
+async function handleDeleteEventSubscription(t, req, res, subscriptionId) {
+  const sub = subscriptionForToken(t, subscriptionId, managementToken(req));
+  await readJson(req).catch(() => ({})); // body optional; drain if present
+  if (!sub || sub.status !== "active") return invalidManagementToken(res);
+  const deleted = {
+    ...sub, status: "deleted", deleted_at: new Date().toISOString(),
+  };
+  // Tombstone first (durable), then cancel timers: a restart must never
+  // resurrect delivery to a deleted subscription, and its nonce and
+  // token stay burned.
+  persistSubscription(t, deleted, "event_subscription_deleted");
+  t.subscriptions.set(deleted.subscription_id, deleted);
+  cancelSubscriptionDeliveryTimers(t, deleted.subscription_id);
+  return send(res, 200, { subscription_id: deleted.subscription_id, status: "deleted" });
+}
+
+// ------------------------------------------------------------- delivery
+function eventTypeMatches(patterns, eventType) {
+  return patterns.some((pattern) =>
+    pattern === "*" || pattern === eventType ||
+    (pattern.endsWith(".*") && eventType.startsWith(pattern.slice(0, -1))));
+}
+function subscriptionMatchesEvent(t, sub, event) {
+  if (sub.status !== "active" || !sub.activated_at) return false;
+  const occurredMs = Date.parse(event.occurred_at);
+  // No pre-activation backfill, and no delivery for events that
+  // occurred while the subscription was expired (a later renewal moves
+  // activated_at forward, so the expired gap stays excluded on scans).
+  if (!Number.isFinite(occurredMs) ||
+      occurredMs < Date.parse(sub.activated_at) ||
+      occurredMs >= Date.parse(sub.expires_at)) {
+    return false;
+  }
+  if (!eventTypeMatches(sub.event_types, event.event_type)) return false;
+  const receiptId = event.subject?.receipt_id;
+  if (sub.subject_filter) {
+    // A filter may name the cancellation receipt; its subject is the
+    // original receipt the lifecycle events carry.
+    const subjectIds = sub.subject_filter.receipt_ids.map((id) =>
+      t.receipts.get(id)?.outcome?.details?.cancels_receipt_id ?? id);
+    if (!subjectIds.includes(receiptId)) return false;
+  }
+  return typeof receiptId === "string" &&
+    approvalMatchesSubscriber(t, receiptId, sub.subscriber, sub.agent_signing_key.public_key);
+}
+function persistDeliveryOutcome(t, entry) {
+  try {
+    persistState({
+      type: "event_subscription_delivery_outcome", domain: t.domain,
+      recorded_at: new Date().toISOString(), delivery: cloneJson(entry),
+    });
+  } catch (err) {
+    // No response left to fail: a restart reverts to the last persisted
+    // state and redelivers (at-least-once; receiver dedups by event_id).
+    console.error(`[gateway] WARNING: failed to persist subscription delivery outcome for ${t.domain}: ${err.message}`);
+  }
+}
+function createDeliveryIfMissing(t, sub, event) {
+  const key = deliveryKey(sub.subscription_id, event.event_id);
+  if (t.deliveries.has(key)) return null;
+  const now = new Date().toISOString();
+  const entry = {
+    delivery_id: `del_${randomUUID()}`,
+    subscription_id: sub.subscription_id,
+    event_id: event.event_id,
+    event_type: event.event_type,
+    receipt_id: event.subject?.receipt_id ?? null,
+    sequence: event.sequence,
+    // pending (awaiting first attempt or retry) | delivered |
+    // dead_letter (attempts exhausted or subscription deleted)
+    status: "pending",
+    attempts: 0,
+    max_attempts: EVENT_DELIVERY_MAX_ATTEMPTS,
+    response_status: null,
+    error: null,
+    created_at: now,
+    first_attempt_at: null,
+    last_attempt_at: null,
+    delivered_at: null,
+    next_attempt_at: now,
+    dead_lettered_at: null,
+    dead_letter_reason: null,
+    deferrals: 0, // rate-limit deferrals; never consume retry attempts
+    last_deferred_at: null,
+    deferral_reason: null,
+    attempt_history: [],
+    event: cloneJson(event), // signed envelope as-is, byte-identical on retry
+  };
+  t.deliveries.set(key, entry);
+  try {
+    persistState({
+      type: "event_subscription_delivery_created", domain: t.domain,
+      recorded_at: now, delivery: cloneJson(entry),
+    });
+  } catch (err) {
+    // Delivery proceeds in memory; the startup scan recreates any
+    // delivery record a crash kept from the log. Never fail the
+    // execute/cancel that produced the event.
+    console.error(`[gateway] WARNING: failed to persist subscription delivery for ${t.domain}: ${err.message}`);
+  }
+  return entry;
+}
+// Called after an execution/cancellation commit has been applied in
+// memory. Synchronous bookkeeping only — attempts run on timers — and
+// every failure is contained here so it cannot block or fail the
+// transaction response.
+function enqueueEventSubscriptionDeliveries(t, events) {
+  try {
+    for (const sub of t.subscriptions.values()) {
+      for (const event of events) {
+        if (!subscriptionMatchesEvent(t, sub, event)) continue;
+        const entry = createDeliveryIfMissing(t, sub, event);
+        if (entry && Date.parse(sub.expires_at) > Date.now()) {
+          scheduleEventDelivery(t, entry, 0);
+        }
+      }
+    }
+  } catch (err) {
+    console.error(`[gateway] WARNING: subscription delivery enqueue failed for ${t.domain}: ${err.message}`);
+  }
+}
+function scheduleEventDelivery(t, entry, delayMs) {
+  if (entry.status !== "pending") return;
+  const key = subscriptionTimerKey(t, entry);
+  const existing = subscriptionTimers.get(key);
+  if (existing) clearTimeout(existing);
+  const due = delayMs !== undefined
+    ? delayMs
+    : Math.max(0, Date.parse(entry.next_attempt_at ?? "") - Date.now() || 0);
+  const timer = setTimeout(() => {
+    subscriptionTimers.delete(key);
+    void attemptEventDelivery(t, entry);
+  }, Math.min(due, 2_147_483_647)); // setTimeout ceiling; re-armed on fire if still future
+  timer.unref?.();
+  subscriptionTimers.set(key, timer);
+}
+function cancelSubscriptionDeliveryTimers(t, subscriptionId) {
+  const prefix = `${t.domain}:${subscriptionId}:`;
+  for (const [key, timer] of subscriptionTimers) {
+    if (key.startsWith(prefix)) {
+      clearTimeout(timer);
+      subscriptionTimers.delete(key);
+    }
+  }
+}
+function markDeliveryDeadLetter(t, entry, reason) {
+  entry.status = "dead_letter";
+  entry.dead_lettered_at = new Date().toISOString();
+  entry.dead_letter_reason = reason;
+  entry.next_attempt_at = null;
+  persistDeliveryOutcome(t, entry);
+}
+async function attemptEventDelivery(t, entry) {
+  const key = subscriptionTimerKey(t, entry);
+  if (entry.status !== "pending" || subscriptionInFlight.has(key)) return;
+  const sub = t.subscriptions.get(entry.subscription_id);
+  if (!sub || sub.status !== "active") {
+    return markDeliveryDeadLetter(t, entry,
+      `subscription_${sub?.status ?? "missing"}: delivery cancelled`);
+  }
+  if (Date.parse(sub.expires_at) <= Date.now()) {
+    // Expired mid-retry: leave pending without a timer. A successful
+    // renew (which re-challenges) resumes it; expiry alone never
+    // delivers and never dead-letters an eligible event.
+    return;
+  }
+  if (entry.attempts >= EVENT_DELIVERY_MAX_ATTEMPTS) {
+    return markDeliveryDeadLetter(t, entry,
+      `max_attempts_exceeded (${EVENT_DELIVERY_MAX_ATTEMPTS}): ${entry.error ?? "attempts exhausted"}`);
+  }
+  const waitMs = Date.parse(entry.next_attempt_at ?? "") - Date.now();
+  if (waitMs > 25) return scheduleEventDelivery(t, entry, waitMs);
+  const grant = subscriptionEndpointLimiter.acquire(endpointRateLimitKey(sub.endpoint));
+  if (!grant.allowed) {
+    entry.deferrals = (entry.deferrals ?? 0) + 1;
+    entry.last_deferred_at = new Date().toISOString();
+    entry.deferral_reason = `rate_limited (${grant.reason})`;
+    entry.next_attempt_at = new Date(Date.now() + Math.max(grant.retryAfterMs, 10)).toISOString();
+    persistDeliveryOutcome(t, entry);
+    scheduleEventDelivery(t, entry, Math.max(grant.retryAfterMs, 10));
+    return;
+  }
+  subscriptionInFlight.add(key);
+  const attemptedAt = new Date().toISOString();
+  let responseStatus = null;
+  let error = null;
+  let retryAfterMs = null;
+  try {
+    const res = await postSubscriptionJson(sub.endpoint, {
+      headers: subscriptionHeaders(sub, entry.event),
+      body: JSON.stringify(entry.event),
+      timeoutMs: EVENT_DELIVERY_TIMEOUT_MS,
+      maxResponseBytes: 64 * 1024,
+    });
+    responseStatus = res.status;
+    if (res.status === 429) retryAfterMs = parseRetryAfterMs(res.headers["retry-after"]);
+    if (res.status >= 300 && res.status < 400) {
+      error = `subscription endpoint redirect rejected (${res.status}); re-register the final URL`;
+    } else if (res.status < 200 || res.status >= 300) {
+      error = `subscription endpoint returned ${res.status}`;
+    }
+  } catch (err) {
+    error = err instanceof OutboundUrlError
+      ? `ssrf_blocked: ${err.code}: ${err.message}`
+      : err instanceof Error ? err.message : String(err);
+  } finally {
+    subscriptionInFlight.delete(key);
+    grant.release();
+  }
+  entry.attempts += 1;
+  entry.first_attempt_at ??= attemptedAt;
+  entry.last_attempt_at = attemptedAt;
+  entry.response_status = responseStatus;
+  entry.error = error;
+  const history = { attempt: entry.attempts, attempted_at: attemptedAt, response_status: responseStatus, error };
+  const current = t.subscriptions.get(entry.subscription_id);
+  if (error === null) {
+    entry.status = "delivered";
+    entry.delivered_at = new Date().toISOString();
+    entry.next_attempt_at = null;
+  } else if (!current || current.status !== "active") {
+    entry.attempt_history = [...(entry.attempt_history ?? []), history];
+    return markDeliveryDeadLetter(t, entry,
+      `subscription_${current?.status ?? "missing"}: delivery cancelled`);
+  } else if (entry.attempts >= EVENT_DELIVERY_MAX_ATTEMPTS) {
+    entry.status = "dead_letter";
+    entry.dead_lettered_at = new Date().toISOString();
+    entry.dead_letter_reason = `max_attempts_exceeded (${EVENT_DELIVERY_MAX_ATTEMPTS}): ${error}`;
+    entry.next_attempt_at = null;
+    console.error(`[gateway] subscription delivery dead-lettered for ${t.domain} subscription ${entry.subscription_id} event ${entry.event_id} after ${entry.attempts} attempts: ${error}`);
+  } else {
+    const base = EVENT_DELIVERY_RETRY_DELAYS_MS[
+      Math.min(entry.attempts - 1, EVENT_DELIVERY_RETRY_DELAYS_MS.length - 1)];
+    // 429 + Retry-After is a floor, never shortened by our schedule (§5).
+    const delayMs = retryAfterMs !== null && retryAfterMs > base ? retryAfterMs : base;
+    history.next_delay_ms = delayMs;
+    entry.status = "pending";
+    entry.next_attempt_at = new Date(Date.now() + delayMs).toISOString();
+  }
+  entry.attempt_history = [...(entry.attempt_history ?? []), history];
+  persistDeliveryOutcome(t, entry);
+  if (entry.status === "pending" && current &&
+      Date.parse(current.expires_at) > Date.now()) {
+    scheduleEventDelivery(t, entry);
+  }
+}
+function resumePendingDeliveryEntry(t, entry) {
+  entry.attempt_history ??= [];
+  entry.deferrals ??= 0;
+  entry.last_deferred_at ??= null;
+  entry.deferral_reason ??= null;
+  entry.max_attempts = EVENT_DELIVERY_MAX_ATTEMPTS;
+  if (entry.status !== "pending") return false;
+  const sub = t.subscriptions.get(entry.subscription_id);
+  if (!sub || sub.status !== "active") {
+    markDeliveryDeadLetter(t, entry,
+      `subscription_${sub?.status ?? "missing"}: delivery cancelled`);
+    return false;
+  }
+  if (entry.attempts >= EVENT_DELIVERY_MAX_ATTEMPTS) {
+    markDeliveryDeadLetter(t, entry,
+      `max_attempts_exceeded (${EVENT_DELIVERY_MAX_ATTEMPTS}): ${entry.error ?? "attempts exhausted before restart"}`);
+    return false;
+  }
+  if (Date.parse(sub.expires_at) <= Date.now()) return false; // renew resumes
+  scheduleEventDelivery(t, entry);
+  return true;
+}
+function resumeSubscriptionDeliveries(t, sub) {
+  for (const entry of t.deliveries.values()) {
+    if (entry.subscription_id === sub.subscription_id) {
+      resumePendingDeliveryEntry(t, entry);
+    }
+  }
+}
+// Startup: scan for post-activation events with no delivery record
+// (crash between the execution/cancellation commit and the delivery
+// record), then re-arm timers for pending entries restored from state.
+// Pre-activation and expired-gap events are excluded by
+// subscriptionMatchesEvent; dead-lettered entries stay parked.
+function resumeEventSubscriptionDeliveries() {
+  let resumed = 0;
+  for (const t of tenants.values()) {
+    const events = [...t.eventsByReceipt.values()].flat()
+      .sort((a, b) => a.sequence - b.sequence);
+    for (const sub of t.subscriptions.values()) {
+      if (sub.status !== "active") continue;
+      for (const event of events) {
+        if (subscriptionMatchesEvent(t, sub, event)) {
+          createDeliveryIfMissing(t, sub, event);
+        }
+      }
+    }
+    for (const entry of t.deliveries.values()) {
+      if (resumePendingDeliveryEntry(t, entry)) resumed++;
+    }
+  }
+  if (resumed) {
+    console.error(`[gateway] rescheduled ${resumed} pending subscription deliver${resumed === 1 ? "y" : "ies"} from state`);
+  }
+  return resumed;
+}
+
 // ---------------------------------------------------------------- plumbing
+
+
+// --- Event replay (spec/EVENTS-AND-LIFECYCLE.md §8) -----------------------
+// GET /bap/events?subject=receipt:<id>&after_sequence=N&limit=100
+// GET /bap/events?since=<RFC3339>&limit=100   (cross-subject catch-up)
+// Returns the same signed envelopes as status/webhook delivery, in global
+// sequence order (sequences are global monotonic from 0 in this
+// implementation; per-subject order is the subsequence, hash-chained via
+// previous_event_hash). after_sequence is exclusive. Pagination is by
+// opaque next_cursor bound to the query; pass it back as ?cursor=.
+// Auth/scope (§6.4): event history is personal data. When BAP_EVENTS_TOKEN
+// is set, every replay requires `Authorization: Bearer <token>` plus an
+// `events.read` scope in the BAP-Scopes header. Without a token configured,
+// subject-scoped replay treats the unguessable receipt_id as a capability
+// (same model as status polling), but cross-subject `since` replay fails
+// closed (401) — it would otherwise leak every customer's events.
+// Production deployments bind this to the grant/OAuth session instead.
+// Retention: events older than the window (default 30 days,
+// BAP_EVENT_RETENTION_DAYS; BAP_EVENT_RETENTION_MS overrides for tests)
+// are not returned; the response flags the truncation as a gap so the PA
+// falls back to status polling (§9) instead of assuming completeness.
+const EVENT_RETENTION_DAYS = Math.max(0, Number(process.env.BAP_EVENT_RETENTION_DAYS ?? 30) || 0);
+const EVENT_RETENTION_MS = Math.max(0,
+  Number(process.env.BAP_EVENT_RETENTION_MS ?? EVENT_RETENTION_DAYS * 86400_000) || 0);
+const EVENTS_TOKEN = process.env.BAP_EVENTS_TOKEN || null;
+function replayAuthError(req, crossSubject) {
+  const scopes = String(req.headers["bap-scopes"] ?? "").split(/[,\s]+/).filter(Boolean);
+  if (EVENTS_TOKEN) {
+    const presented = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+    const a = createHash("sha256").update(presented).digest();
+    const b = createHash("sha256").update(EVENTS_TOKEN).digest();
+    if (!presented || !timingSafeEqual(a, b)) {
+      return [401, "consent", "event_replay_unauthorized",
+        "Event replay requires Authorization: Bearer <token> (grant-bound in production)."];
+    }
+    if (!scopes.includes("events.read")) {
+      return [403, "consent", "event_replay_scope_required",
+        "Event replay requires the events.read scope (BAP-Scopes header)."];
+    }
+    return null;
+  }
+  if (crossSubject) {
+    return [401, "consent", "event_replay_unauthorized",
+      "Cross-subject event replay requires BAP_EVENTS_TOKEN + events.read scope; " +
+      "subject-scoped replay (subject=receipt:<id>) is available without it."];
+  }
+  return null;
+}
+function handleEventReplay(req, res, url, allEvents, receiptExists) {
+  const subjectParam = url.searchParams.get("subject");
+  const receiptParam = url.searchParams.get("receipt_id");
+  const sinceParam = url.searchParams.get("since");
+  let receiptId = null;
+  if (subjectParam) {
+    const m = subjectParam.match(/^receipt:(.+)$/);
+    if (!m) return fail(res, 400, "validation", "invalid_subject",
+      "subject must be receipt:<receipt_id>.");
+    receiptId = m[1];
+  } else if (receiptParam) receiptId = receiptParam;
+  if (!receiptId && !sinceParam) {
+    return fail(res, 400, "validation", "missing_replay_query",
+      "Provide subject=receipt:<id> (optionally after_sequence) or since=<RFC3339>.");
+  }
+  const authError = replayAuthError(req, !receiptId);
+  if (authError) return fail(res, ...authError);
+  if (receiptId && !receiptExists(receiptId)) {
+    return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
+  }
+  let sinceMs = null;
+  if (sinceParam) {
+    sinceMs = Date.parse(sinceParam);
+    if (!Number.isFinite(sinceMs)) {
+      return fail(res, 400, "validation", "invalid_since", "since must be an RFC3339 timestamp.");
+    }
+  }
+  let afterSequence = -1;
+  const afterParam = url.searchParams.get("after_sequence");
+  if (afterParam !== null) {
+    if (!/^-?\d+$/.test(afterParam)) {
+      return fail(res, 400, "validation", "invalid_after_sequence",
+        "after_sequence must be an integer (exclusive).");
+    }
+    afterSequence = Number(afterParam);
+  }
+  let limit = 100;
+  const limitParam = url.searchParams.get("limit");
+  if (limitParam !== null) {
+    if (!/^\d+$/.test(limitParam) || Number(limitParam) < 1 || Number(limitParam) > 500) {
+      return fail(res, 400, "validation", "invalid_limit", "limit must be an integer 1-500.");
+    }
+    limit = Number(limitParam);
+  }
+  const fingerprint = receiptId ? `receipt:${receiptId}` : `since:${new Date(sinceMs).toISOString()}`;
+  const cursorParam = url.searchParams.get("cursor");
+  if (cursorParam) {
+    let cursor;
+    try { cursor = JSON.parse(Buffer.from(cursorParam, "base64url").toString("utf8")); }
+    catch { cursor = null; }
+    if (!cursor || cursor.v !== 1 || !Number.isSafeInteger(cursor.after)) {
+      return fail(res, 400, "validation", "invalid_cursor", "cursor is not a valid replay cursor.");
+    }
+    if (cursor.f !== fingerprint) {
+      return fail(res, 400, "validation", "cursor_query_mismatch",
+        "cursor was issued for a different replay query; restart pagination without it.");
+    }
+    afterSequence = Math.max(afterSequence, cursor.after);
+  }
+  const sorted = [...allEvents].sort((x, y) => x.sequence - y.sequence);
+  const cutoffMs = Date.now() - EVENT_RETENTION_MS;
+  const retained = sorted.filter((e) => Date.parse(e.occurred_at) >= cutoffMs);
+  const earliestAvailable = retained.length ? retained[0].sequence : null;
+  const latestSequence = sorted.length ? sorted[sorted.length - 1].sequence : null;
+  const matching = retained.filter((e) =>
+    e.sequence > afterSequence &&
+    (!receiptId || e.subject?.receipt_id === receiptId) &&
+    (sinceMs === null || Date.parse(e.occurred_at) >= sinceMs));
+  const page = matching.slice(0, limit);
+  const hasMore = matching.length > page.length;
+  const nextCursor = hasMore
+    ? Buffer.from(JSON.stringify({ v: 1, after: page[page.length - 1].sequence, f: fingerprint }), "utf8")
+        .toString("base64url")
+    : null;
+  // Gap detection: anything the caller asked for that retention has already
+  // dropped. Global-sequence gap (subject sequences are a sparse
+  // subsequence); the per-subject hash chain is the precise check.
+  let gap = { detected: false };
+  const pruned = sorted.filter((e) =>
+    e.sequence > afterSequence && Date.parse(e.occurred_at) < cutoffMs &&
+    (!receiptId || e.subject?.receipt_id === receiptId) &&
+    (sinceMs === null || Date.parse(e.occurred_at) >= sinceMs));
+  if (pruned.length) {
+    gap = { detected: true, reason: "retention_window", scope: "global_sequence",
+      missing_from_sequence: pruned[0].sequence,
+      missing_to_sequence: pruned[pruned.length - 1].sequence,
+      pruned_event_count: pruned.length,
+      retained_from: new Date(cutoffMs).toISOString(),
+      recovery: "Poll status (GET /bap/actions/status/:receiptId) for authoritative state, " +
+        "then resume replay from earliest_available_sequence." };
+  } else if (sinceMs !== null && sinceMs < cutoffMs) {
+    gap = { detected: true, reason: "retention_window", scope: "time",
+      requested_since: new Date(sinceMs).toISOString(),
+      retained_from: new Date(cutoffMs).toISOString(),
+      recovery: "Events before retained_from are no longer replayable; poll status per receipt." };
+  }
+  const chainLinked = page.every((e, i) => i === 0 ||
+    (e.previous_event_hash?.value ?? null) === (page[i - 1].event_hash?.value ?? null) ||
+    // Cross-subject pages interleave subjects; linkage is per subject.
+    e.subject?.receipt_id !== page[i - 1].subject?.receipt_id);
+  return send(res, 200, {
+    events: page,
+    count: page.length,
+    has_more: hasMore,
+    next_cursor: nextCursor,
+    query: { subject: receiptId ? `receipt:${receiptId}` : null,
+      since: sinceMs === null ? null : new Date(sinceMs).toISOString(),
+      after_sequence: afterSequence, limit },
+    retention: {
+      event_retention_days: EVENT_RETENTION_DAYS,
+      retained_from: new Date(cutoffMs).toISOString(),
+      earliest_available_sequence: earliestAvailable,
+      latest_sequence: latestSequence,
+    },
+    gap,
+    hash_chain_linked_within_page: chainLinked,
+    dedup: {
+      key: "event_id",
+      also: "(subject.receipt_id, sequence)",
+      guidance: "Replay returns byte-identical signed envelopes; deduplicate on event_id " +
+        "(second line: subject+sequence), apply in sequence order per subject, and treat " +
+        "sequence <= last_applied as already applied. A detected gap means: poll status, " +
+        "mark sequences up to the fetched state applied, then resume replay.",
+    },
+  });
+}
 
 // Extension negotiation (spec/MUST-IGNORE-AND-VERSIONING.md): unknown
 // optional extensions ignored; unknown required extensions refused.
@@ -1279,6 +2667,8 @@ function discoveryDoc(t) {
       capabilities: `${origin}/bap/capabilities`,
       actions: `${origin}/bap/actions`,
       conversation: `${origin}/bap/actions/support`,
+      events: `${origin}/bap/events`,
+      webhooks: `${origin}/bap/events/subscriptions`,
     },
     supported_action_types: ["search", "order", "cancel", "support"],
     vertical_profiles: t.vertical_profiles,
@@ -1288,6 +2678,7 @@ function discoveryDoc(t) {
       agent_conduct_url: `${origin}/agent-policy`,
       terms_url: `${origin}/terms`,
       retention_days: 365,
+      event_retention_days: EVENT_RETENTION_DAYS,
       rate_limits: { requests_per_minute: 120, burst: 20 },
     },
     // Only claim what was actually proven. Dev-mode/legacy tenants get an
@@ -1305,6 +2696,8 @@ function discoveryDoc(t) {
       { id: "orders.create", change: "write", reversibility: "reversible_with_fee", personal_data: "contact" },
       { id: "orders.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" },
       { id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" },
+      { id: "events.read", change: "read", reversibility: "fully_reversible", personal_data: "pseudonymous" },
+      { id: "receipts.read", change: "read", reversibility: "fully_reversible", personal_data: "pseudonymous" },
     ],
     extensions_supported: [{ id: "org.businessagentprotocol.reference", version: "1", required: false }],
     graceful_gaps: t.graceful_gaps ?? {
@@ -1592,28 +2985,9 @@ async function dnsTxtEvidence(challenge) {
   }
 }
 
-function isPrivateIp(ip) {
-  if (isIP(ip) === 4) {
-    const [a, b] = ip.split(".").map(Number);
-    return a === 0 || a === 10 || a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) || // CGNAT shared address space
-      (a === 169 && b === 254) || // link-local / cloud metadata
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && (b === 0 || b === 168)) ||
-      (a === 198 && (b === 18 || b === 19 || b === 51)) ||
-      (a === 203 && b === 0) || a >= 240;
-  }
-  if (isIP(ip) === 6) {
-    const normalized = ip.toLowerCase();
-    return normalized === "::" || normalized === "::1" ||
-      normalized.startsWith("fc") || normalized.startsWith("fd") || // unique-local
-      /^fe[89ab]/.test(normalized) || // link-local
-      normalized.startsWith("ff") || // multicast
-      normalized.startsWith("2001:db8:") || // documentation
-      normalized.startsWith("::ffff:"); // v4-mapped: refuse rather than decode
-  }
-  return true; // unparseable resolver output is not evidence
-}
+// Same public-address policy as outbound callbacks (gateway/outbound.mjs):
+// anything not globally routable unicast is refused.
+const isPrivateIp = (ip) => !isPublicIp(ip);
 async function assertPublicWellKnownHost(domain) {
   const results = await Promise.allSettled([resolve4(domain), resolve6(domain)]);
   const addresses = results.flatMap((r) => r.status === "fulfilled" ? r.value : []);
@@ -1914,14 +3288,9 @@ function validateBrandInput(body) {
       if (!Number.isInteger(p?.inventory) || p.inventory < 0) errors.push(`catalog[${i}].inventory must be an integer >= 0`);
     });
   }
-  if (body.webhook_url !== undefined && body.webhook_url !== null) {
-    try {
-      const u = new URL(String(body.webhook_url));
-      if (!["http:", "https:"].includes(u.protocol)) errors.push("webhook_url must be http(s)");
-    } catch {
-      errors.push("webhook_url must be a valid URL");
-    }
-  }
+  // webhook_url is validated asynchronously in handleOnboard (shape +
+  // DNS answers, SSRF guard) so failures carry a stable
+  // invalid_webhook_url code; it is re-checked before every delivery.
   return errors;
 }
 
@@ -1960,6 +3329,20 @@ async function handleOnboard(req, res) {
   const domain = String(body.domain).toLowerCase();
   if (tenants.has(domain)) {
     return fail(res, 409, "validation", "brand_already_onboarded", `${domain} is already onboarded on this gateway.`);
+  }
+  if (body.webhook_url !== undefined && body.webhook_url !== null) {
+    // SSRF guard at registration: https + public DNS answers in
+    // production. Runs before the domain-control challenge is consumed,
+    // so a rejected webhook_url does not burn the brand's proof.
+    try {
+      const validated = await validateOutboundUrl(
+        String(body.webhook_url), outboundOptions("webhook_url"));
+      body.webhook_url = validated.url.href; // normalized form is stored
+    } catch (err) {
+      return fail(res, 400, "validation", "invalid_webhook_url",
+        "webhook_url failed outbound-callback validation.",
+        [{ field: "webhook_url", code: err.code ?? "invalid_url", issue: err.message }]);
+    }
   }
   const proof = domainControlForOnboard(body, domain, res);
   if (!proof) return;
@@ -2366,6 +3749,7 @@ async function handleExecute(t, req, res) {
   applyEvents(t, receiptId, events);
   t.webhookLog.push(webhookEntry);
   startOrderWebhookDelivery(t, webhookEntry);
+  enqueueEventSubscriptionDeliveries(t, events); // PA subs; never blocks/fails execute
   send(res, 201, receipt);
 }
 
@@ -2436,6 +3820,7 @@ async function handleCancel(t, req, res) {
   applyEvents(t, receipt.receipt_id, events);
   t.webhookLog.push(webhookEntry);
   startOrderWebhookDelivery(t, webhookEntry);
+  enqueueEventSubscriptionDeliveries(t, events); // PA subs; never blocks/fails cancel
   send(res, 201, cancellation);
 }
 
@@ -2536,6 +3921,8 @@ const server = createServer((req, res) => {
           description: "Hosted business-agent gateway: brands onboard once, personal agents discover and transact via BAP.",
           mode: DEV_MODE ? "development" : "production",
           domain_control_required: !DEV_MODE,
+          webhook_ssrf_guard: DEV_MODE ? "dev-relaxed (redirects refused, rate-limited)"
+            : "https-only, public addresses, pinned DNS, redirects refused, per-endpoint rate limit",
           endpoints: {
             domain_challenge: "POST /admin/domain-challenges",
             verify_domain_challenge: "POST /admin/domain-challenges/:challenge_id/verify",
@@ -2543,6 +3930,7 @@ const server = createServer((req, res) => {
             discover: "GET /discover?capability=product.order&q=serum",
             brand_discovery: "GET /brands/:domain/.well-known/business-agent.json",
             brand_actions: "POST /brands/:domain/bap/actions/{search,quote,approve,execute,cancel}",
+            brand_event_subscriptions: "POST /brands/:domain/bap/events/subscriptions",
           },
           brands_onboarded: tenants.size,
         });
@@ -2646,6 +4034,24 @@ const server = createServer((req, res) => {
         if (route === "GET /" || route === "GET ") return send(res, 200, storefrontHtml(t), "text/html; charset=utf-8");
         if (route === "GET /.well-known/business-agent.json") return send(res, 200, discoveryDoc(t));
         if (route === "GET /bap/capabilities") return send(res, 200, capabilities(t));
+        if (route === "GET /bap/events") return handleEventReplay(req, res, url,
+          [...t.eventsByReceipt.values()].flat(), (id) => t.receipts.has(id));
+        if (route === "POST /bap/events/subscriptions") {
+          return await handleCreateEventSubscription(t, req, res);
+        }
+        if (route === "GET /bap/events/subscriptions") {
+          return handleListEventSubscriptions(t, req, res, url);
+        }
+        const subscriptionMatch =
+          rest.match(/^\/bap\/events\/subscriptions\/([^/]+)(\/renew)?$/);
+        if (subscriptionMatch && req.method === "POST" && subscriptionMatch[2] === "/renew") {
+          return await handleRenewEventSubscription(
+            t, req, res, decodeURIComponent(subscriptionMatch[1]));
+        }
+        if (subscriptionMatch && req.method === "DELETE" && !subscriptionMatch[2]) {
+          return await handleDeleteEventSubscription(
+            t, req, res, decodeURIComponent(subscriptionMatch[1]));
+        }
         if (route === "GET /health") return send(res, 200, { ok: true, brand: t.domain });
         if (route === "GET /api/products") return send(res, 200, { products: t.catalog.map((p) => publicProduct(t, p)) });
         if (route === "POST /bap/actions/search") return await handleSearch(t, req, res);
@@ -2675,6 +4081,7 @@ const server = createServer((req, res) => {
             estimated_ship_date: order?.estimated_ship_date,
             outcome: receipt.outcome,
             lifecycle_events: t.eventsByReceipt.get(id) ?? [],
+            last_sequence: (t.eventsByReceipt.get(id) ?? []).at(-1)?.sequence ?? null,
           });
         }
         return fail(res, 404, "validation", "unknown_route", `No route for ${route} on brand ${domain}`);
@@ -2692,6 +4099,7 @@ const server = createServer((req, res) => {
 // torn final line, truncated in loadState) throws here and exits nonzero.
 loadState();
 resumePendingWebhooks(); // redeliver pending/retrying webhooks restored from state
+resumeEventSubscriptionDeliveries(); // scan + redeliver PA subscription deliveries
 
 server.listen(PORT, () => {
   console.log(`BAP hosted gateway listening on http://127.0.0.1:${server.address().port}`);
