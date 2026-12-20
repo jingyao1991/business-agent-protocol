@@ -1,0 +1,51 @@
+name: CI
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test suites
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies (jsonschema)
+        run: pip install jsonschema
+
+      - name: Validate schemas and examples
+        run: python tools/validate_schemas.py
+
+      - name: Validate vertical profiles
+        run: python tools/validate_profiles.py
+
+      - name: Reference implementation demo (L4 conformance)
+        run: bash reference/typescript/demo.sh
+
+      - name: MCP adapter end-to-end test
+        run: node adapters/mcp/test.mjs
+
+      - name: TypeScript SDK tests
+        working-directory: sdk/typescript
+        run: npm test
+
+      - name: Python SDK tests
+        run: python sdk/python/tests/test_sdk.py
+
+      - name: Verified registry tests
+        run: node registry/test.mjs
