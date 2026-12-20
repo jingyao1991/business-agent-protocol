@@ -19,6 +19,7 @@
 //   Agents:    GET  /discover?capability=&q=       registry-style discovery
 //              GET  /brands/:domain/.well-known/business-agent.json
 //              GET  /brands/:domain/bap/capabilities
+//              GET  /brands/:domain/bap/openapi.json  OpenAPI 3.1 (tenant-scoped)
 //              POST /brands/:domain/bap/actions/search|quote|approve|
 //                   execute|cancel|dispute|support
 //              GET  /brands/:domain/bap/actions/receipts/:id
@@ -28,6 +29,10 @@
 //              GET  /brands/:domain/bap/events/subscriptions?subscriber_id=&platform=
 //              POST /brands/:domain/bap/events/subscriptions/:id/renew
 //              DELETE /brands/:domain/bap/events/subscriptions/:id
+//              POST /brands/:domain/bap/grants   issue standing grant
+//              GET  /brands/:domain/bap/grants?grantor_id=&platform=
+//              POST /brands/:domain/bap/grants/:id/revoke  (or DELETE)
+//              GET  /brands/:domain/bap/grants/:id/audit
 //   Humans:    GET  /brands/:domain/               mini storefront
 //
 // Delegation model (spec/TRUST-AND-IDENTITY.md §1.4): each tenant gets a
@@ -60,20 +65,24 @@
 // rate-limits per endpoint. Dev mode relaxes scheme/port/address rules
 // for local fixtures only; redirect refusal and rate limits still apply.
 // PA event subscription endpoints (EVENTS §4) share the public-address
-// policy and pinned delivery, with their contract shape instead: https
-// (http only for loopback), no port-443 rule, no dev-mode relaxation.
+// policy and pinned delivery. Cycle-4: loopback http and non-443 ports
+// are dev-mode-only (GATEWAY_DEV_MODE / BAP_ALLOW_LOOPBACK_CALLBACKS) —
+// in production the challenge POST must not be an SSRF primitive against
+// loopback services or a port-scan oracle.
 //
 
 // Persistence (opt-in): when BAP_STATE_FILE is set, every state change
 // (tenant onboarded/status/keys, quote, approval, execution, cancellation,
-// webhook log + delivery outcome, PA event subscriptions + deliveries)
+// webhook log + delivery outcome, PA event subscriptions + deliveries,
+// grants + revocation cascades)
 // is appended to that file as one JSON
 // line (JSONL) and fsynced BEFORE the success response is sent; a failed
 // append fails the request with 500 and leaves in-memory state unchanged.
 // On startup the file is replayed to rebuild all tenants in isolation
 // (delegated keys, catalog inventory, quotes, approvals, receipts, orders,
 // idempotency keys, events/sequences, webhook log, subscriptions and
-// their deliveries). A torn/partial final
+// their deliveries, grants/audit/grant events, invalidated approvals,
+// voided payment authorizations). A torn/partial final
 // line (crash mid-append) is truncated before replay and ignored; a
 // corrupt non-final line fails startup; a valid final line missing its
 // trailing newline is replayed and the newline is supplied on next append.
@@ -82,6 +91,22 @@
 // Webhook delivery state (attempts, next_attempt_at, dead-letter) is part
 // of that log: on startup, pending/retrying deliveries are rescheduled
 // (immediately if overdue) and dead-lettered ones stay parked for redrive.
+// Compaction (cycle 5): when the log reaches BAP_STATE_COMPACT_BYTES
+// (default 16 MiB, 0 disables) or BAP_STATE_COMPACT_RECORDS tail records
+// since the last snapshot (default 10000, 0 disables), the file is
+// atomically rewritten as one checksummed "snapshot" record capturing
+// the full durable state (every tenant silo incl. delegated keys,
+// catalog inventory, event sequences and order counters, plus domain
+// challenges), via a 0600 tmp file in the same directory + fsync +
+// rename + directory fsync; later records append as the tail. The
+// check runs before an append (in-memory state then reflects exactly
+// the records already in the log) and on startup after replay. A crash
+// before the rename leaves the old log intact (stale tmp files are
+// cleaned on startup); a torn/corrupt snapshot fails startup loudly —
+// never truncated away like a torn append, since it may be the only
+// copy of the state. Pre-compaction logs replay unchanged. The
+// snapshot contains delegated private keys and subscription secrets:
+// the file stays 0600, protect it like a secret. Single-process only.
 // When BAP_STATE_FILE is unset, state is purely in-memory, exactly as
 // before. Delegated keys also persist via GATEWAY_KEY_FILE
 // (docs/KEY-CUSTODY.md); when both are set the state file is authoritative
@@ -97,14 +122,26 @@ import {
 import { resolve4, resolve6, resolveTxt } from "node:dns/promises";
 import { isIP } from "node:net";
 import {
-  chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
-  renameSync, statSync, truncateSync, writeFileSync, writeSync,
+  chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync,
+  readdirSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync, writeSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import {
   OutboundUrlError, createEndpointRateLimiter, endpointRateLimitKey,
   isPublicIp, postOutboundJson, validateOutboundUrl,
 } from "./outbound.mjs";
+// Cycle-5 track A: serve the OpenAPI 3.1 wire API live at
+// GET /brands/:domain/bap/openapi.json (tenant-scoped;
+// canonical brand origin https://<brand>/bap/openapi.json in discovery), generated from this server's actual
+// capabilities() so x-bap capability_hash values match signed discovery
+// exactly. Shared import of the manifest compiler's buildOpenApi (not a
+// duplicated builder): one source of truth, so the served document can
+// never drift from the compiler-emitted binding or drop approval
+// semantics. Zero-dependency; verified to load under Node's native TS
+// type stripping. Trade-off: this server now depends on the repo layout
+// (tools/compile_manifest.mjs) — copying this directory standalone means
+// copying that file too and adjusting the import path.
+import { buildOpenApi } from "../tools/compile_manifest.mjs";
 
 const PORT = Number(process.env.PORT ?? 8792);
 const PROTOCOL_VERSION = "0.1";
@@ -150,7 +187,30 @@ const MAX_BODY_BYTES = 256 * 1024;
 const DELEGATION_TTL_MS = 365 * 86400_000;
 // Append-only JSONL state store (see header). Unset/empty = in-memory only.
 const STATE_FILE = process.env.BAP_STATE_FILE ? resolve(process.env.BAP_STATE_FILE) : null;
+// Cycle-4 bounded state (see the rate-limit block below fail()).
+function envInt(name, fallback, min = 0) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback;
+}
+const STATE_MAX_BYTES = envInt("BAP_STATE_MAX_BYTES", 256 * 1024 * 1024); // 0 = unlimited (operator opt-out)
+// Cycle-5 compaction triggers (see header): rewrite as one snapshot record
+// when the log is at least this many bytes, or this many records sit in
+// the tail after the last snapshot. 0 disables that trigger.
+const STATE_COMPACT_BYTES = envInt("BAP_STATE_COMPACT_BYTES", 16 * 1024 * 1024);
+const STATE_COMPACT_RECORDS = envInt("BAP_STATE_COMPACT_RECORDS", 10_000);
+class StateCapacityError extends Error {
+  constructor(resource, limit) {
+    super(`state capacity reached for ${resource} (limit ${limit})`);
+    this.resource = resource;
+    this.limit = limit;
+  }
+}
 let stateNeedsLeadingNewline = false; // replayed file lacked a trailing "\n"
+let stateTailRecords = 0; // records after the last snapshot
+let stateReplayed = false; // compaction only once in-memory state reflects the log
+let compactSuppressedUntilBytes = 0; // no-benefit/failure cooldown
 
 // Order-webhook delivery (spec/EVENTS-AND-LIFECYCLE.md §5): at-least-once
 // with exponential backoff + jitter, 429/Retry-After honoured, then a
@@ -420,10 +480,11 @@ function persistTenantKeys(t, keys = t.keys) {
 // before anything changes), then the key file (fatal only when it is the
 // sole persistence; with BAP_STATE_FILE set it is a best-effort mirror),
 // then apply in memory.
-function commitTenantKeys(t, newKeys) {
+function commitTenantKeys(t, newKeys, event = null) {
   persistState({
     type: "tenant_keys_changed", domain: t.domain, recorded_at: new Date().toISOString(),
     keys: serializeKeys(newKeys).keys,
+    ...(event ? { event } : {}),
   });
   try {
     persistTenantKeys(t, newKeys);
@@ -433,6 +494,12 @@ function commitTenantKeys(t, newKeys) {
   }
   t.keys = newKeys;
   t.key = activeKey(t);
+  if (event) {
+    // business.key_rotated rides in the same durable record as the key
+    // change; deliver only after the commit has applied.
+    applyBusinessEvent(t, event);
+    enqueueEventSubscriptionDeliveries(t, [event]);
+  }
 }
 function loadTenantKeys(domain) {
   const stored = tenantKeyStore.tenants[domain];
@@ -457,7 +524,8 @@ function stageRotation(t, keys, newKeyId) {
 }
 function rotateTenantKey(t, newKeyId) {
   const { keys, retired, active } = stageRotation(t, t.keys, newKeyId);
-  commitTenantKeys(t, keys);
+  const event = buildKeyRotatedEvent(t, retired, active);
+  commitTenantKeys(t, keys, event);
   return { retired, active };
 }
 function revokeTenantKey(t, keyId, reason = "compromise") {
@@ -466,16 +534,21 @@ function revokeTenantKey(t, keyId, reason = "compromise") {
   if (existing.status === "revoked") throw new Error(`key ${keyId} already revoked`);
   let staged = t.keys.map((k) => ({ ...k }));
   let replacement = null;
+  let retired = null;
   if (existing.status === "active") {
     const rotation = stageRotation(t, staged); // discovery must stay signable
     staged = rotation.keys;
     replacement = rotation.active;
+    retired = rotation.retired;
   }
   const target = staged.find((k) => k.key_id === keyId);
   target.status = "revoked"; target.revoked_at = new Date().toISOString();
   target.revocation_reason = reason; target.valid_until = target.revoked_at;
   target.privateKey = null; // destroy compromised material in-process
-  commitTenantKeys(t, staged);
+  // Revoking the active key rotates to the replacement: that rotation
+  // emits business.key_rotated. Revoking a non-active key does not.
+  const event = replacement ? buildKeyRotatedEvent(t, retired, replacement) : null;
+  commitTenantKeys(t, staged, event);
   return { revoked: target, active: activeKey(t), replacement };
 }
 function signWith(key, doc) {
@@ -563,6 +636,13 @@ function buildTenant(config, keys, delegation) {
     subscriptions: new Map(), // PA event subscriptions (EVENTS §4), by id
     deliveries: new Map(), // subscription deliveries, by `${subscription_id}:${event_id}`
     subscriptionNonceReservations: new Set(), // in-flight registration nonces
+    grants: new Map(), // standing consent grants, by grant_id
+    invalidatedApprovals: new Set(), // approval_ids invalidated by grant revocation
+    voidedPaymentAuthorizations: new Set(), // authorization_ids voided by grant revocation
+    grantEvents: new Map(), // grant_id -> signed business.grant_* events
+    eventsByQuote: new Map(), // quote_id -> signed quote.expired events
+    eventsBySubscription: new Map(), // subscription_id -> subscription.cancelled
+    businessEvents: [], // signed business.key_rotated chain (business subject)
     orderCounter: 0,
   };
   tenant.key = activeKey(tenant);
@@ -656,14 +736,443 @@ function tenantOnboardedRecord(t, consumedChallenge = null) {
 const inventorySnapshot = (t, deltas = new Map()) =>
   Object.fromEntries(t.catalog.map((p) => [p.sku, p.inventory + (deltas.get(p.sku) ?? 0)]));
 
+
+// --- Cycle-5 snapshot records ---------------------------------------------
+// A snapshot captures the FULL durable state at a record boundary: every
+// tenant silo (config, domain-control proof, catalog with current
+// inventory, delegated keys incl. PKCS8 PEMs, delegation, quotes,
+// approvals/nonces, consumed approvals, receipts, orders, cancellations,
+// idempotency, lifecycle + grant events with the tenant event sequence,
+// order counter, webhook log, subscriptions/deliveries, grants/audit,
+// invalidated approvals, voided payment authorizations) plus the
+// gateway-global domain challenges. Replay replaces all state from it,
+// then applies the tail records after it, so snapshot+tail equals
+// full-log replay. Validation is strict (shape, duplicate keys, nonce
+// supersets, event-sequence sanity, SHA-256 checksum over the state
+// object): a corrupt snapshot fails startup loudly rather than serving
+// partial state. Cross-references the TTL sweep may legitimately have
+// pruned are NOT required. In-memory-only state (rate limiters, quote
+// owner IPs, read/request nonces, delivery timers, subscription nonce
+// reservations) is excluded, exactly as it is excluded from the log.
+const snapshotChecksum = (state) =>
+  createHash("sha256").update(JSON.stringify(state), "utf8").digest("hex");
+
+function serializeTenantSnapshot(t) {
+  return {
+    domain: t.domain,
+    name: t.name,
+    legal_name: t.legal_name,
+    status: t.status,
+    onboarded_at: t.onboarded_at,
+    domain_control: { ...t.domain_control },
+    vertical_profiles: [...t.vertical_profiles],
+    support_email: t.support_email,
+    webhook_url: t.webhook_url,
+    currency: t.currency,
+    shipping_minor: { ...t.shipping_minor },
+    free_shipping_threshold_minor: t.free_shipping_threshold_minor,
+    cancellation_policy: t.cancellation_policy,
+    refund_policy: t.refund_policy,
+    catalog: t.catalog.map((prod) => ({ ...prod, tags: [...(prod.tags ?? [])] })),
+    delegation: { ...t.delegation, scope: [...t.delegation.scope] },
+    keys: serializeKeys(t.keys).keys,
+    event_sequence: t.eventSequence,
+    order_counter: t.orderCounter,
+    quotes: [...t.quotes.entries()],
+    approvals: [...t.approvals.entries()],
+    approval_nonces: [...t.approvalNonces],
+    approval_by_quote: [...t.approvalByQuote.entries()],
+    consumed_approvals: [...t.consumedApprovals],
+    receipts: [...t.receipts.entries()],
+    orders: [...t.orders.entries()],
+    cancellations: [...t.cancellations.entries()],
+    idempotency: [...t.idempotency.entries()],
+    events_by_receipt: [...t.eventsByReceipt.entries()],
+    webhook_log: cloneJson(t.webhookLog),
+    subscriptions: [...t.subscriptions.entries()],
+    deliveries: [...t.deliveries.values()],
+    grants: [...t.grants.entries()],
+    grant_events: [...t.grantEvents.entries()],
+    events_by_quote: [...t.eventsByQuote.entries()],
+    events_by_subscription: [...t.eventsBySubscription.entries()],
+    business_events: cloneJson(t.businessEvents),
+    invalidated_approvals: [...t.invalidatedApprovals],
+    voided_payment_authorizations: [...t.voidedPaymentAuthorizations],
+  };
+}
+
+function buildSnapshotRecord() {
+  const state = {
+    tenants: [...tenants.values()].map(serializeTenantSnapshot),
+    domain_challenges: [...domainChallenges.entries()],
+  };
+  return {
+    type: "snapshot", version: 1, recorded_at: new Date().toISOString(),
+    state, checksum: snapshotChecksum(state),
+  };
+}
+
+function snapshotEntries(owner, field, where) {
+  const value = owner[field];
+  if (!Array.isArray(value)) {
+    throw new Error(`corrupt snapshot (${where}): "${field}" must be an array of [key, value] pairs`);
+  }
+  const seen = new Set();
+  for (const pair of value) {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" ||
+        !pair[0] || seen.has(pair[0])) {
+      throw new Error(`corrupt snapshot (${where}): "${field}" has a malformed or duplicate key`);
+    }
+    seen.add(pair[0]);
+  }
+  return value;
+}
+function snapshotStrings(owner, field, where) {
+  const value = owner[field];
+  if (!Array.isArray(value) || value.some((v) => typeof v !== "string" || !v) ||
+      new Set(value).size !== value.length) {
+    throw new Error(`corrupt snapshot (${where}): "${field}" must be an array of unique non-empty strings`);
+  }
+  return value;
+}
+function snapshotEventEntries(owner, field, where, sequences, eventSeq) {
+  for (const [, events] of snapshotEntries(owner, field, where)) {
+    if (!Array.isArray(events)) {
+      throw new Error(`corrupt snapshot (${where}): "${field}" values must be event arrays`);
+    }
+    for (const event of events) {
+      if (!isPlainObject(event) || typeof event.event_id !== "string" || !event.event_id ||
+          !Number.isSafeInteger(event.sequence) || event.sequence < 0 ||
+          event.sequence >= eventSeq || sequences.has(event.sequence)) {
+        throw new Error(`corrupt snapshot (${where}): event sequence ${String(event?.sequence)} is duplicate or outside event_sequence ${eventSeq}`);
+      }
+      sequences.add(event.sequence);
+    }
+  }
+}
+
+function validateTenantSnapshot(ts) {
+  const where = typeof ts?.domain === "string" ? ts.domain : "unknown tenant";
+  const bad = (msg) => new Error(`corrupt snapshot (${where}): ${msg}`);
+  if (!isPlainObject(ts) || typeof ts.domain !== "string" || !ts.domain ||
+      typeof ts.name !== "string" || typeof ts.legal_name !== "string" ||
+      !["active", "suspended"].includes(ts.status) ||
+      typeof ts.onboarded_at !== "string" ||
+      !isPlainObject(ts.domain_control) || typeof ts.domain_control.status !== "string" ||
+      !Array.isArray(ts.vertical_profiles) ||
+      ts.vertical_profiles.some((v) => typeof v !== "string") ||
+      !(ts.support_email === null || typeof ts.support_email === "string") ||
+      !(ts.webhook_url === null || typeof ts.webhook_url === "string") ||
+      typeof ts.currency !== "string" || !isPlainObject(ts.shipping_minor) ||
+      !Number.isSafeInteger(ts.free_shipping_threshold_minor) ||
+      typeof ts.cancellation_policy !== "string" ||
+      typeof ts.refund_policy !== "string" ||
+      !Array.isArray(ts.catalog) ||
+      !isPlainObject(ts.delegation) || !Array.isArray(ts.delegation.scope) ||
+      !Number.isSafeInteger(ts.event_sequence) || ts.event_sequence < 0 ||
+      !Number.isSafeInteger(ts.order_counter) || ts.order_counter < 0) {
+    throw bad("malformed tenant config");
+  }
+  const skus = new Set();
+  for (const prod of ts.catalog) {
+    if (!isPlainObject(prod) || typeof prod.sku !== "string" || !prod.sku || skus.has(prod.sku) ||
+        typeof prod.name !== "string" ||
+        !Number.isSafeInteger(prod.price_minor) || prod.price_minor < 0 ||
+        !Number.isSafeInteger(prod.inventory) || prod.inventory < 0 ||
+        !(prod.tags === undefined || (Array.isArray(prod.tags) &&
+          prod.tags.every((tag) => typeof tag === "string")))) {
+      throw bad("malformed catalog entry");
+    }
+    skus.add(prod.sku);
+  }
+  keysFromEntries(ts.keys, `snapshot:${ts.domain}`); // validates delegated keys
+  for (const [quoteId, quote] of snapshotEntries(ts, "quotes", where)) {
+    if (!isPlainObject(quote) || quote.quote_id !== quoteId || !isPlainObject(quote.parameters)) {
+      throw bad("quotes key mismatch");
+    }
+  }
+  const approvalNonceSet = new Set(snapshotStrings(ts, "approval_nonces", where));
+  for (const [approvalId, approval] of snapshotEntries(ts, "approvals", where)) {
+    if (!isPlainObject(approval) || String(approval.approval_id) !== approvalId ||
+        typeof approval.quote_id !== "string" || typeof approval.nonce !== "string" ||
+        !approvalNonceSet.has(approval.nonce)) {
+      throw bad("approvals key mismatch or nonce not burned");
+    }
+  }
+  for (const [, approvalId] of snapshotEntries(ts, "approval_by_quote", where)) {
+    if (typeof approvalId !== "string" || !approvalId) {
+      throw bad("approval_by_quote values must be approval ids");
+    }
+  }
+  snapshotStrings(ts, "consumed_approvals", where);
+  for (const [receiptId, receipt] of snapshotEntries(ts, "receipts", where)) {
+    if (!isPlainObject(receipt) || receipt.receipt_id !== receiptId) {
+      throw bad("receipts key mismatch");
+    }
+  }
+  for (const [, order] of snapshotEntries(ts, "orders", where)) {
+    if (!isPlainObject(order) || typeof order.status !== "string" ||
+        !Array.isArray(order.items) || order.items.length === 0 ||
+        order.items.some((item) => !isPlainObject(item) || !skus.has(item.sku) ||
+          !Number.isSafeInteger(item.quantity) || item.quantity < 1)) {
+      throw bad("orders entries must carry status + known-sku items");
+    }
+  }
+  for (const [, cancellation] of snapshotEntries(ts, "cancellations", where)) {
+    if (!isPlainObject(cancellation) || typeof cancellation.receipt_id !== "string") {
+      throw bad("cancellations entries must carry receipt_id");
+    }
+  }
+  for (const [, entry] of snapshotEntries(ts, "idempotency", where)) {
+    if (!isPlainObject(entry) || typeof entry.payload_hash !== "string" || !entry.payload_hash ||
+        typeof entry.receipt_id !== "string" || !entry.receipt_id) {
+      throw bad("idempotency entries must carry payload_hash + receipt_id");
+    }
+  }
+  const sequences = new Set();
+  snapshotEventEntries(ts, "events_by_receipt", where, sequences, ts.event_sequence);
+  snapshotEventEntries(ts, "grant_events", where, sequences, ts.event_sequence);
+  // Optional for snapshots written before quote/subscription/business
+  // subject events existed; required-valid when present.
+  if (ts.events_by_quote !== undefined) {
+    snapshotEventEntries(ts, "events_by_quote", where, sequences, ts.event_sequence);
+  }
+  if (ts.events_by_subscription !== undefined) {
+    snapshotEventEntries(ts, "events_by_subscription", where, sequences, ts.event_sequence);
+  }
+  if (ts.business_events !== undefined) {
+    if (!Array.isArray(ts.business_events)) throw bad("business_events must be an array");
+    for (const event of ts.business_events) {
+      if (!isPlainObject(event) || !Number.isSafeInteger(event.sequence) ||
+          event.sequence < 0 || event.sequence >= ts.event_sequence ||
+          sequences.has(event.sequence)) {
+        throw bad("business_events carries a duplicate or out-of-range sequence");
+      }
+      sequences.add(event.sequence);
+    }
+  }
+  if (!Array.isArray(ts.webhook_log)) throw bad("webhook_log must be an array");
+  const webhookIds = new Set();
+  for (const entry of ts.webhook_log) {
+    if (!isPlainObject(entry) || typeof entry.event_id !== "string" || !entry.event_id ||
+        webhookIds.has(entry.event_id) ||
+        !["logged", "pending", "delivered", "dead_letter"].includes(entry.status) ||
+        !Number.isSafeInteger(entry.attempts) || entry.attempts < 0) {
+      throw bad("malformed webhook_log entry");
+    }
+    webhookIds.add(entry.event_id);
+  }
+  for (const [subId, subscription] of snapshotEntries(ts, "subscriptions", where)) {
+    validateSubscriptionSnapshot({ domain: ts.domain, subscription });
+    if (subscription.subscription_id !== subId) throw bad("subscriptions key mismatch");
+  }
+  if (!Array.isArray(ts.deliveries)) throw bad("deliveries must be an array");
+  const deliveryKeysSeen = new Set();
+  for (const delivery of ts.deliveries) {
+    validateDeliverySnapshot({ domain: ts.domain, delivery });
+    const key = deliveryKey(delivery.subscription_id, delivery.event_id);
+    if (deliveryKeysSeen.has(key)) throw bad("duplicate delivery");
+    deliveryKeysSeen.add(key);
+  }
+  for (const [grantId, grant] of snapshotEntries(ts, "grants", where)) {
+    validateGrantSnapshot({ domain: ts.domain, grant });
+    if (grant.grant_id !== grantId) throw bad("grants key mismatch");
+  }
+  snapshotStrings(ts, "invalidated_approvals", where);
+  snapshotStrings(ts, "voided_payment_authorizations", where);
+}
+
+function validateSnapshotRecord(record) {
+  if (record.version !== 1 || !isPlainObject(record.state) ||
+      typeof record.checksum !== "string" ||
+      record.checksum !== snapshotChecksum(record.state)) {
+    throw new Error("corrupt snapshot: version/checksum mismatch; refusing to start with partial state");
+  }
+  const state = record.state;
+  if (!Array.isArray(state.tenants)) {
+    throw new Error("corrupt snapshot: state.tenants must be an array");
+  }
+  const domains = new Set();
+  for (const ts of state.tenants) {
+    validateTenantSnapshot(ts);
+    if (domains.has(ts.domain)) {
+      throw new Error(`corrupt snapshot: duplicate tenant ${ts.domain}`);
+    }
+    domains.add(ts.domain);
+  }
+  for (const [challengeId, challenge] of snapshotEntries(state, "domain_challenges", "gateway")) {
+    if (!isPlainObject(challenge) || challenge.challenge_id !== challengeId ||
+        typeof challenge.domain !== "string" ||
+        !["dns_txt", "well_known"].includes(challenge.method) ||
+        typeof challenge.token_hash !== "string" ||
+        !["pending", "verified", "consumed"].includes(challenge.status)) {
+      throw new Error("corrupt snapshot: malformed domain challenge");
+    }
+  }
+}
+
+/** Replace all durable in-memory state from a validated snapshot. */
+function applySnapshotRecord(record) {
+  const state = record.state;
+  const newTenants = new Map();
+  for (const ts of state.tenants) {
+    const t = buildTenant(ts, keysFromEntries(ts.keys, `snapshot:${ts.domain}`), ts.delegation);
+    const fill = (map, field) => {
+      for (const [key, value] of ts[field]) map.set(key, cloneJson(value));
+    };
+    const fillSet = (set, field) => {
+      for (const value of ts[field]) set.add(value);
+    };
+    fill(t.quotes, "quotes");
+    fill(t.approvals, "approvals");
+    fillSet(t.approvalNonces, "approval_nonces");
+    fill(t.approvalByQuote, "approval_by_quote");
+    fillSet(t.consumedApprovals, "consumed_approvals");
+    fill(t.receipts, "receipts");
+    fill(t.orders, "orders");
+    fill(t.cancellations, "cancellations");
+    fill(t.idempotency, "idempotency");
+    fill(t.eventsByReceipt, "events_by_receipt");
+    t.webhookLog = cloneJson(ts.webhook_log);
+    fill(t.subscriptions, "subscriptions");
+    for (const delivery of ts.deliveries) {
+      t.deliveries.set(deliveryKey(delivery.subscription_id, delivery.event_id), cloneJson(delivery));
+    }
+    fill(t.grants, "grants");
+    fill(t.grantEvents, "grant_events");
+    if (ts.events_by_quote !== undefined) fill(t.eventsByQuote, "events_by_quote");
+    if (ts.events_by_subscription !== undefined) {
+      fill(t.eventsBySubscription, "events_by_subscription");
+    }
+    if (ts.business_events !== undefined) t.businessEvents = cloneJson(ts.business_events);
+    fillSet(t.invalidatedApprovals, "invalidated_approvals");
+    fillSet(t.voidedPaymentAuthorizations, "voided_payment_authorizations");
+    t.eventSequence = ts.event_sequence;
+    t.orderCounter = ts.order_counter;
+    newTenants.set(t.domain, t);
+  }
+  tenants.clear();
+  for (const [domain, t] of newTenants) tenants.set(domain, t);
+  domainChallenges.clear();
+  for (const [challengeId, challenge] of state.domain_challenges) {
+    domainChallenges.set(challengeId, cloneJson(challenge));
+  }
+}
+
+
+/**
+ * Cycle-5 compaction: atomically rewrite the log as one snapshot record.
+ * Runs only at a record boundary where in-memory state reflects exactly
+ * the records already in the file (before an append, or after startup
+ * replay), so snapshot+tail replay equals full replay. The rewrite goes
+ * to a 0600 tmp file in the same directory, is fsynced, renamed over
+ * the log, and the directory is fsynced; a crash before the rename
+ * leaves the old log untouched (the stale tmp is cleaned on the next
+ * startup). Only rewrites when the result is strictly smaller;
+ * otherwise (or on failure) the log is left as-is and the next attempt
+ * waits for meaningful growth, so a snapshot-sized log is not
+ * re-serialized on every append. Compaction failure never fails the
+ * mutation that triggered it: the append proceeds against the intact
+ * log under the usual byte-cap rules.
+ */
+function maybeCompactState(when) {
+  if (!STATE_FILE || !stateReplayed) return;
+  if (STATE_COMPACT_BYTES <= 0 && STATE_COMPACT_RECORDS <= 0) return;
+  let size;
+  try {
+    size = statSync(STATE_FILE).size;
+  } catch {
+    return;
+  }
+  const due = (STATE_COMPACT_BYTES > 0 && size >= STATE_COMPACT_BYTES) ||
+    (STATE_COMPACT_RECORDS > 0 && stateTailRecords >= STATE_COMPACT_RECORDS);
+  if (!due || size < compactSuppressedUntilBytes) return;
+  try {
+    // Rename would replace a symlink itself, not its target: never
+    // compact through one (the state file must be a regular file).
+    if (lstatSync(STATE_FILE).isSymbolicLink()) {
+      console.error(`[gateway] WARNING: state file ${STATE_FILE} is a symlink; compaction skipped (use a regular file)`);
+      compactSuppressedUntilBytes = Number.MAX_SAFE_INTEGER;
+      return;
+    }
+  } catch { return; }
+  const suppress = () => {
+    compactSuppressedUntilBytes = size + Math.max(64 * 1024, Math.floor(size / 4));
+  };
+  let content;
+  try {
+    content = Buffer.from(JSON.stringify(buildSnapshotRecord()) + "\n", "utf8");
+  } catch (err) {
+    console.error(`[gateway] WARNING: state compaction (${when}) could not serialize snapshot: ${err.message}; log left unchanged`);
+    suppress();
+    return;
+  }
+  if (content.length >= size) {
+    suppress(); // log is already snapshot-sized; nothing to gain
+    return;
+  }
+  const tmp = `${STATE_FILE}.compact-${process.pid}-${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    const tmpFd = openSync(tmp, "wx", 0o600);
+    try {
+      chmodSync(tmp, 0o600);
+      let written = 0;
+      while (written < content.length) {
+        const n = writeSync(tmpFd, content, written, content.length - written);
+        if (n <= 0) throw new Error(`short write to compaction tmp file ${tmp}`);
+        written += n;
+      }
+      fsyncSync(tmpFd);
+    } finally {
+      closeSync(tmpFd);
+    }
+    renameSync(tmp, STATE_FILE);
+    chmodSync(STATE_FILE, 0o600);
+    try {
+      const dirFd = openSync(dirname(STATE_FILE), "r");
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    } catch { /* directory fsync unsupported on some filesystems */ }
+    stateTailRecords = 0;
+    stateNeedsLeadingNewline = false;
+    compactSuppressedUntilBytes = 0;
+    console.error(`[gateway] compacted state file ${STATE_FILE} (${when}): ${size} -> ${content.length} bytes (snapshot)`);
+  } catch (err) {
+    console.error(`[gateway] WARNING: state compaction (${when}) failed: ${err.message}; original log left unchanged`);
+    try { unlinkSync(tmp); } catch { /* stale tmp is cleaned on startup */ }
+    suppress();
+  }
+}
+
 function persistState(record) {
   if (!STATE_FILE) return;
+  // Compact BEFORE appending: in-memory state reflects exactly the
+  // records already in the log, so the snapshot is a clean record
+  // boundary and this record becomes the first tail record. This can
+  // also bring an over-cap log back under BAP_STATE_MAX_BYTES; if it
+  // does not, the cap rules below apply unchanged (safety records
+  // still append, new commitments still stop).
+  maybeCompactState("pre-append");
   let originalSize = null;
   try {
     originalSize = statSync(STATE_FILE).size;
   } catch { /* absent (or unstatable): append below surfaces real errors */ }
   const prefix = stateNeedsLeadingNewline && originalSize > 0 ? "\n" : "";
   const buf = Buffer.from(prefix + JSON.stringify(record) + "\n", "utf8");
+  // Cycle-4 disk-fill bound: safety records tied to existing commitments
+  // (cancel, grant revoke, subscription delete, delivery/webhook
+  // outcomes, tenant suspend/key change) still append; new commitments
+  // (onboard, quote, approval, execution, subscription, grant) stop.
+  const safetyRecord = [
+    "cancellation_completed", "grant_revoked", "event_subscription_deleted",
+    "quote_expired", "subscription_cancelled",
+    "event_subscription_delivery_created", "event_subscription_delivery_outcome",
+    "webhook_delivery", "tenant_status_changed", "tenant_keys_changed",
+    "domain_challenge_verified", "domain_challenge_consumed",
+  ].includes(record.type);
+  if (STATE_MAX_BYTES > 0 && !safetyRecord && originalSize !== null &&
+      originalSize + buf.length > STATE_MAX_BYTES) {
+    throw new StateCapacityError("state_file_bytes", STATE_MAX_BYTES);
+  }
   let fd;
   try {
     fd = openSync(STATE_FILE, "a", 0o600);
@@ -683,6 +1192,8 @@ function persistState(record) {
     if (fd !== undefined) closeSync(fd);
   }
   stateNeedsLeadingNewline = false;
+  if (record.type === "snapshot") stateTailRecords = 0;
+  else stateTailRecords++;
 }
 
 function applyInventory(t, inventory) {
@@ -704,11 +1215,41 @@ function applyEvents(t, receiptId, events) {
   }
   t.eventsByReceipt.set(receiptId, prior);
 }
+/** Replay quote/subscription-subject events into their map (dedupe by id). */
+function applySubjectEvents(t, map, subjectId, events) {
+  const prior = map.get(subjectId) ?? [];
+  const seen = new Set(prior.map((e) => e.event_id));
+  for (const event of events ?? []) {
+    if (!event || seen.has(event.event_id)) continue;
+    seen.add(event.event_id);
+    prior.push(event);
+    if (Number.isInteger(event.sequence)) {
+      t.eventSequence = Math.max(t.eventSequence, event.sequence + 1);
+    }
+  }
+  map.set(subjectId, prior);
+}
+function applyBusinessEvent(t, event) {
+  if (!event || t.businessEvents.some((e) => e.event_id === event.event_id)) return;
+  t.businessEvents.push(event);
+  if (Number.isInteger(event.sequence)) {
+    t.eventSequence = Math.max(t.eventSequence, event.sequence + 1);
+  }
+}
 
 // Replay one record into memory. Throws on anything malformed: a record
 // that parsed as JSON but is semantically invalid is corruption, not a
 // torn write, and must fail startup wherever it appears.
 function applyStateRecord(record) {
+  if (record && typeof record === "object" && !Array.isArray(record) &&
+      record.type === "snapshot") {
+    // Full-state replace (all tenants + domain challenges); tail records
+    // apply after it. Corruption here is fatal wherever it appears: the
+    // snapshot may be the only copy of the state.
+    validateSnapshotRecord(record);
+    applySnapshotRecord(record);
+    return;
+  }
   if (!record || typeof record !== "object" || Array.isArray(record) ||
       typeof record.type !== "string" || typeof record.domain !== "string") {
     throw new Error("corrupt state record: missing type/domain");
@@ -758,6 +1299,14 @@ function applyStateRecord(record) {
     case "tenant_keys_changed":
       t.keys = keysFromEntries(record.keys, `state:${t.domain}`);
       t.key = activeKey(t);
+      // A rotation carries its signed business.key_rotated event in the
+      // same record; older records (and non-rotation key changes) have none.
+      if (record.event !== undefined) {
+        if (record.event?.event_type !== "business.key_rotated") {
+          throw new Error(`corrupt state record for ${t.domain}: bad tenant_keys_changed event`);
+        }
+        applyBusinessEvent(t, record.event);
+      }
       break;
     case "tenant_domain_verified":
       if (record.domain_control?.status !== "verified") {
@@ -842,6 +1391,68 @@ function applyStateRecord(record) {
       t.deliveries.set(deliveryKey(entry.subscription_id, entry.event_id), entry);
       break;
     }
+    case "grant_issued": {
+      const grant = validateGrantSnapshot(record);
+      if (t.grants.has(grant.grant_id)) {
+        throw new Error(`corrupt state file: duplicate grant_issued for ${grant.grant_id}`);
+      }
+      t.grants.set(grant.grant_id, grant);
+      applyGrantEvents(t, grant.grant_id, record.events);
+      break;
+    }
+    case "grant_revoked": {
+      // One atomic cascade record: grant snapshot (incl. audit + recorded
+      // cascade), subscription/delivery snapshots, approval
+      // invalidations, payment-authorization voids, signed grant events.
+      const grant = validateGrantSnapshot(record);
+      t.grants.set(grant.grant_id, grant);
+      for (const subSnapshot of record.subscriptions ?? []) {
+        const sub = validateSubscriptionSnapshot(
+          { domain: record.domain, subscription: subSnapshot });
+        t.subscriptions.set(sub.subscription_id, sub);
+      }
+      for (const deliverySnapshot of record.deliveries ?? []) {
+        const entry = validateDeliverySnapshot(
+          { domain: record.domain, delivery: deliverySnapshot });
+        t.deliveries.set(deliveryKey(entry.subscription_id, entry.event_id), entry);
+      }
+      for (const id of record.invalidated_approval_ids ?? []) {
+        t.invalidatedApprovals.add(String(id));
+      }
+      for (const id of record.voided_payment_authorization_ids ?? []) {
+        t.voidedPaymentAuthorizations.add(String(id));
+      }
+      applyGrantEvents(t, grant.grant_id, record.events);
+      for (const event of record.subscription_events ?? []) {
+        if (event?.event_type !== "subscription.cancelled" ||
+            typeof event.subject?.subscription_id !== "string") {
+          throw new Error(`corrupt state file: bad subscription_events in grant_revoked`);
+        }
+        applySubjectEvents(t, t.eventsBySubscription, event.subject.subscription_id, [event]);
+      }
+      break;
+    }
+    case "quote_expired": {
+      if (typeof record.quote_id !== "string" ||
+          record.event?.event_type !== "quote.expired" ||
+          record.event.subject?.quote_id !== record.quote_id ||
+          record.event.subject?.receipt_id) {
+        throw new Error(`corrupt state file: bad quote_expired record for ${t.domain}`);
+      }
+      applySubjectEvents(t, t.eventsByQuote, record.quote_id, [record.event]);
+      break;
+    }
+    case "subscription_cancelled": {
+      const sub = validateSubscriptionSnapshot(record);
+      if (sub.status !== "deleted" ||
+          record.event?.event_type !== "subscription.cancelled" ||
+          record.event.subject?.subscription_id !== sub.subscription_id) {
+        throw new Error(`corrupt state file: bad subscription_cancelled record for ${t.domain}`);
+      }
+      t.subscriptions.set(sub.subscription_id, sub);
+      applySubjectEvents(t, t.eventsBySubscription, sub.subscription_id, [record.event]);
+      break;
+    }
     default:
       throw new Error(`corrupt state file: unknown record type ${record.type}`);
   }
@@ -854,6 +1465,20 @@ function applyStateRecord(record) {
 function loadState() {
   if (!STATE_FILE) return;
   mkdirSync(dirname(STATE_FILE), { recursive: true });
+  // Clean stale compaction tmp files from a crash before rename. The
+  // original log is authoritative; a tmp is never read. Single-process
+  // only: no other live server may be compacting this file.
+  try {
+    const prefix = `${basename(STATE_FILE)}.compact-`;
+    for (const entry of readdirSync(dirname(STATE_FILE))) {
+      if (entry.startsWith(prefix) && entry.endsWith(".tmp")) {
+        try {
+          unlinkSync(resolve(dirname(STATE_FILE), entry));
+          console.error(`[gateway] removed stale compaction tmp file ${entry} (crash before rename; log intact)`);
+        } catch { /* best effort */ }
+      }
+    }
+  } catch { /* directory listing is best effort */ }
   if (!existsSync(STATE_FILE)) {
     closeSync(openSync(STATE_FILE, "a", 0o600));
     chmodSync(STATE_FILE, 0o600);
@@ -862,12 +1487,16 @@ function loadState() {
       const dirFd = openSync(dirname(STATE_FILE), "r");
       try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
     } catch { /* directory fsync unsupported on some filesystems */ }
+    stateReplayed = true; // empty log: in-memory state reflects it
     return;
   }
   if (!statSync(STATE_FILE).isFile()) return; // e.g. /dev/full: appends will fail per-request
   chmodSync(STATE_FILE, 0o600);
   const buf = readFileSync(STATE_FILE);
-  if (buf.length === 0) return;
+  if (buf.length === 0) {
+    stateReplayed = true;
+    return;
+  }
   // Split into lines with byte offsets so a torn tail can be truncated
   // exactly, whatever multi-byte UTF-8 the records contain.
   const lines = [];
@@ -887,6 +1516,13 @@ function loadState() {
     try {
       records.push(JSON.parse(line.text));
     } catch {
+      // A snapshot only becomes visible via atomic rename of a fully
+      // fsynced tmp file, so a torn snapshot means corruption, not a
+      // crash mid-append — and it may be the only copy of the state.
+      // Never truncate it away: fail loudly.
+      if (/"type"\s*:\s*"snapshot"/.test(line.text)) {
+        throw new Error(`corrupt state file ${STATE_FILE}: torn/corrupt snapshot record at line ${index + 1}; refusing to start with partial state (restore from backup)`);
+      }
       const isFinalContentLine = lines.slice(index + 1).every((l) => l.text.trim() === "");
       if (!isFinalContentLine) {
         throw new Error(`corrupt state file ${STATE_FILE}: line ${index + 1} is not valid JSON`);
@@ -902,7 +1538,12 @@ function loadState() {
   } else if (!hasTrailingNewline) {
     stateNeedsLeadingNewline = true; // valid last record, missing "\n"
   }
-  for (const record of records) applyStateRecord(record);
+  for (const record of records) {
+    applyStateRecord(record);
+    if (record.type === "snapshot") stateTailRecords = 0;
+    else stateTailRecords++;
+  }
+  stateReplayed = true;
   // State file is authoritative for tenant keys; mirror into the key file.
   if (GATEWAY_KEY_FILE) {
     for (const t of tenants.values()) {
@@ -912,6 +1553,11 @@ function loadState() {
     }
   }
   console.error(`[gateway] replayed ${records.length} state record(s) from ${STATE_FILE}; ${tenants.size} tenant(s) restored`);
+  // Startup compaction: collapse an over-threshold log (e.g. one grown
+  // under a higher threshold, or full of superseded upserts) before
+  // serving. Snapshot state is the exact replayed state here — the TTL
+  // sweep runs later and its evictions fold into the next snapshot.
+  maybeCompactState("startup");
 }
 
 const businessRef = (t) => ({ domain: t.domain, legal_name: t.legal_name });
@@ -937,6 +1583,7 @@ function buildEvents(t, receiptId, specs) {
   return specs.map(([eventType, subject, payload], i) => {
     const previous = prior[prior.length - 1];
     const unsigned = {
+      protocol_version: PROTOCOL_VERSION,
       event_id: randomUUID(),
       event_type: eventType,
       occurred_at: new Date().toISOString(),
@@ -953,6 +1600,45 @@ function buildEvents(t, receiptId, specs) {
   });
 }
 
+/**
+ * Quote/subscription/business-subject events (EVENTS §2-§3): same signed,
+ * sequenced, hash-chained envelope as receipt/grant events, chained per
+ * subject. Built uncommitted so they ride inside the persistence
+ * transaction of the transition that caused them.
+ */
+function buildSubjectEvent(t, eventType, subject, payload, prior, sequence, occurredAt, signingKey = null) {
+  const previous = prior[prior.length - 1];
+  const unsigned = {
+    protocol_version: PROTOCOL_VERSION,
+    event_id: randomUUID(),
+    event_type: eventType,
+    occurred_at: occurredAt ?? new Date().toISOString(),
+    sequence,
+    actor: { type: "business", id: t.domain },
+    subject: { ...subject, business: businessRef(t) },
+    previous_event_hash: previous ? previous.event_hash : null,
+    payload,
+  };
+  unsigned.event_hash = sha256Hash(unsigned);
+  return signingKey ? signWith(signingKey, unsigned) : signDoc(t, unsigned);
+}
+function commitSubjectEvents(t, map, subjectId, events) {
+  applySubjectEvents(t, map, subjectId, events);
+}
+function buildSubscriptionCancelledEvent(t, sub, cancelledBy, effectiveAt, sequence, extra = {}) {
+  return buildSubjectEvent(t, "subscription.cancelled",
+    { subscription_id: sub.subscription_id },
+    { subscription_id: sub.subscription_id, effective_at: effectiveAt,
+      cancelled_by: cancelledBy, ...extra },
+    t.eventsBySubscription.get(sub.subscription_id) ?? [], sequence, effectiveAt);
+}
+function buildKeyRotatedEvent(t, retired, active) {
+  return buildSubjectEvent(t, "business.key_rotated", {},
+    { new_key_id: active.key_id, old_key_id: retired.key_id,
+      valid_from: active.valid_from },
+    t.businessEvents, t.eventSequence, active.valid_from, active);
+}
+
 // ------------------------------------------------------------ order webhooks
 // The brand's own systems (fulfillment, CRM, email) learn about agent orders
 // via signed webhooks. Every order event is appended to the tenant's log
@@ -963,6 +1649,7 @@ function buildEvents(t, receiptId, specs) {
 // only then starts delivery via startOrderWebhookDelivery.
 function makeOrderWebhookEntry(t, type, data) {
   const unsigned = {
+    protocol_version: PROTOCOL_VERSION,
     event_id: randomUUID(),
     type,
     brand_domain: t.domain,
@@ -1237,13 +1924,15 @@ function redriveWebhook(t, entry) {
 const SUBSCRIPTION_FIELDS = new Set([
   "endpoint", "event_types", "subject_filter", "scopes", "subscriber",
   "expires_at", "subscription_secret", "nonce", "signature", "extensions",
+  "grant_id", "protocol_version",
 ]);
 const SUBSCRIPTION_SCOPES = new Set(["events.read", "receipts.read"]);
 const SUBSCRIPTION_EVENT_NAMESPACES = new Set([
-  "quote", "approval", "execution", "receipt", "cancellation", "order", "business",
+  "quote", "approval", "execution", "receipt", "cancellation", "refund",
+  "payment", "subscription", "order", "business",
 ]);
 const SUBSCRIPTION_STATUSES = new Set(["pending", "active", "challenge_failed", "deleted"]);
-const DELIVERY_STATUSES = new Set(["pending", "delivered", "dead_letter"]);
+const DELIVERY_STATUSES = new Set(["pending", "delivered", "dead_letter", "cancelled"]);
 const subscriptionTimers = new Map(); // `${domain}:${subscription_id}:${event_id}` -> Timeout
 const subscriptionInFlight = new Set();
 const subscriptionEndpointLimiter = createEndpointRateLimiter({
@@ -1260,7 +1949,7 @@ function subscriptionComputedStatus(sub, now = Date.now()) {
   return sub.status;
 }
 function publicSubscriptionView(t, sub) {
-  const deliveries = { pending: 0, delivered: 0, dead_letter: 0 };
+  const deliveries = { pending: 0, delivered: 0, dead_letter: 0, cancelled: 0 };
   for (const entry of t.deliveries.values()) {
     if (entry.subscription_id === sub.subscription_id && deliveries[entry.status] !== undefined) {
       deliveries[entry.status] += 1;
@@ -1275,6 +1964,7 @@ function publicSubscriptionView(t, sub) {
     scopes: [...sub.scopes],
     subject_filter: sub.subject_filter ? cloneJson(sub.subject_filter) : null,
     subscriber: { ...sub.subscriber },
+    grant_id: sub.grant_id ?? null,
     expires_at: sub.expires_at,
     created_at: sub.created_at,
     activated_at: sub.activated_at ?? null,
@@ -1339,18 +2029,23 @@ const invalidManagementToken = (res) => fail(res, 403, "policy", "invalid_manage
   "A valid Bearer management_token for this subscription is required.");
 
 // ------------------------------------------------------- endpoint policy
-// Contract shape: https, except http to a loopback endpoint (a PA running
-// on the user's own machine / local fixtures); no credentials, no
-// fragment; private/reserved IP literals and DNS answers are rejected
-// with the same public-address policy as outbound callbacks
-// (isPublicIp in gateway/outbound.mjs). Unlike brand webhook_url there
-// is no port-443-only rule and no dev-mode relaxation: the contract
-// above is the policy in every mode. DNS is re-resolved and re-checked
+// Contract shape: https on port 443 to a public host; no credentials, no
+// fragment; private/reserved/loopback IP literals and DNS answers are
+// rejected with the same public-address policy as outbound callbacks
+// (isPublicIp in gateway/outbound.mjs). Loopback http (any port) is a
+// local-development receiver only: explicit GATEWAY_DEV_MODE or
+// BAP_ALLOW_LOOPBACK_CALLBACKS=1 (the latter refused in production).
+// DNS is re-resolved and re-checked
 // before the challenge and before every delivery attempt, and the
 // socket is pinned to the validated addresses (Host/SNI still name the
 // original hostname), so an endpoint that rebinds to a private address
 // after registration is blocked without ever connecting to it.
 const SUBSCRIPTION_NON_PUBLIC_SUFFIXES = [".local", ".home.arpa", ".internal", ".intranet", ".corp", ".lan"];
+const ALLOW_LOOPBACK_CALLBACKS = DEV_MODE || process.env.BAP_ALLOW_LOOPBACK_CALLBACKS === "1";
+if (process.env.NODE_ENV === "production" &&
+    process.env.BAP_ALLOW_LOOPBACK_CALLBACKS === "1") {
+  throw new Error("BAP_ALLOW_LOOPBACK_CALLBACKS must not be enabled when NODE_ENV=production");
+}
 function isLoopbackHost(host, literal) {
   if (host === "localhost" || host.endsWith(".localhost")) return true;
   if (isIP(literal) === 4) return Number(literal.split(".")[0]) === 127;
@@ -1376,12 +2071,18 @@ function parseSubscriptionEndpoint(raw) {
   if (!host) reject("endpoint must contain a host");
   const literal = host.startsWith("[") ? host.slice(1, -1) : host;
   const loopback = isLoopbackHost(host, literal);
+  if (loopback && !ALLOW_LOOPBACK_CALLBACKS) {
+    reject("endpoint host is loopback; loopback callbacks require GATEWAY_DEV_MODE=1 or BAP_ALLOW_LOOPBACK_CALLBACKS=1 (local development only)");
+  }
+  if (!loopback && url.port && url.port !== "443") {
+    reject("endpoint must use port 443");
+  }
   if (url.protocol === "http:") {
-    if (!loopback) reject("endpoint must use https (http is allowed only for loopback endpoints)");
+    if (!loopback) reject("endpoint must use https (http is allowed only for loopback endpoints in local development)");
   } else if (url.protocol === "https:") {
     if (loopback) reject("endpoint host is loopback; use http for a loopback endpoint");
   } else {
-    reject("endpoint must use https (http is allowed only for loopback endpoints)");
+    reject("endpoint must use https (http is allowed only for loopback endpoints in local development)");
   }
   if (isIP(literal)) {
     if (!(url.protocol === "http:" && loopback) && !isPublicIp(literal)) {
@@ -1557,6 +2258,7 @@ async function runSubscriptionChallenge(t, sub) {
   const challengeNonce = randomBytes(32).toString("base64url");
   const now = new Date();
   const unsigned = {
+    protocol_version: PROTOCOL_VERSION,
     event_id: randomUUID(),
     event_type: "business.subscription_challenge",
     occurred_at: now.toISOString(),
@@ -1648,13 +2350,22 @@ const approvalAgentPublicKey = (approval) =>
 // was signed by this agent key. This is the subject-scope test for both
 // subject_filter registration and delivery matching: a subscription can
 // only ever observe its own approver's subjects, in this tenant.
-function approvalMatchesSubscriber(t, receiptId, subscriber, agentPublicKey) {
-  const receipt = t.receipts.get(receiptId);
-  const approval = receipt ? t.approvals.get(String(receipt.approval_id)) : null;
+function approvalObjectMatchesSubscriber(approval, subscriber, agentPublicKey) {
   return Boolean(approval &&
     approval.approver?.pseudonymous_id === subscriber.pseudonymous_id &&
     approval.approver?.platform === subscriber.platform &&
     approvalAgentPublicKey(approval) === agentPublicKey);
+}
+function approvalMatchesSubscriber(t, receiptId, subscriber, agentPublicKey) {
+  const receipt = t.receipts.get(receiptId);
+  const approval = receipt ? t.approvals.get(String(receipt.approval_id)) : null;
+  return approvalObjectMatchesSubscriber(approval, subscriber, agentPublicKey);
+}
+/** A quote's owner is its recorded approval's approver + agent key; a
+ *  quote nobody approved has no owner and is delivered to nobody. */
+function quoteMatchesSubscriber(t, quoteId, subscriber, agentPublicKey) {
+  const approval = t.approvals.get(String(t.approvalByQuote.get(quoteId)));
+  return approvalObjectMatchesSubscriber(approval, subscriber, agentPublicKey);
 }
 function parseSubscriptionExpiry(value, nowMs) {
   if (value === undefined) return nowMs + 30 * 86400_000;
@@ -1668,6 +2379,8 @@ function parseSubscriptionExpiry(value, nowMs) {
 
 async function handleCreateEventSubscription(t, req, res) {
   const body = await readJson(req);
+  const subscriptionVersionIssue = protocolVersionIssue(body);
+  if (subscriptionVersionIssue) return fail(res, subscriptionVersionIssue.status, subscriptionVersionIssue.category, subscriptionVersionIssue.code, subscriptionVersionIssue.message);
   for (const field of Object.keys(body)) {
     if (!SUBSCRIPTION_FIELDS.has(field)) {
       return fail(res, 400, "validation", "unknown_field",
@@ -1734,6 +2447,20 @@ async function handleCreateEventSubscription(t, req, res) {
       return fail(res, 400, "validation", "invalid_subscriber",
         "subscriber.pseudonymous_id and subscriber.platform are required strings.");
     }
+    let grantId = null;
+    if (body.grant_id !== undefined) {
+      if (typeof body.grant_id !== "string" || !GRANT_ID_RE.test(body.grant_id)) {
+        return fail(res, 400, "validation", "invalid_grant_id",
+          "grant_id must be a grant identifier issued by this brand.");
+      }
+      grantId = body.grant_id;
+      const grantIssue = validateSubscriptionGrant(
+        t, grantId, subscriber, agentKey.public_key, body.scopes);
+      if (grantIssue) {
+        return fail(res, grantIssue.status, grantIssue.category,
+          grantIssue.code, grantIssue.message);
+      }
+    }
     let subjectFilter = null;
     if (body.subject_filter !== undefined) {
       const filter = body.subject_filter;
@@ -1780,6 +2507,11 @@ async function handleCreateEventSubscription(t, req, res) {
       return fail(res, 400, "validation", "invalid_subscription_secret",
         "subscription_secret must be a string of 16-256 characters when present.");
     }
+    sweepState();
+    if (t.subscriptions.size >= STATE_CAPS.subscriptions) {
+      return stateCapacityExceeded(res, "subscriptions", STATE_CAPS.subscriptions);
+    }
+    if (challengeRateLimited(res, body.endpoint, agentKey.public_key)) return;
     const sub = {
       subscription_id: `sub_${randomUUID()}`,
       status: "pending",
@@ -1791,6 +2523,7 @@ async function handleCreateEventSubscription(t, req, res) {
         pseudonymous_id: subscriber.pseudonymous_id,
         platform: subscriber.platform,
       },
+      grant_id: grantId,
       agent_signing_key: {
         algorithm: "Ed25519", key_id: agentKey.key_id, public_key: agentKey.public_key,
       },
@@ -1813,6 +2546,12 @@ async function handleCreateEventSubscription(t, req, res) {
     t.subscriptions.set(sub.subscription_id, sub);
     const challenge = await runSubscriptionChallenge(t, sub);
     if (!challenge.ok) {
+      if (t.subscriptions.get(sub.subscription_id)?.status === "deleted") {
+        // Revoked-grant cascade tombstoned it mid-challenge; never
+        // overwrite the tombstone.
+        return fail(res, 403, "consent", "grant_revoked",
+          "The bound grant was revoked during registration; the subscription was not activated.");
+      }
       const failed = {
         ...sub, status: "challenge_failed",
         challenge_failed_at: new Date().toISOString(), challenge_error: challenge.error,
@@ -1823,6 +2562,28 @@ async function handleCreateEventSubscription(t, req, res) {
         "Endpoint did not echo the subscription challenge nonce; " +
         "the subscription was not activated and will not receive events.",
         undefined, { subscription_id: sub.subscription_id, status: "challenge_failed" });
+    }
+    if (grantId) {
+      // The grant may have been revoked/expired during the challenge;
+      // the cascade tombstones bound subscriptions, and activation must
+      // never resurrect one.
+      const grantIssue = validateSubscriptionGrant(
+        t, grantId, subscriber, agentKey.public_key, body.scopes);
+      const current = t.subscriptions.get(sub.subscription_id);
+      if (grantIssue || current?.status === "deleted") {
+        if (current && current.status !== "deleted") {
+          const failed = {
+            ...sub, status: "challenge_failed",
+            challenge_failed_at: new Date().toISOString(),
+            challenge_error: grantIssue?.code ?? "subscription_deleted",
+          };
+          persistSubscription(t, failed, "event_subscription_challenge_failed");
+          t.subscriptions.set(failed.subscription_id, failed);
+        }
+        const issue = grantIssue ?? problem(403, "consent", "grant_revoked",
+          "The bound grant was revoked during registration; the subscription was not activated.");
+        return fail(res, issue.status, issue.category, issue.code, issue.message);
+      }
     }
     const managementToken = randomBytes(32).toString("base64url");
     const activated = {
@@ -1840,6 +2601,7 @@ async function handleCreateEventSubscription(t, req, res) {
       scopes: [...activated.scopes],
       subject_filter: activated.subject_filter ? cloneJson(activated.subject_filter) : null,
       subscriber: { ...activated.subscriber },
+      grant_id: activated.grant_id ?? null,
       expires_at: activated.expires_at,
       signing_kid: activated.signing_kid,
       management_token: managementToken, // shown once; only its hash is stored
@@ -1857,13 +2619,13 @@ function handleListEventSubscriptions(t, req, res, url) {
       "subscriber_id and platform query parameters are required.");
   }
   const presented = managementToken(req);
+  // Deleted subscriptions stay listed as tombstones (status "deleted"):
+  // after a grant revocation cascade the PA must be able to see that its
+  // subscriptions stopped, and a stopped subscription's management token
+  // still authenticates the list (matching the reference implementation).
   const mine = [...t.subscriptions.values()].filter((sub) =>
-    sub.status === "active" &&
     sub.subscriber.pseudonymous_id === subscriberId &&
     sub.subscriber.platform === platform);
-  // Any one of this subscriber's subscriptions (active or expired) in
-  // this tenant authenticates the list; a deleted subscription's token
-  // does not.
   if (!presented || !mine.some((sub) => tokenHashMatches(sub.management_token_hash, presented))) {
     return invalidManagementToken(res);
   }
@@ -1882,6 +2644,14 @@ async function handleRenewEventSubscription(t, req, res, subscriptionId) {
     if (field !== "expires_at") {
       return fail(res, 400, "validation", "unknown_field",
         `Unknown renew field: ${field}`);
+    }
+  }
+  if (sub.grant_id) {
+    const grantIssue = validateSubscriptionGrant(t, sub.grant_id, sub.subscriber,
+      sub.agent_signing_key.public_key, sub.scopes);
+    if (grantIssue) {
+      return fail(res, grantIssue.status, grantIssue.category,
+        grantIssue.code, grantIssue.message);
     }
   }
   const nowMs = Date.now();
@@ -1913,9 +2683,18 @@ async function handleRenewEventSubscription(t, req, res, subscriptionId) {
   // A failed re-challenge leaves the subscription expired (retryable),
   // never active, and no events from the expired gap are backfilled —
   // activated_at moves to the reactivation time on success.
+  if (challengeRateLimited(res, sub.endpoint, sub.agent_signing_key.public_key)) return;
   const challenge = await runSubscriptionChallenge(t, sub);
   const current = subscriptionForToken(t, subscriptionId, managementToken(req));
   if (!current || current.status !== "active") return invalidManagementToken(res);
+  if (current.grant_id) {
+    const grantIssue = validateSubscriptionGrant(t, current.grant_id,
+      current.subscriber, current.agent_signing_key.public_key, current.scopes);
+    if (grantIssue) {
+      return fail(res, grantIssue.status, grantIssue.category,
+        grantIssue.code, grantIssue.message);
+    }
+  }
   if (Date.parse(current.expires_at) > Date.now()) {
     // A concurrent renew already reactivated it; do not shorten it.
     return send(res, 200, publicSubscriptionView(t, current));
@@ -1949,17 +2728,26 @@ async function handleRenewEventSubscription(t, req, res, subscriptionId) {
 
 async function handleDeleteEventSubscription(t, req, res, subscriptionId) {
   const sub = subscriptionForToken(t, subscriptionId, managementToken(req));
-  await readJson(req).catch(() => ({})); // body optional; drain if present
+  await readJson(req).catch((err) => { // body optional; drain if present
+    if (err instanceof RequestError &&
+        (err.code === "cross_origin_request" || err.code === "unsupported_content_type")) throw err;
+    return {};
+  });
   if (!sub || sub.status !== "active") return invalidManagementToken(res);
-  const deleted = {
-    ...sub, status: "deleted", deleted_at: new Date().toISOString(),
-  };
-  // Tombstone first (durable), then cancel timers: a restart must never
-  // resurrect delivery to a deleted subscription, and its nonce and
-  // token stay burned.
-  persistSubscription(t, deleted, "event_subscription_deleted");
+  const effectiveAt = new Date().toISOString();
+  const deleted = { ...sub, status: "deleted", deleted_at: effectiveAt };
+  const event = buildSubscriptionCancelledEvent(t, sub, "subscriber", effectiveAt, t.eventSequence);
+  // Tombstone + subscription.cancelled in one atomic record, then cancel
+  // timers: a restart must never resurrect delivery to a deleted
+  // subscription, and its nonce and token stay burned.
+  persistState({
+    type: "subscription_cancelled", domain: t.domain, recorded_at: effectiveAt,
+    subscription: cloneJson(deleted), event,
+  });
   t.subscriptions.set(deleted.subscription_id, deleted);
+  commitSubjectEvents(t, t.eventsBySubscription, deleted.subscription_id, [event]);
   cancelSubscriptionDeliveryTimers(t, deleted.subscription_id);
+  enqueueEventSubscriptionDeliveries(t, [event]);
   return send(res, 200, { subscription_id: deleted.subscription_id, status: "deleted" });
 }
 
@@ -1971,6 +2759,12 @@ function eventTypeMatches(patterns, eventType) {
 }
 function subscriptionMatchesEvent(t, sub, event) {
   if (sub.status !== "active" || !sub.activated_at) return false;
+  if (sub.grant_id) {
+    // Delivery requires the bound grant to still be active/unexpired.
+    const grant = t.grants.get(sub.grant_id);
+    if (!grant || grant.status === "revoked" ||
+        Date.parse(grant.expires_at) <= Date.now()) return false;
+  }
   const occurredMs = Date.parse(event.occurred_at);
   // No pre-activation backfill, and no delivery for events that
   // occurred while the subscription was expired (a later renewal moves
@@ -1981,16 +2775,35 @@ function subscriptionMatchesEvent(t, sub, event) {
     return false;
   }
   if (!eventTypeMatches(sub.event_types, event.event_type)) return false;
-  const receiptId = event.subject?.receipt_id;
-  if (sub.subject_filter) {
-    // A filter may name the cancellation receipt; its subject is the
-    // original receipt the lifecycle events carry.
-    const subjectIds = sub.subject_filter.receipt_ids.map((id) =>
-      t.receipts.get(id)?.outcome?.details?.cancels_receipt_id ?? id);
-    if (!subjectIds.includes(receiptId)) return false;
+  const subject = event.subject ?? {};
+  const receiptId = subject.receipt_id;
+  if (typeof receiptId === "string") {
+    if (sub.subject_filter) {
+      // A filter may name the cancellation receipt; its subject is the
+      // original receipt the lifecycle events carry.
+      const subjectIds = sub.subject_filter.receipt_ids.map((id) =>
+        t.receipts.get(id)?.outcome?.details?.cancels_receipt_id ?? id);
+      if (!subjectIds.includes(receiptId)) return false;
+    }
+    return approvalMatchesSubscriber(t, receiptId, sub.subscriber, sub.agent_signing_key.public_key);
   }
-  return typeof receiptId === "string" &&
-    approvalMatchesSubscriber(t, receiptId, sub.subscriber, sub.agent_signing_key.public_key);
+  // subject_filter names receipt ids only; non-receipt subjects never match it.
+  if (sub.subject_filter) return false;
+  if (subject.subscription_id) {
+    // subscription.cancelled goes to the ended subscription's owner's
+    // OTHER live subscriptions — never to the ended one itself.
+    if (sub.subscription_id === subject.subscription_id) return false;
+    const ended = t.subscriptions.get(subject.subscription_id);
+    return Boolean(ended &&
+      ended.subscriber.pseudonymous_id === sub.subscriber.pseudonymous_id &&
+      ended.subscriber.platform === sub.subscriber.platform &&
+      ended.agent_signing_key.public_key === sub.agent_signing_key.public_key);
+  }
+  if (subject.quote_id) {
+    return quoteMatchesSubscriber(t, subject.quote_id, sub.subscriber, sub.agent_signing_key.public_key);
+  }
+  if (subject.grant_id) return false; // grant events are not delivered here
+  return true; // business subject: public tenant events, every live sub
 }
 function persistDeliveryOutcome(t, entry) {
   try {
@@ -2007,6 +2820,11 @@ function persistDeliveryOutcome(t, entry) {
 function createDeliveryIfMissing(t, sub, event) {
   const key = deliveryKey(sub.subscription_id, event.event_id);
   if (t.deliveries.has(key)) return null;
+  if (t.deliveries.size >= STATE_CAPS.deliveries) {
+    console.error(`[gateway] delivery state at capacity (${STATE_CAPS.deliveries}) for ${t.domain}; ` +
+      `skipping delivery enqueue for subscription ${sub.subscription_id}`);
+    return null;
+  }
   const now = new Date().toISOString();
   const entry = {
     delivery_id: `del_${randomUUID()}`,
@@ -2022,6 +2840,7 @@ function createDeliveryIfMissing(t, sub, event) {
     max_attempts: EVENT_DELIVERY_MAX_ATTEMPTS,
     response_status: null,
     error: null,
+    last_error: null,
     created_at: now,
     first_attempt_at: null,
     last_attempt_at: null,
@@ -2102,6 +2921,11 @@ function markDeliveryDeadLetter(t, entry, reason) {
 async function attemptEventDelivery(t, entry) {
   const key = subscriptionTimerKey(t, entry);
   if (entry.status !== "pending" || subscriptionInFlight.has(key)) return;
+  // A grant-revocation cascade may have replaced this entry with a
+  // cancelled snapshot while a timer was armed; never deliver or
+  // overwrite that cancellation.
+  const currentEntry = t.deliveries.get(deliveryKey(entry.subscription_id, entry.event_id));
+  if (currentEntry && currentEntry !== entry && currentEntry.status === "cancelled") return;
   const sub = t.subscriptions.get(entry.subscription_id);
   if (!sub || sub.status !== "active") {
     return markDeliveryDeadLetter(t, entry,
@@ -2112,6 +2936,18 @@ async function attemptEventDelivery(t, entry) {
     // renew (which re-challenges) resumes it; expiry alone never
     // delivers and never dead-letters an eligible event.
     return;
+  }
+  if (sub.grant_id) {
+    // Delivery requires the bound grant to still be active/unexpired.
+    // (Revocation normally cancels pending deliveries in the cascade;
+    // this covers expiry and any entry the cascade did not stage.)
+    const grant = t.grants.get(sub.grant_id);
+    if (!grant || grant.status === "revoked") {
+      return markDeliveryDeadLetter(t, entry, "grant_revoked: delivery cancelled");
+    }
+    if (Date.parse(grant.expires_at) <= Date.now()) {
+      return markDeliveryDeadLetter(t, entry, "grant_expired: delivery cancelled");
+    }
   }
   if (entry.attempts >= EVENT_DELIVERY_MAX_ATTEMPTS) {
     return markDeliveryDeadLetter(t, entry,
@@ -2156,11 +2992,16 @@ async function attemptEventDelivery(t, entry) {
     subscriptionInFlight.delete(key);
     grant.release();
   }
+  const latestEntry = t.deliveries.get(deliveryKey(entry.subscription_id, entry.event_id));
+  if (latestEntry && latestEntry !== entry && latestEntry.status === "cancelled") {
+    return; // cascade cancelled it mid-attempt; keep the cancellation
+  }
   entry.attempts += 1;
   entry.first_attempt_at ??= attemptedAt;
   entry.last_attempt_at = attemptedAt;
   entry.response_status = responseStatus;
   entry.error = error;
+  entry.last_error = error;
   const history = { attempt: entry.attempts, attempted_at: attemptedAt, response_status: responseStatus, error };
   const current = t.subscriptions.get(entry.subscription_id);
   if (error === null) {
@@ -2194,6 +3035,7 @@ async function attemptEventDelivery(t, entry) {
   }
 }
 function resumePendingDeliveryEntry(t, entry) {
+  entry.last_error ??= entry.error ?? null;
   entry.attempt_history ??= [];
   entry.deferrals ??= 0;
   entry.last_deferred_at ??= null;
@@ -2205,6 +3047,15 @@ function resumePendingDeliveryEntry(t, entry) {
     markDeliveryDeadLetter(t, entry,
       `subscription_${sub?.status ?? "missing"}: delivery cancelled`);
     return false;
+  }
+  if (sub.grant_id) {
+    const grant = t.grants.get(sub.grant_id);
+    if (!grant || grant.status === "revoked" ||
+        Date.parse(grant.expires_at) <= Date.now()) {
+      markDeliveryDeadLetter(t, entry,
+        `${!grant || grant.status === "revoked" ? "grant_revoked" : "grant_expired"}: delivery cancelled`);
+      return false;
+    }
   }
   if (entry.attempts >= EVENT_DELIVERY_MAX_ATTEMPTS) {
     markDeliveryDeadLetter(t, entry,
@@ -2230,7 +3081,8 @@ function resumeSubscriptionDeliveries(t, sub) {
 function resumeEventSubscriptionDeliveries() {
   let resumed = 0;
   for (const t of tenants.values()) {
-    const events = [...t.eventsByReceipt.values()].flat()
+    const events = [...t.eventsByReceipt.values(), ...t.eventsByQuote.values(),
+      ...t.eventsBySubscription.values(), t.businessEvents].flat()
       .sort((a, b) => a.sequence - b.sequence);
     for (const sub of t.subscriptions.values()) {
       if (sub.status !== "active") continue;
@@ -2250,12 +3102,679 @@ function resumeEventSubscriptionDeliveries() {
   return resumed;
 }
 
+// ------------------------------------------------- grants + revocation
+// Standing consent grants (schemas/grant.schema.json): a user, via their
+// personal agent, issues a scoped, expiring, revocable grant to one brand
+// tenant. A grant bounds standing permission — scopes, capabilities, data
+// fields, cumulative spending cap, purpose — and never replaces hash-bound
+// per-transaction approval. Approvals, payment authorizations, and PA
+// event subscriptions may bind to a grant (grant_id); revoking the grant
+// cascades in one atomic state record: bound PA subscriptions are deleted
+// (timers cancelled), their pending deliveries cancelled, pending bound
+// approvals invalidated, and those approvals' uncaptured payment
+// authorizations voided, with signed business.grant_* events (global
+// tenant sequence, hash-chained per grant) and a persisted audit log.
+//
+// The brand's own order webhooks (tenant webhook_url) are brand-configured
+// infrastructure, NOT grant-bound: revocation never stops them. Only
+// PA event subscriptions cascade.
+//
+// Grants are tenant-scoped like every other silo state: a grant issued at
+// brand A is invisible and unusable at brand B, management tokens are
+// stored only as SHA-256 hashes, and issuance nonces are single-use per
+// tenant + grantor + agent key.
+const GRANT_FIELDS = new Set([
+  "grantor", "business", "scopes", "capability_ids", "data_fields", "spending_cap",
+  "purpose", "expires_at", "nonce", "signature", "extensions", "consent", "signer", "protocol_version",
+]);
+const GRANT_SCOPES = new Set([
+  "orders.read", "orders.create", "orders.cancel", "messages.send",
+  "events.read", "receipts.read", "payments.authorize",
+]);
+const GRANT_ID_RE = /^grant_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function grantComputedStatus(grant, now = Date.now()) {
+  if (grant.status === "revoked") return "revoked";
+  if (Date.parse(grant.expires_at) <= now) return "expired";
+  return "active";
+}
+// The grant an approval is bound to, whichever side named it.
+const approvalGrantId = (approval) =>
+  approval?.grant_id ?? approval?.payment_authorization?.grant_id ?? null;
+
+// Spending-cap accounting at the effective cap (approval payment cap ??
+// quote payment cap ?? price): executed bound approvals count as spent at
+// cap; pending (recorded, unconsumed, uninvalidated, unexpired) bound
+// approvals reserve their cap. Cancellation does not restore cap
+// headroom in this prototype (conservative).
+function grantUsage(t, grant, now = Date.now(), excludeApprovalId = null) {
+  const cap = grant.spending_cap ?? null;
+  let spent = 0;
+  let reserved = 0;
+  for (const approval of t.approvals.values()) {
+    if (approvalGrantId(approval) !== grant.grant_id) continue;
+    const quote = t.quotes.get(approval.quote_id);
+    const effective = effectiveCap(approval, quote);
+    if (!effective || (cap && effective.currency !== cap.currency)) continue;
+    if (t.consumedApprovals.has(String(approval.approval_id))) {
+      spent += effective.amount_minor;
+    } else if (String(approval.approval_id) !== excludeApprovalId &&
+        !t.invalidatedApprovals.has(String(approval.approval_id)) &&
+        Date.parse(approval.expires_at) > now) {
+      reserved += effective.amount_minor;
+    }
+  }
+  return {
+    spent_minor: spent,
+    reserved_minor: reserved,
+    remaining_minor: cap ? Math.max(0, cap.amount_minor - spent - reserved) : null,
+    currency: cap ? cap.currency : null,
+  };
+}
+// Public grant document (schemas/grant.schema.json), signed with the
+// tenant's delegated key at issuance and re-signed whenever status/usage
+// is reported, so a presented document is always current.
+function publicGrantDoc(t, grant) {
+  return signDoc(t, {
+    protocol_version: PROTOCOL_VERSION,
+    grant_id: grant.grant_id,
+    status: grantComputedStatus(grant),
+    grantor: { ...grant.grantor },
+    business: businessRef(t),
+    scopes: [...grant.scopes],
+    capability_ids: [...grant.capability_ids],
+    data_fields: [...grant.data_fields],
+    spending_cap: grant.spending_cap ? { ...grant.spending_cap } : null,
+    purpose: grant.purpose,
+    issued_at: grant.issued_at,
+    expires_at: grant.expires_at,
+    revoked_at: grant.revoked_at ?? null,
+    revocation_reason: grant.revocation_reason ?? null,
+    agent_key_id: grant.agent_signing_key.key_id,
+    ...(grant.consent ? { consent: grant.consent } : {}),
+    ...(grant.signer ? { signer: grant.signer } : {}),
+    usage: grantUsage(t, grant),
+  });
+}
+function grantAuditEntry(grant, action, actor, details, occurredAt = new Date().toISOString()) {
+  return {
+    audit_id: `audit_${randomUUID()}`,
+    grant_id: grant.grant_id,
+    action,
+    actor,
+    occurred_at: occurredAt,
+    details,
+  };
+}
+// Build (but do not record) grant lifecycle events: subject
+// {business, grant_id}, consecutive global tenant sequences, hash-chained
+// onto this grant's prior events. Caller persists them inside its state
+// record, then applyGrantEvents commits them.
+function buildGrantEvents(t, grant, specs) {
+  const prior = [...(t.grantEvents.get(grant.grant_id) ?? [])];
+  return specs.map(([eventType, payload], i) => {
+    const previous = prior[prior.length - 1];
+    const unsigned = {
+      protocol_version: PROTOCOL_VERSION,
+      event_id: randomUUID(),
+      event_type: eventType,
+      occurred_at: new Date().toISOString(),
+      sequence: t.eventSequence + i,
+      actor: { type: "business", id: t.domain },
+      subject: { business: businessRef(t), grant_id: grant.grant_id },
+      previous_event_hash: previous ? previous.event_hash : null,
+      payload,
+    };
+    unsigned.event_hash = sha256Hash(unsigned);
+    const event = signDoc(t, unsigned);
+    prior.push(event);
+    return event;
+  });
+}
+function applyGrantEvents(t, grantId, events) {
+  const prior = t.grantEvents.get(grantId) ?? [];
+  for (const event of events ?? []) {
+    prior.push(event);
+    if (Number.isInteger(event.sequence)) {
+      t.eventSequence = Math.max(t.eventSequence, event.sequence + 1);
+    }
+  }
+  t.grantEvents.set(grantId, prior);
+}
+function validateGrantSnapshot(record) {
+  const grant = record.grant;
+  if (!isPlainObject(grant) || typeof grant.grant_id !== "string" ||
+      !["active", "revoked"].includes(grant.status) ||
+      !isPlainObject(grant.grantor) || !Array.isArray(grant.scopes) ||
+      !Array.isArray(grant.capability_ids) || !Array.isArray(grant.data_fields) ||
+      typeof grant.purpose !== "string" || typeof grant.issued_at !== "string" ||
+      typeof grant.expires_at !== "string" || typeof grant.nonce !== "string" ||
+      !isPlainObject(grant.agent_signing_key) || !Array.isArray(grant.audit)) {
+    throw new Error(`corrupt state record for ${record.domain}: bad grant`);
+  }
+  return grant;
+}
+// Existence/status gate shared by every grant-bound operation.
+function grantActiveProblem(t, grantId) {
+  const grant = t.grants.get(grantId);
+  if (!grant) {
+    return { grant: null, issue: problem(404, "consent", "grant_not_found",
+      "grant_id not found for this brand.") };
+  }
+  if (grant.status === "revoked") {
+    return { grant, issue: problem(403, "consent", "grant_revoked",
+      "This grant has been revoked; bound approvals, subscriptions, and " +
+      "payment authorizations no longer authorize anything.") };
+  }
+  if (Date.parse(grant.expires_at) <= Date.now()) {
+    return { grant, issue: problem(410, "consent", "grant_expired",
+      "This grant has expired; issue a new grant to continue.") };
+  }
+  return { grant, issue: null };
+}
+// Identity/key/scope binding for a PA event subscription under a grant.
+function validateSubscriptionGrant(t, grantId, subscriber, agentPublicKey, scopes) {
+  const { grant, issue } = grantActiveProblem(t, grantId);
+  if (issue) return issue;
+  if (grant.grantor.pseudonymous_id !== subscriber.pseudonymous_id ||
+      grant.grantor.platform !== subscriber.platform) {
+    return problem(403, "consent", "grant_grantor_mismatch",
+      "Subscription subscriber must be the grant's grantor.");
+  }
+  if (grant.agent_signing_key.public_key !== agentPublicKey) {
+    return problem(403, "consent", "grant_agent_key_mismatch",
+      "Subscription must be signed by the agent key the grant is bound to.");
+  }
+  if (scopes.some((s) => !grant.scopes.includes(s))) {
+    return problem(403, "policy", "grant_scope_exceeded",
+      "Subscription scopes must be a subset of the grant's scopes.");
+  }
+  return null;
+}
+// Grant enforcement for a hash-bound approval (called from
+// validateApproval after the base consent/payment checks pass). A grant
+// bounds the approval; it never replaces it.
+function validateGrantForApproval(t, body, quote, excludeApprovalId = null) {
+  const payment = isPlainObject(body.payment_authorization) ? body.payment_authorization : null;
+  const approvalGrantIdValue = body.grant_id ?? null;
+  const paymentGrantIdValue = payment?.grant_id ?? null;
+  for (const value of [approvalGrantIdValue, paymentGrantIdValue]) {
+    if (value !== null && (typeof value !== "string" || !GRANT_ID_RE.test(value))) {
+      return problem(400, "validation", "invalid_grant_id",
+        "grant_id must be a grant identifier issued by this brand.");
+    }
+  }
+  if (approvalGrantIdValue !== null && paymentGrantIdValue !== null &&
+      approvalGrantIdValue !== paymentGrantIdValue) {
+    return problem(403, "consent", "grant_mismatch",
+      "approval grant_id and payment_authorization grant_id must match when either is present.");
+  }
+  const grantId = approvalGrantIdValue ?? paymentGrantIdValue;
+  if (grantId !== null) {
+    const { grant, issue } = grantActiveProblem(t, grantId);
+    if (issue) return issue;
+    if (grant.grantor.pseudonymous_id !== body.approver.pseudonymous_id ||
+        grant.grantor.platform !== body.approver.platform) {
+      return problem(403, "consent", "grant_grantor_mismatch",
+        "Approval approver must be the grant's grantor.");
+    }
+    if (grant.agent_signing_key.public_key !== approvalAgentPublicKey(body)) {
+      return problem(403, "consent", "grant_agent_key_mismatch",
+        "Approval must be signed by the agent key the grant is bound to.");
+    }
+    if (grant.capability_ids.length &&
+        !grant.capability_ids.includes(body.capability_id)) {
+      return problem(403, "policy", "grant_scope_exceeded",
+        `Capability ${body.capability_id} is not covered by this grant.`);
+    }
+    const capability = capabilities(t).capabilities
+      .find((c) => c.capability_id === body.capability_id);
+    const requiredScopes = (capability?.scopes ?? []).map((s) => s.id);
+    if (requiredScopes.some((s) => !grant.scopes.includes(s))) {
+      return problem(403, "policy", "grant_scope_exceeded",
+        `Capability ${body.capability_id} requires scope(s) ${requiredScopes.join(", ")}; ` +
+        "the grant does not cover them.");
+    }
+    const consented = body.scope?.data_fields_consented ?? [];
+    if (consented.some((f) => !grant.data_fields.includes(f))) {
+      return problem(403, "policy", "grant_scope_exceeded",
+        "scope.data_fields_consented must be a subset of the grant's data_fields.");
+    }
+    if (payment && !grant.scopes.includes("payments.authorize")) {
+      return problem(403, "policy", "grant_scope_exceeded",
+        "A payment authorization under a grant requires the payments.authorize scope.");
+    }
+    if (grant.spending_cap || payment) {
+      const cap = grant.spending_cap;
+      const usage = grantUsage(t, grant, Date.now(), excludeApprovalId);
+      // The effective cap (payment cap ?? quote cap ?? price) must fit
+      // the remaining grant cap, in the grant cap's currency. A payment
+      // under a capless grant fails closed.
+      const effective = isMoney(payment?.amount_cap)
+        ? payment.amount_cap : (canonicalCap(quote) ?? quote.price);
+      if (!cap || cap.currency !== effective.currency ||
+          effective.amount_minor > (usage.remaining_minor ?? 0)) {
+        return problem(403, "consent", "grant_spending_cap_exceeded",
+          "Effective cap (payment/quote amount_cap) exceeds the grant's " +
+          "remaining spending cap (cap - spent - reserved) or the cap currency differs.");
+      }
+    }
+  }
+  if (payment?.authorization_id &&
+      t.voidedPaymentAuthorizations.has(String(payment.authorization_id))) {
+    return problem(402, "payment", "payment_authorization_voided",
+      "This payment authorization was voided by a grant revocation and cannot be reused.");
+  }
+  return null;
+}
+
+async function handleCreateGrant(t, req, res) {
+  const body = await readJson(req);
+  for (const field of Object.keys(body)) {
+    if (!GRANT_FIELDS.has(field)) {
+      return fail(res, 400, "validation", "unknown_field",
+        `Unknown grant field: ${field}`);
+    }
+  }
+  const grantVersionIssue = protocolVersionIssue(body);
+  if (grantVersionIssue) return fail(res, grantVersionIssue.status, grantVersionIssue.category, grantVersionIssue.code, grantVersionIssue.message);
+  const grantCanonicalIssue = canonicalSafeIssue(body);
+  if (grantCanonicalIssue) return fail(res, grantCanonicalIssue.status, grantCanonicalIssue.category, grantCanonicalIssue.code, grantCanonicalIssue.message);
+  // Signed like event-subscription registration: the agent signing key
+  // travels in the reference extension and the signature covers the
+  // canonical body minus signature, with signed_at within ±5 minutes.
+  const agentKey = isPlainObject(body.extensions)
+    ? body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key
+    : null;
+  const signature = body.signature;
+  const signedAt = isPlainObject(signature) ? Date.parse(signature.signed_at ?? "") : NaN;
+  if (!isPlainObject(agentKey) || agentKey.algorithm !== "Ed25519" ||
+      typeof agentKey.key_id !== "string" || !agentKey.key_id || agentKey.key_id.length > 256 ||
+      typeof agentKey.public_key !== "string" ||
+      Buffer.from(agentKey.public_key, "base64url").length !== 32 ||
+      !isPlainObject(signature) || signature.algorithm !== "Ed25519" ||
+      signature.key_id !== agentKey.key_id ||
+      typeof signature.value !== "string" || !signature.value ||
+      !Number.isFinite(signedAt) || Math.abs(Date.now() - signedAt) > 5 * 60_000 ||
+      !verifyDoc(body, agentKey.public_key)) {
+    return fail(res, 403, "consent", "invalid_grant_signature",
+      "Grant signature does not verify against the agent signing key " +
+      "(extensions[\"org.businessagentprotocol.reference\"].agent_signing_key), " +
+      "or signed_at is outside ±5 minutes.");
+  }
+  if (typeof body.nonce !== "string" || body.nonce.length < 16 || body.nonce.length > 256) {
+    return fail(res, 400, "validation", "invalid_nonce",
+      "nonce must be a replay-protection string of 16-256 characters.");
+  }
+  const grantor = body.grantor;
+  if (isPlainObject(grantor)) {
+    for (const field of Object.keys(grantor)) {
+      if (!["pseudonymous_id", "platform"].includes(field)) {
+        return fail(res, 400, "validation", "unknown_field",
+          `Unknown grantor field: ${field}`);
+      }
+    }
+  }
+  if (!isPlainObject(grantor) ||
+      typeof grantor.pseudonymous_id !== "string" ||
+      !grantor.pseudonymous_id.trim() || grantor.pseudonymous_id.length > 256 ||
+      typeof grantor.platform !== "string" ||
+      !grantor.platform.trim() || grantor.platform.length > 256) {
+    return fail(res, 400, "validation", "invalid_grantor",
+      "grantor.pseudonymous_id and grantor.platform are required strings.");
+  }
+  // Replay protection per tenant + grantor + agent key, persisted via the
+  // grant snapshot (revoked/expired grants still burn their nonce).
+  // Issuance is synchronous after the body read, so no reservation race.
+  if ([...t.grants.values()].some((g) =>
+      g.nonce === body.nonce &&
+      g.grantor.pseudonymous_id === grantor.pseudonymous_id &&
+      g.grantor.platform === grantor.platform &&
+      g.agent_signing_key.public_key === agentKey.public_key)) {
+    return fail(res, 409, "consent", "grant_replay",
+      "Grant nonce was already recorded for this grantor and agent key at " +
+      "this brand; grant issuance is single-use.");
+  }
+  if (agentRateLimited(res, agentKey.public_key)) return;
+  sweepState();
+  if (t.grants.size >= STATE_CAPS.grants) {
+    return stateCapacityExceeded(res, "grants", STATE_CAPS.grants);
+  }
+  const scopes = body.scopes;
+  if (!Array.isArray(scopes) || scopes.length === 0 ||
+      scopes.some((s) => typeof s !== "string") ||
+      new Set(scopes).size !== scopes.length) {
+    return fail(res, 400, "validation", "invalid_scopes",
+      "scopes must be a non-empty array of unique scope strings.");
+  }
+  if (scopes.some((s) => !GRANT_SCOPES.has(s))) {
+    return fail(res, 403, "policy", "grant_scope_exceeded",
+      `scopes must be a subset of: ${[...GRANT_SCOPES].join(", ")}.`);
+  }
+  const capabilityIds = body.capability_ids ?? [];
+  if (!Array.isArray(capabilityIds) ||
+      capabilityIds.some((id) => typeof id !== "string") ||
+      new Set(capabilityIds).size !== capabilityIds.length) {
+    return fail(res, 400, "validation", "invalid_capability_ids",
+      "capability_ids must be an array of unique capability id strings.");
+  }
+  const knownCapabilities =
+    new Set(capabilities(t).capabilities.map((c) => c.capability_id));
+  if (capabilityIds.some((id) => !knownCapabilities.has(id))) {
+    return fail(res, 400, "validation", "invalid_capability_ids",
+      "capability_ids must be a subset of this brand's capabilities: " +
+      [...knownCapabilities].join(", ") + ".");
+  }
+  const dataFields = body.data_fields ?? [];
+  if (!Array.isArray(dataFields) ||
+      dataFields.some((f) => typeof f !== "string" ||
+        !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$/.test(f)) ||
+      new Set(dataFields).size !== dataFields.length) {
+    return fail(res, 400, "validation", "invalid_data_fields",
+      "data_fields must be an array of unique data field names.");
+  }
+  if (typeof body.purpose !== "string" || !body.purpose.trim() ||
+      body.purpose.length > 1000) {
+    return fail(res, 400, "validation", "invalid_purpose",
+      "purpose is required (human-readable, at most 1000 characters).");
+  }
+  let spendingCap = null;
+  if (body.spending_cap !== undefined && body.spending_cap !== null) {
+    const cap = body.spending_cap;
+    if (!isMoney(cap) ||
+        Object.keys(cap).some((f) => !["amount_minor", "currency"].includes(f))) {
+      return fail(res, 400, "validation", "invalid_spending_cap",
+        "spending_cap must be money {amount_minor, currency} or null.");
+    }
+    spendingCap = { amount_minor: cap.amount_minor, currency: cap.currency };
+  }
+  if (scopes.includes("payments.authorize") && !spendingCap) {
+    return fail(res, 400, "validation", "invalid_spending_cap",
+      "spending_cap is required when scopes include payments.authorize.");
+  }
+  const nowMs = Date.now();
+  const expiresMs = parseSubscriptionExpiry(body.expires_at, nowMs);
+  if (expiresMs === null) {
+    return fail(res, 400, "validation", "invalid_expires_at",
+      "expires_at must be a future date-time at most 90 days from now (default: 30 days).");
+  }
+  // Consent proof (cycle 3): explicit user consent bound to exact terms
+  // and this business; the agent signature alone is not consent evidence.
+  const grantBusinessIssue = businessRefIssue(body.business, t.domain, "business",
+    problem(403, "consent", "business_mismatch", "grant.business.domain must equal this business domain."));
+  if (grantBusinessIssue) return fail(res, grantBusinessIssue.status, grantBusinessIssue.category, grantBusinessIssue.code, grantBusinessIssue.message);
+  const consent = isPlainObject(body.consent) ? body.consent : undefined;
+  const consentClosed = closedKeysIssue(body.consent, ["method", "consented_at", "terms_hash"], "consent");
+  if (consentClosed) return fail(res, consentClosed.status, consentClosed.category, consentClosed.code, consentClosed.message);
+  const consentedAt = Date.parse(String(consent?.consented_at ?? ""));
+  const expectedTermsHash = sha256Hash({
+    business: body.business,
+    grantor: { pseudonymous_id: grantor.pseudonymous_id, platform: grantor.platform },
+    scopes: [...scopes], capability_ids: capabilityIds, data_fields: dataFields,
+    spending_cap: spendingCap, purpose: body.purpose,
+    expires_at: new Date(expiresMs).toISOString(),
+  });
+  if (!consent || !["explicit_confirmation", "biometric", "passkey"].includes(String(consent.method)) ||
+      !Number.isFinite(consentedAt) || Math.abs(nowMs - consentedAt) > 5 * 60_000 ||
+      !hashesEqual(consent.terms_hash, expectedTermsHash)) {
+    return fail(res, 403, "consent", "grant_consent_invalid",
+      "Grant issuance requires consent {method, consented_at within 5 minutes, terms_hash over the exact grant terms including business}.");
+  }
+  const grantSignerIssue = signerAuthorityIssue(body, grantor.platform, nowMs);
+  if (grantSignerIssue) return fail(res, grantSignerIssue.status, grantSignerIssue.category, grantSignerIssue.code, grantSignerIssue.message);
+  const managementTokenValue = randomBytes(32).toString("base64url");
+  const grant = {
+    grant_id: `grant_${randomUUID()}`,
+    status: "active",
+    grantor: {
+      pseudonymous_id: grantor.pseudonymous_id, platform: grantor.platform,
+    },
+    scopes: [...scopes],
+    capability_ids: [...capabilityIds],
+    data_fields: [...dataFields],
+    spending_cap: spendingCap,
+    purpose: body.purpose,
+    issued_at: new Date(nowMs).toISOString(),
+    expires_at: new Date(expiresMs).toISOString(),
+    revoked_at: null,
+    revocation_reason: null,
+    agent_signing_key: {
+      algorithm: "Ed25519", key_id: agentKey.key_id, public_key: agentKey.public_key,
+    },
+    consent: body.consent,
+    ...(isPlainObject(body.signer) ? { signer: body.signer } : {}),
+    nonce: body.nonce,
+    management_token_hash: sha256Hex(managementTokenValue),
+    audit: [],
+    cascade: null,
+  };
+  grant.audit.push(grantAuditEntry(grant, "grant.issued",
+    grant.grantor.pseudonymous_id, {
+      scopes: [...scopes], capability_ids: [...capabilityIds],
+      data_fields: [...dataFields], spending_cap: spendingCap,
+      purpose: body.purpose, expires_at: grant.expires_at,
+      agent_key_id: agentKey.key_id,
+    }, grant.issued_at));
+  const events = buildGrantEvents(t, grant, [[
+    "business.grant_issued",
+    {
+      grant_id: grant.grant_id,
+      grantor: { ...grant.grantor },
+      scopes: [...scopes],
+      capability_ids: [...capabilityIds],
+      data_fields: [...dataFields],
+      spending_cap: spendingCap,
+      purpose: body.purpose,
+      issued_at: grant.issued_at,
+      expires_at: grant.expires_at,
+      agent_key_id: agentKey.key_id,
+    },
+  ]]);
+  persistState({
+    type: "grant_issued", domain: t.domain, recorded_at: grant.issued_at,
+    grant: cloneJson(grant), events,
+  });
+  t.grants.set(grant.grant_id, grant);
+  applyGrantEvents(t, grant.grant_id, events);
+  return send(res, 201, {
+    grant: publicGrantDoc(t, grant),
+    management_token: managementTokenValue, // shown once; only its hash is stored
+  });
+}
+
+function handleListGrants(t, req, res, url) {
+  const grantorId = url.searchParams.get("grantor_id");
+  const platform = url.searchParams.get("platform");
+  if (!grantorId || !platform) {
+    return fail(res, 400, "validation", "invalid_grantor_query",
+      "grantor_id and platform query parameters are required.");
+  }
+  const presented = managementToken(req);
+  const mine = [...t.grants.values()].filter((g) =>
+    g.grantor.pseudonymous_id === grantorId && g.grantor.platform === platform);
+  // Any one of this grantor's grants in this tenant authenticates the
+  // list (active, expired, or revoked — the audit trail stays readable).
+  if (!presented || !mine.some((g) => tokenHashMatches(g.management_token_hash, presented))) {
+    return invalidManagementToken(res);
+  }
+  const grants = mine
+    .sort((a, b) => a.issued_at.localeCompare(b.issued_at) ||
+      a.grant_id.localeCompare(b.grant_id))
+    .map((g) => publicGrantDoc(t, g));
+  return send(res, 200, { grants });
+}
+// Unknown id, another tenant's id, and a wrong token are
+// indistinguishable — all 403 invalid_management_token, no existence leak.
+function grantForToken(t, grantId, presentedToken) {
+  const grant = t.grants.get(grantId);
+  if (!grant || !presentedToken ||
+      !tokenHashMatches(grant.management_token_hash, presentedToken)) {
+    return null;
+  }
+  return grant;
+}
+function handleGrantAudit(t, req, res, grantId) {
+  const grant = grantForToken(t, grantId, managementToken(req));
+  if (!grant) return invalidManagementToken(res);
+  return send(res, 200, { grant_id: grant.grant_id, audit: cloneJson(grant.audit) });
+}
+
+async function handleRevokeGrant(t, req, res, grantId) {
+  const body = await readJson(req);
+  const grant = grantForToken(t, grantId, managementToken(req));
+  if (!grant) return invalidManagementToken(res);
+  for (const field of Object.keys(body)) {
+    if (field !== "reason") {
+      return fail(res, 400, "validation", "unknown_field",
+        `Unknown revoke field: ${field}`);
+    }
+  }
+  if (body.reason !== undefined &&
+      (typeof body.reason !== "string" || body.reason.length > 1000)) {
+    return fail(res, 400, "validation", "invalid_reason",
+      "reason must be a string of at most 1000 characters when present.");
+  }
+  if (grant.status === "revoked") {
+    // Idempotent: revoking twice returns the recorded cascade, unchanged.
+    return send(res, 200, {
+      grant: publicGrantDoc(t, grant),
+      cascade: grant.cascade ?? {
+        subscriptions_stopped: [], pending_deliveries_cancelled: [],
+        approvals_invalidated: [], payment_authorizations_voided: [], events: [],
+      },
+      audit: cloneJson(grant.audit),
+    });
+  }
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const reason = body.reason ?? null;
+  // Stage the whole cascade; one atomic grant_revoked state record
+  // (grant snapshot incl. audit + recorded cascade, subscription/delivery
+  // snapshots, invalidations, voids, signed events) is appended before
+  // anything changes in memory, so a failed append revokes nothing.
+  // Brand order webhooks (t.webhook_url) are brand-configured and NOT
+  // grant-bound: they are deliberately untouched here.
+  const boundSubs = [...t.subscriptions.values()].filter((sub) =>
+    sub.grant_id === grantId && sub.status !== "deleted");
+  const boundSubIds = new Set(boundSubs.map((sub) => sub.subscription_id));
+  const stagedSubs = boundSubs.map((sub) => ({
+    ...sub, status: "deleted", deleted_at: nowIso,
+  }));
+  const stagedDeliveries = [...t.deliveries.values()]
+    .filter((entry) =>
+      boundSubIds.has(entry.subscription_id) && entry.status === "pending")
+    .map((entry) => ({
+      ...entry, status: "cancelled", error: "grant_revoked",
+      last_error: "grant_revoked", next_attempt_at: null,
+      cancelled_at: nowIso, cancellation_reason: "grant_revoked",
+    }));
+  const boundApprovals = [...t.approvals.values()]
+    .filter((approval) => approvalGrantId(approval) === grantId);
+  const invalidatedIds = boundApprovals
+    .filter((approval) =>
+      !t.consumedApprovals.has(String(approval.approval_id)) &&
+      !t.invalidatedApprovals.has(String(approval.approval_id)) &&
+      Date.parse(approval.expires_at) > now.getTime())
+    .map((approval) => String(approval.approval_id));
+  // Void every uncaptured bound authorization (pending or expired
+  // approval); executed/captured ones are untouched.
+  const voidedIds = [...new Set(boundApprovals
+    .filter((approval) => !t.consumedApprovals.has(String(approval.approval_id)))
+    .map((approval) => approval.payment_authorization?.authorization_id)
+    .filter((id) => typeof id === "string" && id &&
+      !t.voidedPaymentAuthorizations.has(id)))];
+  const cascadeCounts = {
+    subscriptions_stopped: stagedSubs.length,
+    pending_deliveries_cancelled: stagedDeliveries.length,
+    approvals_invalidated: invalidatedIds.length,
+    payment_authorizations_voided: voidedIds.length,
+  };
+  const cascadeIds = {
+    subscriptions_stopped: stagedSubs.map((s) => s.subscription_id),
+    pending_deliveries_cancelled: stagedDeliveries.map((d) => d.delivery_id),
+    approvals_invalidated: invalidatedIds,
+    payment_authorizations_voided: voidedIds,
+  };
+  const events = buildGrantEvents(t, grant, [
+    ["business.grant_revoked", {
+      grant_id: grantId, revoked_at: nowIso, reason,
+      grantor: { ...grant.grantor },
+    }],
+    ["business.grant_cascade_completed", { grant_id: grantId, ...cascadeCounts }],
+  ]);
+  // One subscription.cancelled per stopped subscription, sequenced after
+  // the grant events, riding in the same atomic cascade record.
+  const subscriptionEvents = stagedSubs.map((sub, i) =>
+    buildSubscriptionCancelledEvent(t, sub, "grant_revocation", nowIso,
+      t.eventSequence + events.length + i, { grant_id: grantId }));
+  const stagedGrant = {
+    ...grant,
+    status: "revoked",
+    revoked_at: nowIso,
+    revocation_reason: reason,
+    audit: [
+      ...grant.audit,
+      grantAuditEntry(grant, "grant.revoked", grant.grantor.pseudonymous_id,
+        { reason }, nowIso),
+      ...cascadeIds.subscriptions_stopped.map((id) =>
+        grantAuditEntry(grant, "subscription.stopped", t.domain,
+          { subscription_id: id }, nowIso)),
+      ...cascadeIds.pending_deliveries_cancelled.map((id) =>
+        grantAuditEntry(grant, "delivery.cancelled", t.domain,
+          { delivery_id: id }, nowIso)),
+      ...cascadeIds.approvals_invalidated.map((id) =>
+        grantAuditEntry(grant, "approval.invalidated", t.domain,
+          { approval_id: id }, nowIso)),
+      ...cascadeIds.payment_authorizations_voided.map((id) =>
+        grantAuditEntry(grant, "payment_authorization.voided", t.domain,
+          { authorization_id: id }, nowIso)),
+      grantAuditEntry(grant, "cascade.completed", t.domain,
+        { ...cascadeCounts }, nowIso),
+    ],
+    cascade: { ...cascadeIds, events },
+  };
+  persistState({
+    type: "grant_revoked", domain: t.domain, recorded_at: nowIso,
+    grant: cloneJson(stagedGrant),
+    subscriptions: cloneJson(stagedSubs),
+    deliveries: cloneJson(stagedDeliveries),
+    invalidated_approval_ids: invalidatedIds,
+    voided_payment_authorization_ids: voidedIds,
+    events,
+    subscription_events: subscriptionEvents,
+  });
+  // Durable: apply in memory, cancel delivery timers, respond.
+  t.grants.set(grantId, stagedGrant);
+  for (const sub of stagedSubs) {
+    t.subscriptions.set(sub.subscription_id, sub);
+    cancelSubscriptionDeliveryTimers(t, sub.subscription_id);
+  }
+  for (const entry of stagedDeliveries) {
+    t.deliveries.set(deliveryKey(entry.subscription_id, entry.event_id), entry);
+  }
+  for (const id of invalidatedIds) t.invalidatedApprovals.add(id);
+  for (const id of voidedIds) t.voidedPaymentAuthorizations.add(id);
+  applyGrantEvents(t, grantId, events);
+  for (const event of subscriptionEvents) {
+    commitSubjectEvents(t, t.eventsBySubscription, event.subject.subscription_id, [event]);
+  }
+  enqueueEventSubscriptionDeliveries(t, subscriptionEvents);
+  return send(res, 200, {
+    grant: publicGrantDoc(t, stagedGrant),
+    cascade: stagedGrant.cascade,
+    audit: cloneJson(stagedGrant.audit),
+  });
+}
+
 // ---------------------------------------------------------------- plumbing
 
 
 // --- Event replay (spec/EVENTS-AND-LIFECYCLE.md §8) -----------------------
 // GET /bap/events?subject=receipt:<id>&after_sequence=N&limit=100
-// GET /bap/events?since=<RFC3339>&limit=100   (cross-subject catch-up)
+// GET /bap/events?subject=quote:<id> | subscription:<id> | business
+// GET /bap/events?subject=grant:<id>   (Bearer grant token, or events auth)
+// GET /bap/events?since=<RFC3339>&limit=100   (cross-subject catch-up,
+//                                               includes grant events)
 // Returns the same signed envelopes as status/webhook delivery, in global
 // sequence order (sequences are global monotonic from 0 in this
 // implementation; per-subject order is the subsequence, hash-chained via
@@ -2299,26 +3818,82 @@ function replayAuthError(req, crossSubject) {
   }
   return null;
 }
-function handleEventReplay(req, res, url, allEvents, receiptExists) {
+function handleEventReplay(t, req, res, url) {
+  const allEvents = [
+    ...[...t.eventsByReceipt.values()].flat(),
+    ...[...t.grantEvents.values()].flat(),
+    ...[...t.eventsByQuote.values()].flat(),
+    ...[...t.eventsBySubscription.values()].flat(),
+    ...t.businessEvents,
+  ];
   const subjectParam = url.searchParams.get("subject");
   const receiptParam = url.searchParams.get("receipt_id");
   const sinceParam = url.searchParams.get("since");
-  let receiptId = null;
-  if (subjectParam) {
-    const m = subjectParam.match(/^receipt:(.+)$/);
+  let subjectType = null; // "receipt" | "grant" | "quote" | "subscription" | "business"
+  let subjectId = null;
+  if (subjectParam === "business") {
+    subjectType = "business";
+    subjectId = "business";
+  } else if (subjectParam) {
+    const m = subjectParam.match(/^(receipt|grant|quote|subscription):(.+)$/);
     if (!m) return fail(res, 400, "validation", "invalid_subject",
-      "subject must be receipt:<receipt_id>.");
-    receiptId = m[1];
-  } else if (receiptParam) receiptId = receiptParam;
-  if (!receiptId && !sinceParam) {
-    return fail(res, 400, "validation", "missing_replay_query",
-      "Provide subject=receipt:<id> (optionally after_sequence) or since=<RFC3339>.");
+      "subject must be receipt:<receipt_id>, quote:<quote_id>, " +
+      "subscription:<subscription_id>, grant:<grant_id>, or business.");
+    subjectType = m[1];
+    subjectId = m[2];
+  } else if (receiptParam) {
+    subjectType = "receipt";
+    subjectId = receiptParam;
   }
-  const authError = replayAuthError(req, !receiptId);
-  if (authError) return fail(res, ...authError);
-  if (receiptId && !receiptExists(receiptId)) {
+  if (!subjectId && !sinceParam) {
+    return fail(res, 400, "validation", "missing_replay_query",
+      "Provide subject=receipt:<id>, subject=quote:<id>, subject=subscription:<id>, " +
+      "subject=grant:<id>, or subject=business (optionally after_sequence) or since=<RFC3339>.");
+  }
+  // Grant-subject replay requires the grant's Bearer management token,
+  // or the events auth (BAP_EVENTS_TOKEN + events.read) when configured.
+  const grantTokenOk = subjectType === "grant" &&
+    Boolean(grantForToken(t, subjectId, managementToken(req)));
+  // Subscription replay: the ended subscription's own management token
+  // (tombstone retained), or events auth — same shape as grant replay.
+  const subRecord = subjectType === "subscription" ? t.subscriptions.get(subjectId) : null;
+  const subTokenOk = Boolean(subRecord &&
+    tokenHashMatches(subRecord.management_token_hash, managementToken(req)));
+  if (!grantTokenOk && !subTokenOk) {
+    const crossSubject = !subjectId || subjectType === "grant" ||
+      subjectType === "subscription";
+    const authError = replayAuthError(req, crossSubject);
+    if (authError) {
+      // Wrong management token on a known subscription, with no events
+      // token configured, is a 403 (not the cross-subject 401).
+      if (subjectType === "subscription" && subRecord && !EVENTS_TOKEN) {
+        return fail(res, 403, "policy", "invalid_management_token",
+          "Subscription event replay requires the subscription management token.");
+      }
+      return fail(res, ...authError);
+    }
+  }
+  if (subjectType === "receipt" && !t.receipts.has(subjectId)) {
     return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   }
+  if (subjectType === "grant" && !t.grants.has(subjectId)) {
+    return fail(res, 404, "consent", "grant_not_found", "grant_id not found.");
+  }
+  if (subjectType === "quote" && !t.quotes.has(subjectId) && !t.eventsByQuote.has(subjectId)) {
+    return fail(res, 404, "validation", "unknown_quote", "quote_id not found.");
+  }
+  if (subjectType === "subscription" && !subRecord && !t.eventsBySubscription.has(subjectId)) {
+    return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
+  }
+  const subjectMatches = (e) => !subjectId ||
+    (subjectType === "receipt" ? e.subject?.receipt_id === subjectId
+    : subjectType === "grant" ? e.subject?.grant_id === subjectId
+    : subjectType === "quote"
+      ? e.subject?.quote_id === subjectId && !e.subject?.receipt_id
+    : subjectType === "subscription"
+      ? e.subject?.subscription_id === subjectId
+    : !e.subject?.receipt_id && !e.subject?.grant_id &&
+      !e.subject?.quote_id && !e.subject?.subscription_id);
   let sinceMs = null;
   if (sinceParam) {
     sinceMs = Date.parse(sinceParam);
@@ -2343,7 +3918,9 @@ function handleEventReplay(req, res, url, allEvents, receiptExists) {
     }
     limit = Number(limitParam);
   }
-  const fingerprint = receiptId ? `receipt:${receiptId}` : `since:${new Date(sinceMs).toISOString()}`;
+  const subjectLabel = subjectType === "business" ? "business"
+    : subjectId ? `${subjectType}:${subjectId}` : null;
+  const fingerprint = subjectLabel ?? `since:${new Date(sinceMs).toISOString()}`;
   const cursorParam = url.searchParams.get("cursor");
   if (cursorParam) {
     let cursor;
@@ -2364,8 +3941,7 @@ function handleEventReplay(req, res, url, allEvents, receiptExists) {
   const earliestAvailable = retained.length ? retained[0].sequence : null;
   const latestSequence = sorted.length ? sorted[sorted.length - 1].sequence : null;
   const matching = retained.filter((e) =>
-    e.sequence > afterSequence &&
-    (!receiptId || e.subject?.receipt_id === receiptId) &&
+    e.sequence > afterSequence && subjectMatches(e) &&
     (sinceMs === null || Date.parse(e.occurred_at) >= sinceMs));
   const page = matching.slice(0, limit);
   const hasMore = matching.length > page.length;
@@ -2379,7 +3955,7 @@ function handleEventReplay(req, res, url, allEvents, receiptExists) {
   let gap = { detected: false };
   const pruned = sorted.filter((e) =>
     e.sequence > afterSequence && Date.parse(e.occurred_at) < cutoffMs &&
-    (!receiptId || e.subject?.receipt_id === receiptId) &&
+    subjectMatches(e) &&
     (sinceMs === null || Date.parse(e.occurred_at) >= sinceMs));
   if (pruned.length) {
     gap = { detected: true, reason: "retention_window", scope: "global_sequence",
@@ -2395,16 +3971,21 @@ function handleEventReplay(req, res, url, allEvents, receiptExists) {
       retained_from: new Date(cutoffMs).toISOString(),
       recovery: "Events before retained_from are no longer replayable; poll status per receipt." };
   }
+  const subjectKey = (e) => e.subject?.receipt_id
+    ? `receipt:${e.subject.receipt_id}`
+    : e.subject?.subscription_id ? `subscription:${e.subject.subscription_id}`
+    : e.subject?.grant_id ? `grant:${e.subject.grant_id}`
+    : e.subject?.quote_id ? `quote:${e.subject.quote_id}` : "business";
   const chainLinked = page.every((e, i) => i === 0 ||
     (e.previous_event_hash?.value ?? null) === (page[i - 1].event_hash?.value ?? null) ||
     // Cross-subject pages interleave subjects; linkage is per subject.
-    e.subject?.receipt_id !== page[i - 1].subject?.receipt_id);
+    subjectKey(e) !== subjectKey(page[i - 1]));
   return send(res, 200, {
     events: page,
     count: page.length,
     has_more: hasMore,
     next_cursor: nextCursor,
-    query: { subject: receiptId ? `receipt:${receiptId}` : null,
+    query: { subject: subjectLabel,
       since: sinceMs === null ? null : new Date(sinceMs).toISOString(),
       after_sequence: afterSequence, limit },
     retention: {
@@ -2417,7 +3998,7 @@ function handleEventReplay(req, res, url, allEvents, receiptExists) {
     hash_chain_linked_within_page: chainLinked,
     dedup: {
       key: "event_id",
-      also: "(subject.receipt_id, sequence)",
+      also: "(subject id, sequence)",
       guidance: "Replay returns byte-identical signed envelopes; deduplicate on event_id " +
         "(second line: subject+sequence), apply in sequence order per subject, and treat " +
         "sequence <= last_applied as already applied. A detected gap means: poll status, " +
@@ -2448,11 +4029,12 @@ function negotiateExtensions(req, res) {
   return true;
 }
 
-function send(res, status, body, contentType = "application/json") {
-  res.writeHead(status, { "content-type": contentType });
+const NO_STORE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
+function send(res, status, body, contentType = "application/json", headers = {}) {
+  res.writeHead(status, { "content-type": contentType, ...headers });
   res.end(contentType === "application/json" ? JSON.stringify(body, null, 2) : body);
 }
-function fail(res, status, category, code, message, fieldErrors, details) {
+function fail(res, status, category, code, message, fieldErrors, details, headers) {
   send(res, status, {
     code: `bap.${category}.${code}`,
     category,
@@ -2463,7 +4045,7 @@ function fail(res, status, category, code, message, fieldErrors, details) {
     ...(details ? { details } : {}),
     correlation_id: `corr_${randomUUID()}`,
     occurred_at: new Date().toISOString(),
-  });
+  }, "application/json", headers);
 }
 /** Client error carrying taxonomy fields; thrown by readJson, mapped in the router. */
 class RequestError extends Error {
@@ -2474,12 +4056,528 @@ class RequestError extends Error {
     this.code = code;
   }
 }
+// --- Cycle-4 track A: inbound rate limiting + bounded state -------------
+// (docs/reviews/cycle-4-track-a.md). Discovery declared rate_limits that
+// nothing enforced: quote-hold farming, approval/subscription spam, and
+// unbounded in-memory maps + JSONL growth were all free. Now:
+//   * per-IP token buckets by route class (read / quote / write), checked
+//     in the router before any handler work;
+//   * per-agent buckets for signed writes (approve / grant / subscription),
+//     checked AFTER signature verification so an impersonator cannot burn
+//     a victim agent's bucket with unsigned junk (unsigned spam is bounded
+//     by the per-IP write bucket);
+//   * per-endpoint + per-agent buckets on the subscription challenge, so
+//     the challenge POST cannot be aimed at a third party at volume;
+//   * live-quote caps (global + per-IP): a quote is a hold, farming holds
+//     is refused with 429 instead of exhausting inventory/state;
+//   * state caps + TTL eviction (sweepState, below): expired/terminal
+//     records are evicted past their retention; live commitments and
+//     receipts/idempotency records inside retention are NEVER evicted —
+//     at cap, new work is refused 429 capacity.state_capacity_exceeded;
+//   * a JSONL byte cap (BAP_STATE_MAX_BYTES) so the append-only log cannot
+//     fill the disk; safety records (cancel/revoke/delete) still append.
+// All limits are env-tunable; defaults are the declared discovery values
+// for quotes and generous-but-bounded elsewhere. Bucket maps are bounded
+// too (keys are attacker-chosen): full/idle buckets evict, and a new key
+// at bucket capacity fails closed with 429 rather than allocating.
+// X-Forwarded-For is honoured only with BAP_RATE_LIMIT_TRUST_PROXY=1
+// (behind a proxy that overwrites it); otherwise it is spoofable and the
+// socket address is the bucket key.
+const rateConfig = (name, limit, burst) => ({
+  limit: Math.max(1, envInt(`BAP_RATE_LIMIT_${name}_PER_MINUTE`, limit, 1)),
+  burst: Math.max(1, envInt(`BAP_RATE_LIMIT_${name}_BURST`, burst, 1)),
+});
+const RATE_LIMITS = {
+  read: rateConfig("READ", 600, 120),
+  quote: rateConfig("QUOTE", 120, 30),
+  write: rateConfig("WRITE", 600, 120),
+  agent: rateConfig("AGENT", 120, 30),
+  challenge: rateConfig("CHALLENGE", 30, 10),
+  admin: rateConfig("ADMIN", 120, 30),
+};
+const RATE_MAX_BUCKETS = Math.max(16, envInt("BAP_RATE_LIMIT_MAX_BUCKETS", 10_000, 16));
+const RATE_TRUST_PROXY = process.env.BAP_RATE_LIMIT_TRUST_PROXY === "1";
+// Reuses gateway/outbound.mjs createEndpointRateLimiter (bounded bucket
+// map included); inbound limiting is rate-only, so concurrency is
+// effectively unbounded and tokens are released immediately.
+const createTokenBucketLimiter = (cfg) => createEndpointRateLimiter({
+  limit: cfg.limit, windowMs: 60_000, burst: cfg.burst,
+  maxConcurrent: Number.MAX_SAFE_INTEGER, maxBuckets: RATE_MAX_BUCKETS,
+});
+const inboundLimiters = {
+  read: createTokenBucketLimiter(RATE_LIMITS.read),
+  quote: createTokenBucketLimiter(RATE_LIMITS.quote),
+  write: createTokenBucketLimiter(RATE_LIMITS.write),
+  admin: createTokenBucketLimiter(RATE_LIMITS.admin),
+};
+const agentLimiter = createTokenBucketLimiter(RATE_LIMITS.agent);
+const challengeEndpointLimiter = createTokenBucketLimiter(RATE_LIMITS.challenge);
+const challengeAgentLimiter = createTokenBucketLimiter(RATE_LIMITS.challenge);
+const ALL_LIMITERS = [...Object.values(inboundLimiters), agentLimiter,
+  challengeEndpointLimiter, challengeAgentLimiter];
+
+function clientIp(req) {
+  if (RATE_TRUST_PROXY) {
+    const first = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
+    if (isIP(first)) return first;
+  }
+  const remote = req.socket.remoteAddress ?? "unknown";
+  return remote.startsWith("::ffff:") ? remote.slice(7) : remote;
+}
+/** 429 taxonomy error (TRUST-AND-IDENTITY §6.3): policy.rate_limited. */
+function rateLimited(res, denial, scope, cfg) {
+  const retryAfterSeconds = Math.max(1, Math.ceil(denial.retryAfterMs / 1000));
+  send(res, 429, {
+    code: "bap.policy.rate_limited",
+    category: "policy",
+    message: `Rate limit exceeded (${scope}: ${cfg.limit}/minute, burst ${cfg.burst}); retry after ${retryAfterSeconds}s.`,
+    retryable: true,
+    retry_after_seconds: retryAfterSeconds,
+    http_status: 429,
+    details: { limit_scope: scope, limit_per_minute: cfg.limit, burst: cfg.burst, reason: denial.reason },
+    correlation_id: `corr_${randomUUID()}`,
+    occurred_at: new Date().toISOString(),
+  }, "application/json", { "retry-after": String(retryAfterSeconds) });
+}
+/** 429 when a bounded state map / the JSONL log is at capacity. */
+function stateCapacityExceeded(res, resource, limit) {
+  send(res, 429, {
+    code: "bap.capacity.state_capacity_exceeded",
+    category: "capacity",
+    message: `Server state capacity reached for ${resource} (limit ${limit}); ` +
+      "live commitments and receipts inside retention are never evicted to make room. Retry later.",
+    retryable: true,
+    retry_after_seconds: 60,
+    http_status: 429,
+    details: { resource, limit },
+    correlation_id: `corr_${randomUUID()}`,
+    occurred_at: new Date().toISOString(),
+  }, "application/json", { "retry-after": "60" });
+}
+/** Consume one token; returns the denial (response not yet sent) or null. */
+function consumeToken(limiter, key) {
+  const grant = limiter.acquire(key);
+  if (!grant.allowed) return grant;
+  grant.release(); // inbound limiting is rate-only, no concurrency hold
+  return null;
+}
+/** Router gate: per-IP bucket by route class. True = denied, response sent. */
+function inboundRateLimited(req, res, pathname) {
+  if (pathname === "/health") return false; // liveness probes stay cheap
+  const cls = pathname.startsWith("/admin/") && req.method !== "GET" && req.method !== "HEAD" ? "admin"
+    : req.method === "POST" && pathname.endsWith("/bap/actions/quote") ? "quote"
+    : req.method === "GET" || req.method === "HEAD" ? "read" : "write";
+  const denial = consumeToken(inboundLimiters[cls], clientIp(req));
+  if (!denial) return false;
+  rateLimited(res, denial, `${cls}_per_ip`, RATE_LIMITS[cls]);
+  return true;
+}
+/** Per-agent bucket for signed writes; call only after signature verifies. */
+function agentRateLimited(res, agentPublicKey) {
+  const key = createHash("sha256").update(agentPublicKey).digest("hex");
+  const denial = consumeToken(agentLimiter, key);
+  if (!denial) return false;
+  rateLimited(res, denial, "signed_write_per_agent", RATE_LIMITS.agent);
+  return true;
+}
+/** Challenge buckets: per endpoint (origin+path) AND per agent. */
+function challengeRateLimited(res, endpoint, agentPublicKey) {
+  let endpointKey = endpoint;
+  try { const u = new URL(endpoint); endpointKey = `${u.origin}${u.pathname}`; } catch { /* shape-checked earlier */ }
+  const byEndpoint = consumeToken(challengeEndpointLimiter,
+    createHash("sha256").update(endpointKey).digest("hex"));
+  if (byEndpoint) { rateLimited(res, byEndpoint, "challenge_per_endpoint", RATE_LIMITS.challenge); return true; }
+  const byAgent = consumeToken(challengeAgentLimiter,
+    createHash("sha256").update(agentPublicKey).digest("hex"));
+  if (byAgent) { rateLimited(res, byAgent, "challenge_per_agent", RATE_LIMITS.challenge); return true; }
+  return false;
+}
+// Bounded state: caps refuse new work; retentions gate eviction. Receipt
+// retention defaults to the spec's dispute-window-plus-a-year guidance
+// (400 days); quote/approval retention is a short grace past expiry.
+const STATE_CAPS = {
+  quotes: Math.max(1, envInt("BAP_STATE_MAX_QUOTES", 50_000, 1)),
+  approvals: Math.max(1, envInt("BAP_STATE_MAX_APPROVALS", 50_000, 1)),
+  receipts: Math.max(1, envInt("BAP_STATE_MAX_RECEIPTS", 100_000, 1)),
+  subscriptions: Math.max(1, envInt("BAP_STATE_MAX_SUBSCRIPTIONS", 10_000, 1)),
+  deliveries: Math.max(1, envInt("BAP_STATE_MAX_DELIVERIES", 100_000, 1)),
+  grants: Math.max(1, envInt("BAP_STATE_MAX_GRANTS", 10_000, 1)),
+};
+const MAX_LIVE_QUOTES = Math.max(1, envInt("BAP_MAX_LIVE_QUOTES", 10_000, 1));
+const MAX_LIVE_QUOTES_PER_IP = Math.max(1, envInt("BAP_MAX_LIVE_QUOTES_PER_IP", 64, 1));
+const QUOTE_RETENTION_MS = envInt("BAP_QUOTE_RETENTION_MS", 3600_000);
+const APPROVAL_RETENTION_MS = envInt("BAP_APPROVAL_RETENTION_MS", 3600_000);
+const RECEIPT_RETENTION_MS = envInt("BAP_RECEIPT_RETENTION_MS", 400 * 86400_000);
+const SUBSCRIPTION_RETENTION_MS = envInt("BAP_SUBSCRIPTION_RETENTION_MS", 30 * 86400_000);
+const GRANT_RETENTION_MS = envInt("BAP_GRANT_RETENTION_MS", 400 * 86400_000);
+const STATE_SWEEP_INTERVAL_MS = envInt("BAP_STATE_SWEEP_INTERVAL_MS", 60_000);
+// Which source IP holds each live quote (in-memory only; replayed quotes
+// have no owner and count against the global live cap only).
+const quoteOwnerIp = new Map(); // `${domain}:${quote_id}` -> source IP
+const MAX_TENANTS = Math.max(1, envInt("BAP_MAX_TENANTS", 10_000, 1));
+const MAX_DOMAIN_CHALLENGES = Math.max(1, envInt("BAP_MAX_DOMAIN_CHALLENGES", 10_000, 1));
 const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+// --- Cycle-3: signer authority, mandates, canonical-safe numbers, -------
+// --- authenticated reads (docs/reviews/cycle-3.md) -----------------------
+// Approval signer authority: an approval may carry a first-class `signer`
+// object naming HOW the signing key is bound to a platform identity:
+//   self_asserted   - key in the reference extension only (Draft 0.1 dev
+//                     profile; proves possession, not platform identity)
+//   platform_cimd   - client_id is an HTTPS URL (OAuth Client ID Metadata
+//                     Document style) whose host is platform_domain; the
+//                     key must resolve from that platform's published keys
+//   web_bot_auth    - same binding, key published for HTTP Message
+//                     Signatures (Web Bot Auth) by platform_domain
+// Resolution in the reference profile is a pinned directory snapshot
+// (BAP_TRUSTED_PLATFORMS_FILE: {platforms:[{platform_domain, client_id,
+// keys:[{key_id, algorithm, public_key, status, valid_from, valid_until,
+// revoked_at}]}]}), i.e. the verified result of fetching the CIMD /
+// well-known key document, pinned by the operator. Live fetching is a
+// production resolver concern (SSRF-guarded, cached, key-continuity
+// pinned); an authority claim that cannot be resolved FAILS CLOSED.
+// BAP_REQUIRE_SIGNER_AUTHORITY=1 refuses self-asserted/missing signers.
+const REQUIRE_SIGNER_AUTHORITY = process.env.BAP_REQUIRE_SIGNER_AUTHORITY === "1";
+const REQUIRE_AUTHENTICATED_READS = process.env.BAP_REQUIRE_AUTHENTICATED_READS === "1";
+function loadTrustedPlatforms() {
+  const file = process.env.BAP_TRUSTED_PLATFORMS_FILE;
+  const map = new Map();
+  if (!file) return map;
+  const parsed = JSON.parse(readFileSync(file, "utf8"));
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.platforms)) {
+    throw new Error("BAP_TRUSTED_PLATFORMS_FILE: expected {platforms:[...]}");
+  }
+  for (const entry of parsed.platforms) {
+    if (!isPlainObject(entry) || typeof entry.platform_domain !== "string" ||
+        typeof entry.client_id !== "string" || !Array.isArray(entry.keys) ||
+        map.has(entry.platform_domain)) {
+      throw new Error("BAP_TRUSTED_PLATFORMS_FILE: malformed or duplicate platform entry");
+    }
+    map.set(entry.platform_domain, entry);
+  }
+  return map;
+}
+const TRUSTED_PLATFORMS = loadTrustedPlatforms();
+const SIGNER_AUTHORITIES = new Set(["self_asserted", "platform_cimd", "web_bot_auth"]);
+function agentKeyOf(doc) {
+  const ext = isPlainObject(doc?.extensions)
+    ? doc.extensions["org.businessagentprotocol.reference"] : undefined;
+  return isPlainObject(ext?.agent_signing_key) ? ext.agent_signing_key : undefined;
+}
+/** Reject non-canonical numbers / lone surrogates anywhere in a signed or
+ *  hashed request body, with a validation taxonomy code instead of a
+ *  misleading signature failure. Integral floats (4500.0) are integers
+ *  under JSON number semantics and remain canonical (CANONICALIZATION §1). */
+function canonicalSafeIssue(value, path = "body") {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) ? null
+      : problem(400, "validation", "non_canonical_number",
+        `${path} is not a safe integer; signed/hashed objects carry integers only (encode fractions as integer minor units or strings).`);
+  }
+  if (typeof value === "string") {
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = value.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) {
+          return problem(400, "validation", "non_canonical_string", `${path} contains a lone surrogate.`);
+        }
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        return problem(400, "validation", "non_canonical_string", `${path} contains a lone surrogate.`);
+      }
+    }
+    return null;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const issue = canonicalSafeIssue(value[i], `${path}[${i}]`);
+      if (issue) return issue;
+    }
+    return null;
+  }
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      const keyIssue = canonicalSafeIssue(k, path);
+      if (keyIssue) return keyIssue;
+      const issue = canonicalSafeIssue(v, `${path}.${k}`);
+      if (issue) return issue;
+    }
+  }
+  return null;
+}
+/** Validate body.signer against the presenter identity + signature key.
+ *  presenterPlatform is approver.platform / grantor.platform. */
+function signerAuthorityIssue(body, presenterPlatform, signedAtMs) {
+  const signer = body.signer;
+  if (signer === undefined) {
+    return REQUIRE_SIGNER_AUTHORITY
+      ? problem(403, "consent", "signer_authority_required",
+        "This business requires platform-bound signer authority (signer.authority platform_cimd or web_bot_auth); self-asserted agent keys are not accepted.")
+      : null;
+  }
+  const closed = closedKeysIssue(signer,
+    ["authority", "platform_domain", "client_id", "key_id", "algorithm", "public_key"], "signer");
+  if (closed) return closed;
+  const agentKey = agentKeyOf(body);
+  const signature = isPlainObject(body.signature) ? body.signature : undefined;
+  if (!isPlainObject(signer) || !SIGNER_AUTHORITIES.has(String(signer.authority)) ||
+      typeof signer.platform_domain !== "string" || !signer.platform_domain ||
+      signer.algorithm !== "Ed25519" ||
+      typeof signer.key_id !== "string" || !signer.key_id ||
+      signer.key_id !== signature?.key_id ||
+      (agentKey !== undefined && signer.key_id !== agentKey.key_id) ||
+      (signer.public_key !== undefined &&
+        (typeof signer.public_key !== "string" ||
+          (agentKey !== undefined && signer.public_key !== agentKey.public_key)))) {
+    return problem(403, "consent", "signer_authority_invalid",
+      "signer must name a known authority and the exact key_id/algorithm/public_key that signed this document.");
+  }
+  if (signer.authority === "self_asserted") {
+    return REQUIRE_SIGNER_AUTHORITY
+      ? problem(403, "consent", "signer_authority_required",
+        "Self-asserted signer authority is not accepted by this business; platform_cimd or web_bot_auth binding is required.")
+      : null;
+  }
+  // Platform-bound authority: identity strings must agree with each other
+  // before any key lookup, so a key from platform A can never present as B.
+  let clientUrl = null;
+  try { clientUrl = new URL(String(signer.client_id ?? "")); } catch { clientUrl = null; }
+  if (!clientUrl || clientUrl.protocol !== "https:" ||
+      clientUrl.hostname !== signer.platform_domain ||
+      presenterPlatform !== signer.platform_domain) {
+    return problem(403, "consent", "signer_authority_invalid",
+      "Platform-bound signer requires client_id as an https URL on platform_domain, and the presenter platform must equal platform_domain.");
+  }
+  const platform = TRUSTED_PLATFORMS.get(signer.platform_domain);
+  if (!platform || platform.client_id !== signer.client_id) {
+    return problem(403, "consent", "signer_authority_unverifiable",
+      "Signer authority cannot be resolved for this platform (no pinned CIMD/Web Bot Auth directory entry); unverifiable authority claims fail closed.");
+  }
+  const resolved = platform.keys.find((k) => isPlainObject(k) && k.key_id === signer.key_id);
+  const presentedPublicKey = signer.public_key ?? agentKey?.public_key;
+  if (!resolved || resolved.algorithm !== "Ed25519" ||
+      typeof resolved.public_key !== "string" ||
+      presentedPublicKey !== resolved.public_key ||
+      resolved.status !== "active" ||
+      (resolved.valid_from !== undefined && signedAtMs < Date.parse(String(resolved.valid_from))) ||
+      (resolved.valid_until !== undefined && signedAtMs > Date.parse(String(resolved.valid_until))) ||
+      (resolved.revoked_at !== undefined && signedAtMs >= Date.parse(String(resolved.revoked_at)))) {
+    return problem(403, "consent", "signer_authority_unverifiable",
+      "Signing key does not resolve to an active, in-window platform key for this client_id.");
+  }
+  return null;
+}
+/** Mandate/delegation representation (APPROVAL-UX §§5-6): a mandate is a
+ *  principal-signed, hash-bound scope object carried on the approval.
+ *  approval_method delegated_mandate requires it; every scope dimension
+ *  must cover the commitment or the approval is refused (no partial
+ *  application). Sub-delegation is not representable in Draft 0.1. */
+function mandateIssue(body, quote, approver, cap, consented) {
+  const mandate = body.mandate;
+  if (body.approval_method === "delegated_mandate" && mandate === undefined) {
+    return problem(403, "consent", "mandate_required",
+      "approval_method delegated_mandate requires a mandate object; an unrepresented mandate is not consent evidence.");
+  }
+  if (mandate === undefined) {
+    return approver.type === "delegate"
+      ? problem(403, "consent", "mandate_required",
+        "A delegate approver requires a delegation mandate naming the principal.")
+      : null;
+  }
+  if (body.approval_method !== "delegated_mandate") {
+    return problem(403, "consent", "mandate_invalid",
+      "A mandate object is only valid with approval_method delegated_mandate.");
+  }
+  const invalid = (msg) => problem(403, "consent", "mandate_invalid", msg);
+  const exceeded = (msg) => problem(403, "consent", "mandate_scope_exceeded", msg);
+  const closed = closedKeysIssue(mandate,
+    ["mandate_id", "kind", "principal", "delegate", "scope", "valid_from",
+     "valid_until", "sub_delegation_allowed", "principal_signing_key",
+     "principal_signature", "mandate_hash"], "mandate");
+  if (closed) return closed;
+  if (!isPlainObject(mandate) || typeof mandate.mandate_id !== "string" || !mandate.mandate_id ||
+      !["standing_mandate", "delegation"].includes(String(mandate.kind)) ||
+      mandate.sub_delegation_allowed !== false) {
+    return invalid("mandate requires mandate_id, kind standing_mandate|delegation, and sub_delegation_allowed:false (sub-delegation is not representable in Draft 0.1).");
+  }
+  for (const [where, party] of [["mandate.principal", mandate.principal], ["mandate.delegate", mandate.delegate]]) {
+    if (party === undefined && where === "mandate.delegate") continue;
+    const issue = closedKeysIssue(party,
+      ["pseudonymous_id", "platform", "relationship"], where);
+    if (issue) return issue;
+    if (!isPlainObject(party) || typeof party.pseudonymous_id !== "string" || !party.pseudonymous_id ||
+        typeof party.platform !== "string" || !party.platform) {
+      return invalid(`${where} requires pseudonymous_id and platform.`);
+    }
+  }
+  const principal = mandate.principal;
+  if (mandate.kind === "standing_mandate") {
+    if (mandate.delegate !== undefined || approver.type !== "user" ||
+        principal.pseudonymous_id !== approver.pseudonymous_id ||
+        principal.platform !== approver.platform) {
+      return invalid("A standing mandate's principal must be the approver, with no delegate.");
+    }
+  } else {
+    const delegate = mandate.delegate;
+    if (approver.type !== "delegate" || !isPlainObject(delegate) ||
+        delegate.pseudonymous_id !== approver.pseudonymous_id ||
+        delegate.platform !== approver.platform ||
+        principal.pseudonymous_id === approver.pseudonymous_id ||
+        !["family", "employee", "assistant", "caregiver", "other"].includes(String(delegate.relationship))) {
+      return invalid("A delegation mandate requires a delegate approver distinct from the principal, with a declared relationship.");
+    }
+  }
+  const scopeClosed = closedKeysIssue(mandate.scope,
+    ["capability_ids", "business_domains", "max_amount", "data_fields", "conditions"], "mandate.scope");
+  if (scopeClosed) return scopeClosed;
+  const scope = isPlainObject(mandate.scope) ? mandate.scope : {};
+  const conditionsClosed = closedKeysIssue(scope.conditions,
+    ["free_cancellation_required", "no_recurrence"], "mandate.scope.conditions");
+  if (conditionsClosed) return conditionsClosed;
+  if (!Array.isArray(scope.capability_ids) || !scope.capability_ids.length ||
+      scope.capability_ids.some((c) => typeof c !== "string") ||
+      !Array.isArray(scope.business_domains) || !scope.business_domains.length ||
+      scope.business_domains.some((d) => typeof d !== "string") ||
+      !Array.isArray(scope.data_fields) ||
+      scope.data_fields.some((f) => typeof f !== "string") ||
+      !isMoney(scope.max_amount)) {
+    return invalid("mandate.scope requires non-empty capability_ids and business_domains, data_fields, and money max_amount.");
+  }
+  const validFrom = Date.parse(String(mandate.valid_from ?? ""));
+  const validUntil = Date.parse(String(mandate.valid_until ?? ""));
+  const approvedAt = Date.parse(String(body.approved_at ?? ""));
+  const expiresAt = Date.parse(String(body.expires_at ?? ""));
+  if (!Number.isFinite(validFrom) || !Number.isFinite(validUntil) ||
+      validFrom > approvedAt || validUntil < expiresAt) {
+    return exceeded("Mandate validity window does not cover this approval.");
+  }
+  if (!scope.capability_ids.includes(String(body.capability_id ?? quote.capability_id))) {
+    return exceeded("Mandate scope does not cover this capability.");
+  }
+  const quoteDomain = isPlainObject(quote.business) ? quote.business.domain : undefined;
+  if (!scope.business_domains.includes(String(quoteDomain))) {
+    return exceeded("Mandate scope does not cover this business.");
+  }
+  if (scope.max_amount.currency !== cap.currency ||
+      scope.max_amount.amount_minor < cap.amount_minor) {
+    return exceeded("Mandate max_amount does not cover the quote amount cap.");
+  }
+  for (const field of consented) {
+    if (!scope.data_fields.includes(field)) {
+      return exceeded(`Mandate scope does not cover data field ${field}.`);
+    }
+  }
+  const conditions = isPlainObject(scope.conditions) ? scope.conditions : {};
+  if (conditions.free_cancellation_required === true) {
+    const terms = isPlainObject(quote.terms) ? quote.terms : {};
+    const deadline = Date.parse(String(terms.cancellation_deadline ?? ""));
+    const policy = String(terms.cancellation_policy ?? "");
+    if (!((Number.isFinite(deadline) && deadline > Date.now()) || /free cancellation/i.test(policy))) {
+      return exceeded("Mandate requires free cancellation; the quote does not offer it verifiably.");
+    }
+  }
+  if (conditions.no_recurrence === true &&
+      (quote.recurrence !== undefined ||
+        (isPlainObject(quote.parameters) && quote.parameters.recurrence !== undefined))) {
+    return exceeded("Mandate forbids recurrence; the quote is recurring.");
+  }
+  // Principal signature + mandate hash over the same core bytes (mandate
+  // minus mandate_hash and principal_signature): the principal signed
+  // exactly this scope, and the hash identifies it in evidence.
+  const keyClosed = closedKeysIssue(mandate.principal_signing_key,
+    ["key_id", "algorithm", "public_key", "status"], "mandate.principal_signing_key");
+  if (keyClosed) return keyClosed;
+  const principalKey = isPlainObject(mandate.principal_signing_key)
+    ? mandate.principal_signing_key : undefined;
+  const principalSignature = isPlainObject(mandate.principal_signature)
+    ? mandate.principal_signature : undefined;
+  if (!principalKey || principalKey.algorithm !== "Ed25519" ||
+      typeof principalKey.key_id !== "string" || !principalKey.key_id ||
+      typeof principalKey.public_key !== "string" || !principalKey.public_key ||
+      !principalSignature || principalSignature.algorithm !== "Ed25519" ||
+      principalSignature.key_id !== principalKey.key_id) {
+    return invalid("Mandate requires a principal signing key and matching principal signature.");
+  }
+  if (mandate.kind === "standing_mandate") {
+    const agentKey = agentKeyOf(body);
+    if (!agentKey || principalKey.public_key !== agentKey.public_key) {
+      return invalid("A standing mandate must be principal-signed by the approving agent key.");
+    }
+  }
+  const core = { ...mandate };
+  delete core.mandate_hash;
+  delete core.principal_signature;
+  const expectedHash = sha256Hash(core);
+  if (!hashesEqual(mandate.mandate_hash, expectedHash) ||
+      !verifyDoc({ ...core, signature: principalSignature }, principalKey.public_key)) {
+    return invalid("Mandate hash or principal signature does not verify over the mandate scope.");
+  }
+  return null;
+}
+/** Authenticated receipt/status reads (option): when
+ *  BAP_REQUIRE_AUTHENTICATED_READS=1, receipt_id alone is not enough.
+ *  The reader signs {action, receipt_id, requester, nonce, requested_at}
+ *  with the approval's agent key and sends it in BAP-Read-* headers
+ *  (Web Bot Auth style signed request, no body on GET). */
+const receiptReadNonces = new Map();
+function authenticatedReadIssue(req, receipt, action, approvalsMap) {
+  if (!REQUIRE_AUTHENTICATED_READS) return null;
+  const required = problem(401, "consent", "authenticated_read_required",
+    "This business requires authenticated receipt/status reads: sign the read request with the approval agent key (BAP-Read-* headers).");
+  const invalid = problem(403, "consent", "authenticated_read_invalid",
+    "Signed read request does not match the receipt approval's approver/agent key, or is stale/replayed.");
+  const requesterId = req.headers["bap-read-requester"];
+  const platform = req.headers["bap-read-platform"];
+  const nonce = req.headers["bap-read-nonce"];
+  const requestedAt = req.headers["bap-read-requested-at"];
+  const signatureValue = req.headers["bap-read-signature"];
+  const keyId = req.headers["bap-read-key-id"];
+  if (!requesterId || !platform || !nonce || !requestedAt || !signatureValue || !keyId) {
+    return required;
+  }
+  const approval = approvalsMap.get(String(receipt.approval_id));
+  const approver = isPlainObject(approval?.approver) ? approval.approver : undefined;
+  const agentKey = approval ? agentKeyOf(approval) : undefined;
+  if (!approval || !approver || !agentKey ||
+      requesterId !== approver.pseudonymous_id || platform !== approver.platform ||
+      keyId !== agentKey.key_id ||
+      typeof nonce !== "string" || nonce.length < 16 || nonce.length > 256 ||
+      Math.abs(Date.now() - Date.parse(String(requestedAt))) > 5 * 60_000) {
+    return invalid;
+  }
+  const doc = {
+    action, receipt_id: String(receipt.receipt_id),
+    requester: { type: approver.type, pseudonymous_id: requesterId, platform },
+    nonce, requested_at: requestedAt,
+    signature: { algorithm: "Ed25519", key_id: keyId, value: signatureValue, signed_at: requestedAt },
+  };
+  if (!verifyDoc(doc, agentKey.public_key)) return invalid;
+  const nonceKey = [requesterId, platform, agentKey.public_key, nonce].join("|");
+  if (receiptReadNonces.has(nonceKey)) return invalid;
+  receiptReadNonces.set(nonceKey, Date.now());
+  return null;
+}
 /**
  * Read a JSON object body with a hard size cap. Oversized, malformed, and
  * non-object bodies are taxonomy errors, never 500s or unbounded reads.
  */
 async function readJson(req) {
+  // CSRF guard: a browser Origin, when present, must be same-host
+  // (http/https origin host === Host). Non-browser clients send no Origin.
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    let sameHost = false;
+    try {
+      const parsedOrigin = new URL(origin);
+      sameHost = (parsedOrigin.protocol === "http:" || parsedOrigin.protocol === "https:") &&
+        !!req.headers.host &&
+        parsedOrigin.host.toLowerCase() === String(req.headers.host).toLowerCase();
+    } catch { sameHost = false; }
+    if (!sameHost) {
+      throw new RequestError(403, "policy", "cross_origin_request",
+        "Origin header does not match Host; cross-origin requests are refused.");
+    }
+  }
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -2490,6 +4588,13 @@ async function readJson(req) {
     chunks.push(chunk);
   }
   if (total === 0) return {};
+  // CSRF guard: a non-empty body must be declared application/json, so a
+  // cross-site form post (text/plain etc.) can never smuggle a JSON body.
+  const contentType = String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+  if (contentType !== "application/json") {
+    throw new RequestError(415, "validation", "unsupported_content_type",
+      "Request body must be application/json.");
+  }
   let parsed;
   try {
     parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -2507,14 +4612,179 @@ const IDEMPOTENCY_KEY_RE = /^[!-~]{8,128}$/; // printable ASCII, no spaces
 const APPROVAL_METHODS = new Set(["explicit_confirmation", "biometric", "passkey", "delegated_mandate"]);
 const PAYMENT_METHODS = new Set(["card_wallet", "card", "bank", "invoice", "escrow"]);
 const APPROVAL_FIELDS = new Set([
-  "approval_id", "quote_id", "capability_id", "commitment_hash", "approver",
+  "approval_id", "quote_id", "capability_id", "business", "grant_id", "commitment_hash", "approver",
   "approved_at", "expires_at", "single_use", "nonce", "scope",
   "approval_method", "payment_authorization", "signature", "extensions",
+  "signer", "mandate", "protocol_version",
 ]);
 const problem = (status, category, code, message) => ({ status, category, code, message });
 const isMoney = (v) =>
-  isPlainObject(v) && Number.isInteger(v.amount_minor) && v.amount_minor >= 0 &&
+  // Closed shape: exactly {amount_minor, currency}, safe-integer minor units.
+  isPlainObject(v) && Object.keys(v).length === 2 &&
+  Object.hasOwn(v, "amount_minor") && Object.hasOwn(v, "currency") &&
+  Number.isSafeInteger(v.amount_minor) && v.amount_minor >= 0 &&
   typeof v.currency === "string" && /^[A-Z]{3}$/.test(v.currency);
+// --- Cycle-2 closed-schema / cap-equality helpers -------------------------
+// Unknown fields in consent/payment/identity-bearing objects are critical:
+// refused as unknown_critical_field, never silently ignored (must-ignore
+// safety exception). Extension keys must be reverse-domain names; the
+// reference extension and its agent_signing_key are closed shapes.
+const EXTENSION_KEY_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+const PAYMENT_PURPOSES = new Set(["full_payment", "deposit", "hold", "no_show_fee", "subscription"]);
+const PAYMENT_FIELDS = new Set([
+  "authorization_id", "quote_id", "business", "payer", "purpose", "valid_until",
+  "mandate_ref", "method", "provider", "token_reference", "amount_cap",
+  "commitment_hash", "status", "grant_id",
+]);
+const unknownCritical = (where, field) =>
+  problem(400, "validation", "unknown_critical_field",
+    `Unknown critical field: ${where}.${field}; consent/payment/identity-bearing unknowns are refused, not ignored.`);
+function closedKeysIssue(value, allowed, where) {
+  if (!isPlainObject(value)) return null;
+  for (const field of Object.keys(value)) {
+    if (!allowed.includes(field)) return unknownCritical(where, field);
+  }
+  return null;
+}
+function extensionsIssue(extensions) {
+  if (extensions === undefined) return null;
+  if (!isPlainObject(extensions)) return unknownCritical("extensions", "(value)");
+  for (const field of Object.keys(extensions)) {
+    if (!EXTENSION_KEY_RE.test(field)) return unknownCritical("extensions", field);
+  }
+  const reference = extensions["org.businessagentprotocol.reference"];
+  if (reference !== undefined) {
+    if (!isPlainObject(reference)) return unknownCritical("extensions.org.businessagentprotocol.reference", "(value)");
+    const issue = closedKeysIssue(reference, ["agent_signing_key"],
+      "extensions.org.businessagentprotocol.reference");
+    if (issue) return issue;
+    const agentKey = reference.agent_signing_key;
+    if (agentKey !== undefined) {
+      if (!isPlainObject(agentKey)) return unknownCritical("agent_signing_key", "(value)");
+      return closedKeysIssue(agentKey, ["key_id", "algorithm", "public_key", "status"],
+        "agent_signing_key");
+    }
+  }
+  return null;
+}
+/** business_ref closed shape {domain, legal_name?} bound to the quote domain. */
+function businessRefIssue(value, expectedDomain, where, mismatch) {
+  const issue = closedKeysIssue(value, ["domain", "legal_name"], where);
+  if (issue) return issue;
+  if (!isPlainObject(value) || typeof value.domain !== "string" ||
+      value.domain !== expectedDomain ||
+      (value.legal_name !== undefined && typeof value.legal_name !== "string")) {
+    return mismatch;
+  }
+  return null;
+}
+const moneyEqual = (a, b) =>
+  isMoney(a) && isMoney(b) && a.amount_minor === b.amount_minor && a.currency === b.currency;
+/** Canonical cap: quote.payment.amount_cap (price when the quote names none). */
+function canonicalCap(quote) {
+  const raw = quote.payment?.amount_cap;
+  if (raw === undefined) return quote.price;
+  return isMoney(raw) ? raw : null;
+}
+/** Effective cap for grant accounting: approval payment cap ?? quote cap ?? price. */
+function effectiveCap(approval, quote) {
+  if (isMoney(approval.payment_authorization?.amount_cap)) {
+    return approval.payment_authorization.amount_cap;
+  }
+  if (!quote) return null;
+  return canonicalCap(quote) ?? quote.price;
+}
+
+// Receipt-ID capability: cancel/dispute require a signed ownership request
+// from the receipt approval's approver, signed by the approval's agent key.
+// Nonces are single-use in memory; the one exception is an idempotent
+// cancel replay against an already-cancelled receipt (same receipt only).
+const RECEIPT_REQUEST_FIELDS = [
+  "receipt_id", "idempotency_key", "action", "requester", "nonce",
+  "requested_at", "reason", "description", "extensions", "signature", "protocol_version",
+];
+function receiptOwnershipIssue(t, body, receipt, action, alreadyCancelled = false) {
+  // Per-tenant in-memory nonce set (tenants are isolated silos).
+  const receiptRequestNonces = t.receiptRequestNonces ??= new Map();
+  const required = problem(403, "consent", "receipt_ownership_required",
+    "A signed receipt-ownership request (requester, nonce, requested_at, agent signing key, signature) is required; receipt_id alone is not a capability.");
+  const invalid = problem(403, "consent", "receipt_ownership_invalid",
+    "Signed receipt-ownership request does not match the receipt approval's approver/agent key, or is stale/replayed.");
+  for (const field of Object.keys(body)) {
+    if (!RECEIPT_REQUEST_FIELDS.includes(field)) return { issue: unknownCritical("receipt_request", field) };
+  }
+  const receiptVersionIssue = protocolVersionIssue(body);
+  if (receiptVersionIssue) return { issue: receiptVersionIssue };
+  const extRaw = body.extensions;
+  const refRaw = isPlainObject(extRaw)
+    ? extRaw["org.businessagentprotocol.reference"] : undefined;
+  const agentRaw = isPlainObject(refRaw) ? refRaw.agent_signing_key : undefined;
+  if ((extRaw !== undefined && !isPlainObject(extRaw)) ||
+      (refRaw !== undefined && !isPlainObject(refRaw)) ||
+      (agentRaw !== undefined && !isPlainObject(agentRaw))) {
+    return { issue: invalid };
+  }
+  const extIssue = extensionsIssue(body.extensions);
+  if (extIssue) return { issue: extIssue };
+  const requesterIssue = closedKeysIssue(body.requester,
+    ["type", "pseudonymous_id", "platform"], "requester");
+  if (requesterIssue) return { issue: requesterIssue };
+  const signatureIssue = closedKeysIssue(body.signature,
+    ["algorithm", "key_id", "value", "signed_at"], "signature");
+  if (signatureIssue) return { issue: signatureIssue };
+  const agentKey = isPlainObject(body.extensions)
+    ? body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key
+    : undefined;
+  if (body.action === undefined || !isPlainObject(body.requester) ||
+      typeof body.nonce !== "string" || typeof body.requested_at !== "string" ||
+      !isPlainObject(agentKey) || !isPlainObject(body.signature)) {
+    return { issue: required };
+  }
+  const approval = t.approvals.get(String(receipt.approval_id));
+  const approver = approval?.approver;
+  const approvalAgentKey =
+    approval?.extensions?.["org.businessagentprotocol.reference"]?.agent_signing_key;
+  const requester = body.requester;
+  if (!approval || !isPlainObject(approver) || !isPlainObject(approvalAgentKey) ||
+      body.action !== action ||
+      requester.type !== approver.type ||
+      requester.pseudonymous_id !== approver.pseudonymous_id ||
+      requester.platform !== approver.platform ||
+      agentKey.algorithm !== "Ed25519" ||
+      typeof agentKey.public_key !== "string" ||
+      agentKey.public_key !== approvalAgentKey.public_key ||
+      (approvalAgentKey.key_id !== undefined && agentKey.key_id !== approvalAgentKey.key_id) ||
+      body.signature.algorithm !== "Ed25519" ||
+      body.signature.key_id !== agentKey.key_id ||
+      typeof body.signature.value !== "string" ||
+      body.nonce.length < 16 || body.nonce.length > 256 ||
+      !verifyDoc(body, agentKey.public_key)) {
+    return { issue: invalid };
+  }
+  if ((body.reason !== undefined && typeof body.reason !== "string") ||
+      (body.description !== undefined &&
+        (typeof body.description !== "string" || body.description.length > 4000))) {
+    return { issue: problem(400, "validation", "invalid_receipt_request",
+      "reason/description must be strings (description max 4000 chars).") };
+  }
+  const nonceKey = [requester.pseudonymous_id, requester.platform,
+    agentKey.public_key, body.nonce].join("|");
+  const seen = receiptRequestNonces.get(nonceKey);
+  const replay = action === "cancel" && alreadyCancelled && seen?.action === "cancel" &&
+    seen.receipt_id === String(receipt.receipt_id);
+  if (seen && !replay) {
+    return { issue: problem(409, "consent", "nonce_replay",
+      "Receipt-request nonce was already used; signed requests are single-use.") };
+  }
+  const requestedAt = Date.parse(body.requested_at);
+  // A verified idempotent cancel replay returns the existing cancellation
+  // and has no new effect, so its original requested_at may be stale.
+  if (!replay && (Number.isNaN(requestedAt) || Math.abs(Date.now() - requestedAt) > 5 * 60_000)) {
+    return { issue: invalid };
+  }
+  return { issue: null, nonceKey, replay };
+}
+
 
 /**
  * Validate an approval against its quote (schemas/approval.schema.json +
@@ -2525,9 +4795,19 @@ const isMoney = (v) =>
 function validateApproval(t, body, quote) {
   const price = quote.price;
   for (const field of Object.keys(body)) {
-    if (!APPROVAL_FIELDS.has(field)) {
-      return problem(400, "validation", "unknown_field", `Unknown approval field: ${field}`);
-    }
+    if (!APPROVAL_FIELDS.has(field)) return unknownCritical("approval", field);
+  }
+  const versionIssue = protocolVersionIssue(body);
+  if (versionIssue) return versionIssue;
+  const extIssue = extensionsIssue(body.extensions);
+  if (extIssue) return extIssue;
+  const canonicalIssue = canonicalSafeIssue(body);
+  if (canonicalIssue) return canonicalIssue;
+  // Silent-commitment closure: a none quote is non-committing and can
+  // never be approved (or executed); it is not a shortcut around consent.
+  if (quote.approval_requirement === "none") {
+    return problem(403, "consent", "silent_commitment_forbidden",
+      "Quote approval_requirement is none: non-committing quotes cannot be approved or executed.");
   }
   if (typeof body.approval_id !== "string" || !UUID_RE.test(body.approval_id)) {
     return problem(400, "validation", "invalid_approval_id", "approval_id must be a UUID.");
@@ -2535,10 +4815,9 @@ function validateApproval(t, body, quote) {
   if (t.approvals.has(body.approval_id) || (typeof body.nonce === "string" && t.approvalNonces.has(body.nonce))) {
     return problem(409, "consent", "approval_replay", "Approval id/nonce was already recorded; approvals are single-use.");
   }
-  // One live approval per quote; an expired recorded approval may be
-  // superseded (see seller example / conformance/faults.mjs).
   const priorApproval = t.approvals.get(t.approvalByQuote.get(quote.quote_id));
-  if (priorApproval && Date.parse(priorApproval.expires_at) > Date.now()) {
+  if (priorApproval && Date.parse(priorApproval.expires_at) > Date.now() &&
+      !t.invalidatedApprovals.has(String(priorApproval.approval_id))) {
     return problem(409, "consent", "approval_already_recorded", "This quote already has a recorded approval.");
   }
   if (!hashesEqual(body.commitment_hash, quote.commitment_hash)) {
@@ -2548,7 +4827,7 @@ function validateApproval(t, body, quote) {
   if (!isPlainObject(approver)) return problem(400, "validation", "invalid_approver", "approver is required.");
   for (const field of Object.keys(approver)) {
     if (!["type", "pseudonymous_id", "platform"].includes(field)) {
-      return problem(403, "policy", "data_overcollection", `approver.${field} is raw identity; only type/pseudonymous_id/platform are accepted.`);
+      return unknownCritical("approver", field);
     }
   }
   if (!["user", "delegate"].includes(approver.type) ||
@@ -2556,13 +4835,16 @@ function validateApproval(t, body, quote) {
       typeof approver.platform !== "string" || !approver.platform) {
     return problem(400, "validation", "invalid_approver", "approver.type, approver.pseudonymous_id, and approver.platform are required.");
   }
+  const businessIssue = businessRefIssue(body.business, quote.business?.domain, "business",
+    problem(403, "consent", "business_mismatch",
+      "approval.business.domain must equal the quote business domain."));
+  if (businessIssue) return businessIssue;
   if (body.single_use !== true || typeof body.nonce !== "string" || body.nonce.length < 16 || body.nonce.length > 256) {
     return problem(400, "consent", "invalid_approval", "Approval must be single_use with a replay-protection nonce (16-256 chars).");
   }
   const now = Date.now();
   const approvedAt = Date.parse(body.approved_at ?? "");
   const expiresAt = Date.parse(body.expires_at ?? "");
-  // Symmetric ±5min clock-skew tolerance; backdated approvals rejected.
   if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000 ||
       approvedAt < Date.parse(quote.issued_at) - 5 * 60_000) {
     return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time within clock-skew tolerance of the quote and not in the future.");
@@ -2576,10 +4858,33 @@ function validateApproval(t, body, quote) {
   if (!APPROVAL_METHODS.has(body.approval_method)) {
     return problem(400, "validation", "invalid_approval_method", "approval_method is not recognized.");
   }
+  if (quote.approval_requirement === "strong_approval" &&
+      !["biometric", "passkey"].includes(body.approval_method)) {
+    return problem(403, "consent", "strong_approval_required",
+      "Quote requires strong_approval: approval_method must be biometric or passkey.");
+  }
   const scope = body.scope;
-  if (!isPlainObject(scope) || !isMoney(scope.max_amount) ||
-      scope.max_amount.currency !== price.currency || scope.max_amount.amount_minor < price.amount_minor) {
-    return problem(403, "consent", "scope_amount_insufficient", "scope.max_amount must cover the quote price in the quote currency.");
+  const scopeIssue = closedKeysIssue(scope,
+    ["max_amount", "data_fields_consented", "purpose"], "scope");
+  if (scopeIssue) return scopeIssue;
+  if (isPlainObject(scope) && scope.purpose !== undefined && typeof scope.purpose !== "string") {
+    return problem(400, "validation", "invalid_scope", "scope.purpose must be a string.");
+  }
+  // Cap equality: canonical cap is quote.payment.amount_cap; it must be in
+  // the price currency and cover the price, and scope.max_amount must
+  // equal it exactly (amount and currency) — no broader consent than quoted.
+  const cap = canonicalCap(quote);
+  if (!cap || cap.currency !== price.currency || cap.amount_minor < price.amount_minor) {
+    return problem(403, "consent", "cap_mismatch",
+      "Quote payment amount_cap must be in the price currency and at least the quote price.");
+  }
+  const scopeCapIssue = isPlainObject(scope)
+    ? closedKeysIssue(scope.max_amount, ["amount_minor", "currency"], "scope.max_amount")
+    : null;
+  if (scopeCapIssue) return scopeCapIssue;
+  if (!isPlainObject(scope) || !moneyEqual(scope.max_amount, cap)) {
+    return problem(403, "consent", "cap_mismatch",
+      "scope.max_amount must exactly equal the quote payment amount_cap (amount and currency).");
   }
   const allowedFields = new Set((quote.data_required ?? []).map((d) => String(d.field)));
   const consented = scope.data_fields_consented;
@@ -2604,25 +4909,89 @@ function validateApproval(t, body, quote) {
   }
   if (isPlainObject(payment)) {
     for (const field of Object.keys(payment)) {
-      if (!["authorization_id", "method", "provider", "token_reference", "amount_cap", "commitment_hash", "status"].includes(field)) {
-        return problem(403, "policy", "data_overcollection", `payment_authorization.${field} is not accepted; raw payment credentials must never appear.`);
-      }
+      if (!PAYMENT_FIELDS.has(field)) return unknownCritical("payment_authorization", field);
     }
     const token = payment.token_reference;
     if (typeof token !== "string" || !token || token.length > 256 || /^[0-9][0-9 -]{11,}[0-9]$/.test(token)) {
       return problem(403, "policy", "data_overcollection", "token_reference must be an opaque provider token, never a card/account number.");
     }
+    // status is a claim only: it must claim "authorized"; the business
+    // records authoritative state (voided/captured) itself.
     if (!PAYMENT_METHODS.has(payment.method) || payment.status !== "authorized" ||
         typeof payment.authorization_id !== "string" || !payment.authorization_id ||
-        !hashesEqual(payment.commitment_hash, quote.commitment_hash) ||
-        !isMoney(payment.amount_cap) || payment.amount_cap.currency !== price.currency ||
-        payment.amount_cap.amount_minor < price.amount_minor) {
+        !hashesEqual(payment.commitment_hash, quote.commitment_hash)) {
       return problem(402, "payment", "payment_authorization_invalid",
-        "Payment authorization must be authorized, bound to the commitment hash, with a cap >= quote price.");
+        "Payment authorization must claim authorized status and be bound to the commitment hash.");
+    }
+    const capKeysIssue = closedKeysIssue(payment.amount_cap,
+      ["amount_minor", "currency"], "payment_authorization.amount_cap");
+    if (capKeysIssue) return capKeysIssue;
+    if (!moneyEqual(payment.amount_cap, cap)) {
+      return problem(402, "payment", "cap_mismatch",
+        "payment_authorization.amount_cap must exactly equal the quote payment amount_cap (amount and currency).");
+    }
+    const validUntil = Date.parse(payment.valid_until ?? "");
+    if (!PAYMENT_PURPOSES.has(payment.purpose) ||
+        Number.isNaN(validUntil) || validUntil <= now ||
+        validUntil > expiresAt || validUntil > Date.parse(quote.expires_at)) {
+      return problem(402, "payment", "payment_authorization_invalid",
+        "payment_authorization.purpose must be full_payment|deposit|hold|no_show_fee|subscription and valid_until must be in the future, no later than the approval and quote expiries.");
+    }
+    if (payment.quote_id !== undefined && payment.quote_id !== quote.quote_id) {
+      return problem(402, "payment", "payment_authorization_invalid",
+        "payment_authorization.quote_id must equal the quote_id when present.");
+    }
+    if (payment.business !== undefined) {
+      const issue = businessRefIssue(payment.business,
+        quote.business?.domain,
+        "payment_authorization.business",
+        problem(402, "payment", "payment_authorization_invalid",
+          "payment_authorization.business.domain must equal the quote business domain when present."));
+      if (issue) return issue;
+    }
+    if (payment.payer !== undefined) {
+      const payerIssue = closedKeysIssue(payment.payer,
+        ["pseudonymous_id", "platform"], "payment_authorization.payer");
+      if (payerIssue) return payerIssue;
+      if (!isPlainObject(payment.payer) ||
+          payment.payer.pseudonymous_id !== approver.pseudonymous_id ||
+          (payment.payer.platform !== undefined &&
+            payment.payer.platform !== approver.platform)) {
+        return problem(402, "payment", "payment_authorization_invalid",
+          "payment_authorization.payer must match the approver when present.");
+      }
+    }
+    if (payment.mandate_ref !== undefined) {
+      const mandateIssue = closedKeysIssue(payment.mandate_ref,
+        ["type", "mandate_id", "mandate_hash"], "payment_authorization.mandate_ref");
+      if (mandateIssue) return mandateIssue;
+      const mandate = payment.mandate_ref;
+      const mandateHashIssue = isPlainObject(mandate)
+        ? closedKeysIssue(mandate.mandate_hash, ["algorithm", "value"],
+            "payment_authorization.mandate_ref.mandate_hash")
+        : null;
+      if (mandateHashIssue) return mandateHashIssue;
+      const mandateHash = isPlainObject(mandate) && isPlainObject(mandate.mandate_hash)
+        ? mandate.mandate_hash : undefined;
+      if (!isPlainObject(mandate) ||
+          typeof mandate.type !== "string" || !mandate.type ||
+          typeof mandate.mandate_id !== "string" || !mandate.mandate_id ||
+          mandateHash?.algorithm !== "sha-256" ||
+          typeof mandateHash.value !== "string" || !/^[a-f0-9]{64}$/.test(mandateHash.value)) {
+        return problem(402, "payment", "payment_authorization_invalid",
+          "payment_authorization.mandate_ref must be {type, mandate_id, mandate_hash:{algorithm:'sha-256',value}} with non-empty string type/mandate_id.");
+      }
     }
   }
-  return null;
+  const signerIssue = signerAuthorityIssue(body, approver.platform, approvedAt);
+  if (signerIssue) return signerIssue;
+  const mandateProblem = mandateIssue(body, quote, approver, cap, consented);
+  if (mandateProblem) return mandateProblem;
+  // Standing-grant enforcement (when grant_id is named on either side)
+  // plus voided-authorization reuse, which applies with or without one.
+  return validateGrantForApproval(t, body, quote);
 }
+
 function requireAdmin(req, res) {
   if (!ADMIN_TOKEN) return true;
   if (req.headers["x-admin-token"] === ADMIN_TOKEN) return true;
@@ -2651,6 +5020,37 @@ function requireActiveTenant(res, domain) {
 }
 
 // --------------------------------------------------------------- discovery
+
+// --- Cycle-4 versioning: signed instances + capability semantics hash -----
+function protocolVersionIssue(body) {
+  if (body.protocol_version !== undefined && body.protocol_version !== PROTOCOL_VERSION)
+    return problem(400, "validation", "unsupported_version",
+      `protocol_version ${String(body.protocol_version)} is not supported; this business speaks ${PROTOCOL_VERSION}.`);
+  return null;
+}
+const CAPABILITY_SEMANTIC_FIELDS = [
+  "capability_id", "version", "action_type", "business", "input_schema",
+  "output_schema", "pricing", "commitment", "approval_requirement",
+  "data_required", "idempotency", "scopes", "vertical_profiles",
+  "error_codes", "deprecated", "deprecation_date",
+];
+function capabilityHash(capability) {
+  const projection = Object.fromEntries(
+    CAPABILITY_SEMANTIC_FIELDS.filter((k) => capability[k] !== undefined)
+      .map((k) => [k, capability[k]]));
+  return sha256Hash(projection);
+}
+function capabilityBinding(t, capabilityId) {
+  const cap = capabilities(t).capabilities.find((c) => c.capability_id === capabilityId);
+  return { capability_version: String(cap?.version ?? "1.0.0"),
+    capability_hash: cap?.capability_hash ?? capabilityHash(cap ?? {}) };
+}
+function discoveryCapabilities(t) {
+  return capabilities(t).capabilities.map((c) => ({
+    capability_id: c.capability_id, version: c.version, capability_hash: c.capability_hash,
+  }));
+}
+
 function discoveryDoc(t) {
   const origin = brandOrigin(t);
   return signDoc(t, {
@@ -2669,7 +5069,10 @@ function discoveryDoc(t) {
       conversation: `${origin}/bap/actions/support`,
       events: `${origin}/bap/events`,
       webhooks: `${origin}/bap/events/subscriptions`,
+      grants: `${origin}/bap/grants`,
+      openapi: `${origin}/bap/openapi.json`,
     },
+    capabilities: discoveryCapabilities(t),
     supported_action_types: ["search", "order", "cancel", "support"],
     vertical_profiles: t.vertical_profiles,
     conformance_level: "L4",
@@ -2679,7 +5082,9 @@ function discoveryDoc(t) {
       terms_url: `${origin}/terms`,
       retention_days: 365,
       event_retention_days: EVENT_RETENTION_DAYS,
-      rate_limits: { requests_per_minute: 120, burst: 20 },
+      authenticated_reads: REQUIRE_AUTHENTICATED_READS,
+      signer_authority_required: REQUIRE_SIGNER_AUTHORITY,
+      rate_limits: { requests_per_minute: RATE_LIMITS.quote.limit, burst: RATE_LIMITS.quote.burst },
     },
     // Only claim what was actually proven. Dev-mode/legacy tenants get an
     // empty list rather than a gateway-asserted domain_control claim.
@@ -2693,11 +5098,13 @@ function discoveryDoc(t) {
       : [],
     human_fallback: { url: `${origin}/`, support_email: t.support_email },
     scopes_supported: [
+      { id: "orders.read", change: "read", reversibility: "fully_reversible", personal_data: "pseudonymous" },
       { id: "orders.create", change: "write", reversibility: "reversible_with_fee", personal_data: "contact" },
       { id: "orders.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" },
       { id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" },
       { id: "events.read", change: "read", reversibility: "fully_reversible", personal_data: "pseudonymous" },
       { id: "receipts.read", change: "read", reversibility: "fully_reversible", personal_data: "pseudonymous" },
+      { id: "payments.authorize", change: "write", reversibility: "time_limited", personal_data: "sensitive" },
     ],
     extensions_supported: [{ id: "org.businessagentprotocol.reference", version: "1", required: false }],
     graceful_gaps: t.graceful_gaps ?? {
@@ -2738,7 +5145,7 @@ const DATA_REQUIRED_ORDER = [
   { field: "contact.email", purpose: "Shipping notifications, if the user consents", required: false, retention_days: 365 },
 ];
 
-function capabilities(t) {
+function capabilityDefinitions(t) {
   const base = (id, actionType, title, description) => ({
     capability_id: id,
     version: "1.0.0",
@@ -2751,7 +5158,7 @@ function capabilities(t) {
       order: [{ id: "orders.create", change: "write", reversibility: "reversible_with_fee", personal_data: "contact" }],
       cancel: [{ id: "orders.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" }],
       support: [{ id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" }] })[actionType] ?? [],
-    rate_limits: { requests_per_minute: 120, burst: 20 },
+    rate_limits: { requests_per_minute: RATE_LIMITS.quote.limit, burst: RATE_LIMITS.quote.burst },
     sla: { response_time_ms_p95: 2000, availability_percent: 99 },
   });
   const firstSku = t.catalog.find((p) => p.inventory > 0)?.sku ?? t.catalog[0]?.sku;
@@ -2784,7 +5191,7 @@ function capabilities(t) {
           properties: { order_reference: { type: "string" }, estimated_ship_date: { type: "string", format: "date" } },
         },
         pricing: { model: "quoted", currency: t.currency, notes: "Catalog price + shipping + tax, fixed exactly in the signed quote." },
-        commitment: { binding_quote: true, hold_duration_seconds: QUOTE_TTL_MS / 1000, cancellation_policy: t.cancellation_policy },
+        commitment: { binding_quote: true, hold_duration_seconds: Math.round(QUOTE_TTL_MS / 1000), cancellation_policy: t.cancellation_policy },
         approval_requirement: "user_approval",
         data_required: DATA_REQUIRED_ORDER,
         idempotency: { required: true, key_ttl_seconds: 86400 },
@@ -2874,6 +5281,28 @@ function capabilities(t) {
       },
     ],
   };
+}
+
+function capabilities(t) {
+  return { capabilities: capabilityDefinitions(t).capabilities
+    .map((c) => ({ ...c, capability_hash: capabilityHash(c) })) };
+}
+
+/**
+ * Live OpenAPI document from this tenant's actual capabilities(); base =
+ * brand origin (canonical deployment), so paths stay /bap/... regardless
+ * of the /brands/:domain routing prefix used to fetch it here. Tenant
+ * isolation is structural: caps come only from capabilities(t).
+ */
+function openApiDoc(t) {
+  const caps = capabilities(t).capabilities;
+  const origin = brandOrigin(t);
+  return buildOpenApi(null, caps, {
+    base: origin,
+    ep: { openapi: `${origin}/bap/openapi.json` },
+    displayName: t.name,
+    capHashes: new Map(caps.map((c) => [c.capability_id, c.capability_hash])),
+  });
 }
 
 // ------------------------------------------------------------------- admin
@@ -3076,6 +5505,10 @@ async function handleCreateDomainChallenge(req, res) {
     return fail(res, 409, "validation", "domain_already_verified",
       `${domain} already has current domain-control proof on this gateway.`);
   }
+  sweepState();
+  if (domainChallenges.size >= MAX_DOMAIN_CHALLENGES) {
+    return stateCapacityExceeded(res, "domain_challenges", MAX_DOMAIN_CHALLENGES);
+  }
   const now = new Date();
   const token = `bap_dcv_${randomBytes(32).toString("base64url")}`;
   const challenge = {
@@ -3108,7 +5541,11 @@ async function handleCreateDomainChallenge(req, res) {
 
 async function handleVerifyDomainChallenge(req, res, challengeId) {
   if (!requireAdmin(req, res)) return;
-  await readJson(req).catch(() => ({})); // body optional; drain if present
+  await readJson(req).catch((err) => { // body optional; drain if present
+    if (err instanceof RequestError &&
+        (err.code === "cross_origin_request" || err.code === "unsupported_content_type")) throw err;
+    return {};
+  });
   const challenge = domainChallenges.get(challengeId);
   if (!challenge) {
     return fail(res, 404, "validation", "unknown_domain_challenge",
@@ -3308,6 +5745,7 @@ function tenantSummary(t) {
     endpoints: {
       capabilities: `${brandOrigin(t)}/bap/capabilities`,
       actions: `${brandOrigin(t)}/bap/actions`,
+      openapi: `${brandOrigin(t)}/bap/openapi.json`,
     },
     delegated_key: { key_id: activeKey(t).key_id, algorithm: "Ed25519", public_key: activeKey(t).public_key },
     signing_keys: publicSigningKeys(t.keys),
@@ -3343,6 +5781,10 @@ async function handleOnboard(req, res) {
         "webhook_url failed outbound-callback validation.",
         [{ field: "webhook_url", code: err.code ?? "invalid_url", issue: err.message }]);
     }
+  }
+  sweepState();
+  if (tenants.size >= MAX_TENANTS) {
+    return stateCapacityExceeded(res, "tenants", MAX_TENANTS);
   }
   const proof = domainControlForOnboard(body, domain, res);
   if (!proof) return;
@@ -3458,10 +5900,14 @@ async function handleSearch(t, req, res) {
 
 async function handleQuote(t, req, res) {
   const body = await readJson(req);
+  const quoteVersionIssue = protocolVersionIssue(body);
+  if (quoteVersionIssue) return fail(res, quoteVersionIssue.status, quoteVersionIssue.category, quoteVersionIssue.code, quoteVersionIssue.message);
   if (body.capability_id !== "product.order") {
     return fail(res, 400, "validation", "unknown_capability", `Unknown capability: ${String(body.capability_id)}`);
   }
   const params = body.parameters ?? {};
+  const quoteCanonicalIssue = canonicalSafeIssue(params);
+  if (quoteCanonicalIssue) return fail(res, quoteCanonicalIssue.status, quoteCanonicalIssue.category, quoteCanonicalIssue.code, quoteCanonicalIssue.message);
   if (!isPlainObject(params)) return fail(res, 400, "validation", "invalid_parameters", "parameters must be an object.");
   for (const field of Object.keys(params)) {
     if (!["items", "shipping_region", "shipping_method", "payment_plan"].includes(field)) {
@@ -3472,7 +5918,10 @@ async function handleQuote(t, req, res) {
       (typeof params.shipping_region !== "string" || !/^[A-Za-z]{2}$/.test(params.shipping_region))) {
     return fail(res, 400, "validation", "invalid_shipping_region", "shipping_region must be a 2-letter region code.");
   }
-  if (params.shipping_method !== undefined && t.shipping_minor[params.shipping_method] === undefined) {
+  // Object.hasOwn: inherited names ("constructor", "toString", "__proto__")
+  // are not shipping methods — a bare lookup would find them defined.
+  if (params.shipping_method !== undefined &&
+      !(typeof params.shipping_method === "string" && Object.hasOwn(t.shipping_minor, params.shipping_method))) {
     return fail(res, 400, "validation", "invalid_shipping_method", "shipping_method must be standard, expedited, or local_pickup.");
   }
   if (params.payment_plan !== undefined && !["full", "deposit"].includes(params.payment_plan)) {
@@ -3516,8 +5965,27 @@ async function handleQuote(t, req, res) {
         { sku, requested: quantity, available });
     }
   }
+  // Cycle-4 quote-hold farming caps (live holds per IP + per tenant + total).
+  sweepState();
+  const ip = clientIp(req);
+  let liveQuotes = 0, liveQuotesForIp = 0;
+  for (const q of t.quotes.values()) {
+    if (q.executed || Date.parse(q.expires_at) <= Date.now()) continue;
+    liveQuotes++;
+    if (quoteOwnerIp.get(`${t.domain}:${q.quote_id}`) === ip) liveQuotesForIp++;
+  }
+  if (liveQuotesForIp >= MAX_LIVE_QUOTES_PER_IP) {
+    return stateCapacityExceeded(res, "live_quotes_per_ip", MAX_LIVE_QUOTES_PER_IP);
+  }
+  if (liveQuotes >= MAX_LIVE_QUOTES) {
+    return stateCapacityExceeded(res, "live_quotes", MAX_LIVE_QUOTES);
+  }
+  if (t.quotes.size >= STATE_CAPS.quotes) {
+    return stateCapacityExceeded(res, "quotes", STATE_CAPS.quotes);
+  }
   const shippingRegion = String(params.shipping_region ?? "CA").toUpperCase();
-  const shippingMethod = t.shipping_minor[params.shipping_method] !== undefined ? params.shipping_method : "standard";
+  const shippingMethod = typeof params.shipping_method === "string" && Object.hasOwn(t.shipping_minor, params.shipping_method)
+    ? params.shipping_method : "standard";
   const paymentPlan = params.payment_plan === "deposit" ? "deposit" : "full";
 
   const lineItems = items.map(({ sku, quantity }) => {
@@ -3528,7 +5996,7 @@ async function handleQuote(t, req, res) {
   const shipping = shippingMethod === "standard" && subtotal >= t.free_shipping_threshold_minor
     ? 0
     : t.shipping_minor[shippingMethod];
-  const taxBps = TAX_BPS[shippingRegion] ?? DEFAULT_TAX_BPS;
+  const taxBps = Object.hasOwn(TAX_BPS, shippingRegion) ? TAX_BPS[shippingRegion] : DEFAULT_TAX_BPS;
   const tax = Math.round((subtotal * taxBps) / 10000);
   lineItems.push({
     description: shipping === 0 && shippingMethod === "standard"
@@ -3544,8 +6012,10 @@ async function handleQuote(t, req, res) {
   const depositDue = paymentPlan === "deposit" ? Math.round(total * 0.3) : total;
   const now = Date.now();
   const quote = {
+    protocol_version: PROTOCOL_VERSION,
     quote_id: randomUUID(),
     capability_id: "product.order",
+    ...capabilityBinding(t, "product.order"),
     business: businessRef(t),
     status: "quoted",
     issued_at: new Date(now).toISOString(),
@@ -3593,6 +6063,7 @@ async function handleQuote(t, req, res) {
     type: "quote_issued", domain: t.domain, recorded_at: new Date().toISOString(), quote: signed,
   });
   t.quotes.set(signed.quote_id, signed);
+  quoteOwnerIp.set(`${t.domain}:${signed.quote_id}`, ip);
   send(res, 200, signed);
 }
 
@@ -3600,7 +6071,14 @@ async function handleApprove(t, req, res) {
   const body = await readJson(req);
   const quote = t.quotes.get(String(body.quote_id));
   if (!quote) return fail(res, 404, "validation", "unknown_quote", "quote_id not found for this brand.");
-  if (Date.parse(quote.expires_at) < Date.now()) return fail(res, 410, "consent", "quote_expired", "Quote has expired; request a new quote.");
+  if (Date.parse(quote.expires_at) < Date.now()) {
+    emitQuoteExpired(t, quote); // first touch after lapse emits exactly once
+    return fail(res, 410, "consent", "quote_expired", "Quote has expired; request a new quote.");
+  }
+  if (quote.approval_requirement === "none") {
+    return fail(res, 403, "consent", "silent_commitment_forbidden",
+      "Quote approval_requirement is none: non-committing quotes cannot be approved or executed.");
+  }
   if (body.capability_id !== "product.order") {
     return fail(res, 400, "validation", "unknown_capability", `Unknown capability: ${String(body.capability_id)}`);
   }
@@ -3618,6 +6096,11 @@ async function handleApprove(t, req, res) {
     !verifyDoc(body, agentKey.public_key)
   ) {
     return fail(res, 403, "consent", "invalid_approval_signature", "Approval signature does not verify against the agent signing key.");
+  }
+  if (agentRateLimited(res, agentKey.public_key)) return;
+  sweepState();
+  if (t.approvals.size >= STATE_CAPS.approvals) {
+    return stateCapacityExceeded(res, "approvals", STATE_CAPS.approvals);
   }
   persistState({
     type: "approval_recorded", domain: t.domain, recorded_at: new Date().toISOString(), approval: body,
@@ -3645,20 +6128,93 @@ async function handleExecute(t, req, res) {
   }
   const quote = t.quotes.get(String(body.quote_id));
   if (!quote) return fail(res, 404, "validation", "unknown_quote", "quote_id not found for this brand.");
+  if (quote.approval_requirement === "none") {
+    return fail(res, 403, "consent", "silent_commitment_forbidden",
+      "Quote approval_requirement is none: non-committing quotes cannot be approved or executed.");
+  }
+  // An approval invalidated by a grant revocation can never execute; say
+  // so plainly before consumed/expiry checks (idempotent replay of an
+  // already-executed approval returned its receipt above). This matters
+  // when a fresh approval later executed the same quote: the invalidated
+  // approval's verdict is still approval_invalidated, not already_used.
+  const earlyApproval = t.approvals.get(String(body.approval_id));
+  if (earlyApproval && earlyApproval.quote_id === quote.quote_id &&
+      t.invalidatedApprovals.has(String(earlyApproval.approval_id))) {
+    return fail(res, 403, "consent", "approval_invalidated",
+      "This approval was invalidated by a grant revocation and can no longer execute.");
+  }
   // Single-use enforcement: executed quote / consumed approval can never
   // execute again, even after cancellation restocks the inventory.
   if (quote.executed || t.consumedApprovals.has(String(body.approval_id))) {
     return fail(res, 409, "consent", "approval_already_used", "This quote/approval was already executed; approvals are single-use.");
   }
-  if (Date.parse(quote.expires_at) < Date.now()) return fail(res, 410, "consent", "quote_expired", "Quote has expired; request a new quote.");
+  if (Date.parse(quote.expires_at) < Date.now()) {
+    emitQuoteExpired(t, quote); // first touch after lapse emits exactly once
+    return fail(res, 410, "consent", "quote_expired", "Quote has expired; request a new quote.");
+  }
   const approval = t.approvals.get(String(body.approval_id));
   if (!approval || approval.quote_id !== quote.quote_id || !hashesEqual(approval.commitment_hash, quote.commitment_hash)) {
     return fail(res, 403, "consent", "approval_mismatch", "A valid approval bound to this quote's commitment hash is required.");
   }
+  // Grant re-check at execute: revocation invalidates pending bound
+  // approvals and voids their payment authorizations; expiry between
+  // approve and execute also stops execution. (Idempotent replay of an
+  // already-executed order returned above, before any of this.)
+  if (t.invalidatedApprovals.has(String(approval.approval_id))) {
+    return fail(res, 403, "consent", "approval_invalidated",
+      "This approval was invalidated by a grant revocation and can no longer execute.");
+  }
+  sweepState();
+  if (t.receipts.size >= STATE_CAPS.receipts) {
+    return stateCapacityExceeded(res, "receipts", STATE_CAPS.receipts);
+  }
+  if (quote.approval_requirement === "strong_approval" &&
+      !["biometric", "passkey"].includes(approval.approval_method)) {
+    return fail(res, 403, "consent", "strong_approval_required",
+      "Quote requires strong_approval: approval_method must be biometric or passkey.");
+  }
+  const boundGrantId = approvalGrantId(approval);
+  if (boundGrantId) {
+    // Full grant re-check at execute (active, identity, key, scopes, data
+    // fields, effective cap vs remaining excluding this approval's own
+    // reservation): consent may have been revoked/exhausted since approval.
+    const issue = validateGrantForApproval(t, approval, quote, String(approval.approval_id));
+    if (issue) return fail(res, issue.status, issue.category, issue.code, issue.message);
+  }
+  if (approval.payment_authorization?.authorization_id &&
+      t.voidedPaymentAuthorizations.has(String(approval.payment_authorization.authorization_id))) {
+    return fail(res, 402, "payment", "payment_authorization_voided",
+      "This payment authorization was voided by a grant revocation.");
+  }
   const payment = approval.payment_authorization ?? {};
-  const cap = payment.amount_cap;
-  if (!hashesEqual(payment.commitment_hash, quote.commitment_hash) || !cap || cap.currency !== t.currency || cap.amount_minor < quote.price.amount_minor) {
-    return fail(res, 402, "payment", "payment_authorization_invalid", "Payment authorization must be bound to the commitment hash with a cap >= quote total.");
+  // Cap equality re-checked at execute (legacy/crafted approvals included):
+  // canonical cap = quote payment amount_cap; scope and payment caps must
+  // equal it exactly, and the approval must name this business.
+  const cap = canonicalCap(quote);
+  if (!cap || cap.currency !== quote.price.currency || cap.amount_minor < quote.price.amount_minor) {
+    return fail(res, 403, "consent", "cap_mismatch",
+      "Quote payment amount_cap must be in the price currency and at least the quote price.");
+  }
+  const businessIssue = businessRefIssue(approval.business, quote.business?.domain, "business",
+    problem(403, "consent", "business_mismatch",
+      "approval.business.domain must equal the quote business domain."));
+  if (businessIssue) return fail(res, businessIssue.status, businessIssue.category, businessIssue.code, businessIssue.message);
+  if (!moneyEqual(approval.scope?.max_amount, cap)) {
+    return fail(res, 403, "consent", "cap_mismatch",
+      "scope.max_amount must exactly equal the quote payment amount_cap (amount and currency).");
+  }
+  if (!hashesEqual(payment.commitment_hash, quote.commitment_hash) ||
+      payment.status !== "authorized" ||
+      !PAYMENT_PURPOSES.has(payment.purpose) ||
+      !(Date.parse(payment.valid_until ?? "") > Date.now()) ||
+      Date.parse(payment.valid_until ?? "") > Date.parse(approval.expires_at) ||
+      Date.parse(payment.valid_until ?? "") > Date.parse(quote.expires_at)) {
+    return fail(res, 402, "payment", "payment_authorization_invalid",
+      "Payment authorization must claim authorized status, be bound to the commitment hash, and carry a valid purpose/valid_until.");
+  }
+  if (!moneyEqual(payment.amount_cap, cap)) {
+    return fail(res, 402, "payment", "cap_mismatch",
+      "payment_authorization.amount_cap must exactly equal the quote payment amount_cap (amount and currency).");
   }
   // Stage every mutation; nothing in t changes until the execution record
   // (receipt/order/idempotency/events/order counter/inventory/webhook
@@ -3672,9 +6228,12 @@ async function handleExecute(t, req, res) {
   const executedAt = new Date();
   const estimatedShipDate = new Date(executedAt.getTime() + 2 * 86400_000).toISOString().slice(0, 10);
   const receipt = signDoc(t, {
+    protocol_version: PROTOCOL_VERSION,
     receipt_id: receiptId,
     quote_id: quote.quote_id,
     approval_id: approval.approval_id,
+    ...(typeof payment.authorization_id === "string" && payment.authorization_id
+      ? { payment_authorization_id: payment.authorization_id } : {}),
     capability_id: "product.order",
     business: businessRef(t),
     commitment_hash: quote.commitment_hash,
@@ -3715,6 +6274,7 @@ async function handleExecute(t, req, res) {
     ["quote.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { price: quote.price }],
     ["approval.recorded", { quote_id: quote.quote_id, receipt_id: receiptId }, { approval_id: approval.approval_id }],
     ["execution.completed", { quote_id: quote.quote_id, receipt_id: receiptId }, { status: "processing", order_reference: orderReference }],
+    ["payment.captured", { quote_id: quote.quote_id, receipt_id: receiptId }, { amount: charged, payment_ref: String(payment.authorization_id ?? "") }],
     ["receipt.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { receipt_id: receiptId, status: "completed" }],
   ]);
   const webhookEntry = makeOrderWebhookEntry(t, "order.created", {
@@ -3767,14 +6327,31 @@ async function handleCancel(t, req, res) {
     return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found for this brand.");
   }
   const existing = t.cancellations.get(receipt.receipt_id);
-  if (existing) return send(res, 200, existing);
+  const ownership = receiptOwnershipIssue(t, body, receipt, "cancel", !!existing);
+  if (ownership.issue) {
+    return fail(res, ownership.issue.status, ownership.issue.category, ownership.issue.code, ownership.issue.message);
+  }
+  if (existing) {
+    if (ownership.nonceKey) {
+      (t.receiptRequestNonces ??= new Map()).set(ownership.nonceKey,
+        { action: "cancel", receipt_id: String(receipt.receipt_id) });
+    }
+    return send(res, 200, existing);
+  }
   const order = t.orders.get(receipt.receipt_id);
   // Stage restock/status change until the cancellation record is durable.
   const executedAt = new Date();
+  const cancelApproval = t.approvals.get(String(receipt.approval_id));
+  const cancelPaymentAuthId =
+    typeof cancelApproval?.payment_authorization?.authorization_id === "string"
+      ? cancelApproval.payment_authorization.authorization_id
+      : (typeof receipt.payment_authorization_id === "string" ? receipt.payment_authorization_id : undefined);
   const cancellation = signDoc(t, {
+    protocol_version: PROTOCOL_VERSION,
     receipt_id: randomUUID(),
     quote_id: receipt.quote_id,
     approval_id: receipt.approval_id,
+    ...(cancelPaymentAuthId ? { payment_authorization_id: cancelPaymentAuthId } : {}),
     capability_id: "product.order",
     business: businessRef(t),
     commitment_hash: receipt.commitment_hash,
@@ -3817,6 +6394,10 @@ async function handleCancel(t, req, res) {
   order.status = "cancelled";
   t.cancellations.set(receipt.receipt_id, cancellation);
   t.receipts.set(cancellation.receipt_id, cancellation);
+  if (ownership.nonceKey) {
+    (t.receiptRequestNonces ??= new Map()).set(ownership.nonceKey,
+      { action: "cancel", receipt_id: String(receipt.receipt_id) });
+  }
   applyEvents(t, receipt.receipt_id, events);
   t.webhookLog.push(webhookEntry);
   startOrderWebhookDelivery(t, webhookEntry);
@@ -3830,11 +6411,23 @@ async function handleDispute(t, req, res) {
   if (typeof body.receipt_id !== "string" || !body.receipt_id) {
     return fail(res, 400, "validation", "missing_receipt_id", "receipt_id is required.");
   }
+  if (body.idempotency_key !== undefined &&
+      (typeof body.idempotency_key !== "string" || !IDEMPOTENCY_KEY_RE.test(body.idempotency_key))) {
+    return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
+  }
   const receipt = t.receipts.get(String(body.receipt_id));
   if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found for this brand.");
   const quote = t.quotes.get(String(receipt.quote_id));
   const approval = t.approvals.get(String(receipt.approval_id));
   if (!quote || !approval) return fail(res, 404, "validation", "unknown_receipt", "Evidence for receipt_id not found.");
+  const ownership = receiptOwnershipIssue(t, body, receipt, "dispute");
+  if (ownership.issue) {
+    return fail(res, ownership.issue.status, ownership.issue.category, ownership.issue.code, ownership.issue.message);
+  }
+  if (ownership.nonceKey) {
+    (t.receiptRequestNonces ??= new Map()).set(ownership.nonceKey,
+      { action: "dispute", receipt_id: String(receipt.receipt_id) });
+  }
   const { executed: _held, ...quoteEvidence } = quote;
   const discovery = discoveryDoc(t);
   send(res, 201, {
@@ -3857,6 +6450,8 @@ async function handleDispute(t, req, res) {
       quote: quoteEvidence,
       approval,
       receipt,
+      ...(isPlainObject(approval.payment_authorization)
+        ? { payment_authorization: approval.payment_authorization } : {}),
       lifecycle_events: t.eventsByReceipt.get(receipt.receipt_id) ?? [],
       payment_references: [String(receipt.references?.payment_reference ?? "")].filter(Boolean),
     },
@@ -3905,11 +6500,201 @@ and transact via the Business Agent Protocol — no marketplace in between.</p>
 }
 
 // ------------------------------------------------------------------ routes
+// --- Cycle-4 state eviction ----------------------------------------------
+// TTL sweep over every unbounded map (per tenant + gateway-global).
+// Invariants (same as reference/seller): live commitments never evict;
+// receipts/idempotency retained RECEIPT_RETENTION_MS then go together;
+// nonces die with their record only after replay usefulness ends;
+// terminal deliveries/webhook entries past event retention go, pending
+// never; domain challenges evict once expired/consumed past retention.
+// Tenants themselves are never evicted (cap refuses new onboarding).
+// In-memory only; JSONL bounded by BAP_STATE_MAX_BYTES, replay re-sweeps,
+// and cycle-5 snapshot compaction folds the swept state into the next
+// snapshot (per-tenant eventSequence is carried explicitly).
+let lastSweepAt = 0;
+/**
+ * quote.expired (EVENTS §3): a quote that lapses unexecuted emits exactly
+ * once — by the expiry sweep or on first approve/execute touch after
+ * expires_at, whichever comes first. The persisted quote_expired record
+ * (and its in-memory eventsByQuote entry) is the emitted marker, so a
+ * restart never re-emits and a quote that lapses while the gateway is
+ * down is emitted once by the startup sweep. occurred_at is the lapse
+ * instant. A failed append emits nothing and is retried on the next
+ * sweep; it never fails the touching request.
+ */
+function emitQuoteExpired(t, quote) {
+  if (!quote || quote.executed || t.eventsByQuote.has(quote.quote_id)) return false;
+  if (!(Date.parse(quote.expires_at) <= Date.now())) return false;
+  const event = buildSubjectEvent(t, "quote.expired",
+    { quote_id: quote.quote_id, capability_id: quote.capability_id },
+    { quote_id: quote.quote_id, expired_at: quote.expires_at },
+    [], t.eventSequence, quote.expires_at);
+  try {
+    persistState({
+      type: "quote_expired", domain: t.domain,
+      recorded_at: new Date().toISOString(), quote_id: quote.quote_id, event,
+    });
+  } catch (err) {
+    console.error(`[gateway] WARNING: failed to persist quote.expired for ${t.domain}/${quote.quote_id}: ${err.message}`);
+    return false;
+  }
+  commitSubjectEvents(t, t.eventsByQuote, quote.quote_id, [event]);
+  enqueueEventSubscriptionDeliveries(t, [event]);
+  return true;
+}
+function emitExpiredQuotes(t, now = Date.now()) {
+  for (const quote of t.quotes.values()) {
+    if (!quote.executed && Date.parse(quote.expires_at) <= now) emitQuoteExpired(t, quote);
+  }
+}
+function sweepTenantState(t, now) {
+  emitExpiredQuotes(t, now); // before any quote eviction below
+  for (const [receiptId, receipt] of t.receipts) {
+    const issuedMs = Date.parse(String(receipt.issued_at ?? receipt.executed_at ?? ""));
+    if (!Number.isFinite(issuedMs) || now - issuedMs <= RECEIPT_RETENTION_MS) continue;
+    t.receipts.delete(receiptId);
+    t.orders.delete(receiptId);
+    t.cancellations.delete(receiptId);
+    t.eventsByReceipt.delete(receiptId);
+    for (const [key, entry] of t.idempotency) {
+      if (entry.receipt_id === receiptId) t.idempotency.delete(key);
+    }
+  }
+  const receiptApprovalIds = new Set(
+    [...t.receipts.values()].map((r) => String(r.approval_id)));
+  for (const [approvalId, approval] of t.approvals) {
+    const expiresMs = Date.parse(String(approval.expires_at));
+    const consumed = t.consumedApprovals.has(approvalId);
+    const receiptGone = consumed && !receiptApprovalIds.has(approvalId);
+    if (!receiptGone && (consumed || !Number.isFinite(expiresMs) ||
+        now - expiresMs <= APPROVAL_RETENTION_MS)) continue;
+    t.approvals.delete(approvalId);
+    t.approvalNonces.delete(String(approval.nonce));
+    if (t.approvalByQuote.get(String(approval.quote_id)) === approvalId) {
+      t.approvalByQuote.delete(String(approval.quote_id));
+    }
+    t.consumedApprovals.delete(approvalId);
+    t.invalidatedApprovals.delete(approvalId);
+    const payment = isPlainObject(approval.payment_authorization)
+      ? approval.payment_authorization : undefined;
+    if (typeof payment?.authorization_id === "string") {
+      t.voidedPaymentAuthorizations.delete(payment.authorization_id);
+    }
+  }
+  for (const [quoteId, quote] of t.quotes) {
+    const expiresMs = Date.parse(String(quote.expires_at));
+    if (!Number.isFinite(expiresMs) || now - expiresMs <= QUOTE_RETENTION_MS) continue;
+    if (t.approvalByQuote.has(quoteId)) continue;
+    t.quotes.delete(quoteId);
+    quoteOwnerIp.delete(`${t.domain}:${quoteId}`);
+  }
+  for (const [subId, sub] of t.subscriptions) {
+    const expired = Date.parse(sub.expires_at) <= now;
+    const terminal = sub.status === "deleted" || sub.status === "challenge_failed" || expired;
+    if (!terminal) continue;
+    const sinceMs = sub.status === "active" || sub.status === "pending"
+      ? Date.parse(sub.expires_at)
+      : Date.parse(sub.deleted_at ?? sub.challenge_failed_at ?? sub.created_at);
+    if (!Number.isFinite(sinceMs) || now - sinceMs <= SUBSCRIPTION_RETENTION_MS) continue;
+    t.subscriptions.delete(subId);
+    cancelSubscriptionDeliveryTimers(t, subId);
+    for (const [key, entry] of t.deliveries) {
+      if (entry.subscription_id === subId && entry.status !== "pending") {
+        t.deliveries.delete(key);
+      }
+    }
+  }
+  if (EVENT_RETENTION_MS > 0) {
+    for (const [key, entry] of t.deliveries) {
+      if (entry.status === "pending") continue;
+      const updatedMs = Date.parse(entry.delivered_at ?? entry.dead_lettered_at ??
+        entry.last_attempt_at ?? entry.created_at);
+      if (Number.isFinite(updatedMs) && now - updatedMs > EVENT_RETENTION_MS) {
+        t.deliveries.delete(key);
+      }
+    }
+    // Brand webhook log: terminal/logged entries past retention go;
+    // pending (awaiting retry/redrive) never.
+    t.webhookLog = t.webhookLog.filter((entry) => {
+      if (entry.status === "pending") return true;
+      const atMs = Date.parse(entry.occurred_at);
+      return !Number.isFinite(atMs) || now - atMs <= EVENT_RETENTION_MS;
+    });
+    // Quote/subscription/business-subject events past retention, once
+    // their subject record is gone or terminal.
+    for (const [quoteId, events] of t.eventsByQuote) {
+      const quote = t.quotes.get(quoteId);
+      if (quote && !quote.executed) continue;
+      if (events.every((e) => now - Date.parse(e.occurred_at) > EVENT_RETENTION_MS)) {
+        t.eventsByQuote.delete(quoteId);
+      }
+    }
+    for (const [subId, events] of t.eventsBySubscription) {
+      const sub = t.subscriptions.get(subId);
+      if (sub && sub.status !== "deleted") continue;
+      if (events.every((e) => now - Date.parse(e.occurred_at) > EVENT_RETENTION_MS)) {
+        t.eventsBySubscription.delete(subId);
+      }
+    }
+    t.businessEvents = t.businessEvents.filter(
+      (e) => now - Date.parse(e.occurred_at) <= EVENT_RETENTION_MS);
+  }
+  for (const [grantId, grant] of t.grants) {
+    const terminalMs = grant.status === "revoked"
+      ? Date.parse(String(grant.revoked_at ?? grant.expires_at))
+      : Date.parse(grant.expires_at);
+    if (grant.status === "active" && Date.parse(grant.expires_at) > now) continue;
+    if (!Number.isFinite(terminalMs) || now - terminalMs <= GRANT_RETENTION_MS) continue;
+    t.grants.delete(grantId);
+    t.grantEvents.delete(grantId);
+  }
+}
+function sweepState(force = false) {
+  const now = Date.now();
+  if (!force && now - lastSweepAt < 250) return;
+  lastSweepAt = now;
+  for (const limiter of ALL_LIMITERS) limiter.prune();
+  webhookEndpointLimiter.prune();
+  webhookTenantLimiter.prune();
+  subscriptionEndpointLimiter.prune();
+  for (const [nonceKey, at] of receiptReadNonces) {
+    if (now - at > 10 * 60_000) receiptReadNonces.delete(nonceKey);
+  }
+  for (const [challengeId, challenge] of domainChallenges) {
+    const expiresMs = Date.parse(challenge.expires_at);
+    const terminal = challenge.status === "consumed" ||
+      (Number.isFinite(expiresMs) && expiresMs <= now);
+    if (!terminal) continue;
+    const sinceMs = Date.parse(challenge.consumed_at ?? challenge.expires_at);
+    if (Number.isFinite(sinceMs) && now - sinceMs > SUBSCRIPTION_RETENTION_MS) {
+      domainChallenges.delete(challengeId);
+    }
+  }
+  for (const t of tenants.values()) sweepTenantState(t, now);
+  for (const key of quoteOwnerIp.keys()) {
+    const sep = key.indexOf(":");
+    const t = tenants.get(key.slice(0, sep));
+    const quote = t?.quotes.get(key.slice(sep + 1));
+    if (!quote || quote.executed || Date.parse(quote.expires_at) <= now) {
+      quoteOwnerIp.delete(key);
+    }
+  }
+}
+if (STATE_SWEEP_INTERVAL_MS > 0) {
+  const sweepTimer = setInterval(() => {
+    try { sweepState(true); } catch (err) {
+      console.error(`[gateway] state sweep failed: ${err.message}`);
+    }
+  }, STATE_SWEEP_INTERVAL_MS);
+  sweepTimer.unref?.();
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const path = url.pathname;
   void (async () => {
     try {
+      if (inboundRateLimited(req, res, path)) return;
       if (req.method === "GET" && path === "/health") {
         return send(res, 200, { ok: true, brands: tenants.size, mode: DEV_MODE ? "development" : "production" });
       }
@@ -3929,8 +6714,10 @@ const server = createServer((req, res) => {
             onboard_brand: "POST /admin/brands",
             discover: "GET /discover?capability=product.order&q=serum",
             brand_discovery: "GET /brands/:domain/.well-known/business-agent.json",
+            brand_openapi: "GET /brands/:domain/bap/openapi.json",
             brand_actions: "POST /brands/:domain/bap/actions/{search,quote,approve,execute,cancel}",
             brand_event_subscriptions: "POST /brands/:domain/bap/events/subscriptions",
+            brand_grants: "POST /brands/:domain/bap/grants",
           },
           brands_onboarded: tenants.size,
         });
@@ -3996,7 +6783,11 @@ const server = createServer((req, res) => {
           return send(res, 200, tenantSummary(t));
         }
         if (req.method === "POST" && sub === "/rotate-key") {
-          const body = await readJson(req).catch(() => ({}));
+          const body = await readJson(req).catch((err) => {
+            if (err instanceof RequestError &&
+                (err.code === "cross_origin_request" || err.code === "unsupported_content_type")) throw err;
+            return {};
+          });
           try {
             const { retired, active } = rotateTenantKey(t, body?.new_key_id);
             return send(res, 200, { domain: t.domain, retired_key_id: retired.key_id,
@@ -4008,7 +6799,11 @@ const server = createServer((req, res) => {
           }
         }
         if (req.method === "POST" && sub === "/revoke-key") {
-          const body = await readJson(req).catch(() => ({}));
+          const body = await readJson(req).catch((err) => {
+            if (err instanceof RequestError &&
+                (err.code === "cross_origin_request" || err.code === "unsupported_content_type")) throw err;
+            return {};
+          });
           if (!body?.key_id) return fail(res, 400, "validation", "key_id_required", "POST {key_id, reason?}");
           try {
             const { revoked, active } = revokeTenantKey(t, body.key_id, body.reason ?? "compromise");
@@ -4034,8 +6829,20 @@ const server = createServer((req, res) => {
         if (route === "GET /" || route === "GET ") return send(res, 200, storefrontHtml(t), "text/html; charset=utf-8");
         if (route === "GET /.well-known/business-agent.json") return send(res, 200, discoveryDoc(t));
         if (route === "GET /bap/capabilities") return send(res, 200, capabilities(t));
-        if (route === "GET /bap/events") return handleEventReplay(req, res, url,
-          [...t.eventsByReceipt.values()].flat(), (id) => t.receipts.has(id));
+        // Read-bucket rate limited like every GET; requireActiveTenant
+        // above already 404s unknown tenants / 410s suspended ones.
+        if (route === "GET /bap/openapi.json") return send(res, 200, openApiDoc(t));
+        if (route === "GET /bap/events") return handleEventReplay(t, req, res, url);
+        if (route === "POST /bap/grants") return await handleCreateGrant(t, req, res);
+        if (route === "GET /bap/grants") return handleListGrants(t, req, res, url);
+        const grantMatch = rest.match(/^\/bap\/grants\/([^/]+)(\/revoke|\/audit)?$/);
+        if (grantMatch && req.method === "GET" && grantMatch[2] === "/audit") {
+          return handleGrantAudit(t, req, res, decodeURIComponent(grantMatch[1]));
+        }
+        if (grantMatch && ((req.method === "POST" && grantMatch[2] === "/revoke") ||
+            (req.method === "DELETE" && grantMatch[2] !== "/audit"))) {
+          return await handleRevokeGrant(t, req, res, decodeURIComponent(grantMatch[1]));
+        }
         if (route === "POST /bap/events/subscriptions") {
           return await handleCreateEventSubscription(t, req, res);
         }
@@ -4064,14 +6871,18 @@ const server = createServer((req, res) => {
         const receiptMatch = rest.match(/^\/bap\/actions\/receipts\/(.+)$/);
         if (req.method === "GET" && receiptMatch) {
           const receipt = t.receipts.get(decodeURIComponent(receiptMatch[1]));
-          if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found for this brand.");
-          return send(res, 200, receipt);
+          if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found for this brand.", undefined, undefined, NO_STORE_HEADERS);
+          const readIssue = authenticatedReadIssue(req, receipt, "receipt.read", t.approvals);
+          if (readIssue) return fail(res, readIssue.status, readIssue.category, readIssue.code, readIssue.message, undefined, undefined, NO_STORE_HEADERS);
+          return send(res, 200, receipt, "application/json", NO_STORE_HEADERS);
         }
         const statusMatch = rest.match(/^\/bap\/actions\/status\/(.+)$/);
         if (req.method === "GET" && statusMatch) {
           const id = decodeURIComponent(statusMatch[1]);
           const receipt = t.receipts.get(id);
-          if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found for this brand.");
+          if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found for this brand.", undefined, undefined, NO_STORE_HEADERS);
+          const readIssue = authenticatedReadIssue(req, receipt, "status.read", t.approvals);
+          if (readIssue) return fail(res, readIssue.status, readIssue.category, readIssue.code, readIssue.message, undefined, undefined, NO_STORE_HEADERS);
           const order = t.orders.get(id);
           return send(res, 200, {
             receipt_id: id,
@@ -4082,7 +6893,7 @@ const server = createServer((req, res) => {
             outcome: receipt.outcome,
             lifecycle_events: t.eventsByReceipt.get(id) ?? [],
             last_sequence: (t.eventsByReceipt.get(id) ?? []).at(-1)?.sequence ?? null,
-          });
+          }, "application/json", NO_STORE_HEADERS);
         }
         return fail(res, 404, "validation", "unknown_route", `No route for ${route} on brand ${domain}`);
       }
@@ -4090,6 +6901,7 @@ const server = createServer((req, res) => {
       return fail(res, 404, "validation", "unknown_route", `No route for ${req.method} ${path}`);
     } catch (err) {
       if (err instanceof RequestError) return fail(res, err.status, err.category, err.code, err.message);
+      if (err instanceof StateCapacityError) return stateCapacityExceeded(res, err.resource, err.limit);
       return fail(res, 500, "business_fault", "internal_error", err instanceof Error ? err.message : "internal error");
     }
   })();
@@ -4100,6 +6912,7 @@ const server = createServer((req, res) => {
 loadState();
 resumePendingWebhooks(); // redeliver pending/retrying webhooks restored from state
 resumeEventSubscriptionDeliveries(); // scan + redeliver PA subscription deliveries
+sweepState(true); // evict replayed records already past retention
 
 server.listen(PORT, () => {
   console.log(`BAP hosted gateway listening on http://127.0.0.1:${server.address().port}`);

@@ -105,17 +105,28 @@ try {
 
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const agentKey = { key_id: "demo-agent-1", algorithm: "Ed25519", public_key: publicKey.export({ format: "jwk" }).x, status: "active" };
+  // Canonical cap: scope.max_amount and payment amount_cap must each
+  // exactly equal quote.payment.amount_cap.
+  const cap = quote.payment.amount_cap;
   const unsigned = {
+    protocol_version: "0.1",
     approval_id: randomUUID(), quote_id: quote.quote_id, capability_id: "product.order",
+    business: quote.business,
     commitment_hash: quote.commitment_hash,
     approver: { type: "user", pseudonymous_id: "user_demo_1", platform: "muse-demo" },
     approved_at: new Date().toISOString(), expires_at: quote.expires_at,
     single_use: true, nonce: `nonce-${randomUUID()}`,
-    scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id", "shipping.address"], purpose: "demo purchase" },
+    scope: { max_amount: cap, data_fields_consented: ["user.pseudonymous_id", "shipping.address"], purpose: "demo purchase" },
     approval_method: "explicit_confirmation",
     payment_authorization: {
-      authorization_id: `auth_${randomUUID()}`, method: "card_wallet", provider: "demo-wallet",
-      token_reference: "tok_demo_only", amount_cap: quote.price,
+      authorization_id: `auth_${randomUUID()}`,
+      quote_id: quote.quote_id, business: quote.business,
+      payer: { pseudonymous_id: "user_demo_1", platform: "muse-demo" },
+      purpose: quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+        ? "deposit" : "full_payment",
+      valid_until: quote.expires_at,
+      method: "card_wallet", provider: "demo-wallet",
+      token_reference: "tok_demo_only", amount_cap: cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
     extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },

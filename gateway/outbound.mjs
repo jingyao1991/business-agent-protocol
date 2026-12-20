@@ -307,6 +307,13 @@ export async function postOutboundJson(raw, {
 // — it reports retryAfterMs so the delivery engine can defer the entry
 // without consuming a retry attempt. Buckets are process-local (like
 // the delivery timers); the durable retry state is the webhook log.
+// The bucket map itself is bounded (maxBuckets, cycle 4): keys are
+// attacker-chosen (endpoint URLs, source IPs, agent keys), so a rotating
+// key flood must not grow memory without bound. A bucket that has
+// refilled to capacity with nothing in flight is indistinguishable from
+// an absent bucket and is evicted first; if every bucket is still
+// actively limiting, a new key is refused with reason "capacity"
+// (fail closed) rather than allocated.
 export function endpointRateLimitKey(raw) {
   try {
     const url = new URL(String(raw));
@@ -321,32 +328,47 @@ export function createEndpointRateLimiter({
   windowMs = 60_000,
   burst = null, // bucket capacity; defaults to limit
   maxConcurrent = 4,
+  maxBuckets = 10_000, // hard bound on distinct keys held in memory
   now = Date.now,
 } = {}) {
   const capacity = Math.max(1, burst ?? limit);
   const refillPerMs = limit / windowMs;
+  const bucketCap = Math.max(1, Math.floor(maxBuckets) || 10_000);
   const buckets = new Map(); // key -> {tokens, updatedAt, inFlight}
-  function bucket(key) {
-    let b = buckets.get(key);
-    if (!b) {
-      b = { tokens: capacity, updatedAt: now(), inFlight: 0 };
-      buckets.set(key, b);
-      // Opportunistic cleanup so attacker-chosen endpoint keys cannot
-      // grow the map without bound.
-      if (buckets.size > 4096) {
-        for (const [k, v] of buckets) {
-          if (v.inFlight === 0 && now() - v.updatedAt > windowMs) buckets.delete(k);
-        }
-      }
-    }
+  function refill(b) {
     const elapsed = Math.max(0, now() - b.updatedAt);
     b.tokens = Math.min(capacity, b.tokens + elapsed * refillPerMs);
     b.updatedAt = now();
     return b;
   }
+  // Evict every bucket that no longer limits anyone (full + idle). Safe
+  // at any time: recreating it later starts from the same full state.
+  function prune() {
+    let evicted = 0;
+    for (const [k, v] of buckets) {
+      if (v.inFlight === 0 && refill(v).tokens >= capacity) {
+        buckets.delete(k);
+        evicted++;
+      }
+    }
+    return evicted;
+  }
+  function bucket(key) {
+    let b = buckets.get(key);
+    if (!b) {
+      if (buckets.size >= bucketCap) prune();
+      if (buckets.size >= bucketCap) return null; // all buckets active: fail closed
+      b = { tokens: capacity, updatedAt: now(), inFlight: 0 };
+      buckets.set(key, b);
+    }
+    return refill(b);
+  }
   return {
     acquire(key) {
       const b = bucket(key);
+      if (!b) {
+        return { allowed: false, reason: "capacity", retryAfterMs: Math.min(windowMs, 1000) };
+      }
       if (b.inFlight >= maxConcurrent) {
         return { allowed: false, reason: "concurrency", retryAfterMs: 250 };
       }
@@ -368,10 +390,12 @@ export function createEndpointRateLimiter({
         },
       };
     },
+    prune,
     // Introspection for tests/admin: current bucket state for a key.
     snapshot(key) {
       const b = bucket(key);
-      return { tokens: Math.floor(b.tokens), inFlight: b.inFlight, capacity, limit, windowMs, maxConcurrent };
+      if (!b) return { tokens: 0, inFlight: 0, capacity, limit, windowMs, maxConcurrent, buckets: buckets.size, maxBuckets: bucketCap };
+      return { tokens: Math.floor(b.tokens), inFlight: b.inFlight, capacity, limit, windowMs, maxConcurrent, buckets: buckets.size, maxBuckets: bucketCap };
     },
   };
 }

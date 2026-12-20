@@ -11,9 +11,24 @@ selling through Amazon or any marketplace.
 > (fsynced transaction per mutation, replayed on startup — tenants,
 > delegated keys, quotes, approvals/consumed, receipts, orders,
 > idempotency, inventory, events, webhook log, PA event subscriptions
-> and their deliveries survive SIGKILL; torn
+> and their deliveries, grants/audit/grant events, invalidated
+> approvals and voided payment authorizations survive SIGKILL; torn
 > final line truncated; file is `0600` and holds delegated private keys,
-> protect like a secret; single-process only, no compaction). Simulated
+> protect like a secret; single-process only). Compaction: at
+> `BAP_STATE_COMPACT_BYTES` (default 16 MiB) or
+> `BAP_STATE_COMPACT_RECORDS` tail records (default 10000; `0` disables
+> a trigger), checked before an append and on startup, the log is
+> atomically rewritten (0600 tmp + fsync + rename + directory fsync) as
+> one checksummed snapshot of the full durable state (every tenant silo
+> incl. delegated keys and domain-control proof, plus domain
+> challenges); later records append as the tail, and snapshot+tail
+> replay equals full-log replay. A crash before the rename leaves the
+> old log intact; a torn/corrupt snapshot fails startup loudly. The
+> snapshot contains delegated private keys and subscription secrets —
+> the file stays `0600`. Honest limits: single process (state file must
+> be a regular file, not a symlink), whole state held and replayed in
+> memory (the snapshot is one large JSON line), no encryption at rest,
+> older binaries cannot read a compacted log. Simulated
 > payments. It demonstrates the multi-tenant semantics end-to-end and passes
 > the public conformance validator at **L4 per hosted brand**. Production
 > gaps are listed honestly below.
@@ -46,6 +61,11 @@ margin. The gateway provides:
 - PA event subscriptions (EVENTS §4): a personal agent registers an
   endpoint per brand, proves ownership via a signed challenge, and
   receives that brand's signed lifecycle events for its own approvals;
+- standing consent grants: a user (via their personal agent) issues a
+  scoped, expiring, revocable grant per brand — scopes, capabilities,
+  data fields, cumulative spending cap, purpose — and revoking it
+  cascades to bound subscriptions, pending approvals, and uncaptured
+  payment authorizations, with signed events and an audit log;
 - the approval/receipt/dispute plumbing, inventory holds, and error
   taxonomy, identical for every tenant.
 
@@ -96,7 +116,8 @@ the brand under their contract and to agents for misrepresenting scope.
 
 **Tenant isolation** is structural: each brand is a separate silo (catalog,
 inventory, key, quotes, approvals, receipts, orders, idempotency keys,
-events, webhook log, event subscriptions/deliveries). A quote issued for brand A cannot be approved or
+events, webhook log, event subscriptions/deliveries, grants/audit).
+A quote issued for brand A cannot be approved or
 executed at brand B; brand A's receipt is invisible at brand B; identical
 SKUs in two catalogs have independent price and inventory. The test suite
 probes all of these.
@@ -197,6 +218,10 @@ node ../conformance/validate.mjs \
 | `POST /brands/:domain/bap/events/subscriptions` | agents | Register a PA event subscription (EVENTS §4): signed registration, synchronous ownership challenge, `201` + one-time `management_token` |
 | `GET /brands/:domain/bap/events/subscriptions?subscriber_id=&platform=` | agents | List the subscriber's subscriptions (Bearer management token of any of them, this tenant) with delivery counts |
 | `POST …/events/subscriptions/:id/renew` · `DELETE …/events/subscriptions/:id` | agents | Renew (re-challenge if expired) / delete a subscription (Bearer management token) |
+| `POST /brands/:domain/bap/grants` | agents | Issue a standing consent grant (signed like subscription registration) → `201 {grant, management_token}` |
+| `GET /brands/:domain/bap/grants?grantor_id=&platform=` | agents | List the grantor's grants in this tenant (Bearer management token of any of them) |
+| `POST …/bap/grants/:id/revoke` · `DELETE …/bap/grants/:id/revoke` | agents | Revoke a grant + cascade (Bearer management token, optional `{reason}`, idempotent) |
+| `GET …/bap/grants/:id/audit` | agents | Grant audit log (Bearer management token) |
 | `GET /brands/:domain/` | humans | Mini storefront from the same catalog |
 
 Admin routes require `x-admin-token`; `GATEWAY_ADMIN_TOKEN` is mandatory
@@ -265,6 +290,55 @@ commit and delivery record) without backfilling earlier or
 expired-gap events. Suspended/unverified tenants gate these routes
 exactly like the action routes.
 
+**Grants + revocation cascade** (per brand at `/brands/:domain/bap/grants`,
+advertised as `endpoints.grants` in the brand's discovery document, with
+`orders.read` and `payments.authorize` in `scopes_supported`): issuance is
+signed like event-subscription registration (agent key in the reference
+extension, canonical body, `signed_at` ±5 min, single-use nonce per
+tenant + grantor + agent key). The signed grant document
+(`schemas/grant.schema.json`, re-signed with current status/usage on every
+read) bounds standing permission — scopes (subset of `orders.read`,
+`orders.create`, `orders.cancel`, `messages.send`, `events.read`,
+`receipts.read`, `payments.authorize`), `capability_ids` (subset of the
+brand's capabilities; empty = all scope-covered), `data_fields`, a
+cumulative `spending_cap` (required with `payments.authorize`), `purpose`,
+and expiry (default 30 days, max 90; `expired` is computed, renewal is a
+new grant). A grant never replaces hash-bound per-transaction approval:
+an approval (and/or its `payment_authorization`) may name `grant_id` —
+the two must match when either is present — and is then enforced against
+the grant in that tenant: active/unexpired (`403 grant_revoked` /
+`410 grant_expired`), grantor = approver, same agent key, capability
+covered, required scopes covered (else `403 grant_scope_exceeded`),
+consented data fields within the grant, `payments.authorize` for payment,
+and the spending cap as `cap − spent (executed bound approvals, at quote
+price) − reserved (pending bound approvals, at quote price)`, with the
+payment `amount_cap` never above the spending cap (else
+`403 grant_spending_cap_exceeded`). Execute re-checks the grant;
+idempotent replay of an already-executed order still returns first.
+PA event subscriptions may also bind `grant_id` (active grant,
+subscriber = grantor, same agent key, subscription scopes a subset),
+re-checked on renew, and delivery requires the bound grant to still be
+active/unexpired. Revocation (`POST`/`DELETE …/grants/:id/revoke`,
+Bearer management token, optional `{reason}`, idempotent — a second
+revoke returns the recorded cascade) is one atomic state record: bound
+PA subscriptions are deleted and their timers cancelled, their pending
+deliveries cancelled (`last_error: grant_revoked`), pending bound
+approvals invalidated (execute then fails `403 approval_invalidated`;
+the quote may be superseded by a fresh approval), and those approvals'
+uncaptured payment authorizations voided (reuse fails
+`402 payment_authorization_voided`). Signed `business.grant_issued` /
+`business.grant_revoked` / `business.grant_cascade_completed` events
+(subject `{business, grant_id}`, global tenant sequence, hash-chained
+per grant) replay via `GET …/bap/events?subject=grant:<id>` with the
+grant's Bearer token or the events auth, and are included in cross-subject
+`since` replay; the persisted audit log is at `GET …/grants/:id/audit`.
+**Brand order webhooks are not grant-bound:** the tenant `webhook_url`
+is brand-configured infrastructure, so revocation never stops order
+webhooks into the brand's own systems — only PA event subscriptions
+cascade. Grants, audit, grant events, invalidations, and voids persist
+in the state log (`grant_issued` / atomic `grant_revoked` records);
+pre-grant state files replay unchanged.
+
 **Outbound SSRF guard + fairness** (`outbound.mjs`, EVENTS §4.1/§5):
 `webhook_url` is attacker-controlled input, so production onboarding
 requires https on port 443, no embedded credentials, a public DNS name
@@ -296,11 +370,20 @@ rebinding can be simulated; refused under `NODE_ENV=production`).
 Proven by `outbound.test.mjs` (84 checks, CI). PA subscription endpoints
 (EVENTS §4) share this public-address policy, DNS mock, pinned-socket
 delivery, redirect refusal, and per-endpoint rate limiting, with their
-contract shape instead of the brand-webhook one: https (http only for a
-loopback endpoint), no credentials/fragment, private/reserved literals
-and DNS answers rejected as `400 bap.validation.invalid_endpoint`, no
-port-443-only rule and no dev-mode relaxation, re-resolved and
-re-checked before the challenge and every delivery attempt.
+contract shape instead of the brand-webhook one: https on port 443 with
+a public hostname, no credentials/fragment, private/reserved/loopback
+literals and DNS answers rejected as `400
+bap.validation.invalid_endpoint`, re-resolved, re-checked, and
+socket-pinned before the challenge and every delivery attempt. Loopback
+http endpoints require explicit dev mode (`GATEWAY_DEV_MODE=1` or
+`BAP_ALLOW_LOOPBACK_CALLBACKS=1`, refused under `NODE_ENV=production`),
+and challenges are rate-limited per endpoint and per agent. Inbound
+requests are token-bucket rate-limited per IP by route class
+(read/quote/write/admin-writes) and per agent for signed writes, with
+per-tenant live-quote/retained-state caps and TTL eviction, all
+env-tunable (`BAP_RATE_LIMIT_*`, `BAP_MAX_LIVE_QUOTES*`,
+`BAP_STATE_MAX_*`, `BAP_*_RETENTION_MS`; see
+`docs/reviews/cycle-4-track-a.md`).
 
 ## Production gaps
 
@@ -318,8 +401,9 @@ What stands between this prototype and a real gateway business:
    retention for the dispute window, break-glass and offboarding (brand
    leaves with its identity intact — the anti-lock-in promise).
 3. **Persistence & scale.** Optional single-process JSONL store
-   (`BAP_STATE_FILE`) → durable per-tenant database storage with locking/
-   multi-writer safety, compaction, backups and encryption at rest;
+   (`BAP_STATE_FILE`, with snapshot compaction) → durable per-tenant
+   database storage with locking/multi-writer safety, backups and
+   encryption at rest;
    quote-hold expiry jobs, idempotency retention, multi-region serving,
    custom-domain TLS for brand endpoints. (Pending webhook retries do
    resume on startup from the state file; see webhook delivery above.)

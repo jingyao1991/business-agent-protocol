@@ -91,25 +91,44 @@ try {
   // Personal-agent signing key (approval surface simulation).
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const agentKey = { key_id: "test-agent-1", algorithm: "Ed25519", public_key: publicKey.export({ format: "jwk" }).x, status: "active" };
+  const paymentPurpose = (quote) =>
+    quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
+      ? "deposit" : "full_payment";
+  // Signed cancel/dispute ownership proof (same agent key + approver as approval).
+  function receiptAction(action, receiptId, key, extra = {}) {
+    const unsigned = {
+      receipt_id: receiptId, idempotency_key: key, action,
+      requester: { type: "user", pseudonymous_id: "user_test_1", platform: "test-agent" },
+      nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
+      extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    };
+    return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
+      value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
+      signed_at: new Date().toISOString() } };
+  }
   function makeApproval(quote, hashOverride) {
     const unsigned = {
       approval_id: randomUUID(),
       quote_id: quote.quote_id,
       capability_id: "product.order",
+      business: quote.business,
       commitment_hash: hashOverride ?? quote.commitment_hash,
       approver: { type: "user", pseudonymous_id: "user_test_1", platform: "test-agent" },
       approved_at: new Date().toISOString(),
       expires_at: quote.expires_at,
       single_use: true,
       nonce: `nonce-${randomUUID()}`,
-      scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id", "shipping.address"], purpose: "test purchase" },
+      scope: { max_amount: quote.payment.amount_cap, data_fields_consented: ["user.pseudonymous_id", "shipping.address"], purpose: "test purchase" },
       approval_method: "explicit_confirmation",
       payment_authorization: {
         authorization_id: `auth_${randomUUID()}`,
+        quote_id: quote.quote_id, business: quote.business,
+        payer: { pseudonymous_id: "user_test_1", platform: "test-agent" },
+        purpose: paymentPurpose(quote), valid_until: quote.expires_at,
         method: "card_wallet",
         provider: "test-wallet",
         token_reference: "tok_test_only",
-        amount_cap: quote.price,
+        amount_cap: quote.payment.amount_cap,
         commitment_hash: hashOverride ?? quote.commitment_hash,
         status: "authorized",
       },
@@ -268,7 +287,7 @@ try {
   check("brand A receipt invisible at brand B", crossReceipt.status === 404);
   const status = await call("GET", `/brands/${BRAND_A}/bap/actions/status/${receipt.receipt_id}`);
   check("status with signed lifecycle events", status.json.status === "completed" &&
-    status.json.lifecycle_events.length === 4 && status.json.lifecycle_events.every((e) => verifyDoc(e, keyA)),
+    status.json.lifecycle_events.length === 5 && status.json.lifecycle_events.every((e) => verifyDoc(e, keyA)),
     status.json.lifecycle_events.map((e) => e.event_type).join(" -> "));
 
   console.log("Order webhooks: signed delivery + log");
@@ -290,7 +309,7 @@ try {
     buyB.receipt.amount_charged.amount_minor === 5500, buyB.receipt.references?.business_reference);
   check("brand B inventory decremented", (await available(BRAND_B, "rose-nail-oil")) === 28);
   const cancelB = await call("POST", `/brands/${BRAND_B}/bap/actions/cancel`,
-    { receipt_id: buyB.receipt.receipt_id, idempotency_key: `cancel_${randomUUID()}` });
+    receiptAction("cancel", buyB.receipt.receipt_id, `cancel_${randomUUID()}`));
   check("brand B cancel refunds and restocks",
     cancelB.json.status === "cancelled" && cancelB.json.outcome.details.refund.amount_minor === 5500 &&
     (await available(BRAND_B, "rose-nail-oil")) === 30);
@@ -301,7 +320,7 @@ try {
 
   console.log("Cancel brand A order: refund, restock, webhook");
   const cancelA = await call("POST", `/brands/${BRAND_A}/bap/actions/cancel`,
-    { receipt_id: receipt.receipt_id, idempotency_key: `cancel_${randomUUID()}` });
+    receiptAction("cancel", receipt.receipt_id, `cancel_${randomUUID()}`));
   check("brand A cancellation signed, full refund",
     cancelA.json.status === "cancelled" && verifyDoc(cancelA.json, keyA) &&
     cancelA.json.outcome.details.refund.amount_minor === receipt.amount_charged.amount_minor);
