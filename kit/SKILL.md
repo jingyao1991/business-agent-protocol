@@ -144,14 +144,43 @@ in scope, capabilities explicitly out of scope.
 
 ## Step 2 — Keys and the discovery document (L1)
 
-1. **Generate an Ed25519 keypair** (required-to-verify algorithm;
-   `ES256`/`RS256` permitted by schema). Private key goes in the business's
-   existing secret manager — never in the repo, never in the discovery
-   document. Name it with a rotatable `key_id`, e.g. `<business>-2026-01`.
+Full custody guidance (generation, storage, rotation, revocation,
+compromise playbook, gateway delegation): **`docs/KEY-CUSTODY.md`** in
+this repo (`../docs/KEY-CUSTODY.md` relative to this kit). The private
+key *is* the business identity — anyone holding it can issue binding
+quotes and receipts in the business's name. Apply that document, not
+just the summary below.
+
+1. **Generate an Ed25519 keypair outside the repo** (required-to-verify
+   algorithm; `ES256`/`RS256` permitted by schema), on a machine the
+   business controls or inside its KMS/HSM. Name it with a rotatable,
+   dated, unique `key_id`, e.g. `<business>-2026-01`; never reuse a
+   `key_id` for a different keypair. Put the private half in exactly one
+   custody pattern, strongest first:
+   - **KMS/HSM** (preferred): key generated in AWS/GCP/Azure KMS or a
+     PKCS#11 HSM, never leaves it; server calls `Sign`; IAM limited to
+     sign/get-public-key on that one key.
+   - **Secret-manager env var**: injected at deploy time (reference
+     servers read `BAP_PRIVATE_KEY_PEM`) from the platform secret store —
+     never a committed `.env`, Dockerfile, CI log, or shell profile.
+   - **Key file**: `BAP_KEY_FILE` pointing outside the repo and web root
+     (e.g. `~/.bap-keys/<business>-2026-01.pem`), mode **0600** in a
+     0700 directory, owned by the service user. Group/world-readable =
+     treat as exposed.
+   Never in the repo, never in the discovery document, never in logs or
+   chat. The root `.gitignore` covers `*.pem`/`*.key`/`.bap-keys/`/
+   `*-key.json`, but still check `git status` and run secret scanning —
+   a key that ever lands in git history is compromised, not just
+   misplaced. Ephemeral per-process keys are dev/demo only.
 2. **Publish** `signing_keys[]` in the discovery document as
    `{key_id, algorithm, public_key, use, status, valid_from, valid_until}`,
    where `public_key` is **base64url raw key bytes** (Ed25519: the 32 raw
-   bytes, JWK `x`) — no PEM, no JWK document on the wire.
+   bytes, JWK `x`) — no PEM, no JWK document on the wire. Statuses:
+   `pending` (published ≥7 days pre-activation, never signs/verifies),
+   `active` (signs live discovery/quotes), `retiring`/`retired`
+   (archival receipt/event verification only, `signed_at` ≤
+   `valid_until`), `revoked` (archival only before `revoked_at`, with
+   `revocation_reason` one of `compromise|loss|superseded|cessation`).
 3. **Build the discovery document** per `schemas/discovery.schema.json`,
    modeled on `examples/discovery.example.json`: `bap_version`,
    `protocol_versions`, `business{legal_name, display_name, domain,
@@ -165,9 +194,21 @@ in scope, capabilities explicitly out of scope.
 4. **Sign it** (Step 5 rules) and serve at
    `GET /.well-known/business-agent.json` on the business's own domain.
    Domain in the document must match the serving domain.
-5. **Plan rotation now:** overlapping validity windows (7-day overlap per
-   `spec/TRUST-AND-IDENTITY.md` §1.3), retired keys kept verifiable for at
-   least the dispute window, revocation path documented in the report.
+5. **Plan rotation and revocation now** (`docs/KEY-CUSTODY.md`):
+   publish the successor as `pending` at least 7 days before activation,
+   then mark it `active` and the predecessor `retiring` (later `retired`)
+   with `valid_until` at the switch — 7-day overlap per
+   `spec/TRUST-AND-IDENTITY.md` §1.3. Keep retired/revoked **public**
+   keys published at least the dispute window (≥400 days recommended),
+   destroy retired/revoked **private** halves, keep an encrypted,
+   inventoried backup (or a published `pending` standby), and rehearse
+   the revocation drill: replacement key from clean custody, discovery
+   republished with `revoked` + `revoked_at` + `revocation_reason`
+   signed by a different active key, registries/gateways notified.
+   Document custody, rotation schedule, and revocation path in the
+   report (Step 7). If a gateway signs for the business, one delegate
+   keypair per tenant, delegation declared in the business-signed
+   discovery document — never a shared gateway key.
 
 ## Step 3 — Capabilities (L1–L2)
 
