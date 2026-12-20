@@ -209,18 +209,24 @@ record hash-chained events and expose them via status.
 
 What is premature:
 
-- **PA-facing push is still unimplemented.** Gateway→brand order
-  webhooks are delivered with retry/backoff, dead-letter + redrive, and
-  restart resume (`conformance/webhook-retry.mjs`), and a reference
-  receiver's signature/dedup/freshness checks are fault-tested
-  (`conformance/faults.mjs`). But subscription registration, endpoint
-  challenge, replay endpoint, and ordering/gap handling for PA
-  subscriptions (EVENTS §4/§7/§8) remain unimplemented: for personal
-  agents this is still a polling protocol with aspirations.
+- **PA-facing push is implemented in the prototypes.** Subscription
+  registration with signed challenge, scope/subject enforcement,
+  signed delivery with retry/dead-letter, expiry/renewal/unsubscribe,
+  and restart persistence run in reference + seller + gateway
+  (`conformance/event-subscriptions.mjs`), alongside gateway→brand
+  order webhooks (`conformance/webhook-retry.mjs`) and replay (§8).
+  Remaining: grant-revocation cascade (no grant object yet),
+  receiver-side ordering/gap handling (§7) in a real PA, and
+  production queue/rate-limit operations.
 - **SSRF surface**: business → PA webhook URLs and PA → business
   subscription endpoints are attacker-controlled URLs; the registry
-  prototype already needed SSRF guards for discovery fetch. Event
-  delivery multiplies this.
+  prototype already needed SSRF guards for discovery fetch. Gateway
+  order webhooks now have one (`gateway/outbound.mjs`: https-only,
+  public-DNS-only with per-attempt re-resolution, IP-pinned delivery,
+  redirect refusal, per-endpoint rate limiting;
+  `gateway/outbound.test.mjs`). Remaining: subscription endpoints must
+  reuse it when implemented, and production needs egress firewalling
+  as defence-in-depth.
 - **Event schema vs spec drift risk**: 15 event types in schema,
   registry table in spec, implementations emit 4–5. Untested types
   will drift.

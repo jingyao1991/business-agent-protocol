@@ -50,6 +50,7 @@ receipt/evidence bundle is how that gets proven.
 | `messages.send` | write | irreversible | pseudonymous | Send a message as the user (disclosed as agent-sent, see §4) |
 | `payments.authorize` | write | time_limited | sensitive | Authorize payment up to a cap bound to a commitment hash |
 | `payments.refund` | write | fully_reversible | pseudonymous | Request/track refunds to original instrument |
+| `events.read` | read | fully_reversible | pseudonymous | Replay own lifecycle-event history (EVENTS-AND-LIFECYCLE.md §8) |
 
 Profiles may add scopes namespaced by profile (`beauty.shade_profile.read`)
 with the same hint shape; they must not redefine defaults. Unknown

@@ -139,7 +139,18 @@ POST /bap/events/subscriptions
   transactions: the PA registers a per-receipt subscription using the
   receipt ID + a capability token issued in the execute response; no
   account link required.
-- Endpoint MUST be HTTPS with a publicly valid certificate. Businesses
+- Endpoint MUST be HTTPS with a publicly valid certificate. Callback
+  URLs are attacker-controlled: businesses MUST apply an SSRF guard at
+  registration and before every delivery attempt — HTTPS only (port 443
+  unless the deployment explicitly allows otherwise), no embedded
+  credentials, hostname resolving only to public addresses (private,
+  loopback, link-local including cloud-metadata, CGNAT, multicast and
+  reserved ranges refused; one non-public DNS answer poisons the set),
+  connection pinned to the validated addresses with certificate
+  verification against the hostname (no DNS-rebinding window), and
+  redirects never followed (a 3xx is a delivery failure; a moved
+  endpoint re-registers). The same guard applies to any business-side
+  callback URL (e.g. gateway order webhooks). Businesses
   MUST verify endpoint ownership before first delivery (challenge-response:
   POST a `business.subscription_challenge` event containing a nonce; the
   endpoint echoes it in the 2xx body) to prevent event-spam amplification
@@ -156,6 +167,17 @@ POST /bap/events/subscriptions
 `GET /bap/events/subscriptions` lists the grant's subscriptions;
 `DELETE /bap/events/subscriptions/{id}` removes one. Businesses MUST NOT
 require the conversation channel or a human UI for either.
+
+> Implementation note (Draft 0.1): registration, signed challenge,
+> list/renew/delete, scoped signed delivery with retry/dead-letter, and
+> persistence are implemented in the reference server, independent
+> seller, and hosted gateway (per tenant), proven by
+> `conformance/event-subscriptions.mjs`. Registration is signed by the
+> PA agent key and bound to the approval's pseudonymous identity + key;
+> management uses a one-time-returned bearer token (hash stored);
+> renewal of an expired subscription re-runs the challenge. Grant
+> revocation has no grant object in the prototypes yet — unsubscribe
+> and expiry are the implemented stop paths.
 
 ## 5. Delivery
 
@@ -175,8 +197,10 @@ require the conversation channel or a human UI for either.
   arrival order (§7). Deliveries for different subjects are independent —
   one failing endpoint/subject MUST NOT head-of-line block others beyond
   per-endpoint fairness limits.
-- Businesses MUST rate-limit deliveries per endpoint and honour
-  `429` + `Retry-After` from the PA.
+- Businesses MUST rate-limit deliveries per endpoint (sustained rate,
+  burst and concurrency caps) and honour `429` + `Retry-After` from the
+  PA. Rate-limit deferral is not a delivery attempt and MUST NOT
+  consume retry budget or dead-letter an event.
 - Payload size: events are notifications, not data dumps. Envelope SHOULD
   stay under 64 KB; large attachments are referenced by signed URL.
 
@@ -190,9 +214,13 @@ require the conversation channel or a human UI for either.
 > webhooks (`gateway/`) implement this section's delivery semantics —
 > backoff schedule above, jitter, Retry-After floor, dead-letter +
 > redrive, restart resume from persisted attempt state — proven by
-> `conformance/webhook-retry.mjs`. Subscription registration/challenge
-> (§4) and replay (§8) for PA endpoints are not yet implemented anywhere;
-> status polling (§9) remains the floor.
+> `conformance/webhook-retry.mjs`, with the SSRF guard above and
+> per-endpoint rate limiting in `gateway/outbound.mjs` (proven by
+> `gateway/outbound.test.mjs`, mock-resolver DNS cases included);
+> replay (§8) is implemented in all
+> three servers (see §8 note). Subscription registration/challenge (§4)
+> for PA endpoints is the remaining unimplemented piece; status polling
+> (§9) remains the floor.
 
 ## 6. Signing, authentication, replay protection
 
@@ -270,6 +298,44 @@ GET /bap/events?subject=receipt:r_01J9…&after_sequence=6&limit=100
 - Replay responses carry the same signed envelopes as original delivery —
   byte-identical `event_id`, `sequence`, `signature` — so dedup works
   across push and pull.
+- Pagination: `limit` (RECOMMENDED default 100, max 500) plus an opaque
+  `next_cursor` bound to the query (subject or `since` window); a cursor
+  replayed against a different query MUST be refused, not silently
+  reinterpreted. `next_cursor: null` + `has_more: false` ends the walk.
+- The response MUST make completeness checkable: `retention`
+  (`event_retention_days`, `retained_from`, earliest/latest available
+  sequence) and a `gap` object. If the requested `after_sequence`/`since`
+  reaches before the retention window, `gap.detected` is true with the
+  missing range and the recovery path (poll status §9, mark sequences up
+  to the fetched state applied, resume replay) — a truncated replay MUST
+  NOT look like a complete one.
+- Dedup guidance is part of the contract (§7): deduplicate on `event_id`,
+  second line `(subject, sequence)`; `sequence <= last_applied` is
+  already applied. Businesses SHOULD restate this in the replay response
+  so a fresh PA implementation cannot get it wrong.
+- Authorization (§6.4): subject-scoped replay is authorized for that
+  receipt's user (guest flow: receipt ID + capability token); cross-subject
+  `since` replay MUST require a grant-scoped credential carrying an
+  events-read scope (default vocabulary: `events.read`, SCOPES.md) and
+  MUST fail closed when none is configured — it must never enumerate
+  other customers' events.
+- Sequence numbering: §2 defines per-subject sequences; an implementation
+  MAY use a global monotonic sequence instead provided per-subject order
+  is the subsequence and the hash chain (`previous_event_hash`) still
+  links each subject's events — gap detection then reads the global range
+  plus chain continuity. (Draft 0.1 reference/seller/gateway do this,
+  starting at 0.)
+
+> Implementation note (Draft 0.1): replay is implemented in the reference
+> server, independent seller, and hosted gateway (`GET /bap/events`,
+> per-brand on the gateway), proven by `conformance/event-replay.mjs` —
+> subject + `since` queries, cursor pagination, gap/retention reporting,
+> auth/scope fail-closed, and byte-identical envelopes across a
+> SIGKILL restart from `BAP_STATE_FILE`. Prototype auth: optional
+> `BAP_EVENTS_TOKEN` bearer + `events.read` scope header; without it,
+> subject replay uses the receipt-ID capability model of status polling
+> and cross-subject replay is refused. Production binds replay to the
+> grant/OAuth session (§6.4).
 
 ## 9. Status polling (the floor)
 
