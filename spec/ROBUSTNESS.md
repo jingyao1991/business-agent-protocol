@@ -1,0 +1,412 @@
+# Business Agent Protocol — Robustness Assessment (Draft 0.1)
+
+Status: honest self-assessment, 2026-12-20. This document inventories
+where BAP is premature, rates maturity per area, and defines the gates
+that must pass before design partners, live money, a broad public
+announcement, and 1.0. The companion execution plan is
+[../docs/HARDENING-PLAN.md](../docs/HARDENING-PLAN.md).
+
+**Bottom line:** BAP 0.1 is a well-specified, reference-implemented
+*draft* with a strong happy path and unusually good signature/hash
+discipline for its age. It is **not yet a robust protocol**. No
+independent implementation exists, no real payment rail has moved
+money, no real user has approved a real deal on a real surface, no
+key has been rotated or revoked in anger, and the failure modes that
+actually hurt people — unknown outcome, double charge, approval
+misunderstanding, event loss, registry false confidence — are
+specified far better than they are tested. Treating 0.1 as
+production-ready would be the single most damaging mistake available
+to this project.
+
+## 1. Maturity scale
+
+Every area below is rated on the same scale. Ratings are about
+*evidence*, not document length.
+
+| Level | Meaning |
+|---|---|
+| M0 | Idea only; no normative text |
+| M1 | Specified: normative text exists, internally reviewed once |
+| M2 | Reference-implemented: our code does it, happy-path tests pass |
+| M3 | Adversarially tested: negative/fault-injection tests, at least one independent implementation or reviewer has tried to break it |
+| M4 | Production-proven: real users, real money, real incidents handled; operational history exists |
+
+Nothing in BAP is M4. Almost nothing is M3. That is normal for a
+protocol this young; pretending otherwise is not.
+
+## 2. Premature-areas inventory
+
+Priority: **P0** = can lose user money, break consent, or destroy
+trust; must harden before live transactions. **P1** = will break
+interoperability or adoption at scale. **P2** = important, can follow
+first design partners.
+
+### 2.1 Canonicalization edge cases — M2, P0
+
+What exists: [CANONICALIZATION.md](CANONICALIZATION.md) defines a
+JCS-compatible subset (integers only, UTF-16 key sort, minimal
+escaping), one worked example, one commitment-hash test vector
+(`0e1e89e4…`), independently implemented in TypeScript, Python, the
+validator, and the live-schema tool. Cross-language agreement on the
+happy path is real evidence.
+
+What is premature:
+
+- **One test vector is not a test suite.** No vectors for: empty
+  object/array, nested arrays, Unicode keys where UTF-16 code-unit
+  order differs from code-point order (astral-plane characters in
+  keys), escaped control characters, DEL and other non-escaped
+  controls, `-0`, very large integers beyond float53 (JSON parsers in
+  JS silently lose precision — a quote with `amount_minor` > 2^53
+  canonicalizes differently in JS vs Python), duplicate keys in
+  received JSON (parser-dependent: last-wins vs reject), and
+  non-integer numbers arriving from a counterparty (must reject, not
+  round — is that tested anywhere?).
+- **Schema does not enforce the subset.** JSON Schema `type: integer`
+  accepts `1.0` in some validators and arbitrary-precision integers
+  in others. The integer-only rule lives in prose; a producer can emit
+  schema-valid objects that canonicalize ambiguously.
+- **Extension fields are inside the signed object.** Any extension
+  value containing floats (e.g. a rating `4.5`) breaks the subset.
+  The rule "no floats in signed objects, including extensions" needs
+  to be explicit and validator-enforced.
+- **ES256/RS256 are permitted by schema but implemented nowhere.**
+  An unimplemented permitted algorithm is an interoperability trap:
+  the first business that signs ES256 discovers no agent can verify
+  it. Either implement + vector-test them or remove from 0.1.
+- **Base64url strictness**: padding accepted or rejected? Invalid
+  characters? Signature length checks per algorithm? Unspecified and
+  untested — classic parser-differential territory.
+
+### 2.2 Key custody and rotation in practice — M1, P0
+
+What exists: [TRUST-AND-IDENTITY.md](TRUST-AND-IDENTITY.md) §1.3
+specifies lifecycle states, 7-day rotation overlap, revocation,
+TOFU pinning, delegation. 
+
+What is premature:
+
+- **Every implementation uses ephemeral per-process keys.** Reference
+  server, seller example, SDKs, registry: restart = new identity.
+  No implementation has ever rotated a key, honored an overlap
+  window, processed a revocation, or pinned a key across restarts.
+  The entire lifecycle is unexercised code-path-free prose.
+- **Custody guidance is absent.** Where does a small business keep
+  the private key? HSM/KMS, encrypted file, gateway-held? What does
+  the kit tell a coding agent to generate, and where does that key
+  end up in a typical vibe-coded deployment (committed to git, most
+  likely)? A protocol whose reference kit produces keys that get
+  committed to public repos is a liability generator.
+- **Compromise playbook is untested**: discovery doc signed by a
+  compromised key pointing to attacker endpoints; revocation
+  propagation time; what agents do with in-flight quotes signed
+  pre-revocation; registry suspension latency. Specified in places,
+  drilled nowhere.
+- **Agent-side keys are worse**: approvals are signed by ephemeral
+  agent keys carried in a reference-profile extension because the
+  schema has no agent-key field. A business cannot verify *which
+  platform* approved, only that *some* key did. Approval-integrity
+  attestation (§4.3) is M0–M1. This undermines the liability matrix,
+  which assumes platform-bound approvals.
+
+### 2.3 Payment binding on real rails — M1, P0
+
+What exists: [PAYMENTS-AND-LIABILITY.md](PAYMENTS-AND-LIABILITY.md)
+binds authorization to `commitment_hash` + amount cap, token-refs
+only, refund state machine, AP2 reuse by reference, 13-row liability
+matrix, explicit legal-review TODO list.
+
+What is premature:
+
+- **No real rail has ever been touched.** Every payment in every
+  test is a simulated token. Card-network reality — authorization
+  holds expiring before capture, partial captures, network token
+  provisioning, 3-D Secure challenges mid-flow, issuer declines after
+  approval, chargeback reason codes that don't map to our evidence
+  bundle — is unmodeled where it matters most: the state machine
+  where money and protocol state diverge.
+- **Cap enforcement is asserted, not demonstrated.** "Cap is
+  absolute" is only true if the payment provider enforces it. With
+  token-ref pass-through, who checks amount ≤ cap at capture time?
+  If the answer is "the business," the binding is honor-system.
+- **Deposit/balance, holds for scarce inventory, escrow**: specified
+  shapes, zero provider integration, zero legal review of
+  money-transmission exposure for a hosted gateway.
+- **Tax, invoicing, refunds to a different instrument, currency
+  conversion, tipping/fees added post-quote** — the long tail that
+  makes real checkout hard — are mostly open questions.
+- **AP2 reuse is by reference to a moving target**; no adapter, no
+  conformance check that an AP2 mandate actually binds our hash.
+
+### 2.4 Approval UX proof — M1, P0
+
+What exists: [APPROVAL-UX.md](APPROVAL-UX.md) — mandatory rendering
+set, dark-pattern prohibitions, rendering record as evidence,
+accessibility, mandates, delegation.
+
+What is premature:
+
+- **No human has ever used it.** Every approval in every demo is
+  simulated (`--yes`, test harness). We have zero evidence that the
+  mandatory rendering set is comprehensible, that users notice
+  worst-case amount vs headline price, or that hash-bound approval
+  survives contact with real approval fatigue.
+- **No reference approval surface exists.** The most safety-critical
+  UI in the protocol has no implementation to copy. Each PA will
+  invent its own; conformance cannot currently test rendering at
+  all (validator never sees a surface).
+- **Rendering-record evidence is untested in dispute**: what exactly
+  is retained, hashed how, produced to whom, with what privacy
+  cost? Prose only.
+- **Mandates and delegated approval are the highest-risk features**
+  (standing consent, family/employee/caregiver) and the least
+  specified in enforceable detail; legal authority is an open TODO.
+  Shipping mandates early would be reckless; they should be gated
+  behind explicit later-version work.
+- **Voice/non-visual approval** rules are written but have never
+  been through accessibility review by anyone qualified.
+
+### 2.5 Unknown outcome and failure semantics — M1 (spec) / M2 (idempotency happy path), P0
+
+What exists: [MULTIPARTY-AND-FAILURE.md](MULTIPARTY-AND-FAILURE.md)
+Part B — write-ahead idempotency keys, same-key retry, outcome
+query, compensation, offline queueing. Reference/seller/registry
+implement idempotent replay and test it.
+
+What is premature:
+
+- **No fault injection anywhere.** No test kills the server between
+  execute-commit and response, drops the connection mid-capture,
+  delays beyond client timeout, or partitions business from payment
+  provider. The unknown-outcome procedure has never been executed
+  against an actually-unknown outcome.
+- **Idempotency-key retention, scope, and collision semantics** are
+  under-specified in implementation: in-memory stores forget keys on
+  restart, so the exact scenario idempotency exists for (crash +
+  retry) currently double-executes.
+- **Async execution** (202 + poll/webhook) is specified, implemented
+  nowhere; long-running fulfillment (shipping, services) has no
+  exercised state machine beyond `processing`.
+- **Clock skew** assumptions (quote expiry, event future-tolerance)
+  are scattered constants, not a coherent policy with tests.
+
+### 2.6 Multi-party actions — M1, P2 (P0 if shipped)
+
+Specified (roles, split payment bound to `commitment_hash + share_id`,
+completion policies, sub-receipts); implemented nowhere; schema
+support is partial at best. Risk is not current breakage but scope
+creep: multi-party multiplies every P0 above (consent, payment,
+unknown outcome) by N participants. Recommendation: explicitly
+defer to post-1.0 or a profile, and say so in CORE open questions
+instead of implying near-term support.
+
+### 2.7 Events delivery — M1 (spec) / M2 (hash-chained log only), P1
+
+What exists: [EVENTS-AND-LIFECYCLE.md](EVENTS-AND-LIFECYCLE.md) —
+signed envelope, sequence + hash chain, subscription with ownership
+challenge, at-least-once + replay, polling floor. Implementations
+record hash-chained events and expose them via status.
+
+What is premature:
+
+- **No webhook has ever been delivered.** Subscription registration,
+  endpoint challenge, retry schedule, dead-letter behavior,
+  signature verification on receipt, ordering/dedup/gap handling at
+  a real receiver: all unimplemented. The push half of the protocol
+  is currently a polling protocol with aspirations.
+- **SSRF surface**: business → PA webhook URLs and PA → business
+  subscription endpoints are attacker-controlled URLs; the registry
+  prototype already needed SSRF guards for discovery fetch. Event
+  delivery multiplies this.
+- **Event schema vs spec drift risk**: 15 event types in schema,
+  registry table in spec, implementations emit 4–5. Untested types
+  will drift.
+
+### 2.8 Registry trust — M2, P0 for claims, P1 for code
+
+What exists: verified-only prototype, validator-earned levels,
+signed expiring badges, re-verification, suspension; 32/32 tests.
+
+What is premature:
+
+- **In-memory, ephemeral registry key, no auth on submit/reverify
+  beyond rate limiting.** A badge signed by a key that changes on
+  restart, from a registry anyone can submit to, proves little.
+- **Validator-as-gatekeeper circularity**: listing level = whatever
+  our validator checks; validator checks are happy-path-weighted
+  (see §3). A business can pass L4 and still double-charge under
+  fault, leak data, or dishonor quotes — badge must never imply
+  more than "passed these checks on this date," and current copy
+  must be audited for exactly that.
+- **Attestation tiers T2/T3 (legal identity, licensing) are
+  unimplemented**; T0/T1 only. Anti-spam, Sybil resistance (one
+  operator, 500 domains), dispute/suspension due process, registry
+  federation/snapshot signing: designed-for, not built.
+- **Re-verification actually books/cancels a real transaction**
+  against the business; without a mandated test mode, registries
+  will create real orders, holds, and support tickets. Spec flags
+  this; no implementation of test mode exists.
+
+### 2.9 Version negotiation — M1, P1
+
+Discovery declares `bap_version` + `protocol_versions[]`; spec says
+PA picks highest mutual version. Reality: validator hard-requires
+`bap_version === "0.1"`, SDK types literal `"0.1"`, no negotiation
+code path exists, no behavior defined for: unknown major, unknown
+fields in signed objects (ignore vs reject — critical, since
+ignoring a field inside a signed quote means approving terms you
+didn't render), capability version skew, profile version skew,
+deprecation windows in practice. The first breaking change will
+discover all of this in production unless a 0.2 negotiation drill
+is run deliberately before 1.0.
+
+### 2.10 Error taxonomy completeness — M2, P1
+
+Eight categories, `bap.<category>.<name>` codes, schema-enforced
+shape. But: only ~20 codes are actually used across spec + code;
+each spec doc "introduces" codes with no central registry file;
+no machine-readable code list to validate against; retryable/
+http_status consistency unchecked; field_errors conventions
+untested; unknown-code handling by clients unspecified (treat as
+category? as transient?); error messages "safe to show user" is
+unenforceable and untested for information leakage (existence
+oracles: `unknown_receipt` vs `receipt_not_owned` already leak
+differently). Taxonomy is a good skeleton with no completeness
+evidence.
+
+### 2.11 Rate limiting and abuse — M1, P1
+
+Declared `abuse_policy`, proof-of-intent ladder, 429 contract,
+hold state machine in spec; registry has basic rate limiting;
+business implementations have essentially none. Untested: quote
+spam exhausting inventory holds (the seller example counts held
+units — good — but no test floods it), search scraping, approval
+spam/fatigue attacks, Sybil agents, credential stuffing against
+status endpoints, cost asymmetry (expensive quote computation vs
+cheap request). Abuse economics are the difference between a
+protocol businesses enable and one they block; currently asserted.
+
+### 2.12 Privacy — M1, P0/P1
+
+Data minimization is a core claim: pseudonymous IDs, declared
+`data_required`, purpose/retention. Premature because: pseudonymous
+ID construction is specified but implementations use ad-hoc IDs;
+correlation across businesses via timing/amounts/quote parameters
+is unanalyzed; rendering records and dispute bundles retain
+sensitive data with no retention enforcement; discovery/registry
+search leaks business capabilities (intended) and query patterns
+(unexamined); GDPR/CCPA controller/processor roles are legal TODOs;
+no privacy test exists (e.g. assert search sends no identity,
+assert status endpoint leaks no existence, assert logs contain no
+raw data fields). Privacy is currently a design intention, not a
+verified property.
+
+### 2.13 Also premature (not in the original list, equally real)
+
+- **Transport binding**: endpoints are HTTPS paths by convention;
+  no normative binding document (methods, status codes, content
+  types, size limits, timeouts, TLS requirements, redirect policy).
+  Implementations agree because one author wrote them.
+- **Schema strictness**: closed objects + extensions is good;
+  format assertions (`date-time`, `uri`) depend on validator
+  configuration; string length limits mostly absent (DoS via
+  megabyte `terms.summary`); enum extensibility rules unclear.
+- **Observability**: correlation IDs exist in errors; no logging/
+  tracing/metrics guidance, no incident-report format. First real
+  incident will be debugged over email screenshots.
+- **Governance/legal**: single maintainer, no patent policy in
+  force, liability matrix unreviewed by counsel, foundation intent
+  without triggers met. Fine for draft; blocking for 1.0 claims.
+- **Independent implementation count: zero.** Every interoperability
+  claim is same-author. This is the meta-gap behind most rows above.
+
+## 3. Test coverage map (summary)
+
+Full map in HARDENING-PLAN.md §4. Headline: ~190 automated checks
+across 8 CI suites, heavily weighted to happy path, schema shape,
+and signature verification. Negative tests exist for wrong-hash
+approval, tampered documents, sold-out, unverifiable registry
+submission. Absent: fault injection, fuzzing, property-based
+canonicalization, load/abuse, key rotation/revocation, webhook
+delivery, payment-rail simulation, version skew, privacy assertions,
+accessibility, independent-implementation interop.
+
+## 4. Hardening gates
+
+Gates are cumulative. Passing a gate is evidence-based (tests,
+drills, reviews named in HARDENING-PLAN.md), not date-based.
+
+### Gate A — before broad public announcement
+
+Purpose: don't invite scrutiny we can't survive, don't make claims
+we can't support.
+
+- [ ] README/announce copy audited: every claim traceable to a test
+      or labeled aspiration; "no adopters, draft, simulated
+      payments" unmissable.
+- [ ] Canonicalization vector suite (≥50 vectors incl. edge cases
+      in §2.1) passing in TS + Python + validator.
+- [ ] ES256/RS256 implemented+vectored or removed from schema.
+- [ ] Security review pass over SECURITY.md threat model vs code;
+      known-issue list published.
+- [ ] CI green on all suites; validator version pinned in badges.
+
+### Gate B — before design partners (sandbox, no real money)
+
+- [ ] Gate A passed.
+- [ ] Persistent state + persistent keys in reference implementation;
+      rotation + revocation drill executed and documented.
+- [ ] Agent-key field in schema; approval verification binds platform
+      identity; kit key-custody guidance (never commit keys).
+- [ ] Fault-injection suite: crash-during-execute, timeout-unknown,
+      duplicate delivery; unknown-outcome procedure proven.
+- [ ] Webhook delivery implemented end-to-end (subscribe, challenge,
+      deliver, retry, dedup, replay) with tests.
+- [ ] Version-negotiation drill: 0.1 client vs 0.2-draft server and
+      vice versa; unknown-field-in-signed-object rule decided+tested.
+- [ ] Error-code registry file; unknown-code client behavior tested.
+- [ ] Test-mode mandate for validator/registry probing.
+- [ ] At least one implementation or deep review by someone who
+      didn't write the spec; ambiguities filed and resolved.
+
+### Gate C — before live money / real users
+
+- [ ] Gate B passed.
+- [ ] One real payment rail integrated in sandbox-then-live pilot;
+      cap enforcement demonstrated at provider level; refund and
+      chargeback evidence exercised end-to-end.
+- [ ] Reference approval surface built; usability + accessibility
+      review by qualified reviewers; rendering-record dispute drill.
+- [ ] Legal review of liability matrix, mandates/delegation scope,
+      money-transmission, privacy roles — in launch jurisdiction.
+- [ ] Abuse suite: quote/hold flooding, Sybil, scraping, fatigue;
+      rate-limit contract enforced in reference implementation.
+- [ ] Registry: persistent store, stable signing key custody,
+      submit/reverify auth, suspension due process, badge-copy audit.
+- [ ] Incident playbook + key-compromise drill with a design partner.
+- [ ] Privacy test suite (identity leakage, existence oracles,
+      retention) passing.
+
+### Gate D — before 1.0
+
+- [ ] Gate C passed; ≥2 independent implementations interoperate
+      against the conformance suite without same-author fixes.
+- [ ] ≥3 design partners in production for ≥90 days; incident
+      history reviewed; spec changes from production learnings landed.
+- [ ] Multi-party and mandates either fully hardened or explicitly
+      deferred out of 1.0 scope.
+- [ ] Governance: multi-maintainer, patent policy, deprecation
+      policy exercised at least once.
+- [ ] Conformance suite covers adversarial battery (replay, reuse,
+      tamper, forgery, spam, consent expansion) at L3/L4.
+
+## 5. What "robust" will look like
+
+BAP is robust when a hostile or merely careless counterparty cannot
+make an honest implementation lose money, expand consent, leak
+identity, or claim conformance it hasn't earned — and when the
+failure of any single component (business, agent, registry, payment
+provider, network) degrades to a known state with evidence, not to
+an argument. We are not there. The plan to get there is
+HARDENING-PLAN.md; the discipline is refusing to skip gates for
+announcement timing.

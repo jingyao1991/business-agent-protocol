@@ -8,8 +8,14 @@ that canonicalizes differently will not interoperate: signature and
 `commitment_hash` verification will fail. The reference implementation
 (`reference/typescript/src/protocol.ts`), the conformance validator
 (`conformance/validate.mjs`), and the live schema test
-(`tools/validate_live.py`) implement these rules independently; all must
-agree with this document, including the test vector in §3.
+(`tools/validate_live.py`), and both SDKs implement these rules
+independently; all must agree with this document, including the test
+vector in §3. `tools/interop_test.py` proves it continuously: a
+deterministic fuzz corpus (nested objects, Unicode including astral-plane
+keys, key-order permutations, invalid-number/surrogate rejection) must
+canonicalize byte-identically in Python and Node, alongside a
+cross-implementation lifecycle matrix (SDKs × servers, MCP adapter,
+registry).
 
 Object shapes (field names, encodings) are defined by the normative JSON
 Schemas in `schemas/`; this document defines only how those objects are
@@ -24,13 +30,19 @@ byte-identical output to RFC 8785, so a conforming RFC 8785 implementation
 and a conforming implementation of this section agree. The subset
 restrictions are what make that true; they are normative:
 
-- **Integers only**: non-integer numbers MUST NOT appear in any signed or
-  hashed object (quotes, approvals, receipts, lifecycle events, discovery
-  documents). Money is integer minor units (`amount_minor`); quantities
-  and counts are integers. (RFC 8785's number serialization is
-  ECMAScript's; integer-only objects avoid every cross-language float
-  representation difference.)
-- Strings are Unicode; implementations MUST NOT emit lone surrogates.
+- **Safe integers only**: non-integer numbers, and integers outside
+  ±(2^53−1), MUST NOT appear in any signed or hashed object (quotes,
+  approvals, receipts, lifecycle events, discovery documents), and
+  canonicalizers MUST reject them rather than serialize them. Money is
+  integer minor units (`amount_minor`); quantities and counts are
+  integers. (RFC 8785's number serialization is ECMAScript's; the
+  safe-integer subset avoids every cross-language float representation
+  difference, including silent rounding of large integers by ECMAScript
+  parsers. An integral value written with a fraction or exponent on the
+  wire, e.g. `4500.0`, is the integer `4500` under ECMAScript number
+  semantics and canonicalizes as `4500`.)
+- Strings are Unicode; implementations MUST NOT emit lone surrogates,
+  and canonicalizers MUST reject them in keys and values alike.
 
 Given a JSON value in that subset, its canonical form is the UTF-8
 encoding of a JSON text produced by these rules:
@@ -45,8 +57,9 @@ encoding of a JSON text produced by these rules:
 4. **Strings**: serialized as JSON strings with the minimal escaping of
    RFC 8785 §3.2.2 (only `"`, `\`, and control characters U+0000–U+001F
    are escaped).
-5. **Numbers**: integers serialized in plain decimal, no leading zeros,
-   no exponent, `-0` serialized as `0`.
+5. **Numbers**: safe integers serialized in plain decimal, no leading
+   zeros, no exponent, `-0` serialized as `0`. Anything else is rejected
+   (see the subset restrictions above), never approximated.
 6. **Booleans and null**: `true`, `false`, `null`.
 7. The resulting text is encoded as **UTF-8**; those bytes are the input
    to hashing and signing.
