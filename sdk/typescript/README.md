@@ -43,7 +43,7 @@ const approval = await client.approve({
     method: "card_wallet",
     provider: "my-wallet",
     token_reference: "tok_…", // token reference only, never raw credentials
-    amount_cap: quote.price,
+    amount_cap: quote.payment.amount_cap, // canonical cap; scope cap must equal it too
     status: "authorized",
   },
 });
@@ -89,11 +89,12 @@ new BapClient({
 | `discover(force?)` | Fetch + verify the signed `/.well-known/business-agent.json` (cached). |
 | `capabilities()` | Typed capability list from the discovery endpoints. |
 | `quote(capabilityId, parameters)` | Binding quote; signature, `commitment_hash`, and expiry verified. Throws `BapVerificationError` on any mismatch. |
-| `approve({ quote, commitmentHash, approver, … })` | Signs a single-use approval bound to the exact hash passed in. Refuses locally if it doesn't match the quote. |
+| `approve({ quote, commitmentHash, approver, … })` | Signs a single-use approval bound to the exact hash, business, and canonical cap (`quote.payment.amount_cap`); fills payment binding fields. Refuses locally on any mismatch. |
 | `execute({ quoteId, approvalId, idempotencyKey?, expectedCommitmentHash? })` | Idempotent execution; receipt signature (and hash, if given) verified. |
 | `receipt(receiptId)` | Fetch a signed receipt, verifying its signature. |
 | `status(receiptId)` | Status + lifecycle events for a receipt. |
-| `cancel(receiptId, idempotencyKey?)` | Idempotent cancellation; returns the signed cancellation receipt. |
+| `cancel(receiptId, idempotencyKey?, approver?, reason?)` | Signed-ownership-proof cancellation (approver stored from `approve()` when available); returns the signed cancellation receipt. |
+| `dispute(receiptId, idempotencyKey?, approver?, reason?, description?)` | Signed-ownership-proof dispute; returns the dispute/evidence response. |
 | `verifyQuote(quote)` | Re-verify a quote you already hold (e.g. before rendering approval). |
 
 Business errors throw `BapError` carrying the schema-shaped error object
@@ -141,9 +142,15 @@ full JSON-Schema validation (see `tools/validate_live.py` and the
   business can verify. Production platforms should supply a stable key
   published in their own discovery document. The default ephemeral key is
   for development and tests.
-- **Endpoint resolution.** Discovery endpoint URLs are canonical https URLs
-  and are used verbatim, except against a localhost base (development /
-  reference server), where their pathnames are mapped onto the base origin.
+- **Endpoint-origin containment.** `baseUrl` must use https unless it is
+  a loopback development base. Discovery endpoints must be https and
+  same-origin with `baseUrl` — cross-origin, subdomain, other-port, and
+  http-downgrade endpoints throw `BapVerificationError` at `discover()`
+  even when validly signed. Against a loopback base, canonical endpoint
+  pathnames are rewritten onto the base origin (same host/port) and the
+  named public host is never contacted. The bearer token / custom auth
+  headers are sent only to the base origin, and redirects are refused
+  rather than followed.
 - **Ed25519 only.** The schema permits ES256/RS256; this SDK verifies
   Ed25519 (REQUIRED to verify in Draft 0.1) and throws on other algorithms.
 - **Guest flow.** `bearerToken` is a pass-through seam for PAP/OAuth
