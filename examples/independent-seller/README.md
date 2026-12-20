@@ -142,12 +142,19 @@ python3 ../../tools/validate_live.py http://127.0.0.1:8791               # 38/38
 
 ## What a production version adds
 
-This example is deliberately small — in-memory state, an ephemeral signing
-key, simulated payment authorization — so the protocol semantics stay
-visible. Maren's real deployment would: serve HTTPS on her own domain with
-a persistent key (rotation per
-[`spec/TRUST-AND-IDENTITY.md`](../../spec/TRUST-AND-IDENTITY.md)); persist
-catalog/orders; take real payment via a wallet/provider token bound to the
+This example is deliberately small — simulated payment authorization — so
+the protocol semantics stay visible. State is in-memory by default; set
+`BAP_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
+(fsynced transaction per mutation, replayed on startup: quotes/holds,
+approvals/consumed, receipts, orders, idempotency, inventory and events
+survive SIGKILL; torn final line truncated). The file holds the signing
+key (`0600` — protect like a secret). Limits: single process, no
+compaction, whole-log replay, no encryption at rest. Signing keys
+already persist via `BAP_KEY_FILE` / `BAP_PRIVATE_KEY_PEM` (rotation per
+[`docs/KEY-CUSTODY.md`](../../docs/KEY-CUSTODY.md)); without either, an
+ephemeral dev key is used. Maren's real deployment would: serve HTTPS on
+her own domain; move state to a real database (the JSONL store is a
+single-process bridge); take real payment via a wallet/provider token bound to the
 commitment hash; authenticate cancel/status to the buyer; compute tax with
 a real tax service; emit lifecycle webhooks (shipped, delivered) per
 [`spec/EVENTS-AND-LIFECYCLE.md`](../../spec/EVENTS-AND-LIFECYCLE.md); and

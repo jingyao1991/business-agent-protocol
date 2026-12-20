@@ -16,15 +16,37 @@
 //            POST /bap/actions/dispute               evidence bundle        (L4)
 //            POST /bap/actions/support               support ticket         (L4)
 //
-// Wire shapes follow the normative schemas in ../../schemas/. State is
-// in-memory by design: this demonstrates protocol semantics for a small
-// seller, not production storage/payments. The signing key is ephemeral
-// per process; a real deployment loads a persistent key and serves this
-// behind HTTPS on the seller's own domain.
+// Wire shapes follow the normative schemas in ../../schemas/.
+//
+// State is in-memory by default. Set BAP_STATE_FILE=/path/to/state.jsonl
+// for durable persistence: an append-only JSONL store where every
+// mutation (quote, approval, execution, cancellation) is written as one
+// transaction line and fsynced BEFORE the success response, so a failed
+// append is a 500 with no state change. On startup the log is replayed to
+// rebuild quotes (incl. the executed flag), approvals/nonces, consumed
+// approvals, receipts, orders, cancellations, idempotency keys, lifecycle
+// events, and catalog inventory (execution decrements / cancellation
+// restocks applied exactly once). The signing key is persisted as PKCS8
+// PEM in the first ("meta") record and reused across restarts; the file
+// is created 0600 and must be protected like a private key. A torn or
+// partial final line (crash mid-append) is truncated on startup before
+// any new appends; a corrupt non-final line fails startup rather than
+// silently dropping committed transactions. Single-process only: never
+// run two servers against one state file.
+//
+// Signing keys otherwise persist via BAP_KEY_FILE / BAP_PRIVATE_KEY_PEM
+// (docs/KEY-CUSTODY.md); without state file or either of those, an
+// ephemeral dev key is used. Explicit key custody (env/file) takes
+// precedence over the state-file meta key for signing/discovery. Serve
+// behind HTTPS on the seller's domain.
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
-import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
-import { dirname, join } from "node:path";
+import {
+  chmodSync, closeSync, existsSync, fchmodSync, fsyncSync, fstatSync,
+  ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, statSync,
+  writeFileSync, writeSync,
+} from "node:fs";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PORT = Number(process.env.PORT ?? 8791);
@@ -36,6 +58,9 @@ const ORIGIN = `https://${DOMAIN}`; // canonical URLs in signed docs (schemas re
 // short-TTL instance to exercise quote expiry); default 15 minutes.
 const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 15 * 60 * 1000) || 15 * 60 * 1000);
 const MAX_BODY_BYTES = 256 * 1024;
+// BAP_STATE_FILE enables the append-only JSONL persistence described in
+// the header; unset (or empty) keeps the original in-memory behavior.
+const STATE_FILE = process.env.BAP_STATE_FILE || null;
 const CANCELLATION_POLICY =
   "Free cancellation with a full refund until the order ships (usually within 3 business days). " +
   "After delivery, returns within 30 days; buyer pays return shipping unless the piece arrived damaged.";
@@ -103,12 +128,422 @@ function commitmentHash(quote) {
 }
 const hashesEqual = (a, b) => Boolean(a && b && a.algorithm === "sha-256" && b.algorithm === "sha-256" && a.value === b.value);
 
-const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-const key = {
-  key_id: process.env.BAP_KEY_ID ?? "marenandoak-2026-1",
-  privateKey,
-  public_key: publicKey.export({ format: "jwk" }).x, // base64url raw public key
-};
+
+// --- persistent signing keys (docs/KEY-CUSTODY.md) -------------------------
+// Key file JSON: {version:1, keys:[{key_id, algorithm:"Ed25519",
+// status:"active"|"retiring"|"retired"|"revoked"|"pending", public_key,
+// private_key_pem (active signer; omit for public-only history),
+// valid_from, valid_until, revoked_at, revocation_reason}]}
+// Env private key (PEM, \n-escaped ok) overrides file; key file is
+// generated once (0600) if named but absent; neither => ephemeral dev key.
+function keyFromPrivate(keyId, privateKey, meta = {}) {
+  const publicKey = createPublicKey(privateKey);
+  return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x,
+    status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
+    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
+}
+function parsePrivateKey(material, label) {
+  const text = String(material).replace(/\\n/g, "\n").trim();
+  try {
+    return text.includes("BEGIN") ? createPrivateKey(text)
+      : createPrivateKey({ key: Buffer.from(text, "base64"), format: "der", type: "pkcs8" });
+  } catch { throw new Error(`${label}: private key material is not a valid Ed25519 PKCS8 PEM/DER key`); }
+}
+function serializeKeys(keys) {
+  return { version: 1, keys: keys.map((k) => ({
+    key_id: k.key_id, algorithm: "Ed25519", status: k.status, public_key: k.public_key,
+    ...(k.privateKey ? { private_key_pem: k.privateKey.export({ format: "pem", type: "pkcs8" }) } : {}),
+    ...(k.valid_from ? { valid_from: k.valid_from } : {}),
+    ...(k.valid_until ? { valid_until: k.valid_until } : {}),
+    ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),
+    ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+  })) };
+}
+function writeKeyFile(file, data) {
+  mkdirSync(dirname(resolve(file)), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, file); chmodSync(file, 0o600);
+}
+function keysFromEntries(entries, label) {
+  if (!Array.isArray(entries) || !entries.length) throw new Error(`${label}: key file has no keys[]`);
+  const seen = new Set();
+  const keys = entries.map((e) => {
+    if (!e?.key_id || seen.has(e.key_id)) throw new Error(`${label}: duplicate/missing key_id in key file`);
+    seen.add(e.key_id);
+    if (e.private_key_pem) {
+      const k = keyFromPrivate(e.key_id, parsePrivateKey(e.private_key_pem, label), e);
+      if (e.public_key && e.public_key !== k.public_key) throw new Error(`${label}: public_key mismatch for ${e.key_id}`);
+      return k;
+    }
+    if (!e.public_key) throw new Error(`${label}: key ${e.key_id} has neither private_key_pem nor public_key`);
+    return { key_id: e.key_id, privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
+      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
+  });
+  const actives = keys.filter((k) => k.status === "active");
+  if (actives.length !== 1 || !actives[0].privateKey) throw new Error(`${label}: exactly one active key with private material required`);
+  return keys;
+}
+function loadKeySet({ file, privateKeyPem, keyId, label }) {
+  if (privateKeyPem) {
+    const keys = [keyFromPrivate(keyId, parsePrivateKey(privateKeyPem, label), { valid_from: new Date().toISOString() })];
+    return { keys, active: keys[0], source: "env" };
+  }
+  if (file) {
+    if (!existsSync(file)) {
+      const { privateKey } = generateKeyPairSync("ed25519");
+      const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
+      writeKeyFile(file, serializeKeys(keys));
+      console.error(`[${label}] generated persistent signing key ${keyId} at ${file} (0600) — back it up, never commit it`);
+      return { keys, active: keys[0], source: "file-generated" };
+    }
+    const mode = statSync(file).mode & 0o777;
+    if (mode & 0o077) console.error(`[${label}] WARNING: key file ${file} mode ${mode.toString(8)} is group/world accessible; chmod 600`);
+    const keys = keysFromEntries(JSON.parse(readFileSync(file, "utf8")).keys, label);
+    return { keys, active: keys.find((k) => k.status === "active"), source: "file" };
+  }
+  const { privateKey } = generateKeyPairSync("ed25519");
+  console.error(`[${label}] WARNING: ephemeral signing key (set a key file/env for persistence; see docs/KEY-CUSTODY.md)`);
+  const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
+  return { keys, active: keys[0], source: "ephemeral" };
+}
+const publicSigningKeys = (keys, use) => keys.map((k) => ({
+  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(use ? { use } : {}), status: k.status,
+  ...(k.valid_from ? { valid_from: k.valid_from } : {}), ...(k.valid_until ? { valid_until: k.valid_until } : {}),
+  ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}), ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+}));
+
+// ------------------------------------------------------------------ state
+const quotes = new Map(); // quote_id -> signed quote (holds inventory until expiry)
+const approvals = new Map(); // approval_id -> approval as presented by the PA
+const approvalNonces = new Set(); // replay protection (recorded approvals only)
+const approvalByQuote = new Map(); // quote_id -> approval_id (one approval per quote)
+const consumedApprovals = new Set(); // single-use: an approval executes at most once
+const receipts = new Map(); // receipt_id -> signed receipt (orders + cancellations)
+const orders = new Map(); // receipt_id -> {items, status, ...} fulfillment state
+const cancellations = new Map(); // order receipt_id -> cancellation receipt
+const idempotency = new Map(); // key -> {payload_hash, receipt_id}
+const eventsByReceipt = new Map();
+let eventSequence = 0;
+const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// ------------------------------------------------------------ persistence
+// BAP_STATE_FILE append-only JSONL store (see header). One JSON object per
+// line, each a whole mutation transaction, appended + fsynced before the
+// success response; in-memory state is committed only after the append
+// succeeds, so a failed append changes nothing. Record shapes (v: 1):
+//   meta         {key_id, signing_key_pkcs8_pem, created_at}  (first line)
+//   quote        {quote}
+//   approval     {approval}
+//   execution    {quote_id, approval_id, items, receipt, order,
+//                 idempotency: {key, payload_hash, receipt_id}, events}
+//   cancellation {order_receipt_id, items, cancellation, events}
+// The execution/cancellation records carry their signed lifecycle events
+// and inventory deltas (items) so replay rebuilds everything atomically.
+let stateNeedsNewline = false; // valid final line lacked its trailing "\n"
+
+function validateStateItems(items) {
+  if (!Array.isArray(items) || items.length === 0) throw new Error("items must be a non-empty array");
+  for (const item of items) {
+    if (!isPlainObject(item) || typeof item.sku !== "string" || !bySku.has(item.sku) ||
+        !Number.isSafeInteger(item.quantity) || item.quantity < 1) {
+      throw new Error("items entries must be {sku (known), quantity (positive integer)}");
+    }
+  }
+}
+function validateStateEvents(events) {
+  if (!Array.isArray(events)) throw new Error("events must be an array");
+  for (const event of events) {
+    if (!isPlainObject(event) || typeof event.event_id !== "string" ||
+        typeof event.event_type !== "string" ||
+        !Number.isSafeInteger(event.sequence) || event.sequence < 0) {
+      throw new Error("events entries must carry event_id, event_type, sequence");
+    }
+  }
+}
+function validateStateRecord(record) {
+  if (!isPlainObject(record) || record.v !== 1 || typeof record.type !== "string") {
+    throw new Error("not a v1 state record");
+  }
+  switch (record.type) {
+    case "meta":
+      if (typeof record.signing_key_pkcs8_pem !== "string" ||
+          !record.signing_key_pkcs8_pem.includes("BEGIN PRIVATE KEY") ||
+          (record.key_id !== undefined && typeof record.key_id !== "string")) {
+        throw new Error("meta record must carry signing_key_pkcs8_pem (PKCS8 PEM)");
+      }
+      break;
+    case "quote": {
+      const q = record.quote;
+      if (!isPlainObject(q) || typeof q.quote_id !== "string" || !isPlainObject(q.parameters)) {
+        throw new Error("quote record must carry the signed quote");
+      }
+      validateStateItems(q.parameters.items);
+      break;
+    }
+    case "approval": {
+      const a = record.approval;
+      if (!isPlainObject(a) || typeof a.approval_id !== "string" ||
+          typeof a.quote_id !== "string" || typeof a.nonce !== "string") {
+        throw new Error("approval record must carry approval_id, quote_id, nonce");
+      }
+      break;
+    }
+    case "execution":
+      if (typeof record.quote_id !== "string" || typeof record.approval_id !== "string" ||
+          !isPlainObject(record.receipt) || typeof record.receipt.receipt_id !== "string" ||
+          !isPlainObject(record.order) || !isPlainObject(record.idempotency) ||
+          typeof record.idempotency.key !== "string" ||
+          typeof record.idempotency.payload_hash !== "string" ||
+          record.idempotency.receipt_id !== record.receipt.receipt_id) {
+        throw new Error("execution record is missing quote/approval/receipt/order/idempotency");
+      }
+      validateStateItems(record.items);
+      validateStateItems(record.order.items);
+      validateStateEvents(record.events);
+      break;
+    case "cancellation":
+      if (typeof record.order_receipt_id !== "string" ||
+          !isPlainObject(record.cancellation) ||
+          typeof record.cancellation.receipt_id !== "string") {
+        throw new Error("cancellation record is missing order_receipt_id/cancellation");
+      }
+      validateStateItems(record.items);
+      validateStateEvents(record.events);
+      break;
+    default:
+      throw new Error(`unknown state record type ${record.type}`);
+  }
+}
+
+function truncateStateFile(size) {
+  const fd = openSync(STATE_FILE, "r+");
+  try {
+    ftruncateSync(fd, size);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Read + parse the state log at startup. A torn/partial final line (crash
+ * mid-append) is truncated from the file here, before any new appends, so
+ * it can never become a corrupt non-final line. A corrupt non-final line
+ * fails startup: committed transactions must never be silently dropped.
+ * A valid final line missing its trailing newline is accepted; the next
+ * append supplies the newline first.
+ */
+function loadStateRecords() {
+  mkdirSync(dirname(resolve(STATE_FILE)), { recursive: true });
+  let content;
+  try {
+    content = readFileSync(STATE_FILE);
+  } catch (err) {
+    if (err?.code === "ENOENT") return []; // first creation: meta is written below
+    throw err;
+  }
+  // Split on raw "\n" bytes, keeping offsets for torn-tail truncation.
+  // (JSON.stringify escapes newlines inside strings, incl. the PEM, so a
+  // raw newline byte is always a record separator.)
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === 0x0a) {
+      lines.push({ start, end: i, hasNewline: true });
+      start = i + 1;
+    }
+  }
+  if (start < content.length) lines.push({ start, end: content.length, hasNewline: false });
+
+  const records = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    try {
+      const text = content.toString("utf8", line.start, line.end);
+      if (!text.trim()) throw new Error("blank record");
+      const record = JSON.parse(text);
+      validateStateRecord(record);
+      if (idx === 0 && record.type !== "meta") throw new Error("first record is not meta");
+      if (idx > 0 && record.type === "meta") throw new Error("duplicate meta record");
+      if (record.type === "meta") parsePrivateKey(record.signing_key_pkcs8_pem, "seller state file");
+      records.push(record);
+    } catch (err) {
+      if (idx === lines.length - 1) {
+        truncateStateFile(line.start);
+        console.error(`[seller] truncated torn final state record at line ${idx + 1} in ${STATE_FILE}`);
+        return records;
+      }
+      throw new Error(`BAP_STATE_FILE ${STATE_FILE}: corrupt record at line ${idx + 1}: ${err.message}`);
+    }
+  }
+  if (lines.length > 0 && !lines[lines.length - 1].hasNewline) stateNeedsNewline = true;
+  return records;
+}
+
+/**
+ * Append one transaction line and fsync before returning. Throws on any
+ * failure (callers then answer 500 and commit nothing); a partial write is
+ * rolled back to the pre-append size on a best-effort basis, and any torn
+ * tail that survives is truncated by the next startup. The file is opened
+ * per append so a state file made read-only after startup fails the
+ * mutation instead of silently writing through a stale descriptor.
+ */
+function appendStateRecord(record, { initial = false } = {}) {
+  if (!STATE_FILE) return; // in-memory mode: unchanged behavior
+  const line = Buffer.from((stateNeedsNewline ? "\n" : "") + JSON.stringify(record) + "\n", "utf8");
+  const fd = openSync(STATE_FILE, "a", 0o600);
+  try {
+    const sizeBefore = fstatSync(fd).size;
+    try {
+      // The log holds the signing key: keep it 0600. Mandatory when the
+      // meta record is first written; best-effort tightening afterwards.
+      if (initial) fchmodSync(fd, 0o600);
+      else try { fchmodSync(fd, 0o600); } catch { /* keep appending */ }
+      let written = 0;
+      while (written < line.length) written += writeSync(fd, line, written, line.length - written);
+      fsyncSync(fd);
+    } catch (err) {
+      try {
+        ftruncateSync(fd, sizeBefore);
+        fsyncSync(fd);
+      } catch { /* torn tail is truncated on next startup */ }
+      throw err;
+    }
+  } finally {
+    try { closeSync(fd); } catch { /* already fsynced */ }
+  }
+  stateNeedsNewline = false;
+  if (initial) {
+    // Make the file's creation itself durable (best effort: some
+    // filesystems/platforms refuse directory fsync).
+    try {
+      const dirFd = openSync(dirname(resolve(STATE_FILE)), "r");
+      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    } catch { /* file contents are already fsynced */ }
+  }
+}
+
+/** Persist a mutation; on failure answer 500 (nothing committed) and return false. */
+function persistMutation(res, record) {
+  try {
+    appendStateRecord(record);
+    return true;
+  } catch (err) {
+    fail(res, 500, "business_fault", "persistence_failed",
+      `Failed to persist transaction to BAP_STATE_FILE; no state was changed. (${err.message})`);
+    return false;
+  }
+}
+
+function noteReplayedEvents(receiptId, events) {
+  const prior = eventsByReceipt.get(receiptId) ?? [];
+  prior.push(...events);
+  eventsByReceipt.set(receiptId, prior);
+  for (const event of events) eventSequence = Math.max(eventSequence, event.sequence + 1);
+}
+
+/** Apply one replayed record. Duplicate execution/cancellation lines are
+ *  applied exactly once (inventory moves a single time). */
+function replayStateRecord(record) {
+  switch (record.type) {
+    case "meta":
+      return;
+    case "quote":
+      if (!quotes.has(record.quote.quote_id)) quotes.set(record.quote.quote_id, record.quote);
+      return;
+    case "approval": {
+      const approval = record.approval;
+      if (!approvals.has(approval.approval_id)) {
+        approvals.set(approval.approval_id, approval);
+        approvalNonces.add(approval.nonce);
+        approvalByQuote.set(approval.quote_id, approval.approval_id);
+      }
+      return;
+    }
+    case "execution": {
+      const receiptId = record.receipt.receipt_id;
+      if (receipts.has(receiptId)) {
+        for (const event of record.events) eventSequence = Math.max(eventSequence, event.sequence + 1);
+        return;
+      }
+      const quote = quotes.get(record.quote_id);
+      if (!quote) throw new Error(`BAP_STATE_FILE ${STATE_FILE}: execution for unknown quote ${record.quote_id}`);
+      for (const { sku, quantity } of record.items) {
+        if (bySku.get(sku).inventory < quantity) {
+          throw new Error(`BAP_STATE_FILE ${STATE_FILE}: execution would drive ${sku} inventory negative`);
+        }
+      }
+      for (const { sku, quantity } of record.items) bySku.get(sku).inventory -= quantity;
+      quote.executed = true;
+      consumedApprovals.add(record.approval_id);
+      receipts.set(receiptId, record.receipt);
+      orders.set(receiptId, record.order);
+      idempotency.set(record.idempotency.key, {
+        payload_hash: record.idempotency.payload_hash,
+        receipt_id: receiptId,
+      });
+      noteReplayedEvents(receiptId, record.events);
+      return;
+    }
+    case "cancellation": {
+      if (cancellations.has(record.order_receipt_id)) {
+        for (const event of record.events) eventSequence = Math.max(eventSequence, event.sequence + 1);
+        return;
+      }
+      const order = orders.get(record.order_receipt_id);
+      if (!order) throw new Error(`BAP_STATE_FILE ${STATE_FILE}: cancellation for unknown order ${record.order_receipt_id}`);
+      for (const { sku, quantity } of record.items) bySku.get(sku).inventory += quantity; // restock
+      order.status = "cancelled";
+      cancellations.set(record.order_receipt_id, record.cancellation);
+      receipts.set(record.cancellation.receipt_id, record.cancellation);
+      noteReplayedEvents(record.order_receipt_id, record.events);
+      return;
+    }
+  }
+}
+
+const stateRecords = STATE_FILE ? loadStateRecords() : [];
+const stateMeta = stateRecords[0]?.type === "meta" ? stateRecords[0] : null;
+
+// Signing key: explicit custody (BAP_PRIVATE_KEY_PEM / BAP_KEY_FILE) wins;
+// otherwise a state file's meta key is reused across restarts, and on
+// first creation the active key is persisted into the meta record.
+const explicitKeyCustody = Boolean(process.env.BAP_PRIVATE_KEY_PEM || process.env.BAP_KEY_FILE);
+const defaultKeyId = process.env.BAP_KEY_ID ?? "marenandoak-2026-1";
+let keySet;
+if (stateMeta && !explicitKeyCustody) {
+  const restored = keyFromPrivate(
+    stateMeta.key_id ?? defaultKeyId,
+    parsePrivateKey(stateMeta.signing_key_pkcs8_pem, "seller state file"),
+    { valid_from: stateMeta.created_at },
+  );
+  keySet = { keys: [restored], active: restored, source: "state-file" };
+} else if (STATE_FILE && !stateMeta && !explicitKeyCustody) {
+  const createdAt = new Date().toISOString();
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const created = keyFromPrivate(defaultKeyId, privateKey, { valid_from: createdAt });
+  keySet = { keys: [created], active: created, source: "state-file-generated" };
+  appendStateRecord({
+    v: 1, type: "meta", key_id: created.key_id,
+    signing_key_pkcs8_pem: privateKey.export({ format: "pem", type: "pkcs8" }),
+    created_at: createdAt,
+  }, { initial: true });
+  console.error(`[seller] generated signing key ${created.key_id} persisted in state file ${STATE_FILE} (0600) — back it up, never commit it`);
+} else {
+  keySet = loadKeySet({ file: process.env.BAP_KEY_FILE, privateKeyPem: process.env.BAP_PRIVATE_KEY_PEM,
+    keyId: defaultKeyId, label: "seller" });
+  if (STATE_FILE && !stateMeta) {
+    appendStateRecord({
+      v: 1, type: "meta", key_id: keySet.active.key_id,
+      signing_key_pkcs8_pem: keySet.active.privateKey.export({ format: "pem", type: "pkcs8" }),
+      created_at: new Date().toISOString(),
+    }, { initial: true });
+  }
+}
+const key = keySet.active;
+for (const record of stateRecords) replayStateRecord(record);
+
 function signDoc(doc) {
   const { signature: _prior, ...unsigned } = doc;
   const value = sign(null, Buffer.from(canonical(unsigned), "utf8"), key.privateKey).toString("base64url");
@@ -128,19 +563,6 @@ function verifyDoc(doc, public_key) {
 const money = (amount_minor) => ({ amount_minor, currency: "USD" });
 const businessRef = { domain: DOMAIN, legal_name: LEGAL_NAME };
 
-// ------------------------------------------------------------------ state
-const quotes = new Map(); // quote_id -> signed quote (holds inventory until expiry)
-const approvals = new Map(); // approval_id -> approval as presented by the PA
-const approvalNonces = new Set(); // replay protection (recorded approvals only)
-const approvalByQuote = new Map(); // quote_id -> approval_id (one approval per quote)
-const consumedApprovals = new Set(); // single-use: an approval executes at most once
-const receipts = new Map(); // receipt_id -> signed receipt (orders + cancellations)
-const orders = new Map(); // receipt_id -> {items, status, ...} fulfillment state
-const cancellations = new Map(); // order receipt_id -> cancellation receipt
-const idempotency = new Map(); // key -> {payload_hash, receipt_id}
-const eventsByReceipt = new Map();
-let eventSequence = 0;
-
 /** Units held by unexpired, unexecuted quotes for a sku. */
 function heldUnits(sku, now = Date.now()) {
   let held = 0;
@@ -152,29 +574,63 @@ function heldUnits(sku, now = Date.now()) {
 }
 const availableUnits = (product) => product.inventory - heldUnits(product.sku);
 
-function recordEvent(eventType, subject, payload, receiptId) {
-  const prior = receiptId ? eventsByReceipt.get(receiptId) ?? [] : [];
-  const previous = prior[prior.length - 1];
-  const unsigned = {
-    event_id: randomUUID(),
-    event_type: eventType,
-    occurred_at: new Date().toISOString(),
-    sequence: eventSequence++,
-    actor: { type: "business", id: DOMAIN },
-    subject: { ...subject, capability_id: "product.order", business: businessRef },
-    previous_event_hash: previous ? previous.event_hash : null,
-    payload,
-  };
-  unsigned.event_hash = sha256Hash(unsigned);
-  const event = signDoc(unsigned);
-  if (receiptId) {
-    prior.push(event);
-    eventsByReceipt.set(receiptId, prior);
-  }
-  return event;
+/**
+ * Build (but do not commit) the signed lifecycle events for a mutation, so
+ * they can ride inside its persistence transaction; commitEvents applies
+ * them only after the append succeeds. Sequence numbers and the
+ * previous_event_hash chain continue from the receipt's existing events.
+ */
+function buildEvents(specs, receiptId) {
+  const prior = eventsByReceipt.get(receiptId) ?? [];
+  let previous = prior[prior.length - 1];
+  return specs.map((spec, index) => {
+    const unsigned = {
+      event_id: randomUUID(),
+      event_type: spec.eventType,
+      occurred_at: new Date().toISOString(),
+      sequence: eventSequence + index,
+      actor: { type: "business", id: DOMAIN },
+      subject: { ...spec.subject, capability_id: "product.order", business: businessRef },
+      previous_event_hash: previous ? previous.event_hash : null,
+      payload: spec.payload,
+    };
+    unsigned.event_hash = sha256Hash(unsigned);
+    const event = signDoc(unsigned);
+    previous = event;
+    return event;
+  });
+}
+function commitEvents(receiptId, events) {
+  const prior = eventsByReceipt.get(receiptId) ?? [];
+  prior.push(...events);
+  eventsByReceipt.set(receiptId, prior);
+  eventSequence += events.length;
 }
 
 // --------------------------------------------------------------- plumbing
+
+// Extension negotiation (spec/MUST-IGNORE-AND-VERSIONING.md): unknown
+// optional extensions ignored; unknown required extensions refused.
+const SUPPORTED_EXTENSIONS = ["org.businessagentprotocol.reference"];
+function negotiateExtensions(req, res) {
+  res.setHeader("bap-protocol-version", PROTOCOL_VERSION);
+  const raw = req.headers["bap-extensions"];
+  if (!raw) return true;
+  const accepted = [];
+  for (const part of String(raw).split(",")) {
+    const [id, ...params] = part.trim().split(";").map((x) => x.trim());
+    if (!id) continue;
+    if (SUPPORTED_EXTENSIONS.includes(id)) { accepted.push(id); continue; }
+    if (params.includes("required")) {
+      fail(res, 400, "validation", "unsupported_extension",
+        `Required extension ${id} is not supported. Supported: ${SUPPORTED_EXTENSIONS.join(", ")}`);
+      return false;
+    }
+  }
+  if (accepted.length) res.setHeader("bap-extensions-accepted", accepted.join(", "));
+  return true;
+}
+
 function send(res, status, body, contentType = "application/json") {
   res.writeHead(status, { "content-type": contentType });
   res.end(contentType === "application/json" ? JSON.stringify(body, null, 2) : body);
@@ -202,7 +658,6 @@ class RequestError extends Error {
     this.code = code;
   }
 }
-const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 /**
  * Read a JSON object body with a hard size cap. Oversized, malformed, and
  * non-object bodies are taxonomy errors, never 500s or unbounded reads.
@@ -263,7 +718,11 @@ function validateApproval(body, quote) {
   if (approvals.has(body.approval_id) || (typeof body.nonce === "string" && approvalNonces.has(body.nonce))) {
     return problem(409, "consent", "approval_replay", "Approval id/nonce was already recorded; approvals are single-use.");
   }
-  if (approvalByQuote.has(quote.quote_id)) {
+  // One live approval per quote. An EXPIRED recorded approval may be
+  // superseded by a fresh one (faults.mjs clock-skew section): expiry
+  // between approve and execute must not burn a still-valid quote.
+  const priorApproval = approvals.get(approvalByQuote.get(quote.quote_id));
+  if (priorApproval && Date.parse(priorApproval.expires_at) > Date.now()) {
     return problem(409, "consent", "approval_already_recorded", "This quote already has a recorded approval.");
   }
   if (!hashesEqual(body.commitment_hash, quote.commitment_hash)) {
@@ -287,8 +746,12 @@ function validateApproval(body, quote) {
   const now = Date.now();
   const approvedAt = Date.parse(body.approved_at ?? "");
   const expiresAt = Date.parse(body.expires_at ?? "");
-  if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000) {
-    return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time not in the future.");
+  // Clock-skew tolerance is symmetric (±5min): a slow approver clock may
+  // stamp approved_at slightly before quote issuance, but an approval
+  // backdated well before the quote existed cannot have approved it.
+  if (Number.isNaN(approvedAt) || approvedAt > now + 5 * 60_000 ||
+      approvedAt < Date.parse(quote.issued_at) - 5 * 60_000) {
+    return problem(400, "consent", "invalid_approval_time", "approved_at must be a valid date-time within clock-skew tolerance of the quote and not in the future.");
   }
   if (Number.isNaN(expiresAt) || expiresAt <= now) {
     return problem(410, "consent", "approval_expired", "Approval has expired.");
@@ -358,7 +821,7 @@ function discoveryDoc() {
       domain: DOMAIN,
       service_areas: ["US"],
     },
-    signing_keys: [{ key_id: key.key_id, algorithm: "Ed25519", public_key: key.public_key, use: "discovery", status: "active" }],
+    signing_keys: publicSigningKeys(keySet.keys, "discovery"),
     endpoints: {
       capabilities: `${ORIGIN}/bap/capabilities`,
       actions: `${ORIGIN}/bap/actions`,
@@ -376,6 +839,24 @@ function discoveryDoc() {
     },
     verification_claims: [{ claim: "domain_control", issuer: DOMAIN }],
     human_fallback: { url: `${ORIGIN}/`, support_email: `hello@${DOMAIN}` },
+    scopes_supported: [
+      { id: "orders.create", change: "write", reversibility: "reversible_with_fee", personal_data: "contact" },
+      { id: "orders.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" },
+      { id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" },
+    ],
+    extensions_supported: [{ id: "org.businessagentprotocol.reference", version: "1", required: false }],
+    graceful_gaps: {
+      unsupported: [
+        { action: "custom_commissions", reason: "Custom work needs a human conversation", alternative: `${ORIGIN}/support` },
+        { action: "wholesale_orders", reason: "Wholesale is handled personally", alternative: `Email hello@${DOMAIN}` },
+      ],
+      feedback_endpoint: `${ORIGIN}/bap/feedback`,
+      human_hours: "Mon-Fri 9:00-17:00 PT",
+    },
+    conversation_policy: {
+      ai_disclosure_required: true, human_handoff_available: true,
+      participant: { kind: "ai_agent", role: "business_agent", display_name: "Studio assistant", disclosure: "AI assistant for Maren & Oak" },
+    },
     updated_at: new Date().toISOString(),
     extensions: {
       "org.businessagentprotocol.example": {
@@ -393,6 +874,12 @@ const DATA_REQUIRED_ORDER = [
   { field: "contact.email", purpose: "Shipping notifications, if the user consents", required: false, retention_days: 365 },
 ];
 
+const SCOPES_BY_ACTION = {
+  search: [{ id: "orders.read", change: "read", reversibility: "fully_reversible", personal_data: "none" }],
+  order: [{ id: "orders.create", change: "write", reversibility: "reversible_with_fee", personal_data: "contact" }],
+  cancel: [{ id: "orders.cancel", change: "destructive", reversibility: "time_limited", personal_data: "pseudonymous" }],
+  support: [{ id: "messages.send", change: "write", reversibility: "irreversible", personal_data: "pseudonymous" }],
+};
 function capabilityBase(id, actionType, title, description) {
   return {
     capability_id: id,
@@ -402,6 +889,7 @@ function capabilityBase(id, actionType, title, description) {
     description,
     business: businessRef,
     vertical_profiles: ["retail"],
+    scopes: SCOPES_BY_ACTION[actionType] ?? [],
     rate_limits: { requests_per_minute: 60, burst: 10 },
     sla: { response_time_ms_p95: 2000, availability_percent: 99 },
   };
@@ -724,6 +1212,8 @@ async function handleQuote(req, res) {
   };
   quote.commitment_hash = commitmentHash(quote);
   const signed = signDoc(quote);
+  // Persist before committing: a failed append holds no inventory.
+  if (!persistMutation(res, { v: 1, type: "quote", quote: signed })) return;
   quotes.set(signed.quote_id, signed); // issuing the quote holds the inventory
   send(res, 200, signed);
 }
@@ -754,6 +1244,8 @@ async function handleApprove(req, res) {
   ) {
     return fail(res, 403, "consent", "invalid_approval_signature", "Approval signature does not verify against the agent signing key.");
   }
+  // Persist before committing: a failed append records no approval/nonce.
+  if (!persistMutation(res, { v: 1, type: "approval", approval: body })) return;
   approvals.set(String(body.approval_id), body);
   approvalNonces.add(String(body.nonce));
   approvalByQuote.set(quote.quote_id, String(body.approval_id));
@@ -796,11 +1288,6 @@ async function handleExecute(req, res) {
   if (!hashesEqual(payment.commitment_hash, quote.commitment_hash) || !cap || cap.currency !== "USD" || cap.amount_minor < quote.price.amount_minor) {
     return fail(res, 402, "payment", "payment_authorization_invalid", "Payment authorization must be bound to the commitment hash with a cap >= quote total.");
   }
-  // The quote held the inventory; converting the hold cannot oversell.
-  for (const { sku, quantity } of quote.parameters.items) bySku.get(sku).inventory -= quantity;
-  quote.executed = true;
-  consumedApprovals.add(String(approval.approval_id));
-
   const ext = quote.extensions["org.businessagentprotocol.example"];
   const charged = ext.amount_due_on_execute;
   const receiptId = randomUUID();
@@ -847,13 +1334,33 @@ async function handleExecute(req, res) {
     },
     support: { url: `${ORIGIN}/support`, email: `hello@${DOMAIN}` },
   });
+  const order = { status: "processing", items: quote.parameters.items, estimated_ship_date: estimatedShipDate };
+  const events = buildEvents([
+    { eventType: "quote.issued", subject: { quote_id: quote.quote_id, receipt_id: receiptId }, payload: { price: quote.price } },
+    { eventType: "approval.recorded", subject: { quote_id: quote.quote_id, receipt_id: receiptId }, payload: { approval_id: approval.approval_id } },
+    { eventType: "execution.completed", subject: { quote_id: quote.quote_id, receipt_id: receiptId }, payload: { status: "processing", order_reference: orderReference } },
+    { eventType: "receipt.issued", subject: { quote_id: quote.quote_id, receipt_id: receiptId }, payload: { receipt_id: receiptId, status: "completed" } },
+  ], receiptId);
+  // One transaction line carries the whole execution (inventory decrement,
+  // consumed approval, receipt, order, idempotency, events). Persist
+  // before committing any of it: a failed append is a 500 and the quote
+  // stays unexecuted, so the client can retry the same execute safely.
+  if (!persistMutation(res, {
+    v: 1, type: "execution",
+    quote_id: quote.quote_id,
+    approval_id: String(approval.approval_id),
+    items: quote.parameters.items,
+    receipt, order, events,
+    idempotency: { key: idempotencyKey, payload_hash: payloadHash, receipt_id: receiptId },
+  })) return;
+  // The quote held the inventory; converting the hold cannot oversell.
+  for (const { sku, quantity } of quote.parameters.items) bySku.get(sku).inventory -= quantity;
+  quote.executed = true;
+  consumedApprovals.add(String(approval.approval_id));
   receipts.set(receiptId, receipt);
-  orders.set(receiptId, { status: "processing", items: quote.parameters.items, estimated_ship_date: estimatedShipDate });
+  orders.set(receiptId, order);
   idempotency.set(idempotencyKey, { payload_hash: payloadHash, receipt_id: receiptId });
-  recordEvent("quote.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { price: quote.price }, receiptId);
-  recordEvent("approval.recorded", { quote_id: quote.quote_id, receipt_id: receiptId }, { approval_id: approval.approval_id }, receiptId);
-  recordEvent("execution.completed", { quote_id: quote.quote_id, receipt_id: receiptId }, { status: "processing", order_reference: orderReference }, receiptId);
-  recordEvent("receipt.issued", { quote_id: quote.quote_id, receipt_id: receiptId }, { receipt_id: receiptId, status: "completed" }, receiptId);
+  commitEvents(receiptId, events);
   send(res, 201, receipt);
 }
 
@@ -874,8 +1381,6 @@ async function handleCancel(req, res) {
   const existing = cancellations.get(receipt.receipt_id);
   if (existing) return send(res, 200, existing); // idempotent
   const order = orders.get(receipt.receipt_id);
-  for (const { sku, quantity } of order.items) bySku.get(sku).inventory += quantity; // restock
-  order.status = "cancelled";
   const executedAt = new Date();
   const cancellation = signDoc({
     receipt_id: randomUUID(),
@@ -900,12 +1405,26 @@ async function handleCancel(req, res) {
     },
     support: { url: `${ORIGIN}/support`, email: `hello@${DOMAIN}` },
   });
+  const events = buildEvents([
+    { eventType: "cancellation.completed", subject: { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
+      payload: { cancellation_receipt_id: cancellation.receipt_id, status: "cancelled", refund: receipt.amount_charged } },
+    { eventType: "refund.issued", subject: { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
+      payload: { refund: receipt.amount_charged } },
+  ], receipt.receipt_id);
+  // One transaction line carries the whole cancellation (restock, order
+  // status, cancellation receipt, events). Persist before committing: a
+  // failed append is a 500 and the order stays uncancelled/unrestocked.
+  if (!persistMutation(res, {
+    v: 1, type: "cancellation",
+    order_receipt_id: receipt.receipt_id,
+    items: order.items,
+    cancellation, events,
+  })) return;
+  for (const { sku, quantity } of order.items) bySku.get(sku).inventory += quantity; // restock
+  order.status = "cancelled";
   cancellations.set(receipt.receipt_id, cancellation);
   receipts.set(cancellation.receipt_id, cancellation);
-  recordEvent("cancellation.completed", { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
-    { cancellation_receipt_id: cancellation.receipt_id, status: "cancelled", refund: receipt.amount_charged }, receipt.receipt_id);
-  recordEvent("refund.issued", { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
-    { refund: receipt.amount_charged }, receipt.receipt_id);
+  commitEvents(receipt.receipt_id, events);
   send(res, 201, cancellation);
 }
 
@@ -955,9 +1474,15 @@ async function handleSupport(req, res) {
   if (message.length > 4000) return fail(res, 400, "validation", "invalid_message", "message must be at most 4000 characters.");
   if (!message) return fail(res, 400, "validation", "invalid_message", "message is required.");
   const order = body.receipt_id ? orders.get(String(body.receipt_id)) : undefined;
+  const wantsHuman = /\b(human|person|damage|custom|complaint)\b/i.test(message);
   send(res, 201, {
     ticket_id: `ticket_${randomUUID().slice(0, 8)}`,
-    status: "open",
+    status: wantsHuman ? "pending_human" : "open",
+    participant: { kind: "ai_agent", role: "business_agent", display_name: "Studio assistant", disclosure: "AI assistant for Maren & Oak" },
+    handoff: wantsHuman
+      ? { state: "requested", from_kind: "ai_agent", to_kind: "human", reason: "User request or sensitive topic", human_fallback_url: `${ORIGIN}/support` }
+      : { state: "offered", from_kind: "ai_agent", to_kind: "human", human_fallback_url: `${ORIGIN}/support` },
+    message: "I'm an AI assistant for Maren & Oak" + (wantsHuman ? " and I've handed this to Maren personally." : "; Maren can join this thread on request."),
     reply:
       `Thanks for writing to Maren & Oak. ` +
       (order
@@ -980,6 +1505,7 @@ const server = createServer((req, res) => {
   const statusMatch = url.pathname.match(/^\/bap\/actions\/status\/(.+)$/);
   void (async () => {
     try {
+      if (!negotiateExtensions(req, res)) return;
       if (route === "GET /") return send(res, 200, storefrontHtml, "text/html; charset=utf-8");
       if (route === "GET /api/products") return send(res, 200, { products: catalog.map(publicProduct) });
       if (route === "GET /.well-known/business-agent.json") return send(res, 200, discoveryDoc());
