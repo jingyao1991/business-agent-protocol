@@ -15,6 +15,8 @@
 //   PORT                        listen port (default 8790)
 //   REGISTRY_DOMAIN             this registry's domain (default registry.example.com)
 //   REGISTRY_KEY_ID             badge-signing key id (default registry-2026-1)
+//   REGISTRY_KEY_FILE           persistent badge key file, generated once 0600
+//   REGISTRY_PRIVATE_KEY_PEM    badge private key via env/KMS (overrides file)
 //   REGISTRY_TTL_MS             badge validity (default 90 days)
 //   REGISTRY_ALLOW_LOCAL=1      accept http://127.0.0.1 base_url overrides
 //                               (local development / tests ONLY; production
@@ -24,9 +26,10 @@
 // verification semantics, not production persistence. See README.md.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const VALIDATOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "conformance", "validate.mjs");
 export const VALIDATOR_VERSION = "0.1.0";
@@ -72,6 +75,91 @@ function verifyDoc(doc, publicKeyB64Url) {
   } catch { return false; }
 }
 
+
+// --- persistent signing keys (docs/KEY-CUSTODY.md) -------------------------
+// Key file JSON: {version:1, keys:[{key_id, algorithm:"Ed25519",
+// status:"active"|"retiring"|"retired"|"revoked"|"pending", public_key,
+// private_key_pem (active signer; omit for public-only history),
+// valid_from, valid_until, revoked_at, revocation_reason}]}
+// Env private key (PEM, \n-escaped ok) overrides file; key file is
+// generated once (0600) if named but absent; neither => ephemeral dev key.
+function keyFromPrivate(keyId, privateKey, meta = {}) {
+  const publicKey = createPublicKey(privateKey);
+  return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x,
+    status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
+    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
+}
+function parsePrivateKey(material, label) {
+  const text = String(material).replace(/\\n/g, "\n").trim();
+  try {
+    return text.includes("BEGIN") ? createPrivateKey(text)
+      : createPrivateKey({ key: Buffer.from(text, "base64"), format: "der", type: "pkcs8" });
+  } catch { throw new Error(`${label}: private key material is not a valid Ed25519 PKCS8 PEM/DER key`); }
+}
+function serializeKeys(keys) {
+  return { version: 1, keys: keys.map((k) => ({
+    key_id: k.key_id, algorithm: "Ed25519", status: k.status, public_key: k.public_key,
+    ...(k.privateKey ? { private_key_pem: k.privateKey.export({ format: "pem", type: "pkcs8" }) } : {}),
+    ...(k.valid_from ? { valid_from: k.valid_from } : {}),
+    ...(k.valid_until ? { valid_until: k.valid_until } : {}),
+    ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),
+    ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+  })) };
+}
+function writeKeyFile(file, data) {
+  mkdirSync(dirname(resolve(file)), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, file); chmodSync(file, 0o600);
+}
+function keysFromEntries(entries, label) {
+  if (!Array.isArray(entries) || !entries.length) throw new Error(`${label}: key file has no keys[]`);
+  const seen = new Set();
+  const keys = entries.map((e) => {
+    if (!e?.key_id || seen.has(e.key_id)) throw new Error(`${label}: duplicate/missing key_id in key file`);
+    seen.add(e.key_id);
+    if (e.private_key_pem) {
+      const k = keyFromPrivate(e.key_id, parsePrivateKey(e.private_key_pem, label), e);
+      if (e.public_key && e.public_key !== k.public_key) throw new Error(`${label}: public_key mismatch for ${e.key_id}`);
+      return k;
+    }
+    if (!e.public_key) throw new Error(`${label}: key ${e.key_id} has neither private_key_pem nor public_key`);
+    return { key_id: e.key_id, privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
+      valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
+  });
+  const actives = keys.filter((k) => k.status === "active");
+  if (actives.length !== 1 || !actives[0].privateKey) throw new Error(`${label}: exactly one active key with private material required`);
+  return keys;
+}
+function loadKeySet({ file, privateKeyPem, keyId, label }) {
+  if (privateKeyPem) {
+    const keys = [keyFromPrivate(keyId, parsePrivateKey(privateKeyPem, label), { valid_from: new Date().toISOString() })];
+    return { keys, active: keys[0], source: "env" };
+  }
+  if (file) {
+    if (!existsSync(file)) {
+      const { privateKey } = generateKeyPairSync("ed25519");
+      const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
+      writeKeyFile(file, serializeKeys(keys));
+      console.error(`[${label}] generated persistent signing key ${keyId} at ${file} (0600) — back it up, never commit it`);
+      return { keys, active: keys[0], source: "file-generated" };
+    }
+    const mode = statSync(file).mode & 0o777;
+    if (mode & 0o077) console.error(`[${label}] WARNING: key file ${file} mode ${mode.toString(8)} is group/world accessible; chmod 600`);
+    const keys = keysFromEntries(JSON.parse(readFileSync(file, "utf8")).keys, label);
+    return { keys, active: keys.find((k) => k.status === "active"), source: "file" };
+  }
+  const { privateKey } = generateKeyPairSync("ed25519");
+  console.error(`[${label}] WARNING: ephemeral signing key (set a key file/env for persistence; see docs/KEY-CUSTODY.md)`);
+  const keys = [keyFromPrivate(keyId, privateKey, { valid_from: new Date().toISOString() })];
+  return { keys, active: keys[0], source: "ephemeral" };
+}
+const publicSigningKeys = (keys, use) => keys.map((k) => ({
+  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(use ? { use } : {}), status: k.status,
+  ...(k.valid_from ? { valid_from: k.valid_from } : {}), ...(k.valid_until ? { valid_until: k.valid_until } : {}),
+  ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}), ...(k.revocation_reason ? { revocation_reason: k.revocation_reason } : {}),
+}));
+
 // --- registry ----------------------------------------------------------------
 export function createRegistry(options = {}) {
   const now = options.now ?? (() => Date.now());
@@ -80,8 +168,12 @@ export function createRegistry(options = {}) {
   const keyId = options.keyId ?? "registry-2026-1";
   const allowLocalBaseUrls = options.allowLocalBaseUrls ?? false;
   const validatorTimeoutMs = options.validatorTimeoutMs ?? 60_000;
-  const { privateKey, publicKey } = options.keyPair ?? generateKeyPairSync("ed25519");
-  const registryPublicKey = publicKey.export({ format: "jwk" }).x;
+  const keySet = options.keySet ?? (options.keyPair
+    ? { keys: [keyFromPrivate(keyId, options.keyPair.privateKey)], active: null, source: "injected" }
+    : loadKeySet({ file: options.keyFile, privateKeyPem: options.privateKeyPem, keyId, label: "registry" }));
+  if (!keySet.active) keySet.active = keySet.keys.find((k) => k.status === "active");
+  const privateKey = keySet.active.privateKey;
+  const registryPublicKey = keySet.active.public_key;
 
   /** domain -> listing record (in-memory; see README for production notes) */
   const listings = new Map();
@@ -192,9 +284,9 @@ export function createRegistry(options = {}) {
     if (d.business?.domain !== domain) {
       return { error: "identity.domain_mismatch", detail: `document domain ${d.business?.domain ?? "(missing)"} != ${domain}` };
     }
-    const signingKey = (d.signing_keys ?? []).find(
-      (k) => k.key_id === d.signature?.key_id && k.algorithm === "Ed25519" && k.status !== "revoked",
-    );
+    const matches = (d.signing_keys ?? []).filter((k) => k.key_id === d.signature?.key_id);
+    const signingKey = matches.length === 1 && matches[0].algorithm === "Ed25519" && matches[0].status === "active"
+      ? matches[0] : null; // duplicate key_id is ambiguous: fail closed
     if (!signingKey?.public_key || !verifyDoc(d, signingKey.public_key)) {
       return { error: "discovery_signature_invalid", detail: "discovery document signature does not verify against its published key" };
     }
@@ -351,7 +443,7 @@ export function createRegistry(options = {}) {
           description: "Verified-only Business Agent Protocol registry (prototype). Listings are earned by passing the public conformance validator; badges expire and must be re-proven. Conformance proves protocol behaviour, not business quality.",
           badge_ttl_days: Math.round(ttlMs / 86400000),
           validator_version: VALIDATOR_VERSION,
-          signing_keys: [{ key_id: keyId, algorithm: "Ed25519", public_key: registryPublicKey, status: "active" }],
+          signing_keys: publicSigningKeys(keySet.keys),
           endpoints: {
             submit: "POST /listings {domain}",
             search: "GET /listings?capability=&action_type=&level=&status=verified|lapsed|suspended|all",
@@ -420,7 +512,7 @@ export function createRegistry(options = {}) {
     }
   });
 
-  return { server, listings, registryDomain, keyId, registryPublicKey, statusOf };
+  return { server, listings, registryDomain, keyId: keySet.active.key_id, registryPublicKey, signingKeys: publicSigningKeys(keySet.keys), keySource: keySet.source, statusOf };
 }
 
 // --- main ----------------------------------------------------------------------
@@ -428,12 +520,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { server, registryDomain } = createRegistry({
     registryDomain: process.env.REGISTRY_DOMAIN ?? "registry.example.com",
     keyId: process.env.REGISTRY_KEY_ID ?? "registry-2026-1",
+    keyFile: process.env.REGISTRY_KEY_FILE ?? process.env.BAP_KEY_FILE,
+    privateKeyPem: process.env.REGISTRY_PRIVATE_KEY_PEM ?? process.env.BAP_PRIVATE_KEY_PEM,
     ttlMs: process.env.REGISTRY_TTL_MS ? Number(process.env.REGISTRY_TTL_MS) : DEFAULT_TTL_MS,
     allowLocalBaseUrls: process.env.REGISTRY_ALLOW_LOCAL === "1",
   });
   const port = Number(process.env.PORT ?? 8790);
   server.listen(port, () => {
-    console.log(`BAP verified registry (${registryDomain}) listening on http://127.0.0.1:${port}`);
+    console.log(`BAP verified registry (${registryDomain}) listening on http://127.0.0.1:${server.address().port}`);
     console.log(`Submit: POST /listings {"domain":"business.example.com"}  Search: GET /listings?capability=...`);
     if (process.env.REGISTRY_ALLOW_LOCAL === "1") console.log("WARNING: local base_url overrides enabled (development only)");
   });

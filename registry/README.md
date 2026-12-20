@@ -36,6 +36,9 @@ curl localhost:8790/registry.json     # registry identity + signing key
 ```
 
 Configuration (environment): `PORT`, `REGISTRY_DOMAIN`, `REGISTRY_KEY_ID`,
+`REGISTRY_KEY_FILE` (persistent badge key, generated once `0600`; rotate
+with `tools/rotate_key.mjs` — `/registry.json` publishes retiring+active),
+`REGISTRY_PRIVATE_KEY_PEM` (KMS injection, overrides file),
 `REGISTRY_TTL_MS` (badge validity, default 90 days),
 `REGISTRY_ALLOW_LOCAL=1` (accept `http://127.0.0.1` `base_url` overrides —
 **local development and tests only**; a production registry must leave
