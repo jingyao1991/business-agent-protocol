@@ -188,6 +188,12 @@ jobs:
       - name: Error-code registry (every bap.* code registered, category/http/retryable consistent)
         run: node tools/check_error_registry.mjs && node tools/check_error_registry.test.mjs
 
+      - name: Cycle-16 hardening (duplicate-key rejection, agent-key parity, validator test-mode)
+        run: |
+          node identity/strict-json.test.mjs
+          node conformance/agent-key-parity.mjs
+          node conformance/validate.test.mjs
+
       - name: Docs site build (internal links + served llms.txt links resolve, dead links fail)
         run: node site/build.mjs
 
