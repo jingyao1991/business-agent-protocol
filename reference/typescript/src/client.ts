@@ -7,7 +7,7 @@
 //
 //   node src/client.ts http://127.0.0.1:8787
 import { randomUUID } from "node:crypto";
-import { commitmentHash, generateKeyPair, hashesEqual, signDoc, signingKey, verifyDoc } from "./protocol.ts";
+import { commitmentHash, generateKeyPair, hashesEqual, parseJsonStrict, signDoc, signingKey, verifyDoc } from "./protocol.ts";
 
 const base = (process.argv[2] ?? "http://127.0.0.1:8787").replace(/\/$/, "");
 const agentKey = generateKeyPair("reference-agent-1");
@@ -19,7 +19,9 @@ async function call(method: string, path: string, body?: unknown): Promise<Recor
     headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const json = (await res.json()) as Record<string, unknown>;
+  // Strict: a business document with duplicate keys is refused
+  // before any signature check reads it (KNOWN-ISSUES #9).
+  const json = parseJsonStrict(await res.text()) as Record<string, unknown>;
   if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}: ${JSON.stringify(json)}`);
   return json;
 }
@@ -33,9 +35,12 @@ async function main(): Promise<void> {
   console.log(`1. Discover ${base}/.well-known/business-agent.json`);
   const discovery = await call("GET", "/.well-known/business-agent.json");
   const business = discovery.business as Record<string, unknown>;
-  const signingKeys = discovery.signing_keys as Array<Record<string, unknown>>;
-  const businessKey = String(signingKeys[0].public_key);
-  assert(verifyDoc(discovery, businessKey), `discovery document signature verifies (${String(business.legal_name)})`);
+  // Verify against the whole published signing_keys set: the signer is
+  // selected by signature.key_id, its algorithm must match, and any of
+  // Ed25519/ES256/RS256 verifies (CANONICALIZATION §2.1) — never just
+  // signing_keys[0] assumed Ed25519.
+  const signingKeys = discovery.signing_keys as Array<{ key_id: string; algorithm: "Ed25519" | "ES256" | "RS256"; public_key: string; status?: string }>;
+  assert(verifyDoc(discovery, signingKeys), `discovery document signature verifies (${String(business.legal_name)})`);
   const endpoints = discovery.endpoints as Record<string, string>;
   // Discovery endpoint URLs are canonical https URLs; against a local base we
   // use their pathnames. Action sub-routes live under endpoints.actions.
@@ -58,7 +63,7 @@ async function main(): Promise<void> {
   // Pick a unique future slot so repeated demo runs don't collide on capacity.
   parameters.starts_at = new Date(Date.now() + (7 + Math.random() * 30) * 86400_000).toISOString();
   const quote = await call("POST", `${actionsPath}/quote`, { capability_id: capability.capability_id, parameters });
-  assert(verifyDoc(quote, businessKey), "quote signature verifies");
+  assert(verifyDoc(quote, signingKeys), "quote signature verifies");
   assert(hashesEqual(quote.commitment_hash, commitmentHash(quote)), "commitment_hash = SHA-256 of canonical quote minus signature/commitment_hash");
   const price = quote.price as { amount_minor: number; currency: string };
   // Canonical cap: scope.max_amount and payment amount_cap must each
@@ -109,7 +114,7 @@ async function main(): Promise<void> {
   );
   const recorded = await call("POST", `${actionsPath}/approve`, approval);
   assert(
-    recorded.approval_id === approval.approval_id && verifyDoc(recorded, agentKey.public_key),
+    recorded.approval_id === approval.approval_id && verifyDoc(recorded, signingKey(agentKey)),
     `approval recorded, bound to commitment hash (${String(recorded.approval_id)})`,
   );
 
@@ -121,13 +126,13 @@ async function main(): Promise<void> {
   };
   const receipt = await call("POST", `${actionsPath}/execute`, executeBody);
   const details = ((receipt.outcome as Record<string, unknown>)?.details ?? {}) as Record<string, unknown>;
-  assert(verifyDoc(receipt, businessKey), `signed receipt issued: booking ${String(details.booking_reference)}`);
+  assert(verifyDoc(receipt, signingKeys, { archival: true }), `signed receipt issued: booking ${String(details.booking_reference)}`);
   const replay = await call("POST", `${actionsPath}/execute`, executeBody);
   assert(replay.receipt_id === receipt.receipt_id, "idempotent replay returns the same receipt, no double booking");
 
   console.log("6. Fetch receipt + status (follow-up references the receipt)");
   const fetched = await call("GET", `${actionsPath}/receipts/${String(receipt.receipt_id)}`);
-  assert(verifyDoc(fetched, businessKey), "fetched receipt signature verifies");
+  assert(verifyDoc(fetched, signingKeys, { archival: true }), "fetched receipt signature verifies");
   const status = await call("GET", `${actionsPath}/status/${String(receipt.receipt_id)}`);
   const events = (status.lifecycle_events ?? []) as Array<Record<string, unknown>>;
   console.log(`  status: ${String(status.status)}, ${events.length} lifecycle events (${events.map((e) => e.event_type).join(" -> ")})`);

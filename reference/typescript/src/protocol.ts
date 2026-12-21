@@ -6,9 +6,15 @@
 //   signature  {algorithm, key_id, value, signed_at}   value = base64url
 //   hash       {algorithm: "sha-256", value: <lowercase hex>}
 //   signing key {key_id, algorithm, public_key, status, ...}
-//               public_key = base64url raw Ed25519 public key (32 bytes)
+//               algorithm = Ed25519 | ES256 | RS256 for business,
+//               agent, and principal keys alike (CANONICALIZATION §2.1);
+//               public_key = strict unpadded base64url: Ed25519 32 raw
+//               bytes, ES256/RS256 DER SubjectPublicKeyInfo. This
+//               reference server signs Ed25519 (RECOMMENDED) but
+//               verifies all three, strict-equivalent to the shared
+//               identity/verify.mjs verifier.
 // Canonicalization: spec/CANONICALIZATION.md (JCS-compatible subset).
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import { constants, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { KeyObject } from "node:crypto";
@@ -34,8 +40,11 @@ export const ERROR_CATEGORIES = [
 ] as const;
 export type ErrorCategory = (typeof ERROR_CATEGORIES)[number];
 
+export const SIGNING_ALGORITHMS = ["Ed25519", "ES256", "RS256"] as const;
+export type SigningAlgorithm = (typeof SIGNING_ALGORITHMS)[number];
+
 export interface Signature {
-  algorithm: "Ed25519";
+  algorithm: SigningAlgorithm;
   key_id: string;
   value: string; // base64url
   signed_at: string; // ISO 8601 date-time
@@ -53,8 +62,9 @@ export interface Money {
 
 export interface SigningKey {
   key_id: string;
-  algorithm: "Ed25519";
-  public_key: string; // base64url raw public key
+  algorithm: SigningAlgorithm;
+  /** Strict unpadded base64url (§2.1): Ed25519 raw 32 bytes; ES256/RS256 DER SPKI. */
+  public_key: string;
   use?: "discovery" | "quote" | "receipt" | "event";
   status: "pending" | "active" | "retiring" | "retired" | "revoked";
   revoked_at?: string;
@@ -100,6 +110,56 @@ export function canonical(value: unknown): string {
   throw new Error("value is not canonicalizable JSON");
 }
 
+/**
+ * Duplicate JSON object key in well-formed JSON text. Carries the
+ * registered code bap.validation.duplicate_keys (400, not retryable).
+ */
+export class DuplicateJsonKeyError extends SyntaxError {
+  readonly code = "bap.validation.duplicate_keys";
+  readonly key: string;
+  constructor(key: string) {
+    super(`duplicate JSON object key ${JSON.stringify(key)}; duplicate keys are rejected before canonicalization`);
+    this.name = "DuplicateJsonKeyError";
+    this.key = key;
+  }
+}
+
+/**
+ * Parse JSON text, rejecting duplicate object keys at any depth
+ * before canonicalization or signature verification (KNOWN-ISSUES
+ * #9: last-wins vs first-wins parsers would otherwise see different
+ * signed documents). Malformed JSON throws the platform SyntaxError
+ * unchanged, preserving existing malformed-JSON error codes;
+ * duplicates in well-formed JSON throw DuplicateJsonKeyError. Key
+ * comparison is on the decoded key ("a" collides with "\u0061").
+ */
+export function parseJsonStrict(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  const stack: Array<{ keys: Set<string> | null; expectingKey: boolean }> = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{") stack.push({ keys: new Set(), expectingKey: true });
+    else if (ch === "[") stack.push({ keys: null, expectingKey: false });
+    else if (ch === "}" || ch === "]") stack.pop();
+    else if (ch === ",") {
+      const top = stack[stack.length - 1];
+      if (top?.keys) top.expectingKey = true;
+    } else if (ch === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const top = stack[stack.length - 1];
+      if (top?.keys && top.expectingKey) {
+        const key = JSON.parse(text.slice(i, j + 1)) as string;
+        if (top.keys.has(key)) throw new DuplicateJsonKeyError(key);
+        top.keys.add(key);
+        top.expectingKey = false;
+      }
+      i = j;
+    }
+  }
+  return value;
+}
+
 export function sha256Hash(value: unknown): Hash {
   return {
     algorithm: "sha-256",
@@ -131,6 +191,8 @@ export interface KeyPair {
   valid_until?: string;
   revoked_at?: string;
   revocation_reason?: SigningKey["revocation_reason"];
+  /** This reference implementation's own signing keys are Ed25519. */
+  algorithm: "Ed25519";
   /** base64url raw Ed25519 public key, as published in discovery signing_keys. */
   public_key: string;
 }
@@ -140,7 +202,7 @@ export function generateKeyPair(key_id: string): KeyPair {
   // JWK export of an Ed25519 key gives x = base64url raw public key.
   const jwk = publicKey.export({ format: "jwk" }) as { x?: string };
   if (!jwk.x) throw new Error("failed to export Ed25519 public key");
-  return { key_id, privateKey, public_key: jwk.x, status: "active" };
+  return { key_id, algorithm: "Ed25519", privateKey, public_key: jwk.x, status: "active" };
 }
 
 export function signingKey(key: KeyPair, use?: SigningKey["use"]): SigningKey {
@@ -159,8 +221,164 @@ export function signingKey(key: KeyPair, use?: SigningKey["use"]): SigningKey {
 export const publicSigningKeys = (keys: KeyPair[], use?: SigningKey["use"]): SigningKey[] =>
   keys.map((k) => signingKey(k, use));
 
-function publicKeyObject(public_key: string): KeyObject {
-  return createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: public_key }, format: "jwk" });
+// --- strict signature verification (CANONICALIZATION §2.1) ----------------
+// Shared-equivalent to identity/verify.mjs (this package stays standalone
+// TypeScript, so the rules are implemented here and must agree with the
+// shared verifier and conformance/vectors/signatures.json): exactly
+// Ed25519/ES256/RS256 (`none` and everything else refused), strict
+// unpadded base64url (padding / non-alphabet / non-canonical trailing
+// bits rejected), signature.algorithm bound to the key entry's algorithm
+// and key_id, ES256 = ECDSA P-256+SHA-256 JOSE raw R||S with a DER SPKI
+// P-256 public key (ASN.1 DER signatures and other curves rejected),
+// RS256 = RSASSA-PKCS1-v1_5+SHA-256 with a DER SPKI RSA >= 2048-bit
+// public key (PSS signatures rejected). Applies to business, agent, and
+// principal keys alike.
+
+/** Strict unpadded base64url decoding; null on any non-canonical form. */
+export function decodeBase64UrlStrict(value: unknown): Buffer | null {
+  if (typeof value !== "string" || value.length === 0 || value.length % 4 === 1) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  const bytes = Buffer.from(value, "base64url");
+  return bytes.toString("base64url") === value ? bytes : null;
+}
+
+function publicKeyObject(algorithm: SigningAlgorithm, public_key: string): KeyObject | null {
+  const keyBytes = decodeBase64UrlStrict(public_key);
+  if (!keyBytes) return null;
+  try {
+    if (algorithm === "Ed25519") {
+      if (keyBytes.length !== 32) return null;
+      return createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: public_key }, format: "jwk" });
+    }
+    const key = createPublicKey({ key: keyBytes, format: "der", type: "spki" });
+    // SPKI must round-trip byte-for-byte: trailing garbage / non-canonical
+    // DER a lenient parser might accept differently is rejected.
+    if (!key.export({ format: "der", type: "spki" }).equals(keyBytes)) return null;
+    if (algorithm === "ES256") {
+      if (key.asymmetricKeyType !== "ec" || key.asymmetricKeyDetails?.namedCurve !== "prime256v1") return null;
+    } else {
+      const bits = key.asymmetricKeyDetails?.modulusLength ?? 0;
+      const exponent = key.asymmetricKeyDetails?.publicExponent;
+      if (key.asymmetricKeyType !== "rsa" || bits < 2048) return null;
+      if (typeof exponent !== "bigint" || exponent < 3n || exponent % 2n === 0n) return null;
+      const n = decodeBase64UrlStrict((key.export({ format: "jwk" }) as { n?: string }).n);
+      if (!n || n.length === 0 || n[n.length - 1] % 2 === 0) return null; // odd modulus
+    }
+    return key;
+  } catch {
+    return null;
+  }
+}
+
+/** Verify one signature over raw bytes under a published §2.1 public_key. */
+export function verifySignature(
+  algorithm: unknown, public_key: unknown, bytes: Buffer | Uint8Array | string, value: unknown,
+): boolean {
+  if (!(SIGNING_ALGORITHMS as readonly unknown[]).includes(algorithm)) return false;
+  const alg = algorithm as SigningAlgorithm;
+  const sigBytes = decodeBase64UrlStrict(value);
+  if (!sigBytes) return false;
+  if ((alg === "Ed25519" || alg === "ES256") && sigBytes.length !== 64) return false;
+  if (alg === "RS256" && sigBytes.length < 256) return false;
+  if (typeof public_key !== "string") return false;
+  const key = publicKeyObject(alg, public_key);
+  if (!key) return false;
+  if (alg === "RS256" &&
+      sigBytes.length !== Math.ceil((key.asymmetricKeyDetails?.modulusLength ?? 0) / 8)) return false;
+  const message = typeof bytes === "string" ? Buffer.from(bytes, "utf8")
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  try {
+    return alg === "Ed25519" ? verify(null, message, key, sigBytes)
+      : alg === "ES256" ? verify("sha256", message, { key, dsaEncoding: "ieee-p1363" }, sigBytes)
+      : verify("sha256", message, { key, padding: constants.RSA_PKCS1_PADDING }, sigBytes);
+  } catch {
+    return false;
+  }
+}
+
+export interface PresentedSigningKey {
+  key_id: string;
+  algorithm: SigningAlgorithm;
+  public_key: string;
+  status?: string;
+  valid_until?: string;
+  revoked_at?: string;
+}
+
+/** Key-status policy, mirroring identity/verify.mjs: live documents only
+ *  under `active`; archival also under retiring/retired signed at/before
+ *  valid_until, or revoked signed strictly before revoked_at. Missing
+ *  status counts as active unless requireExplicitStatus. */
+function keyUsable(key: PresentedSigningKey, signedAt: unknown,
+    opts: { archival?: boolean; requireExplicitStatus?: boolean }): boolean {
+  const status = key.status ?? (opts.requireExplicitStatus ? undefined : "active");
+  const signedMs = typeof signedAt === "string" ? Date.parse(signedAt) : Number.NaN;
+  switch (status) {
+    case "active": return true;
+    case "retiring":
+    case "retired": {
+      if (!opts.archival) return false;
+      if (key.valid_until === undefined) return true;
+      const untilMs = Date.parse(key.valid_until);
+      return !Number.isNaN(untilMs) && !Number.isNaN(signedMs) && signedMs <= untilMs;
+    }
+    case "revoked": {
+      if (!opts.archival || !key.revoked_at) return false;
+      const revokedMs = Date.parse(key.revoked_at);
+      return !Number.isNaN(revokedMs) && !Number.isNaN(signedMs) && signedMs < revokedMs;
+    }
+    default: return false;
+  }
+}
+
+/**
+ * Verify a signed doc against a published signing-key set (business
+ * discovery/quote/receipt): exactly one entry may carry the signature's
+ * key_id, its algorithm must equal signature.algorithm, its status must
+ * satisfy the live/archival policy, and the signature must verify under
+ * strict §2.1 encodings. Never throws.
+ */
+export function verifyDocument(
+  doc: Record<string, unknown>, keys: unknown,
+  opts: { archival?: boolean; requireExplicitStatus?: boolean } = {},
+): boolean {
+  const sig = doc?.signature as Signature | undefined;
+  if (!sig || typeof sig !== "object" || Array.isArray(sig)) return false;
+  if (!(SIGNING_ALGORITHMS as readonly unknown[]).includes(sig.algorithm)) return false;
+  if (typeof sig.key_id !== "string" || !sig.key_id || typeof sig.value !== "string") return false;
+  const candidates = (Array.isArray(keys) ? keys : []).filter(
+    (k): k is PresentedSigningKey =>
+      Boolean(k) && typeof k === "object" && (k as PresentedSigningKey).key_id === sig.key_id,
+  );
+  if (candidates.length !== 1) return false;
+  const key = candidates[0];
+  if (key.algorithm !== sig.algorithm) return false;
+  if (!keyUsable(key, sig.signed_at, opts)) return false;
+  const { signature: _ignored, ...unsigned } = doc;
+  let message: Buffer;
+  try {
+    message = Buffer.from(canonical(unsigned), "utf8");
+  } catch {
+    return false;
+  }
+  return verifySignature(sig.algorithm, key.public_key, message, sig.value);
+}
+
+/**
+ * Verify a signed doc against ONE presented agent/principal key
+ * (agent_signing_key / principal_signing_key): signature key_id AND
+ * algorithm must equal the key's, a presented status must be "active",
+ * and strict §2.1 encodings apply for all three algorithms. Proves key
+ * possession only. Never throws.
+ */
+export function verifyWithSigningKey(doc: Record<string, unknown>, key: unknown): boolean {
+  if (!key || typeof key !== "object" || Array.isArray(key)) return false;
+  const k = key as PresentedSigningKey;
+  if (typeof k.key_id !== "string" || !k.key_id) return false;
+  if (!(SIGNING_ALGORITHMS as readonly unknown[]).includes(k.algorithm)) return false;
+  if (typeof k.public_key !== "string" || !k.public_key) return false;
+  if (k.status !== undefined && k.status !== "active") return false;
+  return verifyDocument(doc, [{ ...k, status: "active" }]);
 }
 
 /** Return a copy of `doc` with a schema-shaped `signature` over the canonical unsigned doc. */
@@ -177,16 +395,28 @@ export function signDoc<T extends Record<string, unknown>>(doc: T, key: KeyPair)
   return { ...unsigned, signature } as T & { signature: Signature };
 }
 
-/** Verify a signed doc against a base64url raw Ed25519 public key. */
-export function verifyDoc(doc: Record<string, unknown>, public_key: string): boolean {
-  const sig = doc.signature as Signature | undefined;
-  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
-  const { signature: _ignored, ...unsigned } = doc;
-  try {
-    return verify(null, Buffer.from(canonical(unsigned), "utf8"), publicKeyObject(public_key), Buffer.from(sig.value, "base64url"));
-  } catch {
-    return false;
+/**
+ * Verify a signed doc. `key` is a published signing_keys array (business
+ * documents; pass {archival:true} for receipts/events), one presented
+ * agent/principal key entry, or — legacy call sites only — a bare
+ * public_key string, whose algorithm the CALLER names via `algorithm`
+ * (default Ed25519; never taken from signature.algorithm alone, so a
+ * document cannot reinterpret a presented key). Prefer the entry/array
+ * forms: they bind key_id and algorithm.
+ */
+export function verifyDoc(
+  doc: Record<string, unknown>,
+  key: string | PresentedSigningKey | PresentedSigningKey[],
+  algorithm: SigningAlgorithm | { archival?: boolean; requireExplicitStatus?: boolean } = "Ed25519",
+): boolean {
+  if (Array.isArray(key)) {
+    return verifyDocument(doc, key, typeof algorithm === "object" ? algorithm : {});
   }
+  if (key && typeof key === "object") return verifyWithSigningKey(doc, key);
+  const sig = doc?.signature as Signature | undefined;
+  if (!sig || typeof sig.key_id !== "string" || !sig.key_id) return false;
+  const alg = typeof algorithm === "string" ? algorithm : "Ed25519";
+  return verifyDocument(doc, [{ key_id: sig.key_id, algorithm: alg, public_key: key, status: "active" }]);
 }
 
 // --- persistent signing keys (docs/KEY-CUSTODY.md) -------------------------
@@ -198,7 +428,7 @@ export function verifyDoc(doc: Record<string, unknown>, public_key: string): boo
 // generated once (0600) if named but absent; neither => ephemeral dev key.
 function keyFromPrivate(keyId: string, privateKey: KeyObject, meta: Record<string, any> = {}): KeyPair {
   const publicKey = createPublicKey(privateKey);
-  return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x,
+  return { key_id: keyId, algorithm: "Ed25519", privateKey, public_key: publicKey.export({ format: "jwk" }).x,
     status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
     revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
 }
@@ -237,7 +467,7 @@ function keysFromEntries(entries: any, label: string): KeyPair[] {
       return k;
     }
     if (!e.public_key) throw new Error(`${label}: key ${e.key_id} has neither private_key_pem nor public_key`);
-    return { key_id: e.key_id, privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
+    return { key_id: e.key_id, algorithm: "Ed25519", privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
       valid_from: e.valid_from, valid_until: e.valid_until, revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
   });
   const actives = keys.filter((k) => k.status === "active");
