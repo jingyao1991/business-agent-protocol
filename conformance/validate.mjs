@@ -15,14 +15,19 @@
 //   L4 full lifecycle status follow-up, idempotent cancel, dispute evidence bundle
 //
 // Exit code: 0 if the achieved level meets --require (default L4), else 1.
-import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { constants, createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
+// CLI entry only when run directly; importing this module (e.g. the
+// canonical-vector runner checking the validator's own canonicalizer,
+// KNOWN-ISSUES #15) must not start a validation run.
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 const args = process.argv.slice(2);
 const base = (args.find((a) => !a.startsWith("--")) ?? "").replace(/\/$/, "");
 const requireIdx = args.indexOf("--require");
 const requireLevel = (requireIdx >= 0 ? args[requireIdx + 1] ?? "L4" : "L4").toUpperCase();
 const asJson = args.includes("--json");
-if (!base) {
+if (isMain && !base) {
   console.error("usage: node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json]");
   process.exit(2);
 }
@@ -71,13 +76,51 @@ const commitmentHash = (quote) => {
   return { algorithm: "sha-256", value: sha256Hex(rest) };
 };
 const hashesEqual = (a, b) => Boolean(a && b && a.algorithm === "sha-256" && b.algorithm === "sha-256" && a.value === b.value);
-function verifyDoc(doc, publicKeyB64Url) {
+// Strict unpadded base64url (spec/CANONICALIZATION.md section 2.1):
+// padding, foreign alphabets, impossible lengths, and non-canonical
+// trailing bits all reject -- Buffer's decoder alone accepts them.
+function decodeB64UrlStrict(value) {
+  if (typeof value !== "string" || !value || value.length % 4 === 1) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  const bytes = Buffer.from(value, "base64url");
+  return bytes.toString("base64url") === value ? bytes : null;
+}
+// Verify Ed25519 (raw 32-byte key), ES256 (ECDSA P-256+SHA-256, JOSE
+// raw R||S signature, SPKI key), or RS256 (RSASSA-PKCS1-v1_5+SHA-256,
+// modulus >= 2048 bits, SPKI key). The published key entry's algorithm
+// must equal signature.algorithm: a key is never reinterpreted under a
+// different algorithm than it was published with.
+function verifyDoc(doc, keyEntry) {
   const sig = doc?.signature;
-  if (!sig?.value || sig.algorithm !== "Ed25519" || typeof sig.key_id !== "string") return false;
+  if (!sig?.value || typeof sig.key_id !== "string") return false;
+  if (!["Ed25519", "ES256", "RS256"].includes(sig.algorithm)) return false;
+  if (!keyEntry || keyEntry.algorithm !== sig.algorithm || keyEntry.key_id !== sig.key_id) return false;
+  const sigBytes = decodeB64UrlStrict(sig.value);
+  const keyBytes = decodeB64UrlStrict(keyEntry.public_key);
+  if (!sigBytes || !keyBytes) return false;
+  if ((sig.algorithm === "Ed25519" || sig.algorithm === "ES256") && sigBytes.length !== 64) return false;
+  if (sig.algorithm === "RS256" && sigBytes.length < 256) return false;
   const { signature, ...unsigned } = doc;
   try {
-    const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKeyB64Url }, format: "jwk" });
-    return verify(null, Buffer.from(canonical(unsigned), "utf8"), key, Buffer.from(sig.value, "base64url"));
+    let key;
+    if (sig.algorithm === "Ed25519") {
+      if (keyBytes.length !== 32) return false;
+      key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: keyEntry.public_key }, format: "jwk" });
+    } else {
+      key = createPublicKey({ key: keyBytes, format: "der", type: "spki" });
+      if (!key.export({ format: "der", type: "spki" }).equals(keyBytes)) return false;
+      if (sig.algorithm === "ES256" &&
+          (key.asymmetricKeyType !== "ec" || key.asymmetricKeyDetails?.namedCurve !== "prime256v1")) return false;
+      if (sig.algorithm === "RS256") {
+        const bits = key.asymmetricKeyDetails?.modulusLength ?? 0;
+        if (key.asymmetricKeyType !== "rsa" || bits < 2048) return false;
+        if (sigBytes.length !== Math.ceil(bits / 8)) return false;
+      }
+    }
+    const message = Buffer.from(canonical(unsigned), "utf8");
+    return sig.algorithm === "Ed25519" ? verify(null, message, key, sigBytes)
+      : sig.algorithm === "ES256" ? verify("sha256", message, { key, dsaEncoding: "ieee-p1363" }, sigBytes)
+      : verify("sha256", message, { key, padding: constants.RSA_PKCS1_PADDING }, sigBytes);
   } catch { return false; }
 }
 // Signing-key status policy (schemas/discovery.schema.json,
@@ -111,8 +154,7 @@ function verifyBusinessDoc(signingKeys, doc, kind) {
   const matches = (signingKeys ?? []).filter((k) => k.key_id === doc?.signature?.key_id);
   if (matches.length !== 1) return false; // unpublished or ambiguous key_id
   const key = matches[0];
-  return key.algorithm === "Ed25519" && keyUsableFor(key, doc, kind) &&
-    verifyDoc(doc, key.public_key ?? "");
+  return keyUsableFor(key, doc, kind) && verifyDoc(doc, key);
 }
 function signDoc(doc, keyId, privateKey) {
   const { signature, ...unsigned } = doc;
@@ -190,8 +232,9 @@ async function main() {
   check("L1", "protocol_versions declared", Array.isArray(d.protocol_versions) && d.protocol_versions.length > 0, (d.protocol_versions ?? []).join(","));
   const signingKeys = d.signing_keys ?? [];
   const activeKey = signingKeys.find(
-    (k) => k.status === "active" && k.key_id && k.algorithm === "Ed25519" && k.public_key) ?? {};
-  check("L1", "business identity with top-level signing_keys incl. an active Ed25519 key (key_id/algorithm/public_key/status)",
+    (k) => k.status === "active" && k.key_id &&
+      ["Ed25519", "ES256", "RS256"].includes(k.algorithm) && k.public_key) ?? {};
+  check("L1", "business identity with top-level signing_keys incl. an active key (Ed25519/ES256/RS256; key_id/algorithm/public_key/status)",
     Boolean(d.business?.legal_name && d.business?.domain && activeKey.key_id));
   check("L1", "endpoints declared (capabilities + actions, https URLs)",
     ["capabilities", "actions"].every((k) => typeof d.endpoints?.[k] === "string" && d.endpoints[k].startsWith("https://")));
@@ -223,7 +266,14 @@ async function main() {
   check("L2", "capability declares pricing, commitment, approval, data_required, idempotency",
     Boolean(cap.pricing?.model && typeof cap.commitment?.binding_quote === "boolean" && cap.approval_requirement && Array.isArray(cap.data_required) && cap.idempotency?.required));
 
-  const exampleInput = cap.extensions?.["org.businessagentprotocol.reference"]?.example_input ?? { service_id: "haircut", party_size: 1 };
+  // example_input may live under any reverse-domain extension (the
+  // inspector accepts any); requiring the reference namespace made a
+  // partner's own namespace fail with haircut parameters and then crash
+  // below on quote.payment (pilot simulation, Loop 14).
+  const exampleInput = Object.values(cap.extensions ?? {})
+    .find((ext) => ext && typeof ext === "object" && !Array.isArray(ext) &&
+      ext.example_input && typeof ext.example_input === "object" && !Array.isArray(ext.example_input))
+    ?.example_input ?? { service_id: "haircut", party_size: 1 };
   const parameters = { ...exampleInput };
   if ("starts_at" in parameters) parameters.starts_at = new Date(Date.now() + (7 + Math.random() * 60) * 86400_000).toISOString();
   const quoteRes = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: cap.capability_id, parameters }) : { json: null };
@@ -253,6 +303,9 @@ async function main() {
       },
     },
   }, "validator-1", privateKey);
+  const requiredDataFields = [...new Set((quote.data_required ?? [])
+    .filter((d) => d?.required && typeof d.field === "string" && d.field).map((d) => d.field))];
+  if (!requiredDataFields.length) requiredDataFields.push("user.pseudonymous_id");
   const makeApproval = (hash) => signDoc({
     approval_id: randomUUID(),
     quote_id: quote.quote_id,
@@ -264,7 +317,10 @@ async function main() {
     expires_at: quote.expires_at,
     single_use: true,
     nonce: `nonce-${randomUUID()}`,
-    scope: { max_amount: quote.payment.amount_cap, data_fields_consented: ["user.pseudonymous_id"], purpose: "conformance check" },
+    // Consent to exactly the fields the quote declares required (a
+    // cleaning visit needs service.address; hardcoding pseudonymous_id
+    // made every such vertical unapprovable by the validator).
+    scope: { max_amount: quote.payment.amount_cap, data_fields_consented: requiredDataFields, purpose: "conformance check" },
     approval_method: "explicit_confirmation",
     payment_authorization: {
       authorization_id: `auth_${randomUUID()}`,
@@ -287,15 +343,19 @@ async function main() {
       },
     },
   }, "validator-1", privateKey);
-  const badApproval = actionsPath
+  // A failed quote must report failed checks, not crash the validator
+  // and mask the root cause (pilot simulation, Loop 14).
+  const quotable = Boolean(actionsPath && quoteRes.ok && quote.payment?.amount_cap && quote.commitment_hash);
+  const badApproval = quotable
     ? await call("POST", `${actionsPath}/approve`, makeApproval({ algorithm: "sha-256", value: "0".repeat(64) }))
-    : { json: null };
+    : { ok: false, json: null };
   check("L2", "approval with wrong commitment hash is rejected (consent error)",
-    !badApproval.ok && badApproval.json?.category === "consent", badApproval.json?.code ?? "");
-  const approvalRes = actionsPath ? await call("POST", `${actionsPath}/approve`, makeApproval(quote.commitment_hash)) : { json: null };
+    quotable && !badApproval.ok && badApproval.json?.category === "consent",
+    badApproval.json?.code ?? (quotable ? "" : "no quotable quote"));
+  const approvalRes = quotable ? await call("POST", `${actionsPath}/approve`, makeApproval(quote.commitment_hash)) : { ok: false, json: null };
   const approval = approvalRes.json ?? {};
   check("L2", "approval bound to commitment hash accepted (schema-shaped, signature intact)",
-    approvalRes.ok && UUID.test(approval.approval_id ?? "") && hashesEqual(approval.commitment_hash, quote.commitment_hash) && verifyDoc(approval, agentPublicKey),
+    approvalRes.ok && UUID.test(approval.approval_id ?? "") && hashesEqual(approval.commitment_hash, quote.commitment_hash) && verifyDoc(approval, { key_id: "validator-1", algorithm: "Ed25519", public_key: agentPublicKey }),
     approval.approval_id ?? "");
 
   // ---- L3: transactable -------------------------------------------------------
@@ -395,7 +455,14 @@ async function main() {
   process.exit(rank(achieved) >= rank(requireLevel) && achieved !== "none" ? 0 : 1);
 }
 
-main().catch((err) => {
-  console.error(`validator error: ${err.message} (is the business server running at ${base}?)`);
-  process.exit(1);
-});
+if (isMain) {
+  main().catch((err) => {
+    console.error(`validator error: ${err.message} (is the business server running at ${base}?)`);
+    process.exit(1);
+  });
+}
+
+// Exported for conformance/canonical-vectors.mjs so a validator-only
+// canonicalization drift fails CI (KNOWN-ISSUES #15). Still independent:
+// this code is checked against the vectors, not shared with servers.
+export { canonical as validatorCanonical };
