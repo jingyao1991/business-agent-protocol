@@ -681,9 +681,11 @@ function landingHtml() {
   <p class="sub">“We support BAP” is a claim the public validator checks against a live endpoint —
   including signature verification, wrong-hash approval rejection, and idempotent replay.
   The reference implementation passes 31/31 checks at L4; schemas validate 22/22 and the
-  TypeScript / Python SDKs pass 70/70 and 74/74 lifecycle checks. Self-tested:
-  zero independent implementations, simulated payments only. Generated poppy.json
-  passes Poppy's offline kit validator (2026-12-20, document shape only) and the
+  TypeScript / Python SDKs pass 94/94 and 172/172 checks. Self-tested:
+  zero independent implementations, simulated payments only. The Poppy live
+  guest surface passes 79/79 local checks and Poppy's offline kit validator
+  passes on its live-generated poppy.json (2026-12-20, 8/0/0/6; no HTTPS
+  deployment, live validator, sign-in, or real PAP host) and the
   A2A adapter interoperates with the official @a2a-js/sdk 1.3.0 client — neither
   is certification; see docs/CONFORMANCE-BY-BINDING.md.</p>
   <div class="cards">
@@ -726,12 +728,13 @@ bash reference/typescript/demo.sh</code></pre>
       <li><strong>Building an agent?</strong> Start with the
         <a href="./spec/core.html">core specification</a> and
         <a href="./spec/canonicalization.html">canonicalization &amp; signing</a>, use the
-        TypeScript (70/70 checks) or Python (74/74 checks) SDKs in the
+        TypeScript (94/94 checks) or Python (172/172 checks) SDKs in the
         <a href="${REPO}">repository</a>, or bridge an existing BAP business into MCP hosts with the
         <a href="./adapters/mcp.html">MCP adapter</a>.</li>
       <li><strong>Already on PAP?</strong> BAP is designed to run over PAP sessions and add the
-        contract layer — see the <a href="./adapters/pap.html">PAP adapter mapping</a> (spec only,
-        no runnable adapter code yet) and
+        contract layer — see the <a href="./adapters/pap.html">PAP adapter</a> (live guest
+        surface, 79/79 local checks; no HTTPS deployment, live validator, sign-in,
+        or real PAP host yet) and
         <a href="./spec/positioning-vs-pap.html">positioning</a>.</li>
       <li><strong>Appointments / reservations?</strong> Implement the
         <a href="./profiles/appointments.html">appointments profile</a> on top of the general core —
