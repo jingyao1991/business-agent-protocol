@@ -48,8 +48,22 @@ const targetIdx = argv.indexOf("--target");
 const targetName = targetIdx >= 0 ? argv[targetIdx + 1] : null;
 const baseArg = argv.find((a, i) => !a.startsWith("--") && (targetIdx < 0 || i !== targetIdx + 1))?.replace(/\/$/, "");
 if (!selfTest && !targetName && !baseArg) {
-  console.error("usage: node adversarial.mjs <base-url> | --self-test | --target reference|seller|gateway [--json]");
+  console.error("usage: node adversarial.mjs <base-url> [--allow-production-probes=<exact-host>] | --self-test | --target reference|seller|gateway [--json]");
   process.exit(2);
+}
+// Test-mode gate (KNOWN-ISSUES #7): this harness mutates state. External
+// non-loopback targets require an explicit override naming the exact host;
+// self-test/target modes only attack locally spawned loopback servers.
+if (baseArg && !selfTest && !targetName) {
+  let host = "";
+  try { host = new URL(baseArg).hostname.toLowerCase(); } catch { console.error("invalid base URL"); process.exit(2); }
+  const loopback = host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  const override = argv.find((a) => a.startsWith("--allow-production-probes="))?.slice(25).toLowerCase();
+  if (!loopback && override !== host) {
+    console.error(`refusing mutating adversarial probes against non-loopback host ${host}; pass --allow-production-probes=${host} only for a sandbox you own`);
+    process.exit(2);
+  }
+  if (!loopback) console.error(`WARNING: production-probe override accepted for ${host}; adversarial harness will create/cancel state`);
 }
 
 const ERROR_CATEGORIES = new Set([

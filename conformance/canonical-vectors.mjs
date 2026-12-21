@@ -3,9 +3,11 @@
 // Checks every case in vectors/canonical.json against four independent
 // implementations: the TypeScript SDK, the reference implementation, the
 // Python SDK (via subprocess), and the conformance validator's own
-// canonicalizer (KNOWN-ISSUES #15). A case passes only if all three agree
+// canonicalizer (KNOWN-ISSUES #15). A case passes only if all four agree
 // with the vector -- valid cases byte-for-byte (plus SHA-256), invalid
-// cases by rejecting.
+// cases by rejecting. Raw input_json text goes through each
+// implementation's own strict parser first, so the duplicate-keys
+// case pins parse-time rejection (KNOWN-ISSUES #9), not last-wins.
 //
 // Usage: node conformance/canonical-vectors.mjs [--json]
 // Exit: 0 = all pass, 1 = failures, 2 = setup error (e.g. no python3).
@@ -15,8 +17,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalize } from "../sdk/typescript/src/crypto.ts";
-import { canonical as referenceCanonical } from "../reference/typescript/src/protocol.ts";
-import { validatorCanonical } from "./validate.mjs";
+import { parseJsonStrict as sdkParseJsonStrict } from "../sdk/typescript/src/strict-json.ts";
+import { canonical as referenceCanonical, parseJsonStrict as referenceParseJsonStrict } from "../reference/typescript/src/protocol.ts";
+import { validatorCanonical, validatorParseJsonStrict } from "./validate.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
@@ -27,9 +30,9 @@ if (!Array.isArray(cases) || cases.length < 50) {
   process.exit(1);
 }
 
-function runJs(fn, c) {
+function runJs(parse, fn, c) {
   try {
-    const input = "input_json" in c ? JSON.parse(c.input_json) : c.input;
+    const input = "input_json" in c ? parse(c.input_json) : c.input;
     return { ok: true, canonical: fn(input) };
   } catch {
     return { ok: false };
@@ -42,12 +45,12 @@ function runJs(fn, c) {
 const pyScript = `
 import json, sys
 sys.path.insert(0, ${JSON.stringify(join(root, "sdk", "python", "src"))})
-from business_agent_protocol.canonical import canonical_json
+from business_agent_protocol.canonical import canonical_json, parse_json_strict
 doc = json.load(open(${JSON.stringify(join(here, "vectors", "canonical.json"))}, encoding="utf-8"))
 out = []
 for c in doc["cases"]:
     try:
-        value = json.loads(c["input_json"]) if "input_json" in c else c["input"]
+        value = parse_json_strict(c["input_json"]) if "input_json" in c else c["input"]
         out.append({"name": c["name"], "ok": True, "canonical": canonical_json(value)})
     except Exception:
         out.append({"name": c["name"], "ok": False})
@@ -64,9 +67,9 @@ let passed = 0;
 const failures = [];
 for (const c of cases) {
   const results = {
-    "ts-sdk": runJs(canonicalize, c),
-    reference: runJs(referenceCanonical, c),
-    validator: runJs(validatorCanonical, c),
+    "ts-sdk": runJs(sdkParseJsonStrict, canonicalize, c),
+    reference: runJs(referenceParseJsonStrict, referenceCanonical, c),
+    validator: runJs(validatorParseJsonStrict, validatorCanonical, c),
     "python-sdk": pyResults.get(c.name) ?? { ok: false },
   };
   let pass;

@@ -7,6 +7,7 @@
 //
 // Usage:
 //   node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json]
+//                     [--allow-production-probes=<host>]
 //
 // Levels (spec/CORE.md section 12):
 //   L1 discoverable   signed discovery document, identity, endpoints, policies
@@ -14,23 +15,115 @@
 //   L3 transactable   idempotent execute, signed receipt, error taxonomy
 //   L4 full lifecycle status follow-up, idempotent cancel, dispute evidence bundle
 //
-// Exit code: 0 if the achieved level meets --require (default L4), else 1.
+// Test-mode gate (KNOWN-ISSUES #7, docs/0.2-PROPOSAL.md): the approve /
+// execute / cancel / dispute probes create and cancel a real transaction
+// on whatever endpoint they run against, so they run only when the
+// endpoint is loopback, or its *signed* discovery document declares
+// environment:"test" (signature verified — an unsigned "test" claim is
+// worthless), or the operator passes --allow-production-probes=<host>
+// naming this exact host (loudly logged on stderr and in the report).
+// Absent/invalid environment means NOT test (fail-safe for 0.1 endpoints
+// predating the field). When probes are refused, read-only checks
+// (discovery, capabilities, quote) still run and refused checks are
+// reported as skipped, capping the achieved level honestly — a
+// production endpoint can earn L1 here, never a transactable badge by
+// omission. Quote probes still run: a quote is a priced offer, not a
+// booking, and L2 evidence depends on it (see SECURITY-REVIEW notes on
+// quote/hold flooding as a residual).
+//
+// Exit code: 0 if the achieved level meets --require (default L4), else 1;
+// 2 on usage errors (unknown flag, bad --require, malformed override).
 import { constants, createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { isIP } from "node:net";
 import { pathToFileURL } from "node:url";
 
 // CLI entry only when run directly; importing this module (e.g. the
 // canonical-vector runner checking the validator's own canonicalizer,
 // KNOWN-ISSUES #15) must not start a validation run.
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-const args = process.argv.slice(2);
-const base = (args.find((a) => !a.startsWith("--")) ?? "").replace(/\/$/, "");
-const requireIdx = args.indexOf("--require");
-const requireLevel = (requireIdx >= 0 ? args[requireIdx + 1] ?? "L4" : "L4").toUpperCase();
-const asJson = args.includes("--json");
-if (isMain && !base) {
-  console.error("usage: node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json]");
+const USAGE = "usage: node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json] [--allow-production-probes=<host>]";
+
+// --- test-mode probe gate (pure; exported for conformance/validate.test.mjs)
+const normalizeHost = (h) => String(h ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+function isLoopbackHost(hostname) {
+  const h = normalizeHost(hostname);
+  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  if (h === "::1") return true;
+  // 127.0.0.0/8. The URL parser has already normalized obfuscated IPv4
+  // forms (0x7f000001, 2130706433, 0177.0.0.1, 127.1) to dotted quad.
+  return isIP(h) === 4 && h.split(".")[0] === "127";
+}
+/**
+ * Decide whether mutating probes may run. Returns
+ * { allowed, host, environment, reason, override } where environment is
+ * the declared value ("test"|"production"|null when absent/invalid) and
+ * override is the exact host the operator named, or null.
+ */
+function probeGate({ baseUrl, discovery, discoverySignatureValid, allowProductionProbes = [] }) {
+  let host = "";
+  let protocol = "";
+  try { const u = new URL(baseUrl); host = normalizeHost(u.hostname); protocol = u.protocol; }
+  catch { /* unparseable: no host, no trust */ }
+  const declared = discovery?.environment;
+  const environment = declared === "test" || declared === "production" ? declared : null;
+  const override = host && allowProductionProbes.map(normalizeHost).includes(host) ? host : null;
+  if (host && isLoopbackHost(host)) {
+    return { allowed: true, host, environment, override,
+      reason: "loopback endpoint (local development); mutating probes allowed" };
+  }
+  // "test" is trusted only over HTTPS with a valid signature: the
+  // signing key travels inside the document, so over plain HTTP a
+  // network attacker could substitute a self-signed discovery declaring
+  // test (endpoints still pointing at the production actions) and
+  // unlock mutating probes against a production business.
+  if (host && protocol === "https:" && environment === "test" && discoverySignatureValid) {
+    return { allowed: true, host, environment, override,
+      reason: "signed discovery declares environment:\"test\"; mutating probes allowed" };
+  }
+  if (override) {
+    return { allowed: true, host, environment, override,
+      reason: `OPERATOR OVERRIDE --allow-production-probes=${override}: mutating probes allowed against a non-test endpoint` };
+  }
+  const why = environment === "test"
+    ? `discovery declares environment:"test" but it is not trusted here (${!discoverySignatureValid ? "signature does not verify" : "not served over HTTPS from a parseable host"})`
+    : environment === "production"
+      ? "signed discovery declares environment:\"production\""
+      : "discovery declares no environment (absent/invalid means not test)";
+  return { allowed: false, host, environment, override: null,
+    reason: `${why}; refusing approve/execute/cancel/dispute probes against ${host || "(unparseable base URL)"} ` +
+      `(pass --allow-production-probes=${host || "<host>"} only if creating and cancelling a real transaction there is acceptable)` };
+}
+
+function parseArgs(argv) {
+  const out = { base: "", requireLevel: "L4", asJson: false, allowProductionProbes: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json") out.asJson = true;
+    else if (a === "--require") {
+      const v = (argv[++i] ?? "").toUpperCase();
+      if (!["L1", "L2", "L3", "L4"].includes(v)) return { error: `--require must be L1|L2|L3|L4, got ${JSON.stringify(argv[i] ?? "")}` };
+      out.requireLevel = v;
+    } else if (a.startsWith("--allow-production-probes=")) {
+      // Exact bare host only: a scheme/port/path/wildcard here would turn
+      // a deliberate, host-named override into a blanket one.
+      const host = normalizeHost(a.slice("--allow-production-probes=".length));
+      if (!host || /[\s/:@*?#]/.test(host)) {
+        return { error: `--allow-production-probes=<host> must name one exact bare host (no scheme, port, path, or wildcard), got ${JSON.stringify(a)}` };
+      }
+      out.allowProductionProbes.push(host);
+    } else if (a.startsWith("--")) return { error: `unknown flag ${JSON.stringify(a)}` };
+    else if (!out.base) out.base = a.replace(/\/$/, "");
+    else return { error: `unexpected extra argument ${JSON.stringify(a)}` };
+  }
+  if (!out.base) return { error: "missing <base-url>" };
+  return out;
+}
+const parsed = isMain ? parseArgs(process.argv.slice(2)) : { base: "", requireLevel: "L4", asJson: false, allowProductionProbes: [] };
+if (isMain && parsed.error) {
+  console.error(`validator: ${parsed.error}\n${USAGE}`);
   process.exit(2);
 }
+const { base, requireLevel, asJson, allowProductionProbes } = parsed;
 
 const ERROR_CATEGORIES = new Set([
   "validation", "consent", "payment", "capacity",
@@ -69,6 +162,41 @@ function canonical(value) {
   throw new Error("value is not canonicalizable JSON");
 }
 const sha256Hex = (v) => createHash("sha256").update(canonical(v), "utf8").digest("hex");
+// Strict JSON parse (independent copy of the receiver rule): duplicate
+// object keys at any depth reject before canonicalization/signature
+// verification -- a business emitting duplicates must not be able to
+// show this validator a different document than another receiver
+// sees (KNOWN-ISSUES #9). Malformed JSON throws the platform
+// SyntaxError unchanged; duplicates throw with
+// code "bap.validation.duplicate_keys".
+function parseJsonStrict(text) {
+  const value = JSON.parse(text);
+  const stack = []; // {keys:Set|null, expectingKey} per container
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{") stack.push({ keys: new Set(), expectingKey: true });
+    else if (ch === "[") stack.push({ keys: null, expectingKey: false });
+    else if (ch === "}" || ch === "]") stack.pop();
+    else if (ch === ",") { const t = stack[stack.length - 1]; if (t?.keys) t.expectingKey = true; }
+    else if (ch === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const t = stack[stack.length - 1];
+      if (t?.keys && t.expectingKey) {
+        const key = JSON.parse(text.slice(i, j + 1)); // decoded key
+        if (t.keys.has(key)) {
+          throw Object.assign(
+            new SyntaxError(`duplicate JSON object key ${JSON.stringify(key)}`),
+            { code: "bap.validation.duplicate_keys", key });
+        }
+        t.keys.add(key);
+        t.expectingKey = false;
+      }
+      i = j;
+    }
+  }
+  return value;
+}
 // commitment_hash = {algorithm:"sha-256", value: SHA-256 hex of canonical
 // quote minus signature/commitment_hash} (spec/CANONICALIZATION.md).
 const commitmentHash = (quote) => {
@@ -170,10 +298,22 @@ function signDoc(doc, keyId, privateKey) {
 }
 
 // --- harness ----------------------------------------------------------------
-const results = []; // {level, name, pass, detail}
+const results = []; // {level, name, pass, detail, skipped?}
+// Details echo server-controlled strings (ids, codes, statuses): strip
+// control characters (terminal-escape / fake-PASS-line injection in text
+// mode) and clip, so a hostile endpoint cannot forge report lines or
+// bloat the JSON report a registry stores.
+const cleanDetail = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 512);
 function check(level, name, pass, detail = "") {
-  results.push({ level, name, pass: Boolean(pass), detail });
+  results.push({ level, name, pass: Boolean(pass), detail: cleanDetail(detail) });
   return Boolean(pass);
+}
+// A check that was deliberately not run (test-mode gate). pass:false so
+// it caps the achieved level; skipped:true so consumers can tell
+// "refused for safety" from "endpoint failed".
+function skip(level, name, reason) {
+  results.push({ level, name, pass: false, skipped: true, detail: cleanDetail(`SKIPPED (not run): ${reason}`) });
+  return false;
 }
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 async function call(method, path, body) {
@@ -213,7 +353,7 @@ async function call(method, path, body) {
     }
   } catch { return { status: res.status, ok: false, json: null }; }
   let json = null;
-  try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON body */ }
+  try { json = parseJsonStrict(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON body, or duplicate keys: no document to verify */ }
   return { status: res.status, ok: res.ok, json };
 }
 // Schema-shaped error object, unwrapped: {code:"bap.<category>.<code>", ...}
@@ -247,9 +387,34 @@ async function main() {
     d.scopes_supported.every((x) => x.id && x.change && x.reversibility && x.personal_data));
   check("L1", "conversation policy: AI disclosure + human handoff",
     d.conversation_policy?.ai_disclosure_required === true && d.conversation_policy?.human_handoff_available === true);
+  const discoverySignatureValid = verifyBusinessDoc(signingKeys, d, "live");
   check("L1", "discovery signature verifies against the published, active key matching signature.key_id",
-    verifyBusinessDoc(signingKeys, d, "live"),
+    discoverySignatureValid,
     d.signature?.key_id ?? "");
+  // Test-mode gate: decided from the signed discovery document before any
+  // mutating probe. Refusal and override are both loudly logged (stderr,
+  // so --json stdout stays machine-readable) and recorded in the report.
+  const gate = probeGate({ baseUrl: base, discovery: d, discoverySignatureValid, allowProductionProbes });
+  // Identity binding: the registry requires business.domain == submitted
+  // domain, but a standalone validator run does not -- and a hosted
+  // gateway legitimately serves brand discovery from the gateway host,
+  // so this is a loud warning + report field, not a failed check. A
+  // report whose business_domain differs from the host must never be
+  // read as evidence about business_domain.
+  const businessDomain = typeof d.business?.domain === "string" ? d.business.domain.toLowerCase() : null;
+  const domainMatchesHost = businessDomain !== null && gate.host !== "" && businessDomain === gate.host;
+  if (gate.host && !isLoopbackHost(gate.host) && !domainMatchesHost) {
+    console.error(`*** VALIDATOR WARNING: discovery business.domain (${businessDomain ?? "missing"}) ` +
+      `does not match the validated host (${gate.host}); this report is evidence about ${gate.host} only. ***`);
+  }
+  if (!gate.allowed) {
+    console.error(`\n*** VALIDATOR TEST-MODE GATE: ${gate.reason} ***\n` +
+      `*** Read-only checks (discovery/capabilities/quote) still run; approve/execute/cancel/dispute are SKIPPED. ***\n`);
+  } else if (gate.override && !isLoopbackHost(gate.host) && gate.environment !== "test") {
+    console.error(`\n*** WARNING: --allow-production-probes=${gate.override} — running MUTATING approve/execute/cancel/dispute ` +
+      `probes against ${gate.host} (environment: ${gate.environment ?? "undeclared"}). ` +
+      `This creates and cancels a real transaction. ***\n`);
+  }
   // Endpoint URLs are canonical https; map their pathnames onto the base URL.
   const pathOf = (u) => { try { return new URL(u).pathname.replace(/\/$/, ""); } catch { return ""; } };
   const capabilitiesPath = pathOf(d.endpoints?.capabilities);
@@ -332,7 +497,10 @@ async function main() {
       valid_until: quote.expires_at,
       method: "card_wallet",
       provider: "conformance-validator",
-      token_reference: "tok_validator_test_only",
+      // Sandbox-prefix token (spec/CORE-PROFILE.md): test-mode endpoints
+      // must accept it, production-mode endpoints must refuse it. The
+      // previous tok_validator_test_only matched neither rule.
+      token_reference: "tok_test_validator_only",
       amount_cap: quote.payment.amount_cap,
       commitment_hash: hash,
       status: "authorized",
@@ -346,90 +514,123 @@ async function main() {
   // A failed quote must report failed checks, not crash the validator
   // and mask the root cause (pilot simulation, Loop 14).
   const quotable = Boolean(actionsPath && quoteRes.ok && quote.payment?.amount_cap && quote.commitment_hash);
-  const badApproval = quotable
-    ? await call("POST", `${actionsPath}/approve`, makeApproval({ algorithm: "sha-256", value: "0".repeat(64) }))
-    : { ok: false, json: null };
-  check("L2", "approval with wrong commitment hash is rejected (consent error)",
-    quotable && !badApproval.ok && badApproval.json?.category === "consent",
-    badApproval.json?.code ?? (quotable ? "" : "no quotable quote"));
-  const approvalRes = quotable ? await call("POST", `${actionsPath}/approve`, makeApproval(quote.commitment_hash)) : { ok: false, json: null };
-  const approval = approvalRes.json ?? {};
-  check("L2", "approval bound to commitment hash accepted (schema-shaped, signature intact)",
-    approvalRes.ok && UUID.test(approval.approval_id ?? "") && hashesEqual(approval.commitment_hash, quote.commitment_hash) && verifyDoc(approval, { key_id: "validator-1", algorithm: "Ed25519", public_key: agentPublicKey }),
-    approval.approval_id ?? "");
+  // Mutating probes (approve/execute/cancel/dispute) and every check that
+  // depends on the transaction they create run only when the test-mode
+  // gate allows; otherwise each is reported SKIPPED with the gate reason.
+  let approval = {};
+  let receipt = {};
+  if (!gate.allowed) {
+    skip("L2", "approval with wrong commitment hash is rejected (consent error)", gate.reason);
+    skip("L2", "approval bound to commitment hash accepted (schema-shaped, signature intact)", gate.reason);
+  } else {
+    const badApproval = quotable
+      ? await call("POST", `${actionsPath}/approve`, makeApproval({ algorithm: "sha-256", value: "0".repeat(64) }))
+      : { ok: false, json: null };
+    check("L2", "approval with wrong commitment hash is rejected (consent error)",
+      quotable && !badApproval.ok && badApproval.json?.category === "consent",
+      badApproval.json?.code ?? (quotable ? "" : "no quotable quote"));
+    const approvalRes = quotable ? await call("POST", `${actionsPath}/approve`, makeApproval(quote.commitment_hash)) : { ok: false, json: null };
+    approval = approvalRes.json ?? {};
+    check("L2", "approval bound to commitment hash accepted (schema-shaped, signature intact)",
+      approvalRes.ok && UUID.test(approval.approval_id ?? "") && hashesEqual(approval.commitment_hash, quote.commitment_hash) && verifyDoc(approval, { key_id: "validator-1", algorithm: "Ed25519", public_key: agentPublicKey }),
+      approval.approval_id ?? "");
+  }
 
   // ---- L3: transactable -------------------------------------------------------
-  const executeBody = {
-    quote_id: quote.quote_id,
-    approval_id: approval.approval_id,
-    idempotency_key: `validator_${randomUUID()}`,
-  };
-  const execRes = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody) : { json: null };
-  const receipt = execRes.json ?? {};
-  check("L3", "execute succeeds with approval + payment authorization",
-    execRes.ok && UUID.test(receipt.receipt_id ?? "") && receipt.status === "completed",
-    receipt.references?.confirmation_code ?? "");
-  check("L3", "receipt signature verifies (archival key policy)", verifyBusinessDoc(signingKeys, receipt, "archival"));
-  check("L3", "receipt amount_charged, commitment_hash, dispute window match the quote",
-    receipt.amount_charged?.amount_minor === quote.price?.amount_minor &&
-    hashesEqual(receipt.commitment_hash, quote.commitment_hash) &&
-    Boolean(receipt.dispute?.window_ends_at && receipt.dispute?.route_url));
-  const replay = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody) : { json: null };
-  check("L3", "idempotent execute replay returns same receipt",
-    replay.ok && replay.json?.receipt_id === receipt.receipt_id);
-  const fetched = actionsPath && receipt.receipt_id
-    ? await call("GET", `${actionsPath}/receipts/${receipt.receipt_id}`) : { json: null };
-  check("L3", "receipt retrievable by id and signature verifies",
-    fetched.ok && verifyBusinessDoc(signingKeys, fetched.json ?? {}, "archival"));
+  if (!gate.allowed) {
+    skip("L3", "execute succeeds with approval + payment authorization", gate.reason);
+    skip("L3", "receipt signature verifies (archival key policy)", gate.reason);
+    skip("L3", "receipt amount_charged, commitment_hash, dispute window match the quote", gate.reason);
+    skip("L3", "idempotent execute replay returns same receipt", gate.reason);
+    skip("L3", "receipt retrievable by id and signature verifies", gate.reason);
+  } else {
+    const executeBody = {
+      quote_id: quote.quote_id,
+      approval_id: approval.approval_id,
+      idempotency_key: `validator_${randomUUID()}`,
+    };
+    const execRes = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody) : { json: null };
+    receipt = execRes.json ?? {};
+    check("L3", "execute succeeds with approval + payment authorization",
+      execRes.ok && UUID.test(receipt.receipt_id ?? "") && receipt.status === "completed",
+      receipt.references?.confirmation_code ?? "");
+    check("L3", "receipt signature verifies (archival key policy)", verifyBusinessDoc(signingKeys, receipt, "archival"));
+    check("L3", "receipt amount_charged, commitment_hash, dispute window match the quote",
+      receipt.amount_charged?.amount_minor === quote.price?.amount_minor &&
+      hashesEqual(receipt.commitment_hash, quote.commitment_hash) &&
+      Boolean(receipt.dispute?.window_ends_at && receipt.dispute?.route_url));
+    const replay = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody) : { json: null };
+    check("L3", "idempotent execute replay returns same receipt",
+      replay.ok && replay.json?.receipt_id === receipt.receipt_id);
+    const fetched = actionsPath && receipt.receipt_id
+      ? await call("GET", `${actionsPath}/receipts/${receipt.receipt_id}`) : { json: null };
+    check("L3", "receipt retrievable by id and signature verifies",
+      fetched.ok && verifyBusinessDoc(signingKeys, fetched.json ?? {}, "archival"));
+  }
+  // Error-taxonomy probe is a quote for a nonexistent capability: no
+  // booking, no hold, so it runs even when mutating probes are refused.
   const badCap = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: "does.not_exist", parameters: {} }) : { json: null };
   check("L3", "errors use the standard taxonomy (bap.<category>.<code>, unwrapped)",
     !badCap.ok && isError(badCap), badCap.json?.code ?? "");
-  const noKey = actionsPath ? await call("POST", `${actionsPath}/execute`, { quote_id: quote.quote_id, approval_id: approval.approval_id }) : { json: null };
-  check("L3", "execute without idempotency key is rejected", !noKey.ok && isError(noKey), noKey.json?.code ?? "");
+  if (!gate.allowed) {
+    skip("L3", "execute without idempotency key is rejected", gate.reason);
+  } else {
+    const noKey = actionsPath ? await call("POST", `${actionsPath}/execute`, { quote_id: quote.quote_id, approval_id: approval.approval_id }) : { json: null };
+    check("L3", "execute without idempotency key is rejected", !noKey.ok && isError(noKey), noKey.json?.code ?? "");
+  }
 
   // ---- L4: full lifecycle -------------------------------------------------------
-  const status = actionsPath && receipt.receipt_id
-    ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`) : { json: null };
-  const events = status.json?.lifecycle_events ?? [];
-  check("L4", "status follow-up by receipt id with signed lifecycle events",
-    status.ok && typeof status.json?.status === "string" && events.length > 0 &&
-    events.every((e) => UUID.test(e.event_id ?? "") && e.event_hash?.algorithm === "sha-256" && verifyBusinessDoc(signingKeys, e, "archival")),
-    `${status.json?.status ?? ""}, ${events.length} events`);
-  // Event replay (§8): subject-scoped, after_sequence exclusive. Servers
-  // with BAP_EVENTS_TOKEN set require bearer + events.read; the validator
-  // runs against the default (receipt-capability) mode.
-  const eventsPath = actionsPath ? actionsPath.replace(/\/actions$/, "/events") : null;
-  const eventReplay = eventsPath && receipt.receipt_id
-    ? await call("GET", `${eventsPath}?subject=receipt:${receipt.receipt_id}&limit=500`) : { json: null };
-  const replayEvents = eventReplay.json?.events ?? [];
-  check("L4", "event replay returns signed sequenced envelopes with gap/dedup reporting",
-    eventReplay.ok && replayEvents.length === events.length &&
-    replayEvents.every((e, i) => e.event_id === events[i].event_id &&
-      e.sequence === events[i].sequence && verifyBusinessDoc(signingKeys, e, "archival")) &&
-    eventReplay.json?.gap?.detected === false &&
-    eventReplay.json?.dedup?.key === "event_id" &&
-    typeof eventReplay.json?.retention?.event_retention_days === "number",
-    `${replayEvents.length} events replayed`);
-  const dispute = actionsPath && receipt.receipt_id
-    ? await call("POST", `${actionsPath}/dispute`,
-        receiptAction("dispute", receipt.receipt_id, `validator_dispute_${randomUUID()}`,
-          { reason: "charged_incorrectly", description: "conformance check" }))
-    : { json: null };
-  const evidence = dispute.json?.evidence ?? {};
-  check("L4", "dispute returns evidence bundle (discovery hash + signed quote/approval/receipt)",
-    dispute.ok && dispute.json?.status === "opened" && Boolean(evidence.discovery?.document_hash) &&
-    hashesEqual(evidence.quote?.commitment_hash, quote.commitment_hash) && verifyBusinessDoc(signingKeys, evidence.quote ?? {}, "archival") &&
-    hashesEqual(evidence.approval?.commitment_hash, quote.commitment_hash) &&
-    evidence.receipt?.receipt_id === receipt.receipt_id && verifyBusinessDoc(signingKeys, evidence.receipt ?? {}, "archival"));
-  const cancelBody = receiptAction("cancel", receipt.receipt_id, `validator_cancel_${randomUUID()}`);
-  const cancel = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
-  check("L4", "cancel issues signed cancellation receipt",
-    cancel.ok && cancel.json?.status === "cancelled" && verifyBusinessDoc(signingKeys, cancel.json ?? {}, "archival"));
-  const cancelReplay = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
-  check("L4", "cancel is idempotent", cancelReplay.ok && cancelReplay.json?.receipt_id === cancel.json?.receipt_id);
-  const statusAfter = actionsPath && receipt.receipt_id
-    ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`) : { json: null };
-  check("L4", "status reflects cancellation", statusAfter.json?.status === "cancelled");
+  if (!gate.allowed) {
+    skip("L4", "status follow-up by receipt id with signed lifecycle events", gate.reason);
+    skip("L4", "event replay returns signed sequenced envelopes with gap/dedup reporting", gate.reason);
+    skip("L4", "dispute returns evidence bundle (discovery hash + signed quote/approval/receipt)", gate.reason);
+    skip("L4", "cancel issues signed cancellation receipt", gate.reason);
+    skip("L4", "cancel is idempotent", gate.reason);
+    skip("L4", "status reflects cancellation", gate.reason);
+  } else {
+    const status = actionsPath && receipt.receipt_id
+      ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`) : { json: null };
+    const events = status.json?.lifecycle_events ?? [];
+    check("L4", "status follow-up by receipt id with signed lifecycle events",
+      status.ok && typeof status.json?.status === "string" && events.length > 0 &&
+      events.every((e) => UUID.test(e.event_id ?? "") && e.event_hash?.algorithm === "sha-256" && verifyBusinessDoc(signingKeys, e, "archival")),
+      `${status.json?.status ?? ""}, ${events.length} events`);
+    // Event replay (section 8): subject-scoped, after_sequence exclusive. Servers
+    // with BAP_EVENTS_TOKEN set require bearer + events.read; the validator
+    // runs against the default (receipt-capability) mode.
+    const eventsPath = actionsPath ? actionsPath.replace(/\/actions$/, "/events") : null;
+    const eventReplay = eventsPath && receipt.receipt_id
+      ? await call("GET", `${eventsPath}?subject=receipt:${receipt.receipt_id}&limit=500`) : { json: null };
+    const replayEvents = eventReplay.json?.events ?? [];
+    check("L4", "event replay returns signed sequenced envelopes with gap/dedup reporting",
+      eventReplay.ok && replayEvents.length === events.length &&
+      replayEvents.every((e, i) => e.event_id === events[i].event_id &&
+        e.sequence === events[i].sequence && verifyBusinessDoc(signingKeys, e, "archival")) &&
+      eventReplay.json?.gap?.detected === false &&
+      eventReplay.json?.dedup?.key === "event_id" &&
+      typeof eventReplay.json?.retention?.event_retention_days === "number",
+      `${replayEvents.length} events replayed`);
+    const dispute = actionsPath && receipt.receipt_id
+      ? await call("POST", `${actionsPath}/dispute`,
+          receiptAction("dispute", receipt.receipt_id, `validator_dispute_${randomUUID()}`,
+            { reason: "charged_incorrectly", description: "conformance check" }))
+      : { json: null };
+    const evidence = dispute.json?.evidence ?? {};
+    check("L4", "dispute returns evidence bundle (discovery hash + signed quote/approval/receipt)",
+      dispute.ok && dispute.json?.status === "opened" && Boolean(evidence.discovery?.document_hash) &&
+      hashesEqual(evidence.quote?.commitment_hash, quote.commitment_hash) && verifyBusinessDoc(signingKeys, evidence.quote ?? {}, "archival") &&
+      hashesEqual(evidence.approval?.commitment_hash, quote.commitment_hash) &&
+      evidence.receipt?.receipt_id === receipt.receipt_id && verifyBusinessDoc(signingKeys, evidence.receipt ?? {}, "archival"));
+    const cancelBody = receiptAction("cancel", receipt.receipt_id, `validator_cancel_${randomUUID()}`);
+    const cancel = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
+    check("L4", "cancel issues signed cancellation receipt",
+      cancel.ok && cancel.json?.status === "cancelled" && verifyBusinessDoc(signingKeys, cancel.json ?? {}, "archival"));
+    const cancelReplay = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
+    check("L4", "cancel is idempotent", cancelReplay.ok && cancelReplay.json?.receipt_id === cancel.json?.receipt_id);
+    const statusAfter = actionsPath && receipt.receipt_id
+      ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`) : { json: null };
+    check("L4", "status reflects cancellation", statusAfter.json?.status === "cancelled");
+  }
 
   // ---- report ------------------------------------------------------------------
   const levels = ["L1", "L2", "L3", "L4"];
@@ -439,17 +640,31 @@ async function main() {
     else break;
   }
   const passed = results.filter((r) => r.pass).length;
+  const skipped = results.filter((r) => r.skipped).length;
   if (asJson) {
-    console.log(JSON.stringify({ base, achieved, required: requireLevel, passed, total: results.length, results }, null, 2));
+    console.log(JSON.stringify({
+      base, achieved, required: requireLevel, passed, total: results.length, skipped,
+      // Test-mode gate outcome, for registries/badges: what environment
+      // the signed discovery declared, whether mutating probes ran, and
+      // whether that was by operator override naming this host.
+      environment: gate.environment,
+      business_domain: businessDomain,
+      domain_matches_host: domainMatchesHost,
+      mutating_probes: gate.allowed ? "ran" : "refused",
+      mutating_probes_reason: gate.reason,
+      production_probe_override: gate.override,
+      results,
+    }, null, 2));
   } else {
-    console.log(`Business Agent Protocol conformance — ${base}\n`);
+    console.log(`Business Agent Protocol conformance \u2014 ${base}`);
+    console.log(`environment: ${gate.environment ?? "undeclared (treated as not test)"}; mutating probes: ${gate.allowed ? "ran" : "REFUSED"} \u2014 ${gate.reason}\n`);
     for (const level of levels) {
       console.log(`${level}`);
       for (const r of results.filter((x) => x.level === level)) {
-        console.log(`  ${r.pass ? "PASS" : "FAIL"}  ${r.name}${r.detail ? `  (${r.detail})` : ""}`);
+        console.log(`  ${r.skipped ? "SKIP" : r.pass ? "PASS" : "FAIL"}  ${r.name}${r.detail ? `  (${r.detail})` : ""}`);
       }
     }
-    console.log(`\n${passed}/${results.length} checks passed — level achieved: ${achieved} (required: ${requireLevel})`);
+    console.log(`\n${passed}/${results.length} checks passed${skipped ? `, ${skipped} skipped (test-mode gate)` : ""} \u2014 level achieved: ${achieved} (required: ${requireLevel})`);
   }
   const rank = (l) => levels.indexOf(l);
   process.exit(rank(achieved) >= rank(requireLevel) && achieved !== "none" ? 0 : 1);
@@ -465,4 +680,6 @@ if (isMain) {
 // Exported for conformance/canonical-vectors.mjs so a validator-only
 // canonicalization drift fails CI (KNOWN-ISSUES #15). Still independent:
 // this code is checked against the vectors, not shared with servers.
-export { canonical as validatorCanonical };
+export { canonical as validatorCanonical, parseJsonStrict as validatorParseJsonStrict };
+// Exported for conformance/validate.test.mjs (test-mode gate matrix).
+export { probeGate as validatorProbeGate, parseArgs as validatorParseArgs, isLoopbackHost as validatorIsLoopbackHost };
