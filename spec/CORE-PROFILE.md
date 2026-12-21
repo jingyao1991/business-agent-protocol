@@ -319,10 +319,13 @@ verify, before recording anything:
   which is identity-bearing and validated closed (§8). Its exact shape —
   the one reference-extension structure a Core business must parse — is
   `{key_id, algorithm, public_key, status?}` and no other fields:
-  `key_id` string, `algorithm` `"Ed25519"` for Core (refuse others),
-  `public_key` base64url raw public key (same encoding as discovery
-  `signing_keys[]`), optional `status` `"active"` (any other value is
-  refused). The reference extension object itself contains only
+  `key_id` string, `algorithm` one of `"Ed25519"`, `"ES256"`, `"RS256"`
+  (refuse others, including `"none"`; it MUST equal
+  `signature.algorithm`, and `key_id` MUST equal `signature.key_id`),
+  `public_key` in the CANONICALIZATION §2.1 encoding for that
+  algorithm (same encodings as discovery `signing_keys[]`: Ed25519 raw
+  32 bytes, ES256/RS256 DER SPKI), optional `status` `"active"` (any
+  other value is refused). The reference extension object itself contains only
   `agent_signing_key` in an approval; extra fields anywhere in this
   structure are `bap.validation.unknown_critical_field`. This proves key
   possession, not platform identity (`signer.authority: "self_asserted"`
@@ -469,8 +472,10 @@ checklist, not a restatement that can drift):
   naming the field, not a signature failure or a 500.
 - Signing: remove the top-level `signature`, canonicalize the rest, sign
   the UTF-8 bytes with Ed25519 (REQUIRED to verify, RECOMMENDED to sign;
-  `ES256`/`RS256` are schema-permitted but a Core implementation need only
-  produce and verify Ed25519 and MUST refuse unknown algorithms).
+  a Core implementation need only *produce* Ed25519, but MUST verify
+  `ES256`/`RS256` business, agent, and principal signatures under
+  CANONICALIZATION §2.1 or refuse the document — never ignore the
+  signature — and MUST refuse unknown algorithms including `"none"`).
   `signature = {algorithm, key_id, value (base64url), signed_at}`.
   `signed_at` is inside the removed object and therefore unauthenticated:
   advisory only, never governing freshness or key validity — the signed

@@ -61,7 +61,9 @@ property.
   strict unpadded base64url throughout; Ed25519 `public_key` is the
   32 raw bytes, ES256/RS256 `public_key` is DER SubjectPublicKeyInfo
   (P-256 / RSA ≥ 2048 bits); ES256 signatures are JOSE raw `R||S`.
-  Agent/principal keys remain Ed25519-only in Draft 0.1.
+  Agent/principal keys (`agent_signing_key`, `signer_authority`,
+  mandate `principal_signing_key`) use the same three algorithms and
+  encodings; no key class is Ed25519-only.
 - Canonicalisation: **the single normative definition is
   [CANONICALIZATION.md](CANONICALIZATION.md)**. In short, the BAP canonical
   form is the RFC 8785 (JCS) canonical form restricted to the subset BAP

@@ -169,25 +169,38 @@ Encoding and verification rules (all normative):
   `rsaEncryption` with NULL parameters, an odd modulus of ≥ 2048 bits,
   and an odd public exponent ≥ 3. Trailing bytes after the SPKI, and
   non-canonical DER that does not round-trip, MUST be rejected.
-- **Schema enforcement.** `schemas/common.schema.json` (signature),
+- **Schema enforcement.** `schemas/common.schema.json` (signature,
+  `signer_authority`, mandate `principal_signing_key`),
   `schemas/discovery.schema.json`, and `schemas/manifest.schema.json`
   (signing_keys) enforce the per-algorithm base64url lengths above
   with conditional (`if`/`then`) patterns. Length is all JSON Schema
   can check; SPKI contents and strict trailing bits are verifier
   duties, exercised by `conformance/vectors/signatures.json`.
-- **Agent/principal keys are Ed25519-only in Draft 0.1.** The schema
-  pins `signer_authority` and mandate `principal_signing_key` to
-  Ed25519 raw keys; ES256/RS256 apply to business `signing_keys`
-  (discovery, quote, receipt, lifecycle event). Widening agent keys is
-  a future-version decision, not an oversight to improvise around.
+- **Agent/principal key parity.** The same three algorithms and
+  encodings apply to every key class: business `signing_keys`
+  (discovery, quote, receipt, lifecycle event), presented agent keys
+  (`agent_signing_key`, `signer_authority`), and mandate
+  `principal_signing_key` / `principal_signature`. No key class is
+  Ed25519-only. For a presented key, `signature.key_id` AND
+  `signature.algorithm` MUST equal the key entry's `key_id` and
+  `algorithm` (a key_id or algorithm mismatch fails even if the
+  signature bytes would verify under some interpretation), and a
+  presented `status`, when present, MUST be `active` for a live
+  presentation. `signer_authority.algorithm` MUST additionally equal
+  the resolved platform key's algorithm, and a standing mandate's
+  principal key MUST be the approving agent key in algorithm and
+  public_key alike.
 - **Implementation state (2026-12-20).** The TypeScript SDK signs and
   verifies all three algorithms; the Python SDK verifies all three
   (stdlib-only, `signing.py`) and signs Ed25519; the conformance
-  validator verifies all three for live businesses. Reference/example
-  servers and the gateway sign Ed25519 (the RECOMMENDED algorithm).
-  The registry and A2A/MCP adapters still verify Ed25519 only, so an
-  ES256/RS256-only business cannot yet list or transact through them —
-  tracked in `docs/KNOWN-ISSUES.md`, not hidden.
+  validator verifies all three for live businesses. The shared strict
+  verifier (`identity/verify.mjs`) is wired into the registry,
+  gateway, kit, PAP/MCP/A2A adapters, and the appointments/seller
+  example servers; the reference TypeScript implementation carries a
+  shared-equivalent verifier in `reference/typescript/src/protocol.ts`.
+  Reference/example servers, adapters, and the gateway still sign
+  Ed25519 (the RECOMMENDED algorithm) — signing choice, not a
+  verification limit.
 
 ## 3. commitment_hash
 
@@ -246,7 +259,7 @@ fractions as integer minor units / basis points or as strings.
 
 ## 6. Vector artifacts (2026-12-20)
 
-- `conformance/vectors/canonical.json` — 73 cases (56 valid, 17
+- `conformance/vectors/canonical.json` — 73 cases (55 valid, 18
   reject): UTF-16 key sorting incl. astral-plane keys where UTF-16 and
   code-point order differ, Unicode (combining marks are *not*
   normalized), minimal escaping incl. DEL/U+2028 non-escapes, safe-
@@ -255,9 +268,10 @@ fractions as integer minor units / basis points or as strings.
   beyond float53, `4500.0`, `-0`, lone-surrogate `\u` escapes — a lone
   surrogate cannot appear literally in a UTF-8 file) are carried as
   raw JSON text in `input_json` and materialized by each runner's own
-  parser. One case pins duplicate-key parser behavior (last-wins in
-  both parsers; producers MUST NOT emit duplicates — see
-  `docs/KNOWN-ISSUES.md`).
+  parser. One case requires duplicate-key rejection at parse time
+  (any depth, decoded-key comparison; producers MUST NOT emit
+  duplicates and receivers MUST reject them with
+  `bap.validation.duplicate_keys` before canonicalization).
 - `conformance/vectors/signatures.json` — 17 verification cases:
   valid Ed25519/ES256/RS256 plus tampered, padded-base64url,
   algorithm-mismatch, `none`, DER-form ES256, P-384-as-ES256,

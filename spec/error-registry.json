@@ -2376,6 +2376,44 @@
       "notes": "Same name also under consent (bap.consent.domain_control_not_proven)."
     },
     {
+      "code": "bap.validation.duplicate_keys",
+      "category": "validation",
+      "name": "duplicate_keys",
+      "http_status": 400,
+      "http_status_default": 400,
+      "http_status_observed": [
+        400
+      ],
+      "http_status_variable": false,
+      "retryable": false,
+      "retryable_default": false,
+      "meaning": "Request/signed document contains duplicate JSON object keys (at any depth); receivers reject at parse time, before canonicalization, because last-wins vs first-wins parsers would otherwise see different documents. Malformed JSON keeps invalid_json/malformed_json; this code is only for well-formed JSON with duplicates.",
+      "introduced": "0.1",
+      "status": "active",
+      "sources": [
+        "adapters/a2a/server.mjs",
+        "adapters/mcp/http-server.mjs",
+        "adapters/mcp/server.mjs",
+        "adapters/pap/server.mjs",
+        "conformance/validate.mjs",
+        "examples/appointments/server.mjs",
+        "examples/core-independent-python/server.py",
+        "examples/core-independent/server.mjs",
+        "examples/independent-seller/server.mjs",
+        "gateway/server.mjs",
+        "identity/strict-json.mjs",
+        "kit/core.mjs",
+        "reference/typescript/src/protocol.ts",
+        "reference/typescript/src/server.ts",
+        "registry/server.mjs",
+        "sdk/python/src/business_agent_protocol/canonical.py",
+        "sdk/python/src/business_agent_protocol/client.py",
+        "sdk/typescript/src/client.ts",
+        "sdk/typescript/src/strict-json.ts"
+      ],
+      "notes": "Registered for the duplicate-key rejection track (docs/KNOWN-ISSUES.md #9, docs/0.2-PROPOSAL.md). Foreign-protocol surfaces (MCP/A2A JSON-RPC -32700, Poppy invalid_request, registry duplicate_keys) keep their own error shape and name this code in the message; BAP surfaces emit it directly. schemas/error.schema.json needs no change: its code pattern already permits validation-category names."
+    },
+    {
       "code": "bap.validation.idempotency_key_reuse",
       "category": "validation",
       "name": "idempotency_key_reuse",

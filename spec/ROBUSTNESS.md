@@ -54,15 +54,15 @@ happy path is real evidence.
 What is premature:
 
 - ~~**One test vector is not a test suite.**~~ Resolved 2026-12-20:
-  `conformance/vectors/canonical.json` carries 73 cases (56 valid,
-  17 reject) covering empty/nested structures, astral-plane UTF-16
+  `conformance/vectors/canonical.json` carries 73 cases (55 valid,
+  18 reject) covering empty/nested structures, astral-plane UTF-16
   sorting, escapes and non-escapes (DEL, U+2028), `-0`, safe-integer
   bounds and beyond-float53 rejection, float rejection, and
   lone-surrogate rejection, passing in the TS SDK, reference
   implementation, and Python SDK (`conformance/canonical-vectors.mjs`).
-  Duplicate keys remain parser-dependent (last-wins in both parsers;
-  receivers do not yet reject them at parse time) — pinned by a
-  vector and tracked in `docs/KNOWN-ISSUES.md`.
+  Duplicate keys are rejected at parse time (cycle 16:
+  any depth, decoded-key comparison, `bap.validation.duplicate_keys`;
+  strict parsers in Node/Python/TS + vector flipped to reject).
 - **Schema does not enforce the subset.** JSON Schema `type: integer`
   accepts `1.0` in some validators and arbitrary-precision integers
   in others. The integer-only rule lives in prose; a producer can emit
@@ -77,8 +77,11 @@ What is premature:
   schema length patterns conditional per algorithm, TS SDK
   sign+verify, Python SDK verify, conformance validator verify, and
   17 verification vectors (`conformance/vectors/signatures.json`).
-  Remaining: registry and A2A/MCP adapters still verify Ed25519 only
-  (`docs/KNOWN-ISSUES.md`).
+  Cycle 16 closed verifier parity: registry/gateway/MCP/A2A/PAP/
+  reference/seller/appointments/kit verify all three for business
+  and agent/principal keys (`conformance/agent-key-parity.mjs` 61/61);
+  signing remains Ed25519 (RECOMMENDED). Spec-only core-independent
+  examples remain Ed25519-only.
 - ~~**Base64url strictness** unspecified.~~ Resolved 2026-12-20:
   strict unpadded base64url is normative (CANONICALIZATION §2.1);
   padding, foreign alphabets, and non-canonical trailing bits reject
@@ -299,11 +302,11 @@ is run deliberately before 1.0.
 
 Nine categories, `bap.<category>.<name>` codes, schema-enforced
 shape. ~~No central registry file~~ Resolved 2026-12-20:
-`spec/error-registry.json` (197 active codes) + normative
+`spec/error-registry.json` (198 active codes) + normative
 [ERROR-REGISTRY.md](ERROR-REGISTRY.md) (registration/deprecation,
 unknown-code client behaviour by category in §3, retry semantics)
 + CI checker (`tools/check_error_registry.mjs`, 23/23 checker tests;
-197 registered / 197 observed, 0 errors) scanning code+spec for
+198 registered / 198 observed, 0 errors) scanning code+spec for
 unregistered or category-mismatched codes. Remaining: unknown-code
 client behaviour is specified but not yet test-proven in the SDKs;
 alias clusters remain registered as-emitted (ERROR-REGISTRY §8);
@@ -395,13 +398,14 @@ we can't support.
       `docs/KNOWN-ISSUES.md`.)*
 - [x] ES256/RS256 implemented+vectored or removed from schema.
       *(2026-12-20: implemented + 17 vectors; loop 13 wired the
-      shared verifier into registry/gateway/MCP/A2A — residual:
-      reference/example servers and PAP adapter still Ed25519-only,
-      `docs/KNOWN-ISSUES.md` #8.)*
-- [ ] Security review pass over SECURITY.md threat model vs code;
-      known-issue list published. *(Known-issue list published
-      2026-12-20 as `docs/KNOWN-ISSUES.md`; the security-review pass
-      is not claimed here.)*
+      shared verifier into registry/gateway/MCP/A2A; cycle 16
+      extended parity to reference/seller/appointments/PAP/kit and
+      agent/principal keys, 61/61.)*
+- [x] Security review pass over SECURITY.md threat model vs code;
+      known-issue list published. *(2026-12-20 cycle 16:
+      `docs/SECURITY-REVIEW-2026-12-20.md`, same-author review —
+      findings F1–F7 fixed, residuals R1–R11 ranked; known issues
+      in `docs/KNOWN-ISSUES.md`. Not an external audit.)*
 - [x] CI green on all suites; validator version pinned in badges.
       *(2026-12-20: final head `84473a2` (~175 commits), CI #149 +
       Pages #142 green, parent-verified — see
@@ -445,11 +449,15 @@ we can't support.
       vice versa; unknown-field-in-signed-object rule decided+tested.
 - [ ] Error-code registry file; unknown-code client behavior tested.
       *(Partial 2026-12-20: registry file done —
-      `spec/error-registry.json` 197 codes + `spec/ERROR-REGISTRY.md`
+      `spec/error-registry.json` 198 codes + `spec/ERROR-REGISTRY.md`
       + CI checker 23/23, 0 errors; unknown-code behaviour specified
       (ERROR-REGISTRY §3) but not yet test-proven in the SDKs, so
       this box stays open.)*
-- [ ] Test-mode mandate for validator/registry probing.
+- [x] Test-mode mandate for validator/registry probing.
+      *(Cycle 16: signed discovery `environment`, validator/registry
+      refuse mutating probes unless loopback, HTTPS test, or exact-host
+      operator override; adversarial harness external gate too.
+      Declaration is honesty-based.)*
 - [ ] At least one implementation or deep review by someone who
       didn't write the spec; ambiguities filed and resolved.
 
