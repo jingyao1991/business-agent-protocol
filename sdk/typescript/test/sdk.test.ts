@@ -8,6 +8,9 @@ import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   BapClient,
+  approvalPreview,
+  formatMoney,
+  simulatedPaymentAuthorization,
   BapVerificationError,
   canonicalize,
   commitmentHash,
@@ -19,6 +22,7 @@ import {
   sign,
   signingKey,
   verify,
+  verifyWithSigningKey,
 } from "../src/index.ts";
 import type { Quote, SigningKey } from "../src/index.ts";
 
@@ -44,6 +48,25 @@ async function waitForHealth(base: string): Promise<void> {
 
 function unitChecks(): void {
   console.log("Unit: canonicalization, hashing, signing");
+  // Cycle-6 ergonomics helpers.
+  assert(formatMoney({ amount_minor: 4500, currency: "USD" }) === "USD 45.00", "formatMoney USD");
+  assert(formatMoney({ amount_minor: 5, currency: "EUR" }) === "EUR 0.05", "formatMoney minor padding");
+  assert(formatMoney({ amount_minor: 4500, currency: "JPY" }) === "JPY 4500", "formatMoney zero-decimal");
+  const previewQuote = {
+    capability_id: "appointment.reserve",
+    business: { domain: "northwind.example", legal_name: "Northwind Studio" },
+    price: { amount_minor: 4500, currency: "USD" },
+    payment: { required: true, methods: ["card_wallet"], amount_cap: { amount_minor: 4500, currency: "USD" }, timing: "on_execute" },
+    terms: { summary: "Haircut", cancellation_policy: "Free until 2h before" },
+    expires_at: "2030-01-01T10:05:00.000Z",
+    approval_requirement: "user_approval",
+    data_required: [{ field: "user.pseudonymous_id", purpose: "id", required: true }],
+    commitment_hash: { algorithm: "sha-256", value: "a".repeat(64) },
+  } as unknown as Quote;
+  const preview = approvalPreview(previewQuote);
+  assert(preview.price === "USD 45.00" && preview.maxCharge === "USD 45.00", "approvalPreview price/cap");
+  assert(preview.text.includes("Commitment hash: " + "a".repeat(64)), "approvalPreview text carries hash");
+  assert(simulatedPaymentAuthorization().token_reference === "tok_simulated_test_only", "simulatedPaymentAuthorization is clearly simulated");
   // Normative test vector (spec/CANONICALIZATION.md §1/§3).
   const fragment = {
     quote_id: "11111111-1111-4111-8111-111111111111",
@@ -66,6 +89,24 @@ function unitChecks(): void {
   const doc = sign({ hello: "world", n: 42 }, key);
   assert(verify(doc, key.public_key), "sign/verify round-trip (Ed25519)");
   assert(!verify({ ...doc, n: 43 }, key.public_key), "tampered document fails verification");
+  // ES256/RS256 (spec/CANONICALIZATION.md §2.1): SPKI public keys,
+  // JOSE raw R||S for ES256, PKCS1-v1_5 for RS256, strict base64url.
+  for (const algorithm of ["ES256", "RS256"] as const) {
+    const k = generateKeyPair(`sdk-test-${algorithm}`, algorithm);
+    const signed = sign({ hello: "world", n: 42 }, k);
+    assert(signed.signature.algorithm === algorithm, `${algorithm} signature names its algorithm`);
+    assert(signingKey(k).algorithm === algorithm, `${algorithm} signing_keys entry names its algorithm`);
+    assert(verify(signed, k.public_key), `sign/verify round-trip (${algorithm})`);
+    assert(verifyWithSigningKey(signed, signingKey(k)), `verifyWithSigningKey (${algorithm})`);
+    assert(!verify({ ...signed, n: 43 }, k.public_key), `tampered document fails verification (${algorithm})`);
+    const padded = { ...signed, signature: { ...signed.signature, value: signed.signature.value + "==" } };
+    assert(!verify(padded, k.public_key), `padded base64url signature rejected (${algorithm})`);
+    const mislabelled = { ...signed, signature: { ...signed.signature, algorithm: "Ed25519" as const } };
+    assert(!verifyWithSigningKey(mislabelled, signingKey(k)), `algorithm mismatch rejected (${algorithm})`);
+    assert(!verify(signed, key.public_key), `${algorithm} signature does not verify under an Ed25519 key`);
+  }
+  const noneDoc = { hello: "world", signature: { algorithm: "none", key_id: "k", value: "", signed_at: "" } };
+  assert(!verify(noneDoc as never, key.public_key), "algorithm none rejected");
 
   // Cycle-2 quote terms: canonical cap, silent commitment, unknown fields.
   const quoteLike = (over: Record<string, unknown>): Quote =>
@@ -369,6 +410,11 @@ async function lifecycle(base: string): Promise<void> {
     },
   });
   assert(approval.single_use === true, "approve: single-use approval recorded, bound to commitment hash");
+  assert(
+    JSON.stringify(approval.scope.data_fields_consented) ===
+      JSON.stringify((quote.data_required ?? []).filter((d) => d.required).map((d) => d.field)),
+    "approve: default consent = quote's required data fields",
+  );
   assert(
     approval.business.domain === quote.business.domain &&
     approval.scope.max_amount.amount_minor === quote.payment.amount_cap.amount_minor &&
