@@ -1,11 +1,11 @@
 # Business Agent Protocol — Python SDK
 
-Stdlib-only Python client for the [Business Agent Protocol](../../README.md)
+Stdlib-only Python client for the [Business Agent Protocol](https://github.com/jingyao1991/business-agent-protocol/blob/main/README.md)
 (Draft 0.1): discover a business, list its typed capabilities, get a
 signed binding quote, record a user approval bound to the quote's
 `commitment_hash`, execute idempotently, and verify the signed receipt.
 Every business signature and the commitment hash are verified before an
-object is trusted ([spec/CANONICALIZATION.md](../../spec/CANONICALIZATION.md)).
+object is trusted ([spec/CANONICALIZATION.md](https://github.com/jingyao1991/business-agent-protocol/blob/main/spec/CANONICALIZATION.md)).
 
 No runtime dependencies. Python ≥ 3.9.
 
@@ -142,6 +142,6 @@ python3 sdk/python/tests/test_sdk.py   # 24/24 checks
 Draft 0.1, tracking the protocol draft; expect breaking changes.
 Guest flow only (pass `headers={"Authorization": "Bearer ..."}` to ride
 an existing session, e.g. a PAP session — see
-[adapters/pap](../../adapters/pap/README.md)). The SDK verifies
+[adapters/pap](https://github.com/jingyao1991/business-agent-protocol/blob/main/adapters/pap/README.md)). The SDK verifies
 signatures and hashes; full JSON-Schema validation of received objects
 is available in `tools/validate_live.py`.
