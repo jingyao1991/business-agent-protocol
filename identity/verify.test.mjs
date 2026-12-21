@@ -15,7 +15,7 @@ import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonical, verifyDocument, verifySignature } from "./verify.mjs";
+import { canonical, verifyDocument, verifySignature, verifyWithSigningKey } from "./verify.mjs";
 import { createRegistry } from "../registry/server.mjs";
 
 let passed = 0, failed = 0;
@@ -211,6 +211,48 @@ const vectors = JSON.parse(readFileSync(
 for (const c of vectors.cases) {
   check(`signature vector ${c.name} -> ${c.valid}`,
     verifyDocument(c.document, [c.signing_key]) === c.valid);
+}
+
+// --- presented agent/principal keys (verifyWithSigningKey) -------------------
+// Same three algorithms/encodings as business keys; signature key_id AND
+// algorithm bind to the presented entry, presented status must be active.
+for (const key of all) {
+  const doc = signDoc(key, baseDoc());
+  check(`${key.algorithm} presented agent key verifies`,
+    verifyWithSigningKey(doc, key.entry) === true);
+  check(`${key.algorithm} presented key without status verifies`,
+    verifyWithSigningKey(doc, { key_id: key.key_id, algorithm: key.algorithm,
+      public_key: key.public_key }) === true);
+  check(`${key.algorithm} key_id mismatch refused even though signature verifies`,
+    verifyWithSigningKey(doc, { ...key.entry, key_id: "other-key" }) === false);
+  const other = all.find((k) => k.algorithm !== key.algorithm);
+  check(`${key.algorithm} signature under ${other.algorithm}-labeled presented key refused`,
+    verifyWithSigningKey(doc, { ...key.entry, algorithm: other.algorithm }) === false);
+  check(`${key.algorithm} signature relabeled ${other.algorithm} refused`,
+    verifyWithSigningKey({ ...doc, signature: { ...doc.signature, algorithm: other.algorithm } },
+      key.entry) === false);
+  for (const status of ["pending", "retiring", "retired", "revoked", "suspended"]) {
+    check(`${key.algorithm} presented key with status ${status} refused live`,
+      verifyWithSigningKey(doc, { ...key.entry, status }) === false);
+  }
+}
+check("presented key: DER-form ES256 signature refused",
+  verifyWithSigningKey({ ...esDoc, signature: { ...esDoc.signature, value: derSig } },
+    es.entry) === false);
+check("presented key: PSS-as-RS256 signature refused",
+  verifyWithSigningKey({ ...signDoc(rs, baseDoc()),
+    signature: { algorithm: "RS256", key_id: rs.key_id, value: pssSig,
+      signed_at: "2026-12-20T00:00:00.000Z" } }, rs.entry) === false);
+check("presented key: malformed entries refused, not thrown",
+  verifyWithSigningKey(esDoc, null) === false &&
+  verifyWithSigningKey(esDoc, { algorithm: "ES256", public_key: es.public_key }) === false &&
+  verifyWithSigningKey(esDoc, { key_id: es.key_id, algorithm: "none",
+    public_key: es.public_key }) === false);
+// The conformance signature vectors decide identically as presented
+// agent/principal keys (key_id/algorithm/encoding binding is the same).
+for (const c of vectors.cases) {
+  check(`signature vector as presented key ${c.name} -> ${c.valid}`,
+    verifyWithSigningKey(c.document, c.signing_key) === c.valid);
 }
 
 // --- registry integration (minimal) ------------------------------------------

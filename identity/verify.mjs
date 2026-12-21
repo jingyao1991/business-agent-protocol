@@ -2,10 +2,14 @@
 //
 // Normative rules: spec/CANONICALIZATION.md §1 (canonical JSON) and §2.1
 // (algorithms and key/signature encodings). This is the one verifier the
-// registry, gateway, and MCP/A2A adapters share, so an ES256/RS256-only
-// business verifies identically everywhere an Ed25519 one does; the
-// TypeScript/Python SDKs and the conformance validator implement the same
-// rules independently and must agree with this module.
+// registry, gateway, PAP/MCP/A2A adapters, kit, and example servers
+// share, so an ES256/RS256-only business verifies identically everywhere
+// an Ed25519 one does; the TypeScript/Python SDKs, the reference
+// TypeScript implementation, and the conformance validator implement the
+// same rules independently and must agree with this module. The same
+// three algorithms and encodings apply to business signing_keys and to
+// presented agent/principal keys (agent_signing_key, signer_authority,
+// mandate principal_signing_key): no key class is Ed25519-only.
 //
 // Exactly three algorithms exist. `none` and every other value are
 // refused wherever a signature or key is accepted, and a key is never
@@ -237,4 +241,36 @@ export function verifyDocument(doc, keys, { archival = false, requireExplicitSta
     return false;
   }
   return verifySignature(sig.algorithm, key.public_key, message, sig.value);
+}
+
+/**
+ * Verify a signed document against ONE presented signing key — the
+ * agent/principal counterpart of verifyDocument's published key set.
+ *
+ *   verifyWithSigningKey(doc, key)
+ *
+ * `key` is a presented agent_signing_key / principal_signing_key entry
+ * ({key_id, algorithm, public_key, status?}). The signature's key_id
+ * AND algorithm must both equal the key's (a signature can never
+ * reinterpret a presented key under another algorithm, and a key_id
+ * mismatch fails even when the signature bytes would verify), the
+ * encodings are the strict §2.1 ones for Ed25519/ES256/RS256 alike
+ * (DER-form ES256 and PSS-as-RS256 signatures are refused), and a
+ * presented status, when present, must be "active" — a pending,
+ * retiring, retired, revoked, or unknown-status presented key proves
+ * nothing live (spec/CORE-PROFILE.md agent_signing_key shape). This
+ * proves key possession only; binding the key to a platform/principal
+ * identity is the caller's signer-authority/mandate check. Returns
+ * false, never throws, on any defect.
+ */
+export function verifyWithSigningKey(doc, key) {
+  if (!key || typeof key !== "object" || Array.isArray(key)) return false;
+  if (typeof key.key_id !== "string" || !key.key_id) return false;
+  if (!SIGNING_ALGORITHMS.includes(key.algorithm)) return false;
+  if (typeof key.public_key !== "string" || !key.public_key) return false;
+  if (key.status !== undefined && key.status !== "active") return false;
+  return verifyDocument(doc, [{
+    key_id: key.key_id, algorithm: key.algorithm,
+    public_key: key.public_key, status: "active",
+  }]);
 }

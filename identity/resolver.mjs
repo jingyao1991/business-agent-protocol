@@ -42,6 +42,7 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import { domainToASCII } from 'node:url';
+import { isDuplicateJsonKeyError, parseJsonStrict } from './strict-json.mjs';
 
 export class ResolverError extends Error {
   constructor(code, message, extra = {}) {
@@ -494,8 +495,13 @@ async function fetchJson(rawUrl, label, opts) {
   if (body.length > maxBytes) fail('response_too_large', `${label} exceeds ${maxBytes} bytes`);
   let doc;
   try {
-    doc = JSON.parse(body.toString('utf8'));
-  } catch {
+    // Duplicate keys at any depth reject before any signature or
+    // continuity check reads the document (KNOWN-ISSUES #9).
+    doc = parseJsonStrict(body.toString('utf8'));
+  } catch (err) {
+    if (isDuplicateJsonKeyError(err)) {
+      fail('duplicate_keys', `${label} contains duplicate JSON object key ${JSON.stringify(err.key)}`);
+    }
     fail('invalid_json', `${label} is not valid JSON`);
   }
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
