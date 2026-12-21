@@ -88,6 +88,7 @@
 import { createServer } from "node:http";
 import { createHash, generateKeyPairSync, randomUUID, sign, timingSafeEqual } from "node:crypto";
 import { verifyDocument } from "../../identity/verify.mjs";
+import { isDuplicateJsonKeyError, parseJsonStrict } from "../../identity/strict-json.mjs";
 
 const ADAPTER_NAME = "business-agent-protocol-a2a-adapter";
 const ADAPTER_VERSION = "0.1.0";
@@ -315,8 +316,11 @@ async function bapRequest(method, url, body) {
   const text = await res.text();
   let json;
   try {
-    json = JSON.parse(text);
-  } catch {
+    json = parseJsonStrict(text);
+  } catch (err) {
+    if (isDuplicateJsonKeyError(err)) {
+      throw new BapError(`BAP business returned duplicate JSON keys (bap.validation.duplicate_keys) for ${method} ${url}; refusing the document.`);
+    }
     throw new BapError(`BAP business returned non-JSON (HTTP ${res.status}) for ${method} ${url}: ${text.slice(0, 200)}`);
   }
   if (!res.ok) {
@@ -1129,12 +1133,15 @@ const server = createServer(async (req, res) => {
       if (!isAuthorized(req)) return sendUnauthorized(res);
       let rpc;
       try {
-        rpc = JSON.parse(await readBody(req));
+        rpc = parseJsonStrict(await readBody(req));
       } catch (err) {
         return sendJson(res, 200, {
           jsonrpc: "2.0",
           id: null,
-          error: { code: err instanceof RpcError ? err.code : -32700, message: err instanceof RpcError ? err.message : "Parse error: expected JSON-RPC 2.0." },
+          error: { code: err instanceof RpcError ? err.code : -32700, message: err instanceof RpcError ? err.message
+            : isDuplicateJsonKeyError(err)
+              ? "Parse error: duplicate JSON object keys are rejected (bap.validation.duplicate_keys)."
+              : "Parse error: expected JSON-RPC 2.0." },
         });
       }
       const { id, method, params } = rpc ?? {};
