@@ -1,15 +1,31 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]  # PEP 639 license expression support
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "business-agent-protocol"
-version = "0.1.0"
+# Version is single-sourced from business_agent_protocol.__version__
+# (see [tool.setuptools.dynamic] below); bump it there only, in lockstep
+# with sdk/typescript/package.json (docs/PUBLISHING.md).
+dynamic = ["version"]
 description = "Python SDK for the Business Agent Protocol: stdlib-only personal-agent client, canonicalization, commitment hashing, and Ed25519 signing/verification"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 keywords = ["business-agent-protocol", "agents", "protocol", "ed25519"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Internet",
+    "Topic :: Security :: Cryptography",
+    "Typing :: Typed",
+]
 # No runtime dependencies: the SDK is stdlib-only by default.
 dependencies = []
 
@@ -20,6 +36,14 @@ crypto = ["cryptography>=42"]
 
 [project.urls]
 Homepage = "https://github.com/jingyao1991/business-agent-protocol"
+Repository = "https://github.com/jingyao1991/business-agent-protocol"
+Issues = "https://github.com/jingyao1991/business-agent-protocol/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "business_agent_protocol.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+business_agent_protocol = ["py.typed"]
