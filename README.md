@@ -25,8 +25,11 @@ browser.**
 > in-repo test build, `examples/core-independent/`, passed validator L3
 > on 2026-12-20 — evidence the Core Profile is implementable, not an
 > adopter). Upstream evidence so far:
-> generated `poppy.json` passes the Poppy kit validator offline
-> (2026-12-20, document shape only — no live Poppy surface tested) and
+> Poppy live guest surface (loop 11, 2026-12-20) 79/79 local
+> checks, upstream kit validator offline on the live-generated
+> `poppy.json` (8 passed / 0 failed / 0 warnings / 6 network-skips;
+> no HTTPS deployment, live validator, sign-in/OAuth, or real PAP
+> host/agent), and
 > the A2A adapter interoperates with the official `@a2a-js/sdk` 1.3.0
 > client (2026-12-20; A2A conformance suite not run). Never claim
 > "Poppy/A2A/UCP certified" — see
@@ -53,6 +56,13 @@ never approves) plus a ~40-line agent; verified in CI so it cannot rot.
 **Design-partner sandbox:** `node tools/sandbox.mjs` starts the reference,
 seller, and appointments businesses locally in one command — see
 [docs/SANDBOX.md](docs/SANDBOX.md) (simulated payments, zero adopters).
+
+**SDKs:** not yet published — `npm install @business-agent-protocol/sdk`
+and `pip install business-agent-protocol` do **not** work yet (names
+unclaimed as of 2026-12-20, publish pending maintainer accounts; see
+[docs/PUBLISHING.md](docs/PUBLISHING.md)). Until then use the repo-local
+SDKs in [sdk/typescript/](sdk/typescript/) / [sdk/python/](sdk/python/)
+or a locally packed tarball/wheel.
 
 That starts the reference business server, drives the full
 discover → quote → approve → execute → receipt lifecycle with the agent
@@ -391,11 +401,11 @@ right now.
 | [reference/typescript/](reference/typescript/) | Reference implementation — business server + agent client |
 | [conformance/](conformance/) | Public conformance test suite and validator (L1–L4) |
 | [kit/](kit/) | Agent-executable implementation skill, checklist, report template |
-| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (93/93 checks, Ed25519/ES256/RS256) |
-| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (170/170 checks incl. vector suites) |
+| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (94/94 checks, Ed25519/ES256/RS256) |
+| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (172/172 checks incl. vector suites) |
 | [docs/MANIFEST.md](docs/MANIFEST.md) | Capability manifest: describe a business once, compile BAP/PAP/A2A/MCP discovery documents |
 | [gateway/](gateway/) | Hosted-gateway prototype: multi-tenant pass-through so small brands onboard once instead of implementing BAP |
-| [adapters/](adapters/) | PAP session mapping (spec only, no runnable adapter or live Poppy session yet), A2A bridge (58/58; official SDK client interop 2026-12-20) and MCP stdio bridge (35/35; no real MCP host run yet) |
+| [adapters/](adapters/) | PAP/Poppy live guest surface (79/79 local checks, loop 11; no HTTPS/live validator/sign-in/real PAP host yet), A2A bridge (58/58; official SDK client interop 2026-12-20) and MCP bridges (stdio 35/35, streamable HTTP 57/57; no real MCP host run yet) |
 | [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges, 4 labelled reference seed entries, zero adopters (85/85 checks) |
 | [examples/](examples/) | Example discovery documents and action flows |
 | [research/](research/) | PAP deep dive, market landscape, adoption strategy |
@@ -423,9 +433,12 @@ right now.
   has committed to it, payments are simulated only (mock provider, no
   live rails, no AP2 mandate alignment yet), and nothing here is a
   standard until independent implementations interoperate — there are
-  zero so far. Upstream checks are limited to the Poppy offline
-  discovery-document validator and A2A official-SDK client interop
-  (both 2026-12-20; see docs/CONFORMANCE-BY-BINDING.md). We'd rather
+  zero so far. Upstream checks are limited to the Poppy live guest
+  surface (79/79 local checks) plus the upstream kit validator run
+  offline on its live-generated `poppy.json` (8/0/0/6; no HTTPS
+  deployment, live validator, sign-in, or real PAP host) and A2A
+  official-SDK client interop (all 2026-12-20; see
+  docs/CONFORMANCE-BY-BINDING.md). We'd rather
   say that plainly than inflate it.
 - **Wedge:** appointment/reservation businesses via vertical SaaS first
   (quote/hold/cancel/receipt pain, simpler payments), local-services
