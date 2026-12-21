@@ -134,6 +134,11 @@ import {
   verify,
 } from "node:crypto";
 import { lookup } from "node:dns/promises";
+// Shared strict verifier (identity/verify.mjs, CANONICALIZATION §2.1):
+// business discovery/quote/receipt verify under Ed25519, ES256, or
+// RS256 alike, algorithm bound to the published signing_keys entry.
+import { verifyDocument } from "../../identity/verify.mjs";
+import { isDuplicateJsonKeyError, parseJsonStrict } from "../../identity/strict-json.mjs";
 
 const ADAPTER_NAME = "business-agent-protocol-pap-adapter";
 const ADAPTER_VERSION = "0.1.0";
@@ -246,30 +251,19 @@ function signedReceiptAction(action, receiptId, idempotencyKey, approver, reason
 }
 
 /**
- * Verify a business-signed BAP document against discovery signing keys.
- * Live documents (discovery, quote) require an `active` signer; archival
- * documents (receipt) accept retiring/retired, and revoked only when
- * signed before revocation. Mirrors the SDK verifier policy / A2A adapter.
+ * Verify a business-signed BAP document against discovery signing keys,
+ * via the shared strict verifier (identity/verify.mjs,
+ * CANONICALIZATION §2.1): Ed25519/ES256/RS256, signature algorithm and
+ * key_id bound to exactly one published signing_keys entry, strict
+ * unpadded base64url, DER-form ES256 and PSS-as-RS256 refused. Live
+ * documents (discovery, quote) require an `active` signer; archival
+ * documents (receipt) also accept retiring/retired signed at/before
+ * valid_until, and revoked only when signed strictly before
+ * revoked_at. An ES256/RS256-only business transacts through this
+ * adapter exactly as an Ed25519 one does.
  */
 function verifyBusinessDoc(doc, signingKeys, { archival = false } = {}) {
-  const sig = doc?.signature;
-  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
-  const candidates = (Array.isArray(signingKeys) ? signingKeys : []).filter((k) => k?.key_id === sig.key_id && k?.algorithm === "Ed25519");
-  if (candidates.length !== 1) return false;
-  const key = candidates[0];
-  const status = key.status ?? "active";
-  if (archival) {
-    if (status === "pending") return false;
-    if (status === "revoked" && !(sig.signed_at && key.revoked_at && sig.signed_at < key.revoked_at)) return false;
-    if ((status === "retiring" || status === "retired") && key.valid_until && sig.signed_at > key.valid_until) return false;
-  } else if (status !== "active") return false;
-  try {
-    const { signature: _sig, ...unsigned } = doc;
-    const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.public_key }, format: "jwk" });
-    return verify(null, Buffer.from(canonical(unsigned), "utf8"), publicKey, Buffer.from(sig.value, "base64url"));
-  } catch {
-    return false;
-  }
+  return verifyDocument(doc, signingKeys, { archival });
 }
 
 function commitmentHashOf(quote) {
@@ -408,8 +402,11 @@ async function bapRequest(method, url, body) {
   const text = await res.text();
   let json;
   try {
-    json = JSON.parse(text);
-  } catch {
+    json = parseJsonStrict(text);
+  } catch (err) {
+    if (isDuplicateJsonKeyError(err)) {
+      throw new BapError(`BAP business returned duplicate JSON keys (bap.validation.duplicate_keys) for ${method} ${url}; refusing the document.`);
+    }
     throw new BapError(`BAP business returned non-JSON (HTTP ${res.status}) for ${method} ${url}: ${text.slice(0, 200)}`);
   }
   if (!res.ok) {
@@ -564,8 +561,11 @@ function parseJwt(token, what) {
   if (parts.length !== 3) throw invalidSession(`${what} is not a compact JWT.`);
   let header, claims;
   try {
-    header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
-    claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    // Strict: a JWT whose header/claims carry duplicate keys is a
+    // parser differential against every other verifier; reject it
+    // as an invalid session, like malformed base64url JSON.
+    header = parseJsonStrict(Buffer.from(parts[0], "base64url").toString("utf8"));
+    claims = parseJsonStrict(Buffer.from(parts[1], "base64url").toString("utf8"));
   } catch {
     throw invalidSession(`${what} header/payload is not base64url JSON.`);
   }
@@ -658,7 +658,7 @@ async function fetchIdentityJson(urlString, what) {
   const text = await res.text();
   if (text.length > 256 * 1024) throw invalidSession(`${what} is too large.`);
   try {
-    return JSON.parse(text);
+    return parseJsonStrict(text);
   } catch {
     throw invalidSession(`${what} is not JSON.`);
   }
@@ -1632,8 +1632,12 @@ async function readJsonBody(req) {
   const text = Buffer.concat(chunks).toString("utf8");
   if (!text) return {};
   try {
-    return JSON.parse(text);
-  } catch {
+    return parseJsonStrict(text);
+  } catch (err) {
+    if (isDuplicateJsonKeyError(err)) {
+      throw new PoppyError(400, "invalid_request",
+        `Request body contains duplicate JSON object key ${JSON.stringify(err.key)}; duplicate keys are rejected (bap.validation.duplicate_keys).`);
+    }
     throw new PoppyError(400, "invalid_request", "Request body must be JSON.");
   }
 }

@@ -18,7 +18,7 @@
 //
 //   node test.mjs        # or: npm test
 import { spawn } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { constants as cryptoConstants, createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -551,6 +551,83 @@ async function main() {
     await reader.cancel();
     assert(sseText.includes("data: {\"id\":\"evt_") && sseText.includes("event: working"),
       "SSE backlog carries events with ids plus a working event");
+
+    // Business signature parity: an ES256- or RS256-only BAP business
+    // bridges through this adapter (discovery verification via the
+    // shared strict verifier); an algorithm-mismatched discovery is
+    // refused. Stub businesses sign discovery with fresh ES256/RS256
+    // keys in the CANONICALIZATION §2.1 SPKI encoding.
+    console.log("\nES256/RS256 business discovery parity (stub businesses)");
+    const canonicalJson = (v) => Array.isArray(v) ? `[${v.map(canonicalJson).join(",")}]`
+      : v && typeof v === "object"
+        ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(",")}}`
+        : JSON.stringify(v);
+    for (const algorithm of ["ES256", "RS256"]) {
+      const { privateKey, publicKey } = algorithm === "ES256"
+        ? generateKeyPairSync("ec", { namedCurve: "P-256" })
+        : generateKeyPairSync("rsa", { modulusLength: 2048 });
+      const domain = `${algorithm.toLowerCase()}-biz.example.com`;
+      let stubBase = "";
+      let keyAlgorithm = algorithm;
+      const stub = createServer((req, res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.url.startsWith("/.well-known/")) {
+          const unsigned = {
+            business: { domain, display_name: `${algorithm} Biz`, legal_name: `${algorithm} Biz LLC` },
+            endpoints: { capabilities: `${stubBase}/bap/capabilities`,
+                         actions: `${stubBase}/bap/actions` },
+            signing_keys: [{ key_id: "biz-1", algorithm: keyAlgorithm,
+              public_key: publicKey.export({ format: "der", type: "spki" }).toString("base64url"),
+              status: "active" }],
+            supported_action_types: ["order"],
+          };
+          const value = (algorithm === "ES256"
+            ? sign("sha256", Buffer.from(canonicalJson(unsigned), "utf8"),
+                { key: privateKey, dsaEncoding: "ieee-p1363" })
+            : sign("sha256", Buffer.from(canonicalJson(unsigned), "utf8"),
+                { key: privateKey, padding: cryptoConstants.RSA_PKCS1_PADDING })
+          ).toString("base64url");
+          res.end(JSON.stringify({ ...unsigned, signature: {
+            algorithm, key_id: "biz-1", value, signed_at: new Date().toISOString() } }));
+        } else {
+          res.end(JSON.stringify({ capabilities: [
+            { capability_id: "product.order", title: "Order" }] }));
+        }
+      });
+      await new Promise((r) => stub.listen(0, "127.0.0.1", r));
+      stubBase = `http://127.0.0.1:${stub.address().port}`;
+      const parityPort = freePort();
+      const parityAdapter = start(process.execPath, [ADAPTER], {
+        PORT: String(parityPort), BAP_BASE_URL: stubBase,
+      }, `pap-${algorithm.toLowerCase()}`);
+      try {
+        await waitForHealth(`http://127.0.0.1:${parityPort}`);
+        const okRes = await fetch(`http://127.0.0.1:${parityPort}/.well-known/poppy.json`);
+        const okJson = await okRes.json();
+        assert(okRes.status === 200 && okJson.organization?.domain === domain,
+          `${algorithm}-signed discovery bridges to poppy.json (${okJson.organization?.domain})`);
+      } finally {
+        parityAdapter.kill();
+        stub.close();
+      }
+      // Same signed discovery, signing_keys entry relabeled: refused.
+      keyAlgorithm = algorithm === "ES256" ? "Ed25519" : "ES256";
+      await new Promise((r) => stub.listen(0, "127.0.0.1", r));
+      stubBase = `http://127.0.0.1:${stub.address().port}`;
+      const mismatchPort = freePort();
+      const mismatchAdapter = start(process.execPath, [ADAPTER], {
+        PORT: String(mismatchPort), BAP_BASE_URL: stubBase,
+      }, `pap-${algorithm.toLowerCase()}-mismatch`);
+      try {
+        await waitForHealth(`http://127.0.0.1:${mismatchPort}`);
+        const badRes = await fetch(`http://127.0.0.1:${mismatchPort}/.well-known/poppy.json`);
+        assert(badRes.status >= 400,
+          `${algorithm} discovery with algorithm-mismatched signing key refused (HTTP ${badRes.status})`);
+      } finally {
+        mismatchAdapter.kill();
+        stub.close();
+      }
+    }
 
     console.log(`\nAll ${checks} checks passed.`);
   } finally {
