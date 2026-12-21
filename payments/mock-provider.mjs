@@ -11,10 +11,10 @@
 import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 
 export class PaymentError extends Error {
-  constructor(code, message, retryable = false) {
+  constructor(code, message, retryable = false, category = "payment") {
     super(message);
-    this.code = `bap.payment.${code}`; // wire taxonomy; spec §9 lists the suffix
-    this.category = "payment";
+    this.code = `bap.${category}.${code}`; // wire taxonomy; spec/error-registry.json
+    this.category = category;
     this.retryable = retryable;
   }
 }
@@ -245,8 +245,8 @@ export function buildEvidenceBundle({ dispute_id = randomUUID(), reason = "charg
   check("no_raw_credentials", !PAN_SHAPED.test(payAuth?.token_reference ?? ""));
   const valid = checks.every((c) => c.ok);
   if (!valid) {
-    const err = new PaymentError("evidence_incomplete", "Evidence hash chain is broken; bundle not assembled.");
-    err.code = "bap.dispute.evidence_incomplete"; err.category = "dispute"; err.checks = checks;
+    const err = new PaymentError("evidence_incomplete", "Evidence hash chain is broken; bundle not assembled.", false, "dispute");
+    err.checks = checks;
     throw err;
   }
   const bundle = {
