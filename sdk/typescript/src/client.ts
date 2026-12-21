@@ -3,12 +3,13 @@
 // verifying every business signature and the commitment hash locally.
 // Zero dependencies: Node builtins + global fetch.
 import { randomUUID } from "node:crypto";
-import { canonicalize, capabilityHash, commitmentHash, generateKeyPair, hashesEqual, sign, signingKey, verify } from "./crypto.ts";
+import { canonicalize, capabilityHash, commitmentHash, generateKeyPair, hashesEqual, sign, signingKey, verify, verifyWithSigningKey } from "./crypto.ts";
 import type { KeyPair } from "./crypto.ts";
 import { BapError, BapVerificationError } from "./errors.ts";
 import type {
   Approval,
   Approver,
+  BusinessRef,
   Capability,
   Discovery,
   Hash,
@@ -208,6 +209,93 @@ export function quoteTermsViolation(quote: Quote): string | null {
   return null;
 }
 
+/**
+ * Human-readable money from integer minor units, e.g. {4500,"USD"} ->
+ * "USD 45.00". Assumes a 2-decimal currency (true for USD/EUR/GBP…);
+ * zero/three-decimal currencies (JPY, KWD) are rendered with the raw
+ * minor amount so the SDK never silently misstates a price.
+ */
+export function formatMoney(money: Money): string {
+  if (!isMoney(money)) {
+    const raw = money as { amount_minor?: unknown; currency?: unknown } | null | undefined;
+    return `${String(raw?.amount_minor)} ${String(raw?.currency)} (invalid money)`;
+  }
+  const zeroDecimal = new Set(["JPY", "KRW", "VND", "CLP", "ISK"]);
+  if (zeroDecimal.has(money.currency)) return `${money.currency} ${money.amount_minor}`;
+  const major = Math.floor(money.amount_minor / 100);
+  const minor = String(money.amount_minor % 100).padStart(2, "0");
+  return `${money.currency} ${major}.${minor}`;
+}
+
+/** Everything an approval surface must render, extracted from a quote. */
+export interface ApprovalPreview {
+  business: string;
+  capabilityId: string;
+  price: string;
+  /** Worst case the user can be charged: the canonical cap, formatted. */
+  maxCharge: string;
+  termsSummary: string;
+  cancellationPolicy: string;
+  expiresAt: string;
+  approvalRequirement: string;
+  dataRequired: string[];
+  /** The exact hash the user approves; pass it back to approve(). */
+  commitmentHash: Hash;
+  /** Plain-text rendering for terminals/logs. Never auto-approve from it. */
+  text: string;
+}
+
+/**
+ * Build the approval preview for a (verified) quote: the MCP-inspector
+ * lesson applied to consent — one canonical rendering of price, cap,
+ * terms, expiry, and data, so every approval surface shows the same
+ * deal the signature binds. Pure function; approves nothing.
+ */
+export function approvalPreview(quote: Quote): ApprovalPreview {
+  const business = quote.business?.legal_name ?? quote.business?.domain ?? "unknown business";
+  const dataRequired = (quote.data_required ?? []).map((d) => d.field);
+  const lines = [
+    `${business} — ${quote.capability_id}`,
+    `Price: ${formatMoney(quote.price)} (max charge ${formatMoney(quote.payment.amount_cap)})`,
+    `Terms: ${quote.terms.summary}`,
+    `Cancellation: ${quote.terms.cancellation_policy}`,
+    `Expires: ${quote.expires_at}`,
+    `Approval required: ${quote.approval_requirement}`,
+    `Data shared: ${dataRequired.length ? dataRequired.join(", ") : "none"}`,
+    `Commitment hash: ${quote.commitment_hash.value}`,
+  ];
+  return {
+    business,
+    capabilityId: quote.capability_id,
+    price: formatMoney(quote.price),
+    maxCharge: formatMoney(quote.payment.amount_cap),
+    termsSummary: quote.terms.summary,
+    cancellationPolicy: quote.terms.cancellation_policy,
+    expiresAt: quote.expires_at,
+    approvalRequirement: quote.approval_requirement,
+    dataRequired,
+    commitmentHash: quote.commitment_hash,
+    text: lines.join("\n"),
+  };
+}
+
+/**
+ * Simulated payment authorization for demos/tests ONLY (Draft 0.1 has
+ * no live rails). Fills the token-reference fields approve() needs so
+ * a quickstart is not blocked on inventing wallet plumbing; the
+ * binding fields are still filled/verified by approve() from the
+ * quote. Never use with a real business expecting real payment.
+ */
+export function simulatedPaymentAuthorization(): PaymentAuthorizationInput {
+  return {
+    authorization_id: `auth_sim_${randomUUID()}`,
+    method: "card_wallet",
+    provider: "bap-simulated-wallet",
+    token_reference: "tok_simulated_test_only",
+    status: "authorized",
+  };
+}
+
 export interface BapClientOptions {
   /**
    * Business base URL, e.g. "https://bistro.example.com". Non-loopback
@@ -249,7 +337,17 @@ export interface ApproveOptions {
    * approve() throws. Defaults to the quote cap.
    */
   maxAmount?: Money;
-  /** Data fields consented to; defaults to ["user.pseudonymous_id"]. */
+  /**
+   * Data fields consented to; defaults to exactly the fields the quote
+   * declares required in data_required (e.g. service.address for a
+   * cleaning visit), falling back to ["user.pseudonymous_id"]. This
+   * default IS consent to release those fields: the approval surface
+   * must have rendered them (approvalPreview lists them) before
+   * approve() is called, and a business adding a required field to a
+   * later quote widens the default with no code change here. Pass
+   * this explicitly to pin the set; an explicit [] consents to
+   * nothing and is never widened.
+   */
   dataFieldsConsented?: string[];
   purpose?: string;
   approvalMethod?: Approval["approval_method"];
@@ -281,9 +379,27 @@ export interface ApproveOptions {
  * ApproveOptions.paymentAuthorization). amount_cap, when supplied,
  * must exactly equal quote.payment.amount_cap.
  */
-export type PaymentAuthorizationInput =
-  Omit<PaymentAuthorization, "commitment_hash" | "amount_cap" | "quote_id" | "business" | "payer" | "purpose" | "valid_until"> &
-  Partial<Pick<PaymentAuthorization, "amount_cap" | "quote_id" | "business" | "payer" | "purpose" | "valid_until">>;
+// Explicit interface, not Omit<PaymentAuthorization, ...>: the index
+// signature on PaymentAuthorization makes Omit collapse the required
+// fields, which strict tsc (the dist build) rejects.
+export interface PaymentAuthorizationInput {
+  authorization_id: string;
+  method: string;
+  provider?: string;
+  /** Token reference only. Raw credentials must never appear here. */
+  token_reference: string;
+  status: string;
+  grant_id?: string;
+  // Binding fields: filled by approve() from the quote; when supplied,
+  // each must already match the quote/approver binding exactly.
+  amount_cap?: Money;
+  quote_id?: string;
+  business?: BusinessRef;
+  payer?: { pseudonymous_id: string; platform: string; [key: string]: unknown };
+  purpose?: PaymentPurpose;
+  valid_until?: string;
+  [key: string]: unknown;
+}
 
 export interface ExecuteOptions {
   quoteId: string;
@@ -364,7 +480,7 @@ export class BapClient {
     if (this.discoveryDoc && !force) return this.discoveryDoc;
     const doc = (await this.request("GET", `${this.baseUrl}/.well-known/business-agent.json`)) as Discovery;
     const key = this.keyFor(doc, doc as unknown as Record<string, unknown>, "discovery");
-    if (!verify(doc as unknown as Record<string, unknown>, key)) {
+    if (!verifyWithSigningKey(doc as unknown as Record<string, unknown>, key)) {
       throw new BapVerificationError("discovery document signature does not verify");
     }
     if (!doc.endpoints?.capabilities || !doc.endpoints?.actions) {
@@ -479,6 +595,9 @@ export class BapClient {
         commitment_hash: quote.commitment_hash,
       };
     }
+    const requiredDataFields = [...new Set((quote.data_required ?? [])
+      .filter((d) => d.required && typeof d.field === "string" && d.field)
+      .map((d) => d.field))];
     const approval = sign(
       {
         protocol_version: "0.1",
@@ -494,7 +613,8 @@ export class BapClient {
         nonce: `nonce-${randomUUID()}`,
         scope: {
           max_amount: cap,
-          data_fields_consented: options.dataFieldsConsented ?? ["user.pseudonymous_id"],
+          data_fields_consented: options.dataFieldsConsented ??
+            (requiredDataFields.length ? requiredDataFields : ["user.pseudonymous_id"]),
           ...(options.purpose ? { purpose: options.purpose } : {}),
         },
         approval_method: options.approvalMethod ?? "explicit_confirmation",
@@ -572,7 +692,7 @@ export class BapClient {
       }
       const doc = event as unknown as Record<string, unknown>;
       const key = this.keyFor(discovery, doc, "lifecycle");
-      if (!verify(doc, key)) {
+      if (!verifyWithSigningKey(doc, key)) {
         throw new BapVerificationError(
           `lifecycle event ${event.event_type} signature does not verify`,
         );
@@ -676,7 +796,7 @@ export class BapClient {
   async verifyQuote(quote: Quote): Promise<void> {
     const discovery = await this.discover();
     const key = this.keyFor(discovery, quote as unknown as Record<string, unknown>, "quote");
-    if (!verify(quote as unknown as Record<string, unknown>, key)) {
+    if (!verifyWithSigningKey(quote as unknown as Record<string, unknown>, key)) {
       throw new BapVerificationError("quote signature does not verify");
     }
     if (!hashesEqual(quote.commitment_hash, commitmentHash(quote as unknown as Record<string, unknown>))) {
@@ -699,7 +819,7 @@ export class BapClient {
   private async verifyReceipt(receipt: Receipt, expectedCommitmentHash?: Hash): Promise<void> {
     const discovery = await this.discover();
     const key = this.keyFor(discovery, receipt as unknown as Record<string, unknown>, "receipt");
-    if (!verify(receipt as unknown as Record<string, unknown>, key)) {
+    if (!verifyWithSigningKey(receipt as unknown as Record<string, unknown>, key)) {
       throw new BapVerificationError("receipt signature does not verify");
     }
     if (expectedCommitmentHash && !hashesEqual(receipt.commitment_hash, expectedCommitmentHash)) {
@@ -714,7 +834,7 @@ export class BapClient {
    * Duplicate key_id entries are rejected: which entry's status
    * applies would otherwise be ambiguous.
    */
-  private keyFor(discovery: Discovery, doc: Record<string, unknown>, kind: SignedDocumentKind): string {
+  private keyFor(discovery: Discovery, doc: Record<string, unknown>, kind: SignedDocumentKind): SigningKey {
     const signature = doc.signature as { key_id?: string; signed_at?: string } | undefined;
     const matches = (discovery.signing_keys ?? []).filter((k) => k.key_id === signature?.key_id);
     if (matches.length === 0) {
@@ -726,10 +846,15 @@ export class BapClient {
     const key = matches[0];
     const violation = keyPolicyViolation(key, signature?.signed_at, kind);
     if (violation) throw new BapVerificationError(violation);
-    if (key.algorithm !== "Ed25519") {
-      throw new BapVerificationError(`unsupported signing algorithm ${key.algorithm} (SDK verifies Ed25519)`);
+    if (key.algorithm !== "Ed25519" && key.algorithm !== "ES256" && key.algorithm !== "RS256") {
+      throw new BapVerificationError(`unsupported signing algorithm ${String(key.algorithm)}`);
     }
-    return key.public_key;
+    const sigAlgorithm = (doc.signature as { algorithm?: string } | undefined)?.algorithm;
+    if (sigAlgorithm !== key.algorithm) {
+      throw new BapVerificationError(
+        `signature algorithm ${String(sigAlgorithm)} does not match published key algorithm ${key.algorithm}`);
+    }
+    return key;
   }
 
   // -- transport ------------------------------------------------------------
