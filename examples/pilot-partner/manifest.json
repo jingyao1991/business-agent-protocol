@@ -1,0 +1,275 @@
+{
+  "bindings": {
+    "mcp": {
+      "tool_name_prefix": "brightnest"
+    },
+    "pap": {
+      "guest_allowed": true,
+      "oauth_scope_details": {
+        "cleaning.book": {
+          "changes": "reversible",
+          "description": "Book a home cleaning visit (binding quote, user approval required)",
+          "personal_data": true
+        }
+      },
+      "oauth_scopes": [
+        "cleaning.book"
+      ]
+    },
+    "ucp": {
+      "enabled": false
+    }
+  },
+  "business": {
+    "description": "Fictional design-partner pilot: residential cleaning visits bookable by personal agents. No real business, no real bookings, simulated payments only.",
+    "display_name": "BrightNest Cleaning",
+    "domain": "brightnest-cleaning.example.com",
+    "legal_name": "BrightNest Home Cleaning LLC (fictional pilot)",
+    "service_areas": [
+      "US-CA-SF"
+    ]
+  },
+  "capabilities": [
+    {
+      "action_type": "reserve",
+      "approval_requirement": "user_approval",
+      "capability_id": "cleaning.book_visit",
+      "commitment": {
+        "binding_quote": true,
+        "cancellation_policy": "Free cancellation via the human fallback until 24 hours before the visit, full refund of amounts captured; inside 24 hours a fee of up to 50% of the price may be retained, never more than the approved amount cap.",
+        "hold_duration_seconds": 900
+      },
+      "data_required": [
+        {
+          "field": "user.pseudonymous_id",
+          "purpose": "Identify the booking to the approving user pseudonymously",
+          "required": true,
+          "retention_days": 400
+        },
+        {
+          "field": "service.address",
+          "purpose": "Send the cleaning crew to the home being cleaned",
+          "required": true,
+          "retention_days": 400
+        }
+      ],
+      "description": "Reserve one residential cleaning visit. The signed quote fixes the exact price (by service type, bedrooms, and add-ons), holds a crew slot until quote expiry, and states the cancellation terms. The service address is required: a crew cannot clean a home it cannot find.",
+      "error_codes": [
+        "bap.validation.unknown_capability",
+        "bap.validation.invalid_parameters",
+        "bap.validation.non_canonical_number",
+        "bap.validation.unknown_critical_field",
+        "bap.validation.unsupported_version",
+        "bap.validation.unsupported_extension",
+        "bap.validation.missing_idempotency_key",
+        "bap.validation.idempotency_key_reuse",
+        "bap.validation.unknown_quote",
+        "bap.validation.unknown_receipt",
+        "bap.consent.commitment_hash_mismatch",
+        "bap.consent.quote_expired",
+        "bap.consent.approval_expired",
+        "bap.consent.approval_replay",
+        "bap.consent.approval_already_recorded",
+        "bap.consent.strong_approval_required",
+        "bap.consent.required_data_not_consented",
+        "bap.consent.cap_mismatch",
+        "bap.consent.signer_authority_unverifiable",
+        "bap.policy.data_overcollection",
+        "bap.policy.rate_limited",
+        "bap.payment.cap_mismatch",
+        "bap.payment.binding_mismatch",
+        "bap.payment.payment_authorization_invalid",
+        "bap.payment.authorization_reused",
+        "bap.payment.authorization_expired",
+        "bap.capacity.slot_unavailable"
+      ],
+      "extensions": {
+        "com.example.brightnest-cleaning": {
+          "example_input": {
+            "add_ons": [
+              "inside_fridge"
+            ],
+            "bedrooms": 2,
+            "service_address": {
+              "city": "San Francisco",
+              "line1": "1 Example Way",
+              "postal_code": "94110"
+            },
+            "service_type": "standard",
+            "starts_at": "2027-01-15T17:00:00.000Z"
+          }
+        }
+      },
+      "idempotency": {
+        "key_ttl_seconds": 604800,
+        "required": true
+      },
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "add_ons": {
+            "items": {
+              "enum": [
+                "inside_fridge",
+                "inside_oven",
+                "laundry"
+              ],
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "bedrooms": {
+            "maximum": 6,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "service_address": {
+            "additionalProperties": false,
+            "properties": {
+              "city": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "line1": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "postal_code": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "line1",
+              "city",
+              "postal_code"
+            ],
+            "type": "object"
+          },
+          "service_type": {
+            "enum": [
+              "standard",
+              "deep",
+              "move_out"
+            ],
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_type",
+          "bedrooms",
+          "starts_at",
+          "service_address"
+        ],
+        "type": "object"
+      },
+      "output_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmation_code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirmation_code"
+        ],
+        "type": "object"
+      },
+      "pricing": {
+        "currency": "USD",
+        "model": "quoted",
+        "notes": "Standard from $99, deep from $179, move-out from $249, plus $25 per bedroom beyond the first and $30 per add-on; taxes included. The signed quote fixes the exact total and the amount cap."
+      },
+      "rate_limits": {
+        "burst": 100,
+        "requests_per_minute": 600
+      },
+      "scopes": [
+        {
+          "change": "write",
+          "id": "cleaning.book",
+          "personal_data": "contact",
+          "reversibility": "time_limited"
+        }
+      ],
+      "sla": {
+        "availability_percent": 99,
+        "response_time_ms_p95": 2000
+      },
+      "tags": [
+        "home-cleaning",
+        "pilot"
+      ],
+      "title": "Book a home cleaning visit",
+      "version": "0.1.0",
+      "vertical_profiles": []
+    }
+  ],
+  "conformance_level": "L3",
+  "conversation_policy": {
+    "ai_disclosure_required": true,
+    "human_handoff_available": true
+  },
+  "extensions_supported": [],
+  "graceful_gaps": {
+    "feedback_email": "feedback@brightnest-cleaning.example.com",
+    "human_hours": "Mon-Fri 9-5 America/Los_Angeles",
+    "unsupported": [
+      {
+        "action": "cancel",
+        "alternative": "https://brightnest-cleaning.example.com/book",
+        "reason": "In-protocol cancel is extension-tier for this Core pilot; the quoted cancellation policy is honoured via the human route"
+      },
+      {
+        "action": "dispute",
+        "alternative": "https://brightnest-cleaning.example.com/book",
+        "reason": "In-protocol dispute is extension-tier for this Core pilot; the quoted refund policy is honoured via the human route"
+      },
+      {
+        "action": "subscriptions",
+        "alternative": "https://brightnest-cleaning.example.com/book",
+        "reason": "Recurring cleans and event subscriptions are not offered in the pilot; book one visit at a time"
+      }
+    ]
+  },
+  "human_fallback": {
+    "support_email": "hello@brightnest-cleaning.example.com",
+    "url": "https://brightnest-cleaning.example.com/book"
+  },
+  "manifest_version": "0.1",
+  "policies": {
+    "data_use_url": "https://brightnest-cleaning.example.com/privacy",
+    "rate_limits": {
+      "burst": 100,
+      "requests_per_minute": 600
+    },
+    "retention_days": 400,
+    "terms_url": "https://brightnest-cleaning.example.com/terms"
+  },
+  "scopes_supported": [
+    {
+      "change": "write",
+      "id": "cleaning.book",
+      "personal_data": "contact",
+      "reversibility": "time_limited"
+    }
+  ],
+  "signing_keys": [
+    {
+      "algorithm": "Ed25519",
+      "key_id": "brightnest-pilot-2026-01",
+      "public_key": "dGVzdHB1YmxpY2tleWZvcmV4YW1wbGVvbmx5AAAAAAA",
+      "status": "active",
+      "use": "discovery",
+      "valid_from": "2026-12-01T00:00:00Z",
+      "valid_until": "2027-12-01T00:00:00Z"
+    }
+  ],
+  "updated_at": "2026-12-20T00:00:00Z",
+  "vertical_profiles": []
+}
