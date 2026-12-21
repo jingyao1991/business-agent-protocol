@@ -123,7 +123,7 @@
   "signature": {
     "algorithm": "Ed25519",
     "key_id": "northwind-2026-1",
-    "value": "dGVzdHNpZ25hdHVyZXZhbHVlZm9yZXhhbXBsZW9ubHk",
+    "value": "dGVzdHNpZ25hdHVyZXZhbHVlZm9yZXhhbXBsZW9ubHkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "signed_at": "2026-12-20T17:00:00Z"
   },
   "commitment_hash": {
