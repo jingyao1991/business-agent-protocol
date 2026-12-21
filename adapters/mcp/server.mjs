@@ -57,6 +57,7 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { verifyDocument } from "../../identity/verify.mjs";
+import { isDuplicateJsonKeyError, parseJsonStrict } from "../../identity/strict-json.mjs";
 
 const SERVER_NAME = "business-agent-protocol-mcp-adapter";
 const SERVER_VERSION = "0.1.0";
@@ -275,8 +276,11 @@ async function bapRequest(method, url, body) {
   const text = await res.text();
   let json;
   try {
-    json = JSON.parse(text);
-  } catch {
+    json = parseJsonStrict(text);
+  } catch (err) {
+    if (isDuplicateJsonKeyError(err)) {
+      throw new BapError(`BAP business returned duplicate JSON keys (bap.validation.duplicate_keys) for ${method} ${url}; refusing the document.`);
+    }
     throw new BapError(`BAP business returned non-JSON (HTTP ${res.status}) for ${method} ${url}: ${text.slice(0, 200)}`);
   }
   if (!res.ok) {
@@ -890,9 +894,11 @@ if (isMain) {
     if (!trimmed) return;
     let message;
     try {
-      message = JSON.parse(trimmed);
-    } catch {
-      send(errorMessage(null, -32700, "Parse error: expected newline-delimited JSON-RPC 2.0."));
+      message = parseJsonStrict(trimmed);
+    } catch (err) {
+      send(errorMessage(null, -32700, isDuplicateJsonKeyError(err)
+        ? "Parse error: duplicate JSON object keys are rejected (bap.validation.duplicate_keys)."
+        : "Parse error: expected newline-delimited JSON-RPC 2.0."));
       return;
     }
     handleMessage(message)

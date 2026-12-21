@@ -78,6 +78,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { handleMessage, SERVER_NAME, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "./server.mjs";
+import { isDuplicateJsonKeyError, parseJsonStrict } from "../../identity/strict-json.mjs";
 
 // Streamable HTTP exists in 2025-03-26+; 2024-11-05 used the separate
 // HTTP+SSE endpoint pair, which this adapter does not implement. A
@@ -233,10 +234,12 @@ async function handlePost(req, res) {
 
   let message;
   try {
-    message = JSON.parse(await readBody(req));
+    message = parseJsonStrict(await readBody(req));
   } catch (err) {
     if (err?.status === 413) return sendRpcError(res, 413, null, -32600, err.message);
-    return sendRpcError(res, 400, null, -32700, "Parse error: expected a JSON-RPC 2.0 message.");
+    return sendRpcError(res, 400, null, -32700, isDuplicateJsonKeyError(err)
+      ? "Parse error: duplicate JSON object keys are rejected (bap.validation.duplicate_keys)."
+      : "Parse error: expected a JSON-RPC 2.0 message.");
   }
   if (Array.isArray(message)) {
     // JSON-RPC batching was removed from MCP in 2025-06-18 and this

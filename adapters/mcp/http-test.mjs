@@ -310,6 +310,10 @@ async function main() {
     assert(badContentType.status === 415, "non-JSON Content-Type is 415");
     const malformed = await post(base, null, { rawBody: "{not json" });
     assert(malformed.status === 400 && malformed.json.error.code === -32700, "malformed JSON is 400 / -32700");
+    const dupKeys = await post(base, null, { rawBody: '{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}' });
+    assert(dupKeys.status === 400 && dupKeys.json.error.code === -32700 &&
+      /duplicate/.test(dupKeys.json.error.message),
+      "duplicate JSON keys are 400 / -32700 with a duplicate-keys message");
     const batch = await post(base, null, { rawBody: JSON.stringify([rpc("ping", {})]) });
     assert(batch.status === 400 && batch.json.error.code === -32600, "JSON-RPC batch array is refused (400 / -32600)");
     const unknownMethod = await post(base, rpc("resources/list", {}), { sessionId, protocolVersion: "2025-06-18" });
