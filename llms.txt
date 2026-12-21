@@ -7,9 +7,10 @@
 > protocol operations. It is the business contract layer above session/
 > identity (PAP/OAuth), tool transport (MCP/OpenAPI/HTTPS), and payment
 > mandates (AP2/wallets). It does not replace any of those. Status: design
-> draft, zero adopters, zero independent implementations, simulated
-> payments only (no live rails), seeking design partners in
-> appointment/reservation software and agent builders. Apache-2.0.
+> draft, zero adopters, zero unaffiliated independent implementations, simulated
+> payments only (no live rails), hardening Gates A/B not yet passed,
+> seeking criticism and pre-Gate-B sandbox design-partner conversations
+> in appointment/reservation software and agent builders. Apache-2.0.
 
 ## Core lifecycle
 
@@ -40,6 +41,13 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   bound to commitment, signed receipts.
 - L4 Full lifecycle: modify/cancel/refund/dispute, lifecycle webhooks,
   support conversation, abuse/reputation policies.
+- BAP Core Profile 0.1 (spec/CORE-PROFILE.md): minimal
+  weekend-implementable subset — discovery, capabilities,
+  quote/approve/execute/receipt, canonicalization/signing, errors,
+  must-ignore; grants, subscriptions/events, mandates, multi-party,
+  payment rails, lifecycle follow-up etc. are extension-tier. It is an
+  implementation target, NOT a conformance level: no L-claim without a
+  current validator pass at that level.
 - Namespace rule: L1–L4 = conformance only. Attestation tiers are
   T0 self-asserted, T1 domain+continuity, T2 legal entity, T3
   regulated/licensed, T4 conformance-verified (TRUST-AND-IDENTITY §2),
@@ -52,7 +60,11 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
 - [Core specification, Draft 0.1](spec/CORE.md): normative spec — actors,
   discovery, identity/trust, consent, capabilities, lifecycle, conversation,
   payments, errors/disputes/liability, abuse/reputation, versioning.
+- [Core Profile](spec/CORE-PROFILE.md): minimal subset to implement first,
+  extension-tier table for everything deferred, Core-vs-L1–L4 claim rules,
+  implementation checklist, honest time estimate.
 - [Overview](spec/OVERVIEW.md): actors and end-to-end flow at a glance.
+- [Error registry](spec/ERROR-REGISTRY.md) + [error-registry.json](spec/error-registry.json): normative registry of all bap.<category>.<name> error codes (197 active), registration/deprecation, unknown-code behaviour, retry semantics; CI-checked by tools/check_error_registry.mjs.
 - [Grants and revocation](spec/GRANTS-AND-REVOCATION.md): scoped expiring
   standing consent, approval/subscription/payment binding, spending-cap
   accounting, atomic revocation cascade with events + audit log.
@@ -114,8 +126,16 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   official SDK client interop 2026-12-20) and MCP stdio bridge
   (35/35 internal; no real MCP host or remote transport yet).
 - [registry/](registry/): verified-registry prototype — verified-only
-  listings, signed 90-day expiring badges, re-verification, suspension
-  (50/50 checks). Prototype only, not a hosted service.
+  listings, signed 90-day expiring badges, re-verification, suspension,
+  4 labelled reference seed entries (never verified, no badges),
+  known_adopters: 0 as of 2026-12-20 (85/85 checks). Prototype only,
+  not a hosted service.
+- Sandbox: `node tools/sandbox.mjs` (docs/SANDBOX.md) — reference +
+  seller + appointments locally, simulated payments.
+- Known issues: docs/KNOWN-ISSUES.md (ranked, dated 2026-12-20).
+  Canonical vectors: conformance/vectors/canonical.json (73 cases);
+  signature vectors: conformance/vectors/signatures.json (17 cases,
+  Ed25519/ES256/RS256).
 - [research/](research/): PAP deep dive, market landscape, adoption strategy.
 
 ## Notes for agents implementing BAP

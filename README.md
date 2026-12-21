@@ -7,18 +7,24 @@ transact with them directly — with binding quotes, user approval bound to the
 exact deal, and signed receipts — instead of scraping websites or driving a
 browser.**
 
-> **Status: Draft 0.1 — design draft, seeking design partners.**
+> **Status: Draft 0.1 — design draft, seeking criticism and (pre-Gate-B,
+> sandbox-only) design-partner conversations.** Hardening Gates A/B
+> ([spec/ROBUSTNESS.md](spec/ROBUSTNESS.md) §4) are **not yet passed**;
+> nobody has been contacted and nothing here is production-ready.
 > Started 2026-12-19. There are **no adopters yet** and the spec will change.
 > What exists today: a core spec draft, research, JSON Schemas (validated
 > 22/22), a TypeScript reference implementation (business server + agent
 > client), an in-repo conformance validator (shares no code with the
 > reference server; self-tested, not third-party certification) passing
-> 31/31 checks at L4 against it (live responses validated 38/38 against
+> 31/31 checks at L4 against it (live responses validated 40/40 against
 > the schemas),
 > TypeScript and Python SDKs, an agent-executable implementation kit,
 > PAP/A2A/MCP adapters, and a verified-registry prototype with signed,
 > expiring badges. Payments are simulated only (no live rails); there
-> are zero independent implementations. Upstream evidence so far:
+> are zero unaffiliated independent implementations (a spec-only
+> in-repo test build, `examples/core-independent/`, passed validator L3
+> on 2026-12-20 — evidence the Core Profile is implementable, not an
+> adopter). Upstream evidence so far:
 > generated `poppy.json` passes the Poppy kit validator offline
 > (2026-12-20, document shape only — no live Poppy surface tested) and
 > the A2A adapter interoperates with the official `@a2a-js/sdk` 1.3.0
@@ -39,6 +45,14 @@ git clone https://github.com/jingyao1991/business-agent-protocol
 cd business-agent-protocol
 bash reference/typescript/demo.sh
 ```
+
+**Poke at a business / transact in 5 minutes:**
+[examples/quickstart/](examples/quickstart/) — inspector
+(`node tools/bap.mjs dry-run <base-url>`, verified approval preview,
+never approves) plus a ~40-line agent; verified in CI so it cannot rot.
+**Design-partner sandbox:** `node tools/sandbox.mjs` starts the reference,
+seller, and appointments businesses locally in one command — see
+[docs/SANDBOX.md](docs/SANDBOX.md) (simulated payments, zero adopters).
 
 That starts the reference business server, drives the full
 discover → quote → approve → execute → receipt lifecycle with the agent
@@ -319,6 +333,14 @@ self-declared once and forgotten.
 | **L3** | Transactable | Approval-hash verification, idempotent execute, payment authorization bound to commitment, signed receipts |
 | **L4** | Full lifecycle | Modify / cancel / refund / dispute on receipts, lifecycle event webhooks, support conversation, reputation/abuse policies |
 
+First implementation? Build the [BAP Core Profile](spec/CORE-PROFILE.md) —
+the minimal weekend-implementable subset (discovery, capabilities,
+quote → approve → execute → receipt, canonicalization/signing, errors,
+must-ignore), with grants, mandates, subscriptions/events, multi-party,
+payment rails, and lifecycle follow-up explicitly extension-tier. The Core
+Profile is what you build first; L1–L4 above is what you may claim after a
+current validator pass — it is not a level and confers none.
+
 ## How to implement
 
 > ⚠️ Draft 0.1: interfaces will change. Build to learn and to shape the
@@ -330,8 +352,10 @@ implementation skill (survey → level choice → keys → lifecycle →
 validate → report, with a checklist and report template). Otherwise the
 fastest path is the reference implementation, then the conformance suite:
 
-1. Read [spec/CORE.md](spec/CORE.md) (15 minutes) and
-   [spec/OVERVIEW.md](spec/OVERVIEW.md).
+1. Read [spec/CORE.md](spec/CORE.md) (15 minutes),
+   [spec/OVERVIEW.md](spec/OVERVIEW.md), and — for the minimal first build —
+   [spec/CORE-PROFILE.md](spec/CORE-PROFILE.md) (subset, extension-tier
+   table, checklist, honest time estimate).
 2. Start from the TypeScript reference business server in
    [reference/typescript/](reference/typescript/) and the worked examples in
    [examples/](examples/).
@@ -359,6 +383,7 @@ right now.
 | Path | What's there |
 |------|--------------|
 | [spec/CORE.md](spec/CORE.md) | Normative core specification, Draft 0.1 |
+| [spec/CORE-PROFILE.md](spec/CORE-PROFILE.md) | BAP Core Profile: minimal weekend-implementable subset, extension-tier table, claim rules vs L1–L4, checklist, time estimate |
 | [spec/OVERVIEW.md](spec/OVERVIEW.md) | Actors and end-to-end flow at a glance |
 | [spec/POSITIONING-VS-PAP.md](spec/POSITIONING-VS-PAP.md) | How BAP relates to PAP/Poppy — interoperate, don't fork |
 | [spec/GRANTS-AND-REVOCATION.md](spec/GRANTS-AND-REVOCATION.md) | Scoped expiring grants, binding rules, spending-cap accounting, revocation cascade + audit |
@@ -366,12 +391,12 @@ right now.
 | [reference/typescript/](reference/typescript/) | Reference implementation — business server + agent client |
 | [conformance/](conformance/) | Public conformance test suite and validator (L1–L4) |
 | [kit/](kit/) | Agent-executable implementation skill, checklist, report template |
-| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (70/70 lifecycle checks) |
-| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (74/74 lifecycle checks) |
+| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (93/93 checks, Ed25519/ES256/RS256) |
+| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (170/170 checks incl. vector suites) |
 | [docs/MANIFEST.md](docs/MANIFEST.md) | Capability manifest: describe a business once, compile BAP/PAP/A2A/MCP discovery documents |
 | [gateway/](gateway/) | Hosted-gateway prototype: multi-tenant pass-through so small brands onboard once instead of implementing BAP |
 | [adapters/](adapters/) | PAP session mapping (spec only, no runnable adapter or live Poppy session yet), A2A bridge (58/58; official SDK client interop 2026-12-20) and MCP stdio bridge (35/35; no real MCP host run yet) |
-| [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges (50/50 checks) |
+| [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges, 4 labelled reference seed entries, zero adopters (85/85 checks) |
 | [examples/](examples/) | Example discovery documents and action flows |
 | [research/](research/) | PAP deep dive, market landscape, adoption strategy |
 | [ROADMAP.md](ROADMAP.md) | Thesis, wedge, build sequence, risks |
@@ -379,6 +404,10 @@ right now.
 | [docs/CONFORMANCE-BY-BINDING.md](docs/CONFORMANCE-BY-BINDING.md) | Per-binding conformance checklist (Poppy/A2A/MCP/UCP/BAP core) + upstream validator test plan |
 | [docs/WATCHLIST.md](docs/WATCHLIST.md) | Upstream standards watchlist with re-check dates (Poppy 1.1/payments, A2A 1.1, UCP, IETF agentproto, foundations) |
 | [docs/BRIEF-COMPLIANCE.md](docs/BRIEF-COMPLIANCE.md) | Line-by-line audit vs the fundamentals brief (§5–§7): status, evidence, gaps, open decisions |
+| [docs/SANDBOX.md](docs/SANDBOX.md) | One-command local design-partner sandbox (reference + seller + appointments) |
+| [docs/pilot/](docs/pilot/RUNBOOK.md) | Loop 14 pilot readiness pack (runbook, onboarding → L3, demo script, metrics/feedback, risk/consent); sandbox-only, Gates A/B not passed, nobody contacted |
+| [docs/EXTERNAL-REVIEW.md](docs/EXTERNAL-REVIEW.md) | Unaffiliated-proof packet: threat model, 30-min/2h/weekend review paths, human-time study protocol |
+| [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) | Published known issues, ranked, with gates blocked (2026-12-20) |
 | [llms.txt](llms.txt) | Compact protocol summary for agents |
 
 ## Status
@@ -401,9 +430,12 @@ right now.
 - **Wedge:** appointment/reservation businesses via vertical SaaS first
   (quote/hold/cancel/receipt pain, simpler payments), local-services
   marketplaces second. Retail checkout is deliberately *not* the beachhead.
-- **Seeking design partners:** 5–10 implementing partners — vertical
-  SaaS / SMB platforms (one integration, thousands of businesses) and agent
-  builders willing to implement the client side and break the spec.
+- **Seeking design partners (pre-Gate-B, sandbox only):** 5–10 implementing
+  partners — vertical SaaS / SMB platforms (one integration, thousands of
+  businesses) and agent builders willing to implement the client side and
+  break the spec. Gates A/B are not yet passed (see
+  [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)); conversations are inbound
+  criticism and sandbox evaluation, not a production commitment.
 - **Known open questions:** registry/trust attestation model, payment
   liability allocation, agent reputation portability, offline/queued
   actions, multi-party actions (group bookings/orders), approval-surface
