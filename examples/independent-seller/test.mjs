@@ -160,10 +160,26 @@ try {
   check("storefront HTML served", home.ok && home.text.includes("Maren &amp; Oak") && home.text.includes("business-agent.json"));
   const products = await call("GET", "/api/products");
   check("catalog has 8 products", products.json.products.length === 8);
+  {
+    const rawQuote = async (raw) => {
+      const res = await fetch(base + "/bap/actions/quote", {
+        method: "POST", headers: { "content-type": "application/json" }, body: raw,
+      });
+      return { status: res.status, json: await res.json() };
+    };
+    const dupKeys = await rawQuote('{"capability_id":"product.order","parameters":{"items":[],"items":[]}}');
+    check("duplicate keys (nested) -> 400 duplicate_keys, not retryable",
+      dupKeys.status === 400 && dupKeys.json.code === "bap.validation.duplicate_keys" &&
+      dupKeys.json.category === "validation" && dupKeys.json.retryable === false);
+    const malformed = await rawQuote("{nope");
+    check("malformed JSON keeps invalid_json",
+      malformed.status === 400 && malformed.json.code === "bap.validation.invalid_json");
+  }
   const disc = await call("GET", "/.well-known/business-agent.json");
   const businessKey = disc.json.signing_keys[0].public_key;
   check("discovery signature verifies", verifyDoc(disc.json, businessKey), disc.json.business.domain);
   check("discovery declares search/order/cancel/support", ["search", "order", "cancel", "support"].every((t) => disc.json.supported_action_types.includes(t)));
+  check("discovery declares environment (test default for this simulated-payment example; BAP_ENVIRONMENT overrides)", disc.json.environment === "test", disc.json.environment);
 
   console.log("Capabilities + search");
   const caps = (await call("GET", "/bap/capabilities")).json.capabilities;
