@@ -30,6 +30,27 @@ const CAP_ID_RE = /^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$/;
 
 const isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const isHttps = (v) => typeof v === "string" && /^https:\/\/[^/\s]+/.test(v);
+const SCOPE_ID_RE = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
+const EXT_ID_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+// A scope's risk hints are claims the business is held to (SCOPES.md);
+// only the schema fields may survive compilation. Extra keys inside a
+// passed-through declaration are consent-bearing (they could smuggle
+// e.g. approval_requirement:"none" or private key material into signed
+// discovery), so they are rejected, never copied (cycle-14 review).
+function scopeErrors(sc, at) {
+  if (!isObj(sc)) return [`${at} must be an object`];
+  const out = [];
+  for (const k of Object.keys(sc))
+    if (!["id","change","reversibility","personal_data"].includes(k))
+      out.push(`${at}: unknown scope field ${k} is consent-bearing; refusing to pass it through`);
+  if (!(typeof sc.id === "string" && SCOPE_ID_RE.test(sc.id)) ||
+      !["read","write","destructive"].includes(sc.change) ||
+      !["fully_reversible","reversible_with_fee","time_limited","irreversible"].includes(sc.reversibility) ||
+      !["none","pseudonymous","contact","identity","sensitive"].includes(sc.personal_data))
+    out.push(`${at} needs id (dotted lowercase) + change/reversibility/personal_data enums`);
+  return out;
+}
+const pickScope = (sc) => ({ id: sc.id, change: sc.change, reversibility: sc.reversibility, personal_data: sc.personal_data });
 
 export function validateManifest(m) {
   const errs = [];
@@ -89,13 +110,33 @@ export function validateManifest(m) {
         if (!["binding_quote","hold_duration_seconds","cancellation_policy"].includes(k))
           errs.push(`${at} (${c.capability_id}): unknown commitment field ${k} is consent-bearing`);
       if (isObj(c.pricing)) for (const k of Object.keys(c.pricing))
-        if (!["model","currency","notes"].includes(k))
+        if (!["model","currency","fixed_amount","notes"].includes(k))
           errs.push(`${at} (${c.capability_id}): unknown pricing field ${k} is price-bearing`);
+      // pricing.fixed_amount is in schemas/capability.schema.json; the
+      // compiler previously rejected it, so a fixed-price partner could
+      // only state its price in prose (pilot simulation, Loop 14).
+      if (isObj(c.pricing) && c.pricing.fixed_amount !== undefined) {
+        const fa = c.pricing.fixed_amount;
+        req(c.pricing.model === "fixed",
+          `${at} (${c.capability_id}): pricing.fixed_amount requires pricing.model "fixed"`);
+        req(isObj(fa) && Number.isSafeInteger(fa.amount_minor) && fa.amount_minor >= 0 &&
+            /^[A-Z]{3}$/.test(fa.currency ?? "") &&
+            Object.keys(fa).every((k) => ["amount_minor","currency"].includes(k)),
+          `${at} (${c.capability_id}): pricing.fixed_amount must be {amount_minor: non-negative integer, currency: "AAA"}`);
+        if (isObj(fa) && c.pricing.currency !== undefined)
+          req(fa.currency === c.pricing.currency,
+            `${at} (${c.capability_id}): pricing.fixed_amount.currency must equal pricing.currency`);
+      }
       if (Array.isArray(c.data_required)) for (const [j, d] of c.data_required.entries()) {
         if (!isObj(d)) { errs.push(`${at}.data_required[${j}] must be an object`); continue; }
         for (const k of Object.keys(d))
           if (!["field","purpose","required","retention_days"].includes(k))
             errs.push(`${at}.data_required[${j}]: unknown field ${k} is consent-bearing`);
+      }
+      if (c.scopes !== undefined) {
+        req(Array.isArray(c.scopes), `${at}.scopes must be an array`);
+        if (Array.isArray(c.scopes)) for (const [j, sc] of c.scopes.entries())
+          errs.push(...scopeErrors(sc, `${at}.scopes[${j}]`));
       }
       if (isObj(c.extensions)) for (const k of Object.keys(c.extensions))
         if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k))
@@ -112,6 +153,100 @@ export function validateManifest(m) {
           errs.push(`${at} (${c.capability_id}): approval_requirement none requires pricing.model free`);
         if (Array.isArray(c.data_required) && c.data_required.some((d) => isObj(d) && d.required === true && d.field !== "user.pseudonymous_id"))
           errs.push(`${at} (${c.capability_id}): approval_requirement none cannot require raw personal data`);
+      }
+    }
+  }
+  // Discovery-level declarations the validator requires at L1
+  // (graceful_gaps, scopes_supported, conversation_policy) must be
+  // authorable in the manifest; previously they were silently dropped
+  // as unknown top-level fields, so compiled discovery could never
+  // pass L1 verbatim (pilot simulation, Loop 14). Validate the shapes
+  // the compiler passes through; absent stays absent (never fabricated).
+  if (m.graceful_gaps !== undefined) {
+    const g = m.graceful_gaps;
+    req(isObj(g) && Array.isArray(g.unsupported),
+      "graceful_gaps.unsupported must be an array");
+    if (isObj(g)) {
+      for (const k of Object.keys(g))
+        if (!["unsupported","feedback_endpoint","feedback_email","human_hours"].includes(k))
+          errs.push(`graceful_gaps: unknown field ${k} is consent-bearing; refusing to pass it through`);
+      if (g.feedback_endpoint !== undefined)
+        req(isHttps(g.feedback_endpoint), "graceful_gaps.feedback_endpoint must be https");
+      if (g.feedback_email !== undefined)
+        req(typeof g.feedback_email === "string" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(g.feedback_email),
+          "graceful_gaps.feedback_email must be an email address");
+      if (g.human_hours !== undefined)
+        req(typeof g.human_hours === "string", "graceful_gaps.human_hours must be a string");
+      if (Array.isArray(g.unsupported))
+        for (const [i, u] of g.unsupported.entries()) {
+          req(isObj(u) && typeof u.action === "string" && u.action && typeof u.alternative === "string" && u.alternative,
+            `graceful_gaps.unsupported[${i}] needs action + alternative`);
+          if (isObj(u)) {
+            for (const k of Object.keys(u))
+              if (!["action","reason","alternative"].includes(k))
+                errs.push(`graceful_gaps.unsupported[${i}]: unknown field ${k} is consent-bearing; refusing to pass it through`);
+            if (u.reason !== undefined) req(typeof u.reason === "string",
+              `graceful_gaps.unsupported[${i}].reason must be a string`);
+            // alternative is rendered to users as the human route; a
+            // javascript:/data:/http: "alternative" is a phishing vector.
+            if (typeof u.alternative === "string" && /^[a-z][a-z0-9+.-]*:/i.test(u.alternative))
+              req(/^(https:|tel:|mailto:)/i.test(u.alternative),
+                `graceful_gaps.unsupported[${i}].alternative scheme must be https/tel/mailto or plain text`);
+          }
+        }
+    }
+  }
+  if (m.scopes_supported !== undefined) {
+    req(Array.isArray(m.scopes_supported), "scopes_supported must be an array");
+    if (Array.isArray(m.scopes_supported)) {
+      const seen = new Map();
+      for (const [i, sc] of m.scopes_supported.entries()) {
+        errs.push(...scopeErrors(sc, `scopes_supported[${i}]`));
+        if (isObj(sc) && typeof sc.id === "string") {
+          // Duplicate ids with different hints let a business show the
+          // benign hint to one reader and the real one to another.
+          if (seen.has(sc.id) && JSON.stringify(pickScope(seen.get(sc.id))) !== JSON.stringify(pickScope(sc)))
+            errs.push(`scopes_supported: duplicate scope id ${sc.id} with conflicting risk hints`);
+          seen.set(sc.id, sc);
+        }
+      }
+      // An explicit top-level hint must not understate the same scope
+      // declared on a capability (capability semantics are hash-bound).
+      if (Array.isArray(m.capabilities))
+        for (const c of m.capabilities) if (isObj(c) && Array.isArray(c.scopes))
+          for (const sc of c.scopes) if (isObj(sc) && seen.has(sc.id) &&
+              JSON.stringify(pickScope(seen.get(sc.id))) !== JSON.stringify(pickScope(sc)))
+            errs.push(`scopes_supported: ${sc.id} hints conflict with capability ${c.capability_id} scopes; refusing to understate`);
+    }
+  }
+  if (m.conversation_policy !== undefined) {
+    req(isObj(m.conversation_policy) &&
+        typeof m.conversation_policy.ai_disclosure_required === "boolean" &&
+        typeof m.conversation_policy.human_handoff_available === "boolean",
+      "conversation_policy needs ai_disclosure_required + human_handoff_available booleans");
+    if (isObj(m.conversation_policy))
+      for (const k of Object.keys(m.conversation_policy))
+        if (!["ai_disclosure_required","human_handoff_available"].includes(k))
+          errs.push(`conversation_policy: unknown field ${k} is consent-bearing; refusing to pass it through`);
+  }
+  if (m.extensions_supported !== undefined) {
+    req(Array.isArray(m.extensions_supported), "extensions_supported must be an array");
+    if (Array.isArray(m.extensions_supported)) {
+      const seen = new Set();
+      for (const [i, e] of m.extensions_supported.entries()) {
+        req(isObj(e) && typeof e.id === "string" && EXT_ID_RE.test(e.id) &&
+            typeof e.version === "string" && e.version &&
+            (e.required === undefined || typeof e.required === "boolean"),
+          `extensions_supported[${i}] needs reverse-domain id + version (+ optional required boolean)`);
+        if (isObj(e)) {
+          for (const k of Object.keys(e))
+            if (!["id","version","required"].includes(k))
+              errs.push(`extensions_supported[${i}]: unknown field ${k} is consent-bearing; refusing to pass it through`);
+          if (typeof e.id === "string") {
+            req(!seen.has(e.id), `extensions_supported: duplicate extension id ${e.id}`);
+            seen.add(e.id);
+          }
+        }
       }
     }
   }
@@ -730,6 +865,29 @@ export function compileManifest(m) {
     ...(Array.isArray(m.verification_claims) && m.verification_claims.length
       ? { verification_claims: m.verification_claims.map((c) => pick(c, ["claim","issuer","subject","evidence_url","issued_at","expires_at","details","issuer_signature"])) } : {}),
     human_fallback: pick(m.human_fallback, ["url","support_email","support_phone"]),
+    // L1 discovery declarations, authored in the manifest and passed
+    // through (never fabricated). scopes_supported falls back to the
+    // union of capability scopes so a partner who declared scopes per
+    // capability does not have to repeat them at top level.
+    // Whitelist-picked, never verbatim: validateManifest rejects
+    // unknown nested fields, and emission copies only schema fields,
+    // so nothing else in the manifest can ride into signed discovery.
+    ...(isObj(m.graceful_gaps) ? { graceful_gaps: {
+      unsupported: m.graceful_gaps.unsupported.map((u) => pick(u, ["action","reason","alternative"])),
+      ...pick(m.graceful_gaps, ["feedback_endpoint","feedback_email","human_hours"]),
+    } } : {}),
+    ...(() => {
+      const declared = Array.isArray(m.scopes_supported) && m.scopes_supported.length
+        ? m.scopes_supported
+        : [...new Map(caps.flatMap((c) => c.scopes ?? []).map((s) => [s.id, s])).values()];
+      const scopes = [...new Map(declared.map((s) => [s.id, pickScope(s)])).values()]
+        .sort((a, b) => a.id.localeCompare(b.id));
+      return scopes.length ? { scopes_supported: scopes } : {};
+    })(),
+    ...(Array.isArray(m.extensions_supported)
+      ? { extensions_supported: m.extensions_supported.map((e) => pick(e, ["id","version","required"])) } : {}),
+    ...(isObj(m.conversation_policy)
+      ? { conversation_policy: pick(m.conversation_policy, ["ai_disclosure_required","human_handoff_available"]) } : {}),
     updated_at: m.updated_at,
     signature: m.discovery_signature ?? {
       algorithm: activeKey.algorithm, key_id: activeKey.key_id,

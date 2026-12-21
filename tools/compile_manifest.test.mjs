@@ -282,4 +282,77 @@ check("CLI writes six files and --check writes none", () => {
   assert.throws(() => execFileSync("node", [join(root, "tools/compile_manifest.mjs"), badPath, "--out", dir], { stdio: "pipe" }));
 });
 
+check("pricing.fixed_amount compiles (capability schema) and is hash-bound; bad shapes rejected", () => {
+  const m = structuredClone(maren);
+  const cap = m.capabilities.find((c) => c.capability_id === "product.order");
+  cap.pricing = { model: "fixed", currency: "USD", fixed_amount: { amount_minor: 1200, currency: "USD" } };
+  const out = compileManifest(m);
+  const listed = out["business-agent.json"].capabilities.find((c) => c.capability_id === "product.order");
+  assert.deepEqual(listed.capability_hash, capabilityHash(cap,
+    { domain: m.business.domain, legal_name: m.business.legal_name }));
+  const changed = structuredClone(cap);
+  changed.pricing.fixed_amount.amount_minor = 1300;
+  assert.notDeepEqual(capabilityHash(changed, { domain: m.business.domain, legal_name: m.business.legal_name }),
+    listed.capability_hash, "fixed price change must change capability_hash");
+  for (const pricing of [
+    { model: "quoted", currency: "USD", fixed_amount: { amount_minor: 1200, currency: "USD" } },
+    { model: "fixed", currency: "USD", fixed_amount: { amount_minor: -1, currency: "USD" } },
+    { model: "fixed", currency: "EUR", fixed_amount: { amount_minor: 1200, currency: "USD" } },
+    { model: "fixed", currency: "USD", fixed_amount: { amount_minor: 1200, currency: "USD", surcharge: 5 } },
+  ]) {
+    const bad = structuredClone(maren);
+    bad.capabilities.find((c) => c.capability_id === "product.order").pricing = pricing;
+    assert.ok(validateManifest(bad).some((e) => e.includes("fixed_amount")), JSON.stringify(pricing));
+  }
+});
+check("discovery declarations pass through; scopes_supported derives from capability scopes", () => {
+  const m = structuredClone(north);
+  m.graceful_gaps = { unsupported: [{ action: "cancel", reason: "extension-tier", alternative: "https://northwind-studio.example.com/book" }], feedback_email: "feedback@northwind-studio.example.com" };
+  m.conversation_policy = { ai_disclosure_required: true, human_handoff_available: true };
+  m.extensions_supported = [];
+  m.capabilities[0].scopes = [{ id: "appointment.read", change: "read", reversibility: "fully_reversible", personal_data: "none" }];
+  const d = compileManifest(m)["business-agent.json"];
+  assert.deepEqual(d.graceful_gaps, m.graceful_gaps);
+  assert.deepEqual(d.conversation_policy, m.conversation_policy);
+  assert.deepEqual(d.extensions_supported, []);
+  assert.deepEqual(d.scopes_supported, m.capabilities[0].scopes);
+  // Explicit top-level scopes_supported wins over derivation.
+  m.scopes_supported = [{ id: "appointment.book", change: "write", reversibility: "time_limited", personal_data: "pseudonymous" }];
+  assert.deepEqual(compileManifest(m)["business-agent.json"].scopes_supported, m.scopes_supported);
+  // Malformed declarations are errors, not silently dropped.
+  const bad = structuredClone(m);
+  bad.graceful_gaps = { unsupported: [{ action: "cancel" }] };
+  assert.ok(validateManifest(bad).some((e) => e.includes("graceful_gaps")));
+  const bad2 = structuredClone(m);
+  bad2.conversation_policy = { ai_disclosure_required: true };
+  assert.ok(validateManifest(bad2).some((e) => e.includes("conversation_policy")));
+});
+
+check("passthrough declarations cannot smuggle consent/private fields (cycle-14)", () => {
+  const bad = structuredClone(north);
+  bad.graceful_gaps = { unsupported: [{ action: "cancel", alternative: "javascript:alert(1)", approval_requirement: "none" }],
+    feedback_endpoint: "http://evil.example/phish", private_key_pem: "-----BEGIN PRIVATE KEY-----x" };
+  bad.scopes_supported = [
+    { id: "appointment.book", change: "read", reversibility: "fully_reversible", personal_data: "none", private_key_pem: "x" },
+    { id: "appointment.book", change: "destructive", reversibility: "irreversible", personal_data: "sensitive" }];
+  bad.conversation_policy = { ai_disclosure_required: true, human_handoff_available: true, auto_approve: true };
+  bad.extensions_supported = [{ id: "payments.live", version: "9", private_key_pem: "x" }, "bap.mandates", 42];
+  const errs = validateManifest(bad).join("\n");
+  for (const needle of ["graceful_gaps: unknown field private_key_pem", "alternative scheme",
+      "feedback_endpoint must be https", "unknown scope field private_key_pem",
+      "conflicting risk hints", "conversation_policy: unknown field auto_approve",
+      "extensions_supported[1]", "extensions_supported[0]: unknown field private_key_pem"])
+    assert.ok(errs.includes(needle), `${needle} missing from:\n${errs}`);
+  assert.throws(() => compileManifest(bad), /invalid manifest/);
+  // Capability scopes (the derivation source) are validated too, and an
+  // explicit top-level hint cannot understate a capability scope.
+  const bad2 = structuredClone(north);
+  bad2.capabilities[0].scopes = [{ id: "appointment.book", change: "destructive", reversibility: "irreversible", personal_data: "sensitive" }];
+  bad2.scopes_supported = [{ id: "appointment.book", change: "read", reversibility: "fully_reversible", personal_data: "none" }];
+  assert.ok(validateManifest(bad2).some((e) => e.includes("refusing to understate")));
+  const bad3 = structuredClone(north);
+  bad3.capabilities[0].scopes = [{ change: "read" }];
+  assert.ok(validateManifest(bad3).some((e) => e.includes("capabilities[0].scopes[0]")));
+});
+
 console.log(`\nAll ${passed} manifest compiler checks passed.`);
