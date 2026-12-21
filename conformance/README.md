@@ -119,7 +119,7 @@ committed upstream response, then destroys the client socket — the
 unknown-outcome case.
 
 ```bash
-node faults.mjs          # 75 checks, exit 0/1 (CI)
+node faults.mjs          # 81 checks, exit 0/1 (CI)
 node faults.mjs --json
 ```
 
