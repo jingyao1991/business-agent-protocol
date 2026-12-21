@@ -2,6 +2,76 @@
   "$defs": {
     "manifest_capability": {
       "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "approval_requirement": {
+                "const": "none"
+              }
+            },
+            "required": [
+              "approval_requirement"
+            ]
+          },
+          "then": {
+            "properties": {
+              "action_type": {
+                "enum": [
+                  "search",
+                  "support"
+                ]
+              },
+              "commitment": {
+                "properties": {
+                  "binding_quote": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "binding_quote"
+                ]
+              },
+              "data_required": {
+                "items": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "required": {
+                          "const": false
+                        }
+                      },
+                      "required": [
+                        "required"
+                      ]
+                    },
+                    {
+                      "properties": {
+                        "field": {
+                          "const": "user.pseudonymous_id"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ]
+                    }
+                  ]
+                }
+              },
+              "pricing": {
+                "properties": {
+                  "model": {
+                    "const": "free"
+                  }
+                },
+                "required": [
+                  "model"
+                ]
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "action_type": {
           "enum": [
@@ -111,6 +181,10 @@
               "pattern": "^[A-Z]{3}$",
               "type": "string"
             },
+            "fixed_amount": {
+              "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money",
+              "description": "Exact fixed price; requires pricing.model \"fixed\". Part of the capability semantics hash."
+            },
             "model": {
               "enum": [
                 "free",
@@ -180,77 +254,7 @@
         "data_required",
         "idempotency"
       ],
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "approval_requirement": {
-                "const": "none"
-              }
-            },
-            "required": [
-              "approval_requirement"
-            ]
-          },
-          "then": {
-            "properties": {
-              "action_type": {
-                "enum": [
-                  "search",
-                  "support"
-                ]
-              },
-              "commitment": {
-                "properties": {
-                  "binding_quote": {
-                    "const": false
-                  }
-                },
-                "required": [
-                  "binding_quote"
-                ]
-              },
-              "pricing": {
-                "properties": {
-                  "model": {
-                    "const": "free"
-                  }
-                },
-                "required": [
-                  "model"
-                ]
-              },
-              "data_required": {
-                "items": {
-                  "anyOf": [
-                    {
-                      "properties": {
-                        "required": {
-                          "const": false
-                        }
-                      },
-                      "required": [
-                        "required"
-                      ]
-                    },
-                    {
-                      "properties": {
-                        "field": {
-                          "const": "user.pseudonymous_id"
-                        }
-                      },
-                      "required": [
-                        "field"
-                      ]
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        }
-      ]
+      "type": "object"
     }
   },
   "$id": "https://businessagentprotocol.org/schemas/0.1/manifest.schema.json",
@@ -308,28 +312,9 @@
             "guest_allowed": {
               "type": "boolean"
             },
-            "oauth_scopes": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array",
-              "uniqueItems": true
-            },
             "oauth_scope_details": {
-              "type": "object",
-              "description": "Per-scope description and hints for Poppy auth.scopes/scope_hints, keyed by scope name. changes/personal_data describe the most consequential operation requiring the scope (PAP 1.0 spec 3.1).",
               "additionalProperties": {
-                "type": "object",
-                "required": [
-                  "description",
-                  "changes",
-                  "personal_data"
-                ],
                 "properties": {
-                  "description": {
-                    "type": "string",
-                    "minLength": 1
-                  },
                   "changes": {
                     "enum": [
                       "none",
@@ -337,11 +322,30 @@
                       "irreversible"
                     ]
                   },
+                  "description": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
                   "personal_data": {
                     "type": "boolean"
                   }
-                }
-              }
+                },
+                "required": [
+                  "description",
+                  "changes",
+                  "personal_data"
+                ],
+                "type": "object"
+              },
+              "description": "Per-scope description and hints for Poppy auth.scopes/scope_hints, keyed by scope name. changes/personal_data describe the most consequential operation requiring the scope (PAP 1.0 spec 3.1).",
+              "type": "object"
+            },
+            "oauth_scopes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             }
           },
           "type": "object"
@@ -439,6 +443,23 @@
     "conformance_level": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/conformance_level"
     },
+    "conversation_policy": {
+      "additionalProperties": false,
+      "properties": {
+        "ai_disclosure_required": {
+          "type": "boolean"
+        },
+        "human_handoff_available": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ai_disclosure_required",
+        "human_handoff_available"
+      ],
+      "type": "object",
+      "description": "Passed through to compiled BAP discovery (validator L1)."
+    },
     "discovery_signature": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature",
       "description": "Optional pre-computed signature over the generated BAP discovery document. Without it the compiler emits a clearly-marked unsigned placeholder that MUST be replaced by signing before publication."
@@ -523,6 +544,35 @@
     "extensions": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
     },
+    "extensions_supported": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$",
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "type": "object"
+      },
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Passed through to compiled BAP discovery; only extensions actually supported (discovery schema shape)."
+    },
+    "graceful_gaps": {
+      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/graceful_gaps",
+      "description": "Passed through to compiled BAP discovery (validator L1); declare unsupported actions with human alternatives."
+    },
     "human_fallback": {
       "additionalProperties": true,
       "properties": {
@@ -592,10 +642,77 @@
       ],
       "type": "object"
     },
+    "scopes_supported": {
+      "items": {
+        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/scope"
+      },
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Passed through to compiled BAP discovery (validator L1). If omitted, the compiler derives it from capability scopes."
+    },
     "signing_keys": {
       "description": "Public keys only. Private keys never belong in a manifest.",
       "items": {
         "additionalProperties": true,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "algorithm": {
+                  "const": "Ed25519"
+                }
+              },
+              "required": [
+                "algorithm"
+              ]
+            },
+            "then": {
+              "properties": {
+                "public_key": {
+                  "pattern": "^[A-Za-z0-9_-]{43}$"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "algorithm": {
+                  "const": "ES256"
+                }
+              },
+              "required": [
+                "algorithm"
+              ]
+            },
+            "then": {
+              "properties": {
+                "public_key": {
+                  "pattern": "^[A-Za-z0-9_-]{122}$"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "algorithm": {
+                  "const": "RS256"
+                }
+              },
+              "required": [
+                "algorithm"
+              ]
+            },
+            "then": {
+              "properties": {
+                "public_key": {
+                  "pattern": "^[A-Za-z0-9_-]{392,}$"
+                }
+              }
+            }
+          }
+        ],
         "properties": {
           "algorithm": {
             "enum": [
@@ -610,7 +727,8 @@
             "type": "string"
           },
           "public_key": {
-            "minLength": 1,
+            "description": "Strict unpadded base64url (spec/CANONICALIZATION.md section 2.1): Ed25519 = 32 raw bytes (43 chars, JWK x); ES256 = DER SubjectPublicKeyInfo for EC P-256 (91 bytes, 122 chars); RS256 = DER SubjectPublicKeyInfo for RSA modulus >= 2048 bits (>=294 bytes, >=392 chars). Length is enforced per algorithm below; SPKI contents are enforced by verifiers.",
+            "pattern": "^[A-Za-z0-9_-]+$",
             "type": "string"
           },
           "revocation_reason": {
@@ -671,10 +789,10 @@
       "type": "string"
     },
     "verification_claims": {
-      "type": "array",
       "items": {
         "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/verification_claim"
-      }
+      },
+      "type": "array"
     },
     "vertical_profiles": {
       "items": {
