@@ -49,7 +49,10 @@ with `tools/rotate_key.mjs` — `/registry.json` publishes retiring+active),
 **local development and tests only**; a production registry must leave
 this off, see "Anti-spam" below),
 `REGISTRY_SEED_FILE` (seed file path; default is the bundled
-[`seed.json`](seed.json) beside `server.mjs`, `none` disables seeding).
+[`seed.json`](seed.json) beside `server.mjs`, `none` disables seeding),
+`REGISTRY_ALLOW_PRODUCTION_PROBES` (comma-separated exact hosts the
+operator allows mutating validator probes against despite a non-test
+discovery declaration; default none — see "Test mode" below).
 Programmatically, `createRegistry({ seedFile })` takes the same values
 (`null` disables) or `createRegistry({ seedEntries })` injects entries
 directly; both go through the same fail-closed validation.
@@ -139,6 +142,18 @@ the same way regardless of seeding:
    `node conformance/validate.mjs https://<your-domain> --require L1`
    (the registry runs the same validator; the level you get is the level
    it achieves, never your self-declared `conformance_level`).
+   **Test mode:** transactable levels (L3/L4) are earned only against a
+   sandbox endpoint whose signed discovery declares
+   `environment: "test"` — the validator refuses approve/execute/cancel/
+   dispute probes against production or undeclared endpoints (read-only
+   checks still run, capping the listing at L1), on submit and on every
+   re-verification. A test endpoint must create no real bookings/charges
+   and accept sandbox tokens (`tok_test_`/`tok_sandbox_`). Listings and
+   signed badges record `environment` and `mutating_probes`
+   (`"ran"`/`"refused"`) so a badge never implies transactability that
+   was not exercised. The only override is operator configuration
+   (`REGISTRY_ALLOW_PRODUCTION_PROBES=<exact-host>[,...]`, loudly
+   logged); submitters cannot supply it via the API.
 3. Submit: `curl -X POST <registry>/listings -d '{"domain":"<your-domain>"}'`
    — `201` with the listing and signed badge on pass, `422` with the
    reason and no listing on failure.

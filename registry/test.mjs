@@ -83,6 +83,22 @@ const fixtureDir = mkdtempSync(join(tmpdir(), "bap-registry-test-"));
 const fakeValidator = join(fixtureDir, "validator.mjs");
 writeFileSync(fakeValidator,
   `console.log(JSON.stringify({ achieved: "L1", passed: 1, total: 1, results: [{ level: "L1", name: "fake", pass: true }] }));\n`);
+// Records argv + whether registry secrets leaked into its environment,
+// and mimics the real validator's test-mode report fields.
+const validatorCallsFile = join(fixtureDir, "validator-calls.jsonl");
+const recordingValidator = join(fixtureDir, "recording-validator.mjs");
+writeFileSync(recordingValidator, `
+import { appendFileSync } from "node:fs";
+const override = process.argv.find((a) => a.startsWith("--allow-production-probes="));
+appendFileSync(${JSON.stringify(validatorCallsFile)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  secretInEnv: Boolean(process.env.REGISTRY_PRIVATE_KEY_PEM),
+}) + "\\n");
+console.log(JSON.stringify({ achieved: "L1", passed: 17, total: 31, skipped: override ? 0 : 14,
+  environment: null, mutating_probes: override ? "ran" : "refused",
+  production_probe_override: override ? override.split("=")[1] : null,
+  results: [{ level: "L1", name: "fake", pass: true }] }));
+`);
 const floodingValidator = join(fixtureDir, "flooding-validator.mjs");
 writeFileSync(floodingValidator, `process.stdout.write("x".repeat(200000));\n`);
 const registryKeyPair = generateKeyPairSync("ed25519");
@@ -160,6 +176,14 @@ async function hardeningTests() {
         r.status === 422 && r.json.error === "discovery_unreachable" && /redirect/.test(r.json.detail) &&
         targetHits === 0 && (await call(reg.base, "GET", "/listings/redirect.example.com")).status === 404,
         `${r.status} ${r.json.detail}`);
+      const dupRes = await fetch(reg.base + "/listings", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: '{"domain":"dup.example.com","domain":"dup2.example.com"}',
+      });
+      const dupJson = await dupRes.json();
+      check("duplicate keys -> 400 duplicate_keys (bap.validation.duplicate_keys)",
+        dupRes.status === 400 && dupJson.error === "duplicate_keys" &&
+        /bap\.validation\.duplicate_keys/.test(dupJson.detail), `${dupRes.status} ${dupJson.error}`);
       const biz2 = track(await fakeBusiness("caps-redirect.example.com", { redirectCapsTo: targetUrl }));
       const r2 = await call(reg.base, "POST", "/listings", { domain: "caps-redirect.example.com", base_url: biz2.base });
       check("capabilities 302 -> listed with empty index, target never fetched",
@@ -438,6 +462,80 @@ async function seedTests() {
       disabledInfo.json.counts.known_adopters === null &&
       disabledInfo.json.seeding.seeding_enabled === false &&
       disabledBadge.text.includes("not listed"));
+
+    console.log("Test-mode gate: environment recorded, override is operator-only");
+    {
+      const calls = () => existsSync(validatorCallsFile)
+        ? readFileSync(validatorCallsFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+      process.env.REGISTRY_PRIVATE_KEY_PEM = "must-not-leak-to-validator-child";
+      try {
+        // Production declaration + submitter-supplied override attempt:
+        // the API field must be ignored; only operator config counts.
+        const reg = track(await startRegistry({ validatorPath: recordingValidator }));
+        const prod = track(await fakeBusiness("prod.example.com",
+          { mutate: (d) => { d.environment = "production"; } }));
+        const before = calls().length;
+        const r = await call(reg.base, "POST", "/listings",
+          { domain: "prod.example.com", base_url: prod.base,
+            allow_production_probes: "prod.example.com" });
+        const argv = calls()[before]?.argv ?? [];
+        check("production discovery: submitter override field ignored, validator got no override flag",
+          r.status === 201 && !argv.some((a) => a.startsWith("--allow-production-probes")),
+          argv.join(" "));
+        check("production discovery: listing + signed badge record environment and refused probes",
+          r.json.environment === "production" &&
+          r.json.validator.mutating_probes === "refused" &&
+          r.json.validator.production_probe_override === null &&
+          r.json.validator.skipped === 14 &&
+          r.json.badge.environment === "production" &&
+          r.json.badge.mutating_probes === "refused");
+        check("validator child does not inherit registry secrets via env",
+          calls()[before]?.secretInEnv === false);
+
+        // Operator-configured exact-host override is plumbed through.
+        const reg2 = track(await startRegistry({ validatorPath: recordingValidator,
+          allowProductionProbeHosts: ["prod2.example.com"] }));
+        const prod2 = track(await fakeBusiness("prod2.example.com",
+          { mutate: (d) => { d.environment = "production"; } }));
+        const before2 = calls().length;
+        const r2 = await call(reg2.base, "POST", "/listings",
+          { domain: "prod2.example.com", base_url: prod2.base });
+        check("operator override host: exact flag passed to validator, recorded in listing",
+          r2.status === 201 &&
+          (calls()[before2]?.argv ?? []).includes("--allow-production-probes=prod2.example.com") &&
+          r2.json.validator.mutating_probes === "ran" &&
+          r2.json.validator.production_probe_override === "prod2.example.com" &&
+          r2.json.badge.mutating_probes === "ran");
+        // ...but does not leak to a different domain on the same registry.
+        const prod3 = track(await fakeBusiness("prod3.example.com",
+          { mutate: (d) => { d.environment = "production"; } }));
+        const before3 = calls().length;
+        const r3 = await call(reg2.base, "POST", "/listings",
+          { domain: "prod3.example.com", base_url: prod3.base });
+        check("operator override does not apply to other domains",
+          r3.status === 201 &&
+          !(calls()[before3]?.argv ?? []).some((a) => a.startsWith("--allow-production-probes")) &&
+          r3.json.validator.mutating_probes === "refused");
+
+        // Test declaration is recorded as-is.
+        const testBiz = track(await fakeBusiness("sandbox.example.com",
+          { mutate: (d) => { d.environment = "test"; } }));
+        const r4 = await call(reg.base, "POST", "/listings",
+          { domain: "sandbox.example.com", base_url: testBiz.base });
+        check("test discovery: environment recorded in listing + badge",
+          r4.status === 201 && r4.json.environment === "test" && r4.json.badge.environment === "test");
+
+        const badPath = await call(reg.base, "GET", "/listings/%E0%A4%A");
+        check("malformed percent-encoding -> 400 invalid_path, not 500",
+          badPath.status === 400 && badPath.json.error === "invalid_path", `${badPath.status}`);
+      } finally {
+        delete process.env.REGISTRY_PRIVATE_KEY_PEM;
+      }
+      let threw = false;
+      try { createRegistry({ allowProductionProbeHosts: ["*.example.com"], keyPair: registryKeyPair }); }
+      catch { threw = true; }
+      check("wildcard operator override host fails closed at startup", threw);
+    }
   } finally {
     for (const close of closers.reverse()) await close().catch(() => {});
   }

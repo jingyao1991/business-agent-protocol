@@ -32,6 +32,14 @@
 //                               registries must leave this off — see README)
 //   REGISTRY_SEED_FILE          seed file path (default: bundled seed.json
 //                               beside this file; "none" disables seeding)
+//   REGISTRY_ALLOW_PRODUCTION_PROBES
+//                               comma-separated exact hosts the OPERATOR
+//                               allows mutating validator probes against
+//                               despite a non-test discovery declaration
+//                               (KNOWN-ISSUES #7). Operator configuration
+//                               only: a submitter can never supply this
+//                               via the API. Each use is loudly logged.
+//                               Default: none.
 //
 // Storage is an in-memory Map by design: this is a prototype of the
 // verification semantics, not production persistence. See README.md.
@@ -42,6 +50,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, w
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { verifyDocument } from "../identity/verify.mjs";
+import { isDuplicateJsonKeyError, parseJsonStrict } from "../identity/strict-json.mjs";
 
 const VALIDATOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "conformance", "validate.mjs");
 export const VALIDATOR_VERSION = "0.1.0";
@@ -193,6 +202,17 @@ export function createRegistry(options = {}) {
   const registryDomain = options.registryDomain ?? "registry.example.com";
   const keyId = options.keyId ?? "registry-2026-1";
   const allowLocalBaseUrls = options.allowLocalBaseUrls ?? false;
+  // Operator-configured production-probe override hosts (exact match
+  // against the submitted domain). Validated at startup: a malformed
+  // entry fails closed instead of silently never matching (or matching
+  // more than intended).
+  const allowProductionProbeHosts = new Set((options.allowProductionProbeHosts ?? []).map((h) => {
+    const host = String(h).trim().toLowerCase().replace(/\.$/, "");
+    if (!host || /[\s/:@*?#]/.test(host)) {
+      throw new Error(`allowProductionProbeHosts: ${JSON.stringify(h)} is not an exact bare host`);
+    }
+    return host;
+  }));
   const validatorTimeoutMs = options.validatorTimeoutMs ?? 60_000;
   const validatorPath = options.validatorPath ?? VALIDATOR_PATH;
   const positiveInt = (v, fallback) => (Number.isSafeInteger(v) && v > 0 ? v : fallback);
@@ -368,17 +388,37 @@ export function createRegistry(options = {}) {
       }
     }
     let json = null;
-    try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON */ }
+    // Strict: a discovery document with duplicate keys is not a
+    // document this registry will verify or list (KNOWN-ISSUES #9);
+    // it fails exactly like a non-JSON body.
+    try { json = parseJsonStrict(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON or duplicate keys */ }
     return { status: res.status, ok: res.ok, json, redirect: false };
   }
 
   /** Run the public conformance validator; returns its JSON report.
    *  Stdout and stderr are each byte-capped: a flooding child is killed
    *  and reported, never buffered without bound. */
-  function runValidator(base) {
+  function runValidator(base, domain) {
     return new Promise((resolve) => {
-      const child = spawn(process.execPath, [validatorPath, base, "--require", "L1", "--json"], {
+      // Test-mode gate plumbing (KNOWN-ISSUES #7): the validator itself
+      // refuses mutating probes unless the signed discovery declares
+      // environment:"test" (or loopback). The only override path is the
+      // operator-configured exact-host list above -- never anything a
+      // submitter sent -- and using it is loudly logged here and in the
+      // validator report the badge hashes.
+      const override = domain && allowProductionProbeHosts.has(domain) ? domain : null;
+      if (override) {
+        console.error(`[registry] WARNING: REGISTRY_ALLOW_PRODUCTION_PROBES override for ${override}: ` +
+          `validator will run MUTATING approve/execute/cancel/dispute probes against https://${override}`);
+      }
+      const child = spawn(process.execPath,
+        [validatorPath, base, "--require", "L1", "--json",
+          ...(override ? [`--allow-production-probes=${override}`] : [])], {
         stdio: ["ignore", "pipe", "pipe"],
+        // Minimal environment: the validator child must not inherit the
+        // registry's secrets (REGISTRY_PRIVATE_KEY_PEM, tokens) or
+        // NODE_OPTIONS code-injection surface. It needs no env at all.
+        env: {},
       });
       const stdoutChunks = [];
       const stderrChunks = [];
@@ -654,6 +694,7 @@ export function createRegistry(options = {}) {
     requirements: [
       "serve a signed discovery document at https://<domain>/.well-known/business-agent.json whose business.domain matches the submitted domain",
       "pass the public conformance validator (conformance/validate.mjs) against the live endpoint; the listing level is what the validator achieves, never self-declared",
+      "declare environment:\"test\" in signed discovery for a sandbox endpoint to earn transactable levels: approve/execute/cancel/dispute probes are refused against production or undeclared endpoints (read-only checks still run, capping the level at L1); a test endpoint must create no real bookings/charges and accept sandbox tokens",
       "re-prove before the badge expires (POST /reverify/:domain); lapsed/suspended listings leave verified search",
     ],
     seeding_is_not_a_submission_path: "seed.json lists only the protocol authors' in-repo reference/demo implementations. Businesses must not be added there; a listing is earned via POST /listings or not at all.",
@@ -684,10 +725,14 @@ export function createRegistry(options = {}) {
       return { error: "discovery_signature_invalid", detail: "discovery document signature does not verify against its published key" };
     }
 
+    // Declared environment, read only after the discovery signature
+    // verified above: absent/invalid is recorded as null (= not test).
+    const environment = d.environment === "test" || d.environment === "production" ? d.environment : null;
+
     // 2. Conformance: the public validator, behaviourally, against the live
     //    endpoint. The level is what the validator achieved — the business's
     //    self-declared conformance_level is recorded but never trusted.
-    const { report, error } = await runValidator(base);
+    const { report, error } = await runValidator(base, domain);
     if (error) return { error: "validator_error", detail: clip(error) };
     if (!report || typeof report !== "object" || Array.isArray(report) ||
         !Number.isSafeInteger(report.passed) || report.passed < 0 ||
@@ -723,6 +768,11 @@ export function createRegistry(options = {}) {
       registry: registryDomain,
       domain,
       level: report.achieved,
+      // What the badge actually exercised: a production/undeclared
+      // endpoint is probed read-only and capped at L1 by the validator;
+      // the signed badge says so instead of implying transactability.
+      environment,
+      mutating_probes: report.mutating_probes === "ran" ? "ran" : "refused",
       profiles: fields.profiles,
       validator_version: VALIDATOR_VERSION,
       verified_at: iso(verifiedAt),
@@ -743,6 +793,7 @@ export function createRegistry(options = {}) {
         signing_key_ids: fields.signingKeyIds,
         claimed_level: fields.claimedLevel, // self-declared; never trusted
         level: report.achieved,             // validator-achieved
+        environment,                        // signed discovery declaration (null = undeclared/not test)
         vertical_profiles: fields.profiles,
         supported_action_types: fields.actionTypes,
         capabilities,
@@ -750,6 +801,11 @@ export function createRegistry(options = {}) {
           version: VALIDATOR_VERSION,
           passed: report.passed,
           total: report.total,
+          skipped: Number.isSafeInteger(report.skipped) && report.skipped >= 0 ? report.skipped : 0,
+          mutating_probes: report.mutating_probes === "ran" ? "ran" : "refused",
+          // Only ever the operator-configured exact host, echoed from the
+          // report; bounded to the submitted domain or null.
+          production_probe_override: report.production_probe_override === domain ? domain : null,
           report_hash: reportHash,
           failing_checks: failingChecks,
         },
@@ -859,9 +915,19 @@ export function createRegistry(options = {}) {
         { httpStatus: 413, errorCode: "request_too_large" });
     }
     if (!total) return {};
-    try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return null; }
+    try { return parseJsonStrict(Buffer.concat(chunks).toString("utf8")); } catch (err) {
+      // Duplicate keys get their registered code; other malformed
+      // JSON keeps the existing null -> caller-error behaviour.
+      if (isDuplicateJsonKeyError(err)) {
+        throw Object.assign(
+          new Error(`request body contains duplicate JSON object key ${JSON.stringify(err.key)} (bap.validation.duplicate_keys)`),
+          { httpStatus: 400, errorCode: "duplicate_keys" });
+      }
+      return null;
+    }
   }
   const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
+  const safeDecode = (v) => { try { return decodeURIComponent(v); } catch { return null; } };
 
   const server = createServer(async (req, res) => {
     try {
@@ -950,7 +1016,8 @@ export function createRegistry(options = {}) {
 
       const referenceMatch = path.match(/^\/reference\/(.+)$/);
       if (req.method === "GET" && referenceMatch) {
-        const id = decodeURIComponent(referenceMatch[1]);
+        const id = safeDecode(referenceMatch[1]);
+        if (id === null) return send(res, 400, { error: "invalid_path", detail: "malformed percent-encoding" });
         const entry = referenceEntries.find((e) => e.id === id);
         if (!entry) return send(res, 404, { error: "reference_not_found", id });
         return send(res, 200, publicSeed(entry));
@@ -958,7 +1025,9 @@ export function createRegistry(options = {}) {
 
       const listingMatch = path.match(/^\/listings\/(.+)$/);
       if (req.method === "GET" && listingMatch) {
-        const domain = decodeURIComponent(listingMatch[1]).toLowerCase();
+        const decodedListing = safeDecode(listingMatch[1]);
+        if (decodedListing === null) return send(res, 400, { error: "invalid_path", detail: "malformed percent-encoding" });
+        const domain = decodedListing.toLowerCase();
         const listing = listings.get(domain);
         if (!listing) return send(res, 404, { error: "not_listed", domain, ...seedHint(domain) });
         return send(res, 200, publicListing(listing));
@@ -966,14 +1035,18 @@ export function createRegistry(options = {}) {
 
       const badgeMatch = path.match(/^\/badge\/(.+)\.svg$/);
       if (req.method === "GET" && badgeMatch) {
-        const domain = decodeURIComponent(badgeMatch[1]).toLowerCase();
+        const decodedBadge = safeDecode(badgeMatch[1]);
+        if (decodedBadge === null) return send(res, 400, { error: "invalid_path", detail: "malformed percent-encoding" });
+        const domain = decodedBadge.toLowerCase();
         return send(res, 200, badgeSvg(listings.get(domain) ?? null, domain), "image/svg+xml");
       }
 
       const reverifyMatch = path.match(/^\/reverify\/(.+)$/);
       if (req.method === "POST" && reverifyMatch) {
         await readJson(req); // body is ignored, but still byte-capped (413 if oversized)
-        const domain = decodeURIComponent(reverifyMatch[1]).toLowerCase();
+        const decodedReverify = safeDecode(reverifyMatch[1]);
+        if (decodedReverify === null) return send(res, 400, { error: "invalid_path", detail: "malformed percent-encoding" });
+        const domain = decodedReverify.toLowerCase();
         if (!DOMAIN_RE.test(domain)) {
           return send(res, 400, { error: "invalid_domain", detail: "POST /reverify/business.example.com" });
         }
@@ -1007,6 +1080,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     privateKeyPem: process.env.REGISTRY_PRIVATE_KEY_PEM ?? process.env.BAP_PRIVATE_KEY_PEM,
     ttlMs: process.env.REGISTRY_TTL_MS ? Number(process.env.REGISTRY_TTL_MS) : DEFAULT_TTL_MS,
     allowLocalBaseUrls: process.env.REGISTRY_ALLOW_LOCAL === "1",
+    allowProductionProbeHosts: (process.env.REGISTRY_ALLOW_PRODUCTION_PROBES ?? "")
+      .split(",").map((h) => h.trim()).filter(Boolean),
     seedFile: process.env.REGISTRY_SEED_FILE, // unset = bundled seed.json; "none" disables
   });
   const { server, registryDomain } = registry;
@@ -1017,5 +1092,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const counts = registry.counts();
     console.log(`Seeded reference entries: ${counts.reference_entries} (reference/demo only — not verified listings, no badges); known adopters: ${counts.known_adopters ?? "not stated (seeding off)"}${counts.known_adopters_as_of ? ` as of ${counts.known_adopters_as_of}` : ""}`);
     if (process.env.REGISTRY_ALLOW_LOCAL === "1") console.log("WARNING: local base_url overrides enabled (development only)");
+    if (process.env.REGISTRY_ALLOW_PRODUCTION_PROBES) {
+      console.log(`WARNING: production-probe override configured for: ${process.env.REGISTRY_ALLOW_PRODUCTION_PROBES} (mutating validator probes allowed against these exact hosts)`);
+    }
   });
 }
