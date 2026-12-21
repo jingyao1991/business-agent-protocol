@@ -35,6 +35,8 @@ sys.path.insert(0, str(SDK_ROOT / "src"))
 from business_agent_protocol import (  # noqa: E402
     BapClient,
     BapVerificationError,
+    DuplicateKeyError,
+    parse_json_strict,
     Ed25519KeyPair,
     canonical_json,
     commitment_hash,
@@ -157,12 +159,40 @@ def test_canonical_vectors():
     check("canonical vectors carry >= 50 cases", len(cases) >= 50)
     for case in cases:
         try:
-            value = json.loads(case["input_json"]) if "input_json" in case else case["input"]
+            # Raw wire text: duplicate keys reject at parse.
+            value = parse_json_strict(case["input_json"]) if "input_json" in case else case["input"]
             result = canonical_json(value)
         except Exception:
             result = None
         check(f"canonical vector {case['name']}",
               result is None if case.get("error") else result == case["canonical"])
+
+
+def test_strict_json():
+    # Duplicate keys reject at any depth, before canonicalization
+    # (KNOWN-ISSUES #9); malformed JSON keeps the json.loads error.
+    check("parse_json_strict parses duplicate-free JSON",
+          parse_json_strict('{"a":[{"b":1},{"b":2}],"c":"{\\"a\\":1}"}')
+          == {"a": [{"b": 1}, {"b": 2}], "c": '{"a":1}'})
+    for text in ('{"a":1,"a":2}', '{"a":{"b":1,"b":2}}',
+                 '[{"x":1,"x":2}]', '{"a":1,"\\u0061":2}'):
+        try:
+            parse_json_strict(text)
+            caught = None
+        except DuplicateKeyError as err:
+            caught = err
+        check(f"parse_json_strict rejects duplicates: {text}",
+              caught is not None
+              and caught.code == "bap.validation.duplicate_keys")
+    try:
+        parse_json_strict('{"a":1,"a":}')
+        malformed = None
+    except DuplicateKeyError:
+        malformed = "duplicate"
+    except ValueError:
+        malformed = "malformed"
+    check("parse_json_strict keeps malformed JSON malformed (malformed wins)",
+          malformed == "malformed")
 
 
 def test_key_policy():
@@ -600,6 +630,7 @@ def main():
     test_ed25519()
     test_signature_vectors()
     test_canonical_vectors()
+    test_strict_json()
     test_key_policy()
     test_endpoint_containment()
     test_quote_terms()
