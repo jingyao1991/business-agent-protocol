@@ -177,6 +177,21 @@ try {
   const invalid = await call("POST", "/admin/brands",
     { domain: "not a domain", name: "", catalog: [{ sku: "x", name: "X", price_minor: -1, inventory: 1 }] }, admin);
   check("invalid brand input rejected with field errors", invalid.status === 400 && invalid.json.field_errors.length >= 3);
+  {
+    const rawBrand = async (raw) => {
+      const res = await fetch(base + "/admin/brands", {
+        method: "POST", headers: { "content-type": "application/json", ...admin }, body: raw,
+      });
+      return { status: res.status, json: await res.json() };
+    };
+    const dupKeys = await rawBrand('{"domain":"dup.example.com","domain":"dup2.example.com","name":"Dup","catalog":[]}');
+    check("duplicate keys -> 400 duplicate_keys, not retryable",
+      dupKeys.status === 400 && dupKeys.json.code === "bap.validation.duplicate_keys" &&
+      dupKeys.json.category === "validation" && dupKeys.json.retryable === false);
+    const malformed = await rawBrand("{nope");
+    check("malformed JSON keeps invalid_json",
+      malformed.status === 400 && malformed.json.code === "bap.validation.invalid_json");
+  }
 
   const onboardA = await call("POST", "/admin/brands", {
     domain: BRAND_A,
@@ -225,6 +240,7 @@ try {
   const discA = await call("GET", `/brands/${BRAND_A}/.well-known/business-agent.json`);
   const keyA = discA.json.signing_keys[0].public_key;
   check("brand A discovery signature verifies", verifyDoc(discA.json, keyA), discA.json.business.domain);
+  check("brand discovery declares environment (gateway-wide BAP_ENVIRONMENT, test default)", discA.json.environment === "test", discA.json.environment);
   check("brand A identity is the brand, gateway is delegate",
     discA.json.business.domain === BRAND_A &&
     discA.json.extensions["org.businessagentprotocol.gateway"].delegations[0].delegate_domain.includes("gateway") &&

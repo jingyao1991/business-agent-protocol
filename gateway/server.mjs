@@ -142,7 +142,8 @@ import {
 // (tools/compile_manifest.mjs) — copying this directory standalone means
 // copying that file too and adjusting the import path.
 import { buildOpenApi } from "../tools/compile_manifest.mjs";
-import { SIGNING_ALGORITHMS, verifyDocument } from "../identity/verify.mjs";
+import { SIGNING_ALGORITHMS, verifyDocument, verifyWithSigningKey } from "../identity/verify.mjs";
+import { isDuplicateJsonKeyError, parseJsonStrict } from "../identity/strict-json.mjs";
 
 const PORT = Number(process.env.PORT ?? 8792);
 const PROTOCOL_VERSION = "0.1";
@@ -184,6 +185,26 @@ if (!DEV_MODE && !ADMIN_TOKEN) {
 // BAP_QUOTE_TTL_MS is a test hook (conformance/adversarial.mjs spawns a
 // short-TTL twin instance for expired-quote attacks); default 15 minutes.
 const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 15 * 60 * 1000) || 15 * 60 * 1000);
+// Discovery environment declaration (schemas/discovery.schema.json,
+// KNOWN-ISSUES #7): validators/registries run mutating probes only
+// against environment:"test" (or loopback / explicit operator
+// override). This is a prototype with simulated payments, so the
+// default is "test" -- but a deployment running with
+// NODE_ENV=production defaults to "production" (fail-safe: a real
+// deployment must opt into test probes explicitly with
+// BAP_ENVIRONMENT=test, never inherit them by forgetting to configure).
+// An invalid value fails startup rather than silently declaring either.
+const BAP_ENVIRONMENT = (() => {
+  const raw = process.env.BAP_ENVIRONMENT;
+  if (raw === undefined || raw === "") {
+    return process.env.NODE_ENV === "production" ? "production" : "test";
+  }
+  if (raw !== "test" && raw !== "production") {
+    throw new Error(`BAP_ENVIRONMENT must be "test" or "production", got ${JSON.stringify(raw)}`);
+  }
+  return raw;
+})();
+
 const MAX_BODY_BYTES = 256 * 1024;
 const DELEGATION_TTL_MS = 365 * 86400_000;
 // Append-only JSONL state store (see header). Unset/empty = in-memory only.
@@ -558,31 +579,22 @@ function signWith(key, doc) {
   return { ...unsigned, signature: { algorithm: "Ed25519", key_id: key.key_id, value, signed_at: new Date().toISOString() } };
 }
 // Document signatures verify through the shared strict verifier
-// (identity/verify.mjs, CANONICALIZATION §2.1). The single presented key
-// is wrapped as the one candidate key, bound to the signature's key_id
-// and to an algorithm the CALLER names -- never to signature.algorithm
-// alone, so a document cannot reinterpret a presented key under an
-// algorithm the caller did not authorize. `key` is either a published
-// signing_keys entry ({key_id, algorithm, public_key} -- a business key,
-// any of Ed25519/ES256/RS256) or a bare public_key string, in which case
-// `algorithm` defaults to Ed25519: every current bare-string call site is
-// an agent/principal key, which Draft 0.1 schemas pin to Ed25519, and
-// the approve path in particular has no separate signature.algorithm
-// check, so the Ed25519 default is what keeps an ES256/RS256 signature
-// from verifying under an Ed25519-labelled agent key. Status is
-// synthetic "active": a presented key carries no published status
-// lifecycle to enforce here (business signing_keys sets go through
-// verifyDocument directly, with their real statuses).
+// (identity/verify.mjs, CANONICALIZATION §2.1: Ed25519/ES256/RS256 with
+// strict encodings, for business, agent, and principal keys alike).
+// `key` is a presented signing-key entry ({key_id, algorithm,
+// public_key, status?} — agent_signing_key / principal_signing_key):
+// signature key_id AND algorithm must equal the entry's and a presented
+// status must be "active" (verifyWithSigningKey). A bare public_key
+// string is a legacy form whose algorithm the CALLER names (default
+// Ed25519, never signature.algorithm alone, so a document cannot
+// reinterpret a presented key). Published business signing_keys sets
+// go through verifyDocument directly, with their real statuses.
 function verifyDoc(doc, key, algorithm = "Ed25519") {
+  if (key !== null && typeof key === "object") return verifyWithSigningKey(doc, key);
   const sig = doc?.signature;
-  if (!sig || typeof sig !== "object") return false;
-  const isEntry = key !== null && typeof key === "object";
-  if (isEntry && key.key_id !== undefined && key.key_id !== sig.key_id) return false;
+  if (!sig || typeof sig !== "object" || typeof sig.key_id !== "string" || !sig.key_id) return false;
   return verifyDocument(doc, [{
-    key_id: sig.key_id,
-    algorithm: isEntry ? (key.algorithm ?? algorithm) : algorithm,
-    public_key: isEntry ? key.public_key : key,
-    status: "active",
+    key_id: sig.key_id, algorithm, public_key: key, status: "active",
   }]);
 }
 
@@ -2310,9 +2322,11 @@ async function runSubscriptionChallenge(t, sub) {
   if (res.bodyTooLarge) return { ok: false, error: "challenge response exceeds 16 KiB" };
   let parsed;
   try {
-    parsed = JSON.parse(res.body ?? "");
-  } catch {
-    return { ok: false, error: "challenge response is not JSON" };
+    parsed = parseJsonStrict(res.body ?? "");
+  } catch (err) {
+    return { ok: false, error: isDuplicateJsonKeyError(err)
+      ? "challenge response contains duplicate JSON keys (bap.validation.duplicate_keys)"
+      : "challenge response is not JSON" };
   }
   const echoed = isPlainObject(parsed) ? (parsed.challenge_nonce ?? parsed.nonce) : null;
   const echoedHash = Buffer.from(sha256Hex(typeof echoed === "string" ? echoed : ""), "utf8");
@@ -2413,15 +2427,14 @@ async function handleCreateEventSubscription(t, req, res) {
     : null;
   const signature = body.signature;
   const signedAt = isPlainObject(signature) ? Date.parse(signature.signed_at ?? "") : NaN;
-  if (!isPlainObject(agentKey) || agentKey.algorithm !== "Ed25519" ||
+  if (!isPlainObject(agentKey) || !SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
       typeof agentKey.key_id !== "string" || !agentKey.key_id || agentKey.key_id.length > 256 ||
       typeof agentKey.public_key !== "string" ||
-      Buffer.from(agentKey.public_key, "base64url").length !== 32 ||
-      !isPlainObject(signature) || signature.algorithm !== "Ed25519" ||
+      !isPlainObject(signature) || signature.algorithm !== agentKey.algorithm ||
       signature.key_id !== agentKey.key_id ||
       typeof signature.value !== "string" || !signature.value ||
       !Number.isFinite(signedAt) || Math.abs(Date.now() - signedAt) > 5 * 60_000 ||
-      !verifyDoc(body, agentKey.public_key)) {
+      !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_subscription_signature",
       "Subscription signature does not verify against the agent signing key " +
       "(extensions[\"org.businessagentprotocol.reference\"].agent_signing_key), " +
@@ -2543,7 +2556,7 @@ async function handleCreateEventSubscription(t, req, res) {
       },
       grant_id: grantId,
       agent_signing_key: {
-        algorithm: "Ed25519", key_id: agentKey.key_id, public_key: agentKey.public_key,
+        algorithm: agentKey.algorithm, key_id: agentKey.key_id, public_key: agentKey.public_key,
       },
       subscription_secret: body.subscription_secret ?? null,
       nonce: body.nonce,
@@ -3406,15 +3419,14 @@ async function handleCreateGrant(t, req, res) {
     : null;
   const signature = body.signature;
   const signedAt = isPlainObject(signature) ? Date.parse(signature.signed_at ?? "") : NaN;
-  if (!isPlainObject(agentKey) || agentKey.algorithm !== "Ed25519" ||
+  if (!isPlainObject(agentKey) || !SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
       typeof agentKey.key_id !== "string" || !agentKey.key_id || agentKey.key_id.length > 256 ||
       typeof agentKey.public_key !== "string" ||
-      Buffer.from(agentKey.public_key, "base64url").length !== 32 ||
-      !isPlainObject(signature) || signature.algorithm !== "Ed25519" ||
+      !isPlainObject(signature) || signature.algorithm !== agentKey.algorithm ||
       signature.key_id !== agentKey.key_id ||
       typeof signature.value !== "string" || !signature.value ||
       !Number.isFinite(signedAt) || Math.abs(Date.now() - signedAt) > 5 * 60_000 ||
-      !verifyDoc(body, agentKey.public_key)) {
+      !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_grant_signature",
       "Grant signature does not verify against the agent signing key " +
       "(extensions[\"org.businessagentprotocol.reference\"].agent_signing_key), " +
@@ -3557,7 +3569,7 @@ async function handleCreateGrant(t, req, res) {
     revoked_at: null,
     revocation_reason: null,
     agent_signing_key: {
-      algorithm: "Ed25519", key_id: agentKey.key_id, public_key: agentKey.public_key,
+      algorithm: agentKey.algorithm, key_id: agentKey.key_id, public_key: agentKey.public_key,
     },
     consent: body.consent,
     ...(isPlainObject(body.signer) ? { signer: body.signer } : {}),
@@ -3942,7 +3954,7 @@ function handleEventReplay(t, req, res, url) {
   const cursorParam = url.searchParams.get("cursor");
   if (cursorParam) {
     let cursor;
-    try { cursor = JSON.parse(Buffer.from(cursorParam, "base64url").toString("utf8")); }
+    try { cursor = parseJsonStrict(Buffer.from(cursorParam, "base64url").toString("utf8")); }
     catch { cursor = null; }
     if (!cursor || cursor.v !== 1 || !Number.isSafeInteger(cursor.after)) {
       return fail(res, 400, "validation", "invalid_cursor", "cursor is not a valid replay cursor.");
@@ -4342,6 +4354,7 @@ function signerAuthorityIssue(body, presenterPlatform, signedAtMs) {
       typeof signer.platform_domain !== "string" || !signer.platform_domain ||
       !SIGNING_ALGORITHMS.includes(signer.algorithm) ||
       signer.algorithm !== signature?.algorithm ||
+      (agentKey !== undefined && signer.algorithm !== agentKey.algorithm) ||
       typeof signer.key_id !== "string" || !signer.key_id ||
       signer.key_id !== signature?.key_id ||
       (agentKey !== undefined && signer.key_id !== agentKey.key_id) ||
@@ -4372,7 +4385,8 @@ function signerAuthorityIssue(body, presenterPlatform, signedAtMs) {
     return problem(403, "consent", "signer_authority_unverifiable",
       "Signer authority cannot be resolved for this platform (no pinned CIMD/Web Bot Auth directory entry); unverifiable authority claims fail closed.");
   }
-  const resolved = platform.keys.find((k) => isPlainObject(k) && k.key_id === signer.key_id);
+  const resolvedKeys = platform.keys.filter((k) => isPlainObject(k) && k.key_id === signer.key_id);
+  const resolved = resolvedKeys.length === 1 ? resolvedKeys[0] : undefined; // duplicated key_id is ambiguous: fail closed
   const presentedPublicKey = signer.public_key ?? agentKey?.public_key;
   if (!resolved || !SIGNING_ALGORITHMS.includes(resolved.algorithm) ||
       resolved.algorithm !== signer.algorithm ||
@@ -4511,16 +4525,16 @@ function mandateIssue(body, quote, approver, cap, consented) {
     ? mandate.principal_signing_key : undefined;
   const principalSignature = isPlainObject(mandate.principal_signature)
     ? mandate.principal_signature : undefined;
-  if (!principalKey || principalKey.algorithm !== "Ed25519" ||
+  if (!principalKey || !SIGNING_ALGORITHMS.includes(principalKey.algorithm) ||
       typeof principalKey.key_id !== "string" || !principalKey.key_id ||
       typeof principalKey.public_key !== "string" || !principalKey.public_key ||
-      !principalSignature || principalSignature.algorithm !== "Ed25519" ||
+      !principalSignature || principalSignature.algorithm !== principalKey.algorithm ||
       principalSignature.key_id !== principalKey.key_id) {
     return invalid("Mandate requires a principal signing key and matching principal signature.");
   }
   if (mandate.kind === "standing_mandate") {
     const agentKey = agentKeyOf(body);
-    if (!agentKey || principalKey.public_key !== agentKey.public_key) {
+    if (!agentKey || principalKey.algorithm !== agentKey.algorithm || principalKey.public_key !== agentKey.public_key) {
       return invalid("A standing mandate must be principal-signed by the approving agent key.");
     }
   }
@@ -4529,7 +4543,7 @@ function mandateIssue(body, quote, approver, cap, consented) {
   delete core.principal_signature;
   const expectedHash = sha256Hash(core);
   if (!hashesEqual(mandate.mandate_hash, expectedHash) ||
-      !verifyDoc({ ...core, signature: principalSignature }, principalKey.public_key)) {
+      !verifyDoc({ ...core, signature: principalSignature }, principalKey)) {
     return invalid("Mandate hash or principal signature does not verify over the mandate scope.");
   }
   return null;
@@ -4569,9 +4583,9 @@ function authenticatedReadIssue(req, receipt, action, approvalsMap) {
     action, receipt_id: String(receipt.receipt_id),
     requester: { type: approver.type, pseudonymous_id: requesterId, platform },
     nonce, requested_at: requestedAt,
-    signature: { algorithm: "Ed25519", key_id: keyId, value: signatureValue, signed_at: requestedAt },
+    signature: { algorithm: agentKey.algorithm, key_id: keyId, value: signatureValue, signed_at: requestedAt },
   };
-  if (!verifyDoc(doc, agentKey.public_key)) return invalid;
+  if (!verifyDoc(doc, agentKey)) return invalid;
   const nonceKey = [requesterId, platform, agentKey.public_key, nonce].join("|");
   if (receiptReadNonces.has(nonceKey)) return invalid;
   receiptReadNonces.set(nonceKey, Date.now());
@@ -4617,8 +4631,14 @@ async function readJson(req) {
   }
   let parsed;
   try {
-    parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
+    // Duplicate keys at any depth reject before canonicalization
+    // (KNOWN-ISSUES #9); malformed JSON keeps invalid_json.
+    parsed = parseJsonStrict(Buffer.concat(chunks).toString("utf8"));
+  } catch (err) {
+    if (isDuplicateJsonKeyError(err)) {
+      throw new RequestError(400, "validation", "duplicate_keys",
+        `Request body contains duplicate JSON object key ${JSON.stringify(err.key)}; duplicate keys are rejected.`);
+    }
     throw new RequestError(400, "validation", "invalid_json", "Request body is not valid JSON.");
   }
   if (!isPlainObject(parsed)) {
@@ -4770,15 +4790,16 @@ function receiptOwnershipIssue(t, body, receipt, action, alreadyCancelled = fals
       requester.type !== approver.type ||
       requester.pseudonymous_id !== approver.pseudonymous_id ||
       requester.platform !== approver.platform ||
-      agentKey.algorithm !== "Ed25519" ||
+      !SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
       typeof agentKey.public_key !== "string" ||
+      agentKey.algorithm !== approvalAgentKey.algorithm ||
       agentKey.public_key !== approvalAgentKey.public_key ||
       (approvalAgentKey.key_id !== undefined && agentKey.key_id !== approvalAgentKey.key_id) ||
-      body.signature.algorithm !== "Ed25519" ||
+      body.signature.algorithm !== agentKey.algorithm ||
       body.signature.key_id !== agentKey.key_id ||
       typeof body.signature.value !== "string" ||
       body.nonce.length < 16 || body.nonce.length > 256 ||
-      !verifyDoc(body, agentKey.public_key)) {
+      !verifyDoc(body, agentKey)) {
     return { issue: invalid };
   }
   if ((body.reason !== undefined && typeof body.reason !== "string") ||
@@ -5014,7 +5035,10 @@ function validateApproval(t, body, quote) {
 
 function requireAdmin(req, res) {
   if (!ADMIN_TOKEN) return true;
-  if (req.headers["x-admin-token"] === ADMIN_TOKEN) return true;
+  const presented = req.headers["x-admin-token"];
+  if (typeof presented === "string" &&
+      timingSafeEqual(createHash("sha256").update(presented).digest(),
+        createHash("sha256").update(ADMIN_TOKEN).digest())) return true;
   fail(res, 401, "consent", "admin_unauthorized", "x-admin-token header required for /admin/*.");
   return false;
 }
@@ -5076,6 +5100,7 @@ function discoveryDoc(t) {
   return signDoc(t, {
     bap_version: PROTOCOL_VERSION,
     protocol_versions: [PROTOCOL_VERSION],
+    environment: BAP_ENVIRONMENT,
     business: {
       legal_name: t.legal_name,
       display_name: t.name,
@@ -6110,10 +6135,10 @@ async function handleApprove(t, req, res) {
     ? (body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key ?? {})
     : {};
   if (
-    agentKey.algorithm !== "Ed25519" ||
+    !SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
     typeof agentKey.public_key !== "string" ||
     body.signature?.key_id !== agentKey.key_id ||
-    !verifyDoc(body, agentKey.public_key)
+    !verifyDoc(body, agentKey)
   ) {
     return fail(res, 403, "consent", "invalid_approval_signature", "Approval signature does not verify against the agent signing key.");
   }
