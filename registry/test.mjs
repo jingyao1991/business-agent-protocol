@@ -4,13 +4,15 @@
 // TTL), registers the business, and asserts: L4 listing earned via the
 // public validator, signed badge, search, badge SVG, expiry -> lapsed ->
 // excluded from verified search, reverify renews, unverifiable domains
-// rejected and never listed.
+// rejected and never listed. Seeding tests assert the bundled reference/
+// demo entries are served separately, never as verified listings or
+// adopters, and never issued a badge.
 //
 //   node test.mjs
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -280,6 +282,168 @@ async function hardeningTests() {
   }
 }
 
+// --- honest seeding -----------------------------------------------------------
+// The bundled seed.json lists the authors' reference/demo implementations.
+// These checks pin the honesty contract: seeds are discoverable as
+// reference entries, and can never surface as verified listings, adopters,
+// or badge holders — including via a hostile seed file.
+async function seedTests() {
+  const closers = [];
+  const track = (x) => { closers.push(x.close); return x; };
+  try {
+    console.log("Seeding: bundled reference entries, zero adopters, no fake verification");
+    const seedDoc = JSON.parse(readFileSync(join(HERE, "seed.json"), "utf8"));
+    check("seed.json states zero known adopters with a date",
+      seedDoc.known_adopters === 0 && /^\d{4}-\d{2}-\d{2}$/.test(seedDoc.known_adopters_as_of),
+      `${seedDoc.known_adopters} as of ${seedDoc.known_adopters_as_of}`);
+    check("every seed entry on disk is reference-only (not verified/adopter/real, no badge/level)",
+      seedDoc.entries.length === 4 && seedDoc.entries.every((e) =>
+        e.status === "reference" && e.verified === false && e.adopter === false &&
+        e.real_business === false && !("badge" in e) && !("level" in e)));
+    check("seed source_path values point at real in-repo implementations",
+      seedDoc.entries.every((e) => existsSync(join(HERE, "..", e.source_path))),
+      seedDoc.entries.map((e) => e.source_path).join(", "));
+
+    const reg = track(await startRegistry()); // default: bundled seed.json
+    const info = await call(reg.base, "GET", "/registry.json");
+    check("/registry.json counts are honest (0 verified, 4 reference, 0 known adopters)",
+      info.json.counts?.verified_listings === 0 && info.json.counts?.total_listings === 0 &&
+      info.json.counts?.reference_entries === 4 && info.json.counts?.known_adopters === 0 &&
+      info.json.counts?.known_adopters_as_of === seedDoc.known_adopters_as_of &&
+      info.json.seeding?.reference_entries_are_verified_listings === false &&
+      info.json.seeding?.badges_issued_for_reference_entries === false,
+      JSON.stringify(info.json.counts));
+    check("/registry.json documents the submission path (seeding is not one)",
+      /POST \/listings/.test(info.json.submission?.submit ?? "") &&
+      info.json.submission?.requirements?.length >= 3 &&
+      /not.*submission|earned via POST/.test(info.json.submission?.seeding_is_not_a_submission_path ?? ""));
+
+    const reference = await call(reg.base, "GET", "/reference");
+    const seedIds = (reference.json.entries ?? []).map((e) => e.id).sort();
+    check("GET /reference serves exactly the four reference implementations",
+      reference.ok && reference.json.count === 4 &&
+      seedIds.join(",") === "hosted-gateway,maren-and-oak-seller,northwind-appointments,reference-northwind",
+      seedIds.join(","));
+    check("every served seed entry is status=reference with badge/level/timestamps null",
+      reference.json.entries.every((e) => e.status === "reference" && e.verified === false &&
+        e.adopter === false && e.real_business === false && e.badge === null && e.level === null &&
+        e.verified_at === null && e.expires_at === null && e.badge_url === null && e.listing_url === null));
+    const gateway = await call(reg.base, "GET", "/reference/hosted-gateway");
+    check("gateway seed is infrastructure, not a business (no domain/capabilities/badge)",
+      gateway.ok && gateway.json.kind === "gateway" && gateway.json.domain === null &&
+      gateway.json.capabilities.length === 0 && gateway.json.badge === null);
+    const unknownRef = await call(reg.base, "GET", "/reference/nope");
+    check("unknown reference id -> 404", unknownRef.status === 404);
+
+    for (const [name, path] of [
+      ["default (verified)", "/listings"],
+      ["status=verified", "/listings?status=verified"],
+      ["status=all (all listings, seeds never mixed in)", "/listings?status=all"],
+      ["capability search", "/listings?capability=product.order"],
+      ["level search", "/listings?level=L1"],
+    ]) {
+      const r = await call(reg.base, "GET", path);
+      check(`seeds excluded from ${name} search`, r.ok && r.json.count === 0 &&
+        r.json.meta?.reference_entries === 4 && r.json.meta?.known_adopters === 0,
+        `${path} count=${r.json.count}`);
+    }
+    const refSearch = await call(reg.base, "GET", "/listings?status=reference");
+    check("status=reference is the explicit seed search (4, all labelled reference)",
+      refSearch.ok && refSearch.json.count === 4 &&
+      refSearch.json.listings.every((e) => e.status === "reference" && e.badge === null));
+    const refCap = await call(reg.base, "GET", "/listings?status=reference&capability=product.order");
+    check("status=reference + capability finds the seller example only",
+      refCap.json.count === 1 && refCap.json.listings[0].id === "maren-and-oak-seller");
+    const refLevel = await call(reg.base, "GET", "/listings?status=reference&level=L1");
+    check("seeds have no registry-verified level (level filter matches none)",
+      refLevel.ok && refLevel.json.count === 0);
+    const badStatus = await call(reg.base, "GET", "/listings?status=verified-ish");
+    check("unknown status filter -> 400 invalid_status", badStatus.status === 400 && badStatus.json.error === "invalid_status");
+
+    const seedListing = await call(reg.base, "GET", "/listings/marenandoak.example.com");
+    check("seed domain is not a listing (404 + reference hint, no fake record)",
+      seedListing.status === 404 && seedListing.json.error === "not_listed" &&
+      seedListing.json.reference_entries?.[0]?.id === "maren-and-oak-seller");
+    const sharedDomain = await call(reg.base, "GET", "/listings/northwind-studio.example.com");
+    check("both Northwind implementations share one fictional domain, neither listed",
+      sharedDomain.status === 404 && sharedDomain.json.reference_entries?.length === 2);
+    const seedBadge = await call(reg.base, "GET", "/badge/marenandoak.example.com.svg");
+    check("no badge issued for a seed entry (SVG value is reference only, no level claim)",
+      seedBadge.ok && seedBadge.text.includes(">reference only</text>") &&
+      seedBadge.text.includes("no badge issued") && !/L[1-4] verified/.test(seedBadge.text),
+      seedBadge.text.slice(0, 120));
+    const seedReverify = await call(reg.base, "POST", "/reverify/marenandoak.example.com");
+    check("reverify of a seed-only domain -> 404 (nothing to re-prove)",
+      seedReverify.status === 404 && seedReverify.json.reference_entries?.length === 1);
+
+    console.log("Seeding: a seed domain can still earn a real listing, separately");
+    const seller = track(await fakeBusiness("marenandoak.example.com"));
+    const earned = await call(reg.base, "POST", "/listings",
+      { domain: "marenandoak.example.com", base_url: seller.base });
+    check("submitting a seed domain earns a verified listing via the validator",
+      earned.status === 201 && earned.json.kind === "listing" && earned.json.status === "verified" &&
+      earned.json.badge?.domain === "marenandoak.example.com");
+    const refAfter = await call(reg.base, "GET", "/reference/maren-and-oak-seller");
+    const infoAfter = await call(reg.base, "GET", "/registry.json");
+    check("earned listing does not retro-verify the seed entry or invent an adopter",
+      refAfter.json.status === "reference" && refAfter.json.badge === null &&
+      infoAfter.json.counts.verified_listings === 1 &&
+      infoAfter.json.counts.reference_entries === 4 &&
+      infoAfter.json.counts.known_adopters === 0);
+    const earnedBadge = await call(reg.base, "GET", "/badge/marenandoak.example.com.svg");
+    check("badge SVG reflects the earned listing, not the seed entry",
+      earnedBadge.text.includes("L1 verified") && !earnedBadge.text.includes("reference only"));
+
+    console.log("Seeding: hostile or malformed seed data fails closed at startup");
+    const baseEntry = { id: "x-demo", kind: "example_business", display_name: "X",
+      domain: "x.example.com", description: "demo" };
+    const expectSeedThrow = (name, opts) => {
+      try {
+        const r = createRegistry({ registryDomain: "registry.test", keyPair: registryKeyPair, ...opts });
+        r.server.close();
+        check(name, false, "registry started");
+      } catch (err) {
+        check(name, /registry seed:/.test(err.message), err.message.slice(0, 110));
+      }
+    };
+    expectSeedThrow("seed claiming status=verified is rejected",
+      { seedEntries: [{ ...baseEntry, status: "verified" }] });
+    expectSeedThrow("seed claiming verified/adopter/real_business is rejected",
+      { seedEntries: [{ ...baseEntry, verified: true }] });
+    expectSeedThrow("seed carrying a badge or level field is rejected",
+      { seedEntries: [{ ...baseEntry, badge: { level: "L4" } }] });
+    expectSeedThrow("seed with a real (non-example) domain is rejected",
+      { seedEntries: [{ ...baseEntry, domain: "real-shop.com" }] });
+    expectSeedThrow("seed pointing at a live deployment URL is rejected",
+      { seedEntries: [{ ...baseEntry, local_base_url: "https://x.example.com" }] });
+    expectSeedThrow("duplicate seed ids are rejected",
+      { seedEntries: [baseEntry, { ...baseEntry, domain: "y.example.com" }] });
+    expectSeedThrow("explicit seed file that does not exist is rejected",
+      { seedFile: join(fixtureDir, "no-such-seed.json") });
+    expectSeedThrow("seedEntries + seedFile together are rejected",
+      { seedEntries: [baseEntry], seedFile: join(HERE, "seed.json") });
+
+    console.log("Seeding: injected entries and operator opt-out");
+    const injected = track(await startRegistry({ seedEntries: [baseEntry] }));
+    const injectedRef = await call(injected.base, "GET", "/reference");
+    check("injected seed entry is served as reference with honest meta",
+      injectedRef.json.count === 1 && injectedRef.json.entries[0].status === "reference" &&
+      injectedRef.json.meta.known_adopters === null && injectedRef.json.meta.seed_source === "injected");
+    const disabled = track(await startRegistry({ seedFile: null }));
+    const disabledRef = await call(disabled.base, "GET", "/reference");
+    const disabledInfo = await call(disabled.base, "GET", "/registry.json");
+    const disabledBadge = await call(disabled.base, "GET", "/badge/marenandoak.example.com.svg");
+    check("seedFile:null disables seeding (no entries, adopter count not stated)",
+      disabledRef.json.count === 0 && disabledInfo.json.counts.reference_entries === 0 &&
+      disabledInfo.json.counts.known_adopters === null &&
+      disabledInfo.json.seeding.seeding_enabled === false &&
+      disabledBadge.text.includes("not listed"));
+  } finally {
+    for (const close of closers.reverse()) await close().catch(() => {});
+  }
+}
+
+
 async function main() {
   // Reference business on a free port (probe, then hand the port over).
   const probe = createServer();
@@ -427,6 +591,7 @@ async function main() {
     check("badge SVG shows suspended", suspendedSvg.text.includes("suspended"));
 
     await hardeningTests();
+    await seedTests();
   } finally {
     registry.server.close();
     biz.kill();

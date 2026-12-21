@@ -13,7 +13,10 @@ This implements the registry design in
 [spec/DISCOVERY-AND-VERIFICATION.md](../spec/DISCOVERY-AND-VERIFICATION.md)
 §§2, 5, 8 and the registry rules in
 [spec/TRUST-AND-IDENTITY.md](../spec/TRUST-AND-IDENTITY.md) §3. Draft 0.1,
-zero adopters, prototype — see "Honest limits" below.
+**zero known adopters**, prototype — see "Honest limits" below. So the
+registry is not a blank page, it is seeded with the authors' own
+reference/demo implementations, labelled as exactly that and nothing more:
+see "Seeded reference entries" below.
 
 Zero dependencies: Node.js ≥ 18 builtins only.
 
@@ -32,7 +35,9 @@ curl 'localhost:8790/listings?capability=appointment.reserve&level=L3'
 curl localhost:8790/listings/business.example.com
 curl localhost:8790/badge/business.example.com.svg
 curl -X POST localhost:8790/reverify/business.example.com
-curl localhost:8790/registry.json     # registry identity + signing key
+curl localhost:8790/registry.json     # identity, signing key, honest counts
+curl localhost:8790/reference         # seeded reference/demo entries (not listings)
+curl 'localhost:8790/listings?status=reference&capability=product.order'
 ```
 
 Configuration (environment): `PORT`, `REGISTRY_DOMAIN`, `REGISTRY_KEY_ID`,
@@ -42,18 +47,25 @@ with `tools/rotate_key.mjs` — `/registry.json` publishes retiring+active),
 `REGISTRY_TTL_MS` (badge validity, default 90 days),
 `REGISTRY_ALLOW_LOCAL=1` (accept `http://127.0.0.1` `base_url` overrides —
 **local development and tests only**; a production registry must leave
-this off, see "Anti-spam" below).
+this off, see "Anti-spam" below),
+`REGISTRY_SEED_FILE` (seed file path; default is the bundled
+[`seed.json`](seed.json) beside `server.mjs`, `none` disables seeding).
+Programmatically, `createRegistry({ seedFile })` takes the same values
+(`null` disables) or `createRegistry({ seedEntries })` injects entries
+directly; both go through the same fail-closed validation.
 
 ## API
 
 | Endpoint | Behaviour |
 |----------|-----------|
 | `POST /listings` `{domain}` | Verify + list. `201` new, `200` re-verified existing, `422` unverifiable (not listed), `400` malformed, `413` body over 16 KiB, `429` rate-limited / verification busy |
-| `GET /listings?capability=&action_type=&level=&status=` | Search. Default `status=verified` only; `level` is cumulative (L2 matches L2–L4). Alphabetical by domain, always |
-| `GET /listings/:domain` | Full listing record, or `404` |
-| `GET /badge/:domain.svg` | Dynamic badge: `BAP L4 verified` / `lapsed` / `suspended` / `not listed` |
+| `GET /listings?capability=&action_type=&level=&status=` | Search listings. Default `status=verified` only; `status=all` is all *listings* (seeds never mixed in); `status=reference` searches seeded reference entries instead (a `level` filter matches none — they have no verified level); unknown status → `400`. `level` is cumulative (L2 matches L2–L4). Alphabetical, always. Response `meta` carries the honest counts |
+| `GET /listings/:domain` | Full listing record, or `404` (with a `reference_entries` hint if the domain exists only as a seed) |
+| `GET /reference` | Seeded reference/demo entries + counts meta. Never verified listings |
+| `GET /reference/:id` | One seeded entry, or `404` |
+| `GET /badge/:domain.svg` | Dynamic badge: `BAP L4 verified` / `lapsed` / `suspended` / `reference only` (seeded domain, no badge issued) / `not listed` |
 | `POST /reverify/:domain` | Re-run verification now; renews on pass, suspends on material failure; same rate limit + concurrency cap as submit (`429` changes no state) |
-| `GET /registry.json` | Registry domain, validator version, badge TTL, signing keys |
+| `GET /registry.json` | Registry domain, validator version, badge TTL, signing keys, `counts` (verified/lapsed/suspended/reference/known adopters), `seeding` and `submission` info |
 
 A listing record carries: domain, business names, discovery URL + hash,
 signing key IDs, `claimed_level` vs validator-achieved `level`,
@@ -62,10 +74,85 @@ version + passed/total + report hash + failing checks, `verified_at`,
 `expires_at`, derived `status`, the signed `badge` statement, and a
 `history` of listed / reverified / suspended events.
 
+## Seeded reference entries (honest seeding)
+
+An empty registry signals a dead ecosystem; a registry padded with fake
+"verified" listings would spend the exact trust the badge exists to
+certify. So [`seed.json`](seed.json) seeds the authors' own in-repo
+implementations as **reference entries** — discoverable, runnable, and
+explicitly *not* listings, adopters, or badge holders:
+
+| Entry id | Kind | What it is |
+|----------|------|------------|
+| `reference-northwind` | `reference_business` | Northwind Studio, the TypeScript reference implementation (`reference/typescript`) |
+| `maren-and-oak-seller` | `example_business` | Maren & Oak, the independent-seller example (`examples/independent-seller`) |
+| `northwind-appointments` | `reference_business` | Northwind Studio appointments-profile server (`examples/appointments`); shares the fictional name/example domain with `reference-northwind` — a separate implementation, neither is listed |
+| `hosted-gateway` | `gateway` | The multi-tenant hosted gateway prototype (`gateway`); infrastructure, not a business, so no domain/capabilities of its own, and its demo tenants are fictional |
+
+The separation is structural, not a label someone can forget:
+
+- Seeds live **outside the listings map**, keyed by entry `id`. Every entry
+  is served with `status: "reference"`, `verified: false`,
+  `adopter: false`, `real_business: false`, and `level` / `badge` /
+  `verified_at` / `expires_at` / `badge_url` / `listing_url` all `null`.
+  Local validator results (these implementations pass at L4 when run
+  locally, per their READMEs) are recorded as a prose
+  `local_conformance_note`, never encoded as a registry level.
+- They appear **only** under `GET /reference[/:id]` and
+  `GET /listings?status=reference`. Default search, `status=verified` and
+  `status=all` exclude them; capability/level search over listings never
+  returns them; `GET /listings/<seed-domain>` is `404 not_listed` with a
+  hint pointing at the reference entry; the badge SVG for a seed-only
+  domain says `reference only` in grey, with no level — **no badge is
+  issued for a seed entry, ever**.
+- Counts stay honest everywhere (`/registry.json`, search `meta`,
+  `/reference` `meta`): `verified_listings` / `lapsed_listings` /
+  `suspended_listings` are live listing states, `reference_entries` counts
+  seeds, and `known_adopters: 0` with `known_adopters_as_of` is a **dated
+  statement from the seed file**, never derived by counting listings or
+  seeds. Submitting an example domain locally and earning a listing does
+  not change it, and does not retro-verify the seed entry. When a first
+  real adopter exists, update the count *and* its date in `seed.json`
+  (or disable seeding) — a stale zero would be its own kind of lie.
+- The loader is **fail-closed**: a seed entry claiming
+  `status: "verified"`, `verified`/`adopter`/`real_business: true`, any
+  `badge`/`level`/verification field, a real (non-`*.example.com`) domain,
+  or a non-localhost URL is rejected at startup, as are duplicate ids and
+  a missing explicitly-configured seed file. Seeding cannot become a back
+  door around verification. `REGISTRY_SEED_FILE=none` (or
+  `createRegistry({ seedFile: null })`) turns seeding off entirely; then
+  `known_adopters` is `null` (not stated) rather than a borrowed claim.
+
+### Submission path (how a real business gets listed)
+
+Seeding is **not** a submission path: businesses must not be added to
+`seed.json` by pull request — that file lists only the protocol authors'
+in-repo reference/demo implementations. A real business earns a listing
+the same way regardless of seeding:
+
+1. Implement BAP (the [Core Profile](../spec/CORE-PROFILE.md) is the
+   weekend-sized subset), or onboard to a hosted gateway, and serve a
+   signed discovery document at
+   `https://<your-domain>/.well-known/business-agent.json` whose
+   `business.domain` is your domain.
+2. Self-test with the public validator:
+   `node conformance/validate.mjs https://<your-domain> --require L1`
+   (the registry runs the same validator; the level you get is the level
+   it achieves, never your self-declared `conformance_level`).
+3. Submit: `curl -X POST <registry>/listings -d '{"domain":"<your-domain>"}'`
+   — `201` with the listing and signed badge on pass, `422` with the
+   reason and no listing on failure.
+4. Re-prove before the badge expires (`POST /reverify/<your-domain>`, or
+   resubmit); past expiry the listing lapses out of verified search, and a
+   material re-test failure suspends it with the reason on record.
+
+The same path is machine-readable in `/registry.json` under `submission`.
+
 ## Design
 
 **Verified-only listings.** There is no way to be listed without a live
-endpoint passing the validator from the registry's vantage point. An
+endpoint passing the validator from the registry's vantage point (seeded
+reference entries are not listings — see above). An
 unverifiable submission is rejected with the reason
 (`identity.domain_mismatch`, `discovery_signature_invalid`,
 `conformance_failed`, `discovery_unreachable`) and leaves no listing.
@@ -156,3 +243,9 @@ protocol surface. The registry says so in its own `/registry.json`.
 - Capability endpoint paths are mapped onto the submitted origin (the same
   rule the validator uses), so a discovery document cannot redirect the
   registry's fetches to arbitrary hosts.
+- **Seeds are authors' examples, not evidence of adoption.** Their
+  `local_conformance_note`s repeat the implementations' own local
+  validator results; this registry has not verified a live deployment of
+  any of them, their example domains are not hosted businesses to transact
+  with, and `known_adopters` is only as current as its `as_of` date in
+  `seed.json` — it is maintained by hand, not measured.
