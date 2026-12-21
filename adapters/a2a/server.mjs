@@ -53,8 +53,9 @@
 // send it is not user consent, and user_confirmed is a guardrail, not
 // proof of consent.
 //
-// Verification: the adapter verifies the business's Ed25519 signatures on
-// discovery, quote, and receipt against the discovery signing keys, and
+// Verification: the adapter verifies the business's signatures
+// (Ed25519/ES256/RS256, CANONICALIZATION §2.1) on discovery, quote,
+// and receipt against the discovery signing keys, and
 // recomputes the quote commitment_hash (spec/CANONICALIZATION.md), before
 // surfacing them as artifacts. A quote/receipt that fails verification
 // fails the task rather than being passed through as trustworthy.
@@ -85,7 +86,8 @@
 //                      Default "bap-a2a-adapter-1".
 //   BAP_TIMEOUT_MS     (optional) Per-request BAP timeout. Default 15000.
 import { createServer } from "node:http";
-import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, timingSafeEqual, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign, timingSafeEqual } from "node:crypto";
+import { verifyDocument } from "../../identity/verify.mjs";
 
 const ADAPTER_NAME = "business-agent-protocol-a2a-adapter";
 const ADAPTER_VERSION = "0.1.0";
@@ -174,30 +176,17 @@ function signedReceiptAction(action, receiptId, idempotencyKey, approver, reason
 }
 
 /**
- * Verify a business-signed BAP document against discovery signing keys.
- * Live documents (discovery, quote) require an `active` signer; archival
- * documents (receipt) accept retiring/retired, and revoked only when
- * signed before revocation. Mirrors the SDK verifier policy.
+ * Verify a business-signed BAP document against discovery signing keys,
+ * via the shared strict verifier (identity/verify.mjs,
+ * CANONICALIZATION §2.1: Ed25519/ES256/RS256, algorithm bound to the
+ * published key, strict unpadded base64url, exactly one key with the
+ * signature's key_id). Live documents (discovery, quote) require an
+ * `active` signer; archival documents (receipt, cancellation) accept
+ * retiring/retired within valid_until, and revoked only when signed
+ * before revocation. Mirrors the SDK verifier policy.
  */
 function verifyBusinessDoc(doc, signingKeys, { archival = false } = {}) {
-  const sig = doc?.signature;
-  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
-  const candidates = (Array.isArray(signingKeys) ? signingKeys : []).filter((k) => k?.key_id === sig.key_id && k?.algorithm === "Ed25519");
-  if (candidates.length !== 1) return false;
-  const key = candidates[0];
-  const status = key.status ?? "active";
-  if (archival) {
-    if (status === "pending") return false;
-    if (status === "revoked" && !(sig.signed_at && key.revoked_at && sig.signed_at < key.revoked_at)) return false;
-    if ((status === "retiring" || status === "retired") && key.valid_until && sig.signed_at > key.valid_until) return false;
-  } else if (status !== "active") return false;
-  try {
-    const { signature: _sig, ...unsigned } = doc;
-    const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.public_key }, format: "jwk" });
-    return verify(null, Buffer.from(canonical(unsigned), "utf8"), publicKey, Buffer.from(sig.value, "base64url"));
-  } catch {
-    return false;
-  }
+  return verifyDocument(doc, signingKeys, { archival });
 }
 
 function commitmentHashOf(quote) {
