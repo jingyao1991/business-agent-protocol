@@ -14,7 +14,8 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-from .ed25519 import Ed25519KeyPair, b64url_decode, b64url_encode, ed25519_verify
+from .ed25519 import Ed25519KeyPair, b64url_encode, ed25519_verify
+from .signing import decode_base64url_strict, es256_verify, rs256_verify
 
 __all__ = [
     "canonicalize",
@@ -26,6 +27,7 @@ __all__ = [
     "hashes_equal",
     "sign_document",
     "verify_document",
+    "verify_with_signing_key",
 ]
 
 
@@ -164,23 +166,66 @@ def sign_document(doc: Mapping[str, Any], keypair: Ed25519KeyPair, key_id: str) 
     return {**unsigned, "signature": signature}
 
 
-def verify_document(doc: Mapping[str, Any], public_key: "str | bytes") -> bool:
-    """Verify ``doc``'s Ed25519 signature against a raw public key.
+def verify_document(
+    doc: Mapping[str, Any],
+    public_key: "str | bytes",
+    algorithm: "str | None" = None,
+) -> bool:
+    """Verify ``doc``'s signature against a published ``public_key``.
 
-    ``public_key`` is the base64url-encoded raw 32-byte key as published
-    in a discovery document's ``signing_keys`` (or the raw bytes).
-    Returns False on any mismatch or malformed input; never raises for
-    a merely-invalid signature.
+    Supports Ed25519 (raw 32-byte key), ES256 and RS256 (DER SPKI key;
+    spec/CANONICALIZATION.md section 2.1). The algorithm is taken from
+    ``signature.algorithm``; pass ``algorithm`` (the algorithm the key
+    was published with) to require an exact match, or use
+    :func:`verify_with_signing_key`. ``public_key`` is the strict
+    unpadded base64url value from a discovery ``signing_keys`` entry
+    (or, for Ed25519 only, the raw bytes). Returns False on any
+    mismatch or malformed input; never raises for a merely-invalid
+    signature.
     """
     sig = doc.get("signature") if isinstance(doc, Mapping) else None
     if not isinstance(sig, Mapping):
         return False
-    if sig.get("algorithm") != "Ed25519" or not isinstance(sig.get("value"), str):
+    sig_algorithm = sig.get("algorithm")
+    if sig_algorithm not in ("Ed25519", "ES256", "RS256"):
+        return False
+    if algorithm is not None and algorithm != sig_algorithm:
+        return False
+    if not isinstance(sig.get("value"), str):
         return False
     try:
-        raw_key = b64url_decode(public_key) if isinstance(public_key, str) else bytes(public_key)
-        raw_sig = b64url_decode(sig["value"])
+        raw_sig = decode_base64url_strict(sig["value"])
+        if isinstance(public_key, str):
+            raw_key = decode_base64url_strict(public_key)
+        elif sig_algorithm == "Ed25519":
+            raw_key = bytes(public_key)
+        else:
+            return False  # ES256/RS256 keys are published as base64url SPKI
         unsigned = {k: v for k, v in doc.items() if k != "signature"}
-        return ed25519_verify(raw_sig, canonicalize(unsigned), raw_key)
+        message = canonicalize(unsigned)
+        if sig_algorithm == "Ed25519":
+            return len(raw_key) == 32 and len(raw_sig) == 64 and ed25519_verify(
+                raw_sig, message, raw_key
+            )
+        if sig_algorithm == "ES256":
+            return es256_verify(raw_sig, message, raw_key)
+        return rs256_verify(raw_sig, message, raw_key)
     except (ValueError, TypeError):
         return False
+
+
+def verify_with_signing_key(doc: Mapping[str, Any], key: Mapping[str, Any]) -> bool:
+    """Verify against a published ``signing_keys`` entry.
+
+    The entry's ``key_id`` and ``algorithm`` must both match the
+    document's signature, so the key is used exactly as published.
+    """
+    sig = doc.get("signature") if isinstance(doc, Mapping) else None
+    if not isinstance(sig, Mapping) or not isinstance(key, Mapping):
+        return False
+    if sig.get("key_id") != key.get("key_id"):
+        return False
+    public_key = key.get("public_key")
+    if not isinstance(public_key, str):
+        return False
+    return verify_document(doc, public_key, algorithm=key.get("algorithm"))
