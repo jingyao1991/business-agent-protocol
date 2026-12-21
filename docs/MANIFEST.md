@@ -42,9 +42,22 @@ binding; hints never change capability semantics, consent, or pricing.
 
 Examples: [Maren & Oak](../examples/manifest/maren-and-oak.manifest.json)
 (independent retail seller, matching
-[examples/independent-seller](../examples/independent-seller/README.md)) and
+[examples/independent-seller](../examples/independent-seller/README.md)),
 [Northwind appointments](../examples/manifest/northwind-appointments.manifest.json)
-(matching [profiles/appointments](../profiles/appointments/README.md)).
+(matching [profiles/appointments](../profiles/appointments/README.md)), and
+[BrightNest Cleaning](../examples/pilot-partner/manifest.json) — a fictional
+design-partner pilot whose manifest drives a runnable server end to end
+([examples/pilot-partner](../examples/pilot-partner/README.md), simulated
+in CI; friction log in [docs/pilot/SIMULATION-LOG.md](pilot/SIMULATION-LOG.md)).
+
+Discovery-level declarations are manifest fields too: `graceful_gaps`,
+`scopes_supported`, `conversation_policy`, and `extensions_supported` pass
+through to compiled `business-agent.json` (the validator requires the
+first three at L1). They are never fabricated: absent stays absent, except
+`scopes_supported`, which the compiler derives from capability `scopes`
+when the manifest omits it. `pricing.fixed_amount` (with
+`pricing.model: "fixed"`) is authorable and hash-bound, mirroring
+[schemas/capability.schema.json](../schemas/capability.schema.json).
 
 ## Rules the compiler enforces
 
@@ -107,6 +120,18 @@ with the active key (canonicalization:
 [spec/CANONICALIZATION.md](../spec/CANONICALIZATION.md)) before publishing,
 or supply a pre-computed `discovery_signature`. The compiler never holds
 private keys.
+
+First key, for a partner who has none yet:
+
+```bash
+node tools/keygen.mjs --key-id acme-2026-01 \
+  --out ~/.bap-keys/acme.json --manifest manifest.json
+```
+
+That writes the key file (mode 0600, refuses to overwrite) and inserts
+the public half into the manifest's `signing_keys`. Keep the key file
+out of the repo / in a secret manager; rotate later with
+`tools/rotate_key.mjs` (see [docs/KEY-CUSTODY.md](KEY-CUSTODY.md)).
 
 ## Caveats, honestly
 

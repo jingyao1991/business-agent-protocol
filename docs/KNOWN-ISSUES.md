@@ -1,0 +1,86 @@
+# Known Issues — Business Agent Protocol (Draft 0.1)
+
+Published: 2026-12-20. Status: Draft 0.1, **zero adopters, zero
+unaffiliated independent implementations**, payments simulated. This is the honest
+list of what is known to be broken, missing, or unproven, ranked by
+consequence. It is the public companion to
+[spec/ROBUSTNESS.md](../spec/ROBUSTNESS.md) (maturity ratings and
+hardening gates A–D) — if this list and any marketing copy disagree,
+this list wins.
+
+How to read: **P0** = can lose user money, break consent, or destroy
+trust; blocks the gate named. **P1** = breaks interoperability or
+adoption at scale. **P2** = important, follows first design partners.
+"Gate" is the earliest hardening gate (ROBUSTNESS §4) the issue
+blocks: A = broad announcement, B = design partners (sandbox),
+C = live money / real users, D = 1.0.
+
+## P0 — blockers
+
+| # | Issue | Impact / evidence | Gate |
+|---|---|---|---|
+| 1 | **No independent implementation or external review.** Every interoperability proof is same-author: reference server, examples, gateway, SDKs, validator, and adapters were written against the same reading of the spec. | Ambiguities an independent implementer would hit are by definition undiscovered. This is the binding constraint on every gate. | A (announce as draft seeking reviewers, or close first), B |
+| 2 | **Payments are simulated.** No real payment rail has moved money; authorization is bound to `commitment_hash` + cap in a mock provider only. Cap enforcement at capture time, holds expiring, partial capture, 3-D Secure, chargeback mapping: unmodeled where money and protocol state diverge. AP2/Poppy payment-format alignment is pending upstream. | Nothing here may be described as payment-ready. | C |
+| 3 | **No real user has approved a real commitment.** Approval UX is specified (mandatory rendering set, dark-pattern prohibitions, rendering record) but no reference approval surface has had usability or accessibility review by qualified reviewers; mandates/delegated approval have no legal review. | Consent quality is asserted, not evidenced. | C |
+| 4 | **Identity authority is specified, not live.** Self-asserted keys are the default profile. Loop 13 (2026-12-20) built live CIMD/Web Bot Auth resolution (`identity/resolver.mjs`: SSRF guard + validated-IP pinning, cache, continuity pins/stale fallback, RFC 9421 verify; 34/34 faked-DNS/transport tests) + snapshot refresh bridge for the synchronous reference/gateway check. Still unproven against any real CIMD/WBA document; adapters/SDKs sign self-asserted and are refused by authority-required businesses; no OAuth-PKCE/sign-in. | A business cannot yet verify *which platform* approved beyond key possession + self-assertion. | B |
+| 5 | **`signed_at` is unauthenticated.** It sits inside the removed `signature` object, so anyone can rewrite it without invalidating the signature (CANONICALIZATION §2). Freshness/revocation must be judged from the signed body timestamp; moving `signed_at` into the signed body is a queued 0.2 breaking change. | Implementers who trust `signed_at` alone get revocation/freshness wrong. | B (documented mitigation), fixed in 0.2 |
+| 6 | **Public-tree hygiene undecided.** Announce drafts, design-partner outreach material, and unsubmitted upstream proposals live in the public tree; domain control of the protocol namespace is not evidenced in-repo. Deletion does not unpublish. | Decision (accept / history-rewrite / fresh repo) required before announcement or outreach. Nobody has been contacted. | A |
+| 7 | **Registry is prototype-grade.** Validator-earned levels and signed expiring badges exist, but attestation tiers T2/T3 (legal identity, licensing) are unimplemented, and re-verification books/cancels real transactions because no test-mode mandate is implemented yet. A badge means "passed these checks on this date", never "safe to transact". | False-confidence risk if badge copy outruns checks. | C |
+
+## P1 — interoperability / adoption
+
+| # | Issue | Impact / evidence | Gate |
+|---|---|---|---|
+| 8 | **ES256/RS256 verification is uneven.** Defined and vectored 2026-12-20 (CANONICALIZATION §2.1; `conformance/vectors/signatures.json`): TS SDK signs+verifies, Python SDK verifies, conformance validator verifies. Loop 13 wired the shared strict verifier (`identity/verify.mjs`, 73/73) into registry, gateway, MCP and A2A adapters — ES256/RS256 discovery now lists and transacts there. Residual: reference/example servers and PAP adapter still verify Ed25519 only; agent/principal keys are Ed25519-only by schema in 0.1. | ES256/RS256 businesses are first-class in registry/gateway/MCP/A2A; reference/PAP paths remain Ed25519-only. | B |
+| 9 | **Duplicate JSON keys are not rejected at parse time.** Canonical form is defined on the parsed value; both reference parsers keep the last duplicate (pinned by a vector in `conformance/vectors/canonical.json`). A counterparty emitting duplicates can make two receivers see different documents if their parsers differ. | Receivers should reject duplicates; currently specified as SHOULD, not enforced. | B |
+| 10 | **Live bindings partially proven, no real host.** Loop 11 (2026-12-20): Poppy live guest surface serves poppy.json/conversations/tasks, upstream offline validator 8/0/0/6 on live-generated doc, 79/79 local checks; no HTTPS deployment, live validator, sign-in, or real PAP agent. MCP streamable-HTTP server 57/57 protocol tests + stdio 35/35; official SDK client unavailable offline, no real-host/OAuth run. A2A: SDK interop, not conformance suite. UCP: stub. | Claim only the dated, scoped evidence; never "certified". | B |
+| 11 | **Version negotiation unexercised.** `protocol_version` is emitted and unsupported values refused, but no 0.1↔0.2 skew drill has run; `protocol_version` becomes required in the next minor. Unknown-field-in-signed-object behavior must never become "ignore and approve unrendered terms". | First breaking change will discover the gaps unless drilled deliberately. | B |
+| 13 | **Privacy is a design intention, not a verified property.** Pseudonymous IDs, declared `data_required`, purpose/retention exist; correlation analysis, retention enforcement, existence-oracle and log-leakage tests, and GDPR/CCPA role assignment (legal) are incomplete. | Do not claim privacy properties beyond data minimization by design. | C |
+| 14 | **Abuse economics asserted, not flooded.** Rate limits/state caps exist in prototypes; quote/hold flooding, Sybil agents, approval-fatigue, and per-IP limits behind proxies lack an abuse suite. | A business could be forced to disable BAP by cheap request spam. | C |
+
+## P2 — follow first design partners
+
+| # | Issue | Notes |
+|---|---|---|
+| 16 | Multi-party actions (split payment, sub-receipts) specified, implemented nowhere. | Explicitly defer or harden before 1.0; shipping early multiplies every P0 by N participants. Gate D. |
+| 17 | Reserved lifecycle event types (`quote.expiring`, `receipt.shipped`, …) are schema-defined but not emitted; implementations emit a subset. | Emit only when real transitions exist; untested types drift. |
+| 18 | Governance is single-maintainer; no patent policy in force; liability matrix unreviewed by counsel. | Blocking for 1.0 claims, not for draft discussion. Gate D. |
+| 19 | Voice/non-visual approval rules unreviewed; transport binding (methods, size limits, TLS, redirects) is convention + implementation agreement, not a normative binding document. | Needed before non-HTTP or voice surfaces claim conformance. |
+| 20 | CHANGELOG/tagged release do not exist yet; deprecation policy has never been exercised. | First tagged release + one exercised deprecation before 1.0. Gate D. |
+
+## Recently resolved (kept for the record)
+
+- **2026-12-20 — Error-code registry published** (was issue #12):
+  `spec/error-registry.json` (197 codes) + normative
+  `spec/ERROR-REGISTRY.md` + CI checker
+  (`tools/check_error_registry.mjs`, 23/23) scanning code+spec for
+  unregistered/category-mismatched codes. `dispute` added as a ninth
+  error category to conform the pre-existing
+  `bap.dispute.evidence_incomplete` wire code. Alias clusters remain
+  registered as-emitted, ranked in ERROR-REGISTRY §8.
+
+- **2026-12-20 — ES256/RS256 implemented + vectored** (was Gate A
+  blocker): encodings defined (SPKI public keys, JOSE raw ES256
+  signatures, RSA ≥ 2048 bits, strict unpadded base64url),
+  conditional schema length patterns, TS SDK sign+verify, Python SDK
+  verify, validator verify, 17 signature vectors. Residual gap is
+  issue #8 above.
+- **2026-12-20 — Canonicalization vector suite published** (was Gate
+  A blocker): `conformance/vectors/canonical.json`, 73 cases
+  (56 valid / 17 reject) passing in TS SDK + reference + Python SDK.
+  Residual gap: issue #9.
+- **2026-12-20 — Validator canonicalizer vector-checked** (was issue
+  #15): `conformance/canonical-vectors.mjs` now checks all 73 cases
+  against four implementations (TS SDK, reference, Python SDK, and the
+  validator's own canonicalizer, exported for the runner; CLI entry
+  guarded so import does not start a run). 73/73.
+- **2026-12-20 — This known-issue list published** (was Gate A
+  blocker). The companion Gate A item, a security-review pass over
+  the threat model vs code, is **not** claimed as done.
+
+## What "resolved" means here
+
+An issue leaves this list only with dated evidence (test, drill,
+external implementation/review, legal review) named in the commit
+that removes it — never by rewording. New issues found by reviewers
+are added ranked, with the gate they block.

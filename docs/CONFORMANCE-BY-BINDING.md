@@ -67,8 +67,7 @@ Research: [research/pap-deep-dive.md](../research/pap-deep-dive.md)
   / serving host (compiler-enforced)
 - [x] 🟡 Session carriage specified: BAP calls ride `Poppy-Session`
   JWT + OAuth token; guest = session only; scopes gate account access,
-  never per-commitment approval (spec text in adapter; no live PAP
-  session implementation in this repo)
+  never per-commitment approval (loop 11: guest session verification implemented in `adapters/pap/server.mjs`, ES256 delegated-key + CIMD jwks_uri; sign-in/OAuth not implemented)
 - [x] 🟡 Operations-extension mapping (refuse-with-terms → approve →
   retry) documented in `adapters/pap/mapping.md`
 - [x] ✅ **Upstream kit validator executed (offline)** 2026-12-20
@@ -116,16 +115,18 @@ Research: [research/pap-deep-dive.md](../research/pap-deep-dive.md)
   Post-fix, the generated document satisfied every statically
   checkable discovery rule we could read — and then passed the
   executed offline validator above.
-- [ ] ⬜ **Live seller vs advertised Poppy surface** — the local seller
-  (`examples/independent-seller/`) serves only BAP routes
-  (`/.well-known/business-agent.json`, `/bap/*`); it does not serve
-  `/.well-known/poppy.json`, an OAuth issuer or protected-resource
-  metadata, conversations, tasks/feedback, browser-session, OpenAPI,
-  or a remote MCP endpoint, and does not verify PAP Session JWTs. A
-  live kit run against it today would fail foundation/interface
-  milestones on absence, not shape. Do not publish the generated
-  `poppy.json` for a deployment until the endpoints it advertises
-  exist (claim rule §8).
+- [x] 🟡 **Live Poppy surface (loop 11, 2026-12-20)** —
+  `adapters/pap/server.mjs` wraps a BAP business: serves live-generated
+  `/.well-known/poppy.json` (verified signed BAP discovery, BAP
+  cross-advertised), conversations/messages/events/handoff/cancel,
+  Direct Conversations, tasks/feedback, operations v3 mapping
+  (revision = commitment_hash, terms embed signed quote, never
+  auto-approve), honest guest auth (`auth.disabled`, OAuth metadata
+  501, bearer rejected). 79/79 local checks with real ES256
+  Poppy-Session JWTs vs throwaway CIMD. Upstream offline validator on
+  live-generated document: 8/0/0/6 exit 0 (commit `1eef4ec`). Not
+  done: HTTPS deployment + live validator, sign-in/OAuth scopes,
+  browser-join, real PAP agent. Never "Poppy certified".
 - [ ] ⬜ Sign-in / handoff / Direct Conversations checked against a
   real PAP personal agent — manual-only even in the upstream kit
 - [ ] ⬜ PAP 1.1 alignment (draft, not for implementers at research
@@ -180,12 +181,29 @@ Adapter: [adapters/mcp/](../adapters/mcp/README.md)
 - [x] ✅ Lifecycle as MCP tools (`bap_discover`,
   `bap_list_capabilities`, `bap_quote`, `bap_approve`, `bap_execute`,
   `bap_receipt`, `bap_status`, `bap_cancel`) over stdio JSON-RPC
-  (`node adapters/mcp/test.mjs`, 27/27)
+  (`node adapters/mcp/test.mjs`, 35/35)
 - [x] ✅ Manifest compiler emits MCP `tools/list` shape with approval
   semantics in descriptions/`_meta`
 - [x] ✅ Refused approvals without commitment hash / user confirmation
-- [ ] ⬜ Remote (HTTP) MCP transport + OAuth resource binding as PAP
-  profiles it; current adapter is local stdio
+- [x] 🟡 Remote (Streamable HTTP) MCP transport
+  (`adapters/mcp/http-server.mjs`, zero-dependency, same tools/logic
+  as stdio): `POST /mcp` initialize/tools/list/tools/call, protocol
+  negotiation 2025-03-26/2025-06-18, `Mcp-Session-Id` sessions
+  (400 missing / 404 unknown-expired / DELETE terminates), honest
+  `GET /mcp` 405 (no server-initiated SSE), Origin/Host
+  DNS-rebinding guard, loopback bind by default, optional static
+  `MCP_AUTH_TOKEN` bearer. Protocol-level test
+  `node adapters/mcp/http-test.mjs` 57/57 vs the reference business,
+  incl. execute-without-approval and approve-without-hash/confirmation
+  failing over HTTP (never auto-approve survives the binding).
+  Limits: the official `@modelcontextprotocol/sdk` client was not
+  available offline (not in npm cache/node_modules; no network
+  install), so no SDK/host interop claim yet (§7.4); no JSON-RPC
+  batching; 2024-11-05 not offered on this transport; sessions are
+  in-memory and process-global state means one process serves one
+  trusted host/tenant, not multi-tenant isolation.
+- [ ] ⬜ OAuth resource binding as PAP profiles it (static bearer token
+  only today; no protected-resource metadata or per-user tokens)
 - [ ] ⬜ MCP 2026-07-28 stateless-core / extensions-framework audit
   against the live spec — see [WATCHLIST.md](WATCHLIST.md)
 
