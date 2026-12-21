@@ -1,1 +1,55 @@
-{"description":"Zero-dependency TypeScript SDK for the Business Agent Protocol: discovery, typed capabilities, signed quotes, hash-bound approval, idempotent execution, signed receipts.","engines":{"node":">=22.6"},"exports":{".":{"default":"./src/index.ts","types":"./src/index.ts"}},"files":["src","README.md"],"keywords":["business-agent-protocol","personal-agent","agent-protocol","quote-approve-execute-receipt"],"license":"Apache-2.0","main":"./src/index.ts","name":"@business-agent-protocol/sdk","scripts":{"test":"node test/sdk.test.ts"},"type":"module","types":"./src/index.ts","version":"0.1.0"}
+{
+  "name": "@business-agent-protocol/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript SDK for the Business Agent Protocol: discovery, typed capabilities, signed quotes, hash-bound approval, idempotent execution, signed receipts.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "business-agent-protocol",
+    "personal-agent",
+    "agent-protocol",
+    "quote-approve-execute-receipt"
+  ],
+  "homepage": "https://github.com/jingyao1991/business-agent-protocol/tree/main/sdk/typescript",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jingyao1991/business-agent-protocol.git",
+    "directory": "sdk/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/jingyao1991/business-agent-protocol/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/rewrite-dist-extensions.mjs",
+    "test": "node test/sdk.test.ts",
+    "test:dist": "npm run build && node test/dist-smoke.mjs",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run build && npm run test:dist"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}
