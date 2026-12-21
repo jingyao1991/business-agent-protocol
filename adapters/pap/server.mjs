@@ -1,0 +1,1981 @@
+#!/usr/bin/env node
+// Business Agent Protocol (BAP) -> Personal Agent Protocol (PAP / "Poppy")
+// live surface.
+//
+// Zero dependencies: Node.js builtins only (node:http, node:crypto,
+// node:dns, fetch). Requires Node >= 18.
+//
+//   node ../../examples/independent-seller/server.mjs   # BAP seller :8791
+//   BAP_BASE_URL=http://127.0.0.1:8791 node server.mjs  # Poppy surface :8797
+//
+// Bridges ONE BAP business (BAP_BASE_URL: the independent-seller example,
+// the reference business, or any conforming BAP endpoint) to Poppy 1.0
+// personal agents, as specified in adapters/pap/README.md + mapping.md:
+//
+//   GET  /.well-known/poppy.json          generated live from the business's
+//                                         signed BAP discovery + capabilities;
+//                                         BAP cross-advertised via the
+//                                         domain-namespaced extension
+//                                         businessagentprotocol.org/bap
+//   GET  /.well-known/business-agent.json proxied signed BAP discovery, so
+//                                         the cross-advertisement resolves
+//                                         on this host too
+//   GET  /bap/capabilities, /bap/openapi.json
+//                                         proxied BAP documents (the OpenAPI
+//                                         API poppy.json advertises)
+//   GET  /.well-known/oauth-protected-resource
+//                                         issuerless guest declaration:
+//                                         authorization_servers is empty
+//   GET  /.well-known/oauth-authorization-server
+//                                         501, honestly: there is no OAuth
+//                                         issuer and no sign-in (see below)
+//   POST /poppy/conversations             start a conversation (Poppy 8.3)
+//   POST /poppy/conversations/:id/messages
+//   GET  /poppy/conversations/:id/events  cursor/wait reads + SSE (8.5/8.6)
+//   POST /poppy/conversations/:id/handoff[/cancel]   (8.9)
+//   POST /poppy/conversations/:id/close              (8.12)
+//   GET  /poppy/tasks                     excluded tasks + feedback (9)
+//   POST /poppy/feedback                  task feedback reports (9.3)
+//   GET  /health                          unauthenticated liveness only
+//
+// Conversation mapping (the point of the adapter): Poppy is the session /
+// conversation layer with no commitment semantics; BAP supplies them.
+// A personal agent sends structured intent in message.data.bap (message
+// `data` keys are company-defined in Poppy 8.4):
+//
+//   {bap:{action:"search", parameters}}            -> BAP search results
+//   {bap:{action:"quote", capability_id, parameters}}
+//                                                  -> signed, binding BAP
+//     quote; the company reply carries the commitment_hash + a summary
+//     rendered from the quote, and — when the request declares the
+//     operations extension ("operations";v="3") — an operations-extension
+//     operation whose revision IS the commitment hash and whose terms
+//     embed the full signed quote. Nothing is charged.
+//   {bap:{action:"approve", user_confirmed:true, commitment_hash,
+//     approver, scope, payment_authorization, idempotency_key}}
+//     and/or extensions.operations.approval {operation_id, revision,
+//     approver:"user"}                             -> BAP approve
+//     (single-use, hash-bound) then idempotent execute; the company reply
+//     carries the signed receipt. NEVER auto-approve: no user_confirmed,
+//     a wrong hash/revision, an agent (not user) operations approval, or
+//     a missing payment authorization all refuse and execute nothing.
+//     The adapter never fabricates a payment authorization.
+//   {bap:{action:"cancel", user_confirmed:true}}   -> BAP cancel (signed
+//     cancellation receipt) after execution; before execution it just
+//     abandons the quote hold.
+//   free text                                      -> BAP support action
+//     when the business offers one. Conversation text NEVER approves,
+//     executes, or expands consent, whatever it says.
+//
+// Auth stance — honest guest only: this surface has NO OAuth issuer and
+// offers NO sign-in. poppy.json declares auth.disabled:true with no
+// issuer, protected-resource metadata lists no authorization servers, and
+// the authorization-server metadata path answers 501 instead of fake
+// metadata. Requests are signed-out Poppy sessions: the Poppy-Session
+// JWT (ES256, delegated key, CIMD client identity — Poppy 5.2/5.3) is
+// verified before any session claim is used (conversation ownership is
+// the verified client_id + pairwise sub). A bearer access token is
+// rejected: there is no issuer that could have minted a valid one.
+// Account access / sign-in remains future work for a deployment that
+// runs a real issuer; scopes would gate account access only, never
+// per-commitment approval.
+//
+// Advertised URLs: poppy.json endpoints must be HTTPS on
+// organization.domain (Poppy 3/3.1), and that domain must be the BAP
+// business's domain (identity anchor, README §3). By default the
+// document therefore advertises https://<bap-domain>/poppy/... even when
+// this process is reached over loopback HTTP in development; the routes
+// are the same paths. In production, terminate TLS for that domain in
+// front of this process (or set POPPY_PUBLIC_URL to that HTTPS origin —
+// a different host is refused, never silently re-anchored).
+//
+// State is in-memory only (conversations, request-ID dedupe, feedback):
+// a restart forgets conversations. BAP quotes/receipts live at the
+// business and survive; a personal agent can start a new conversation
+// and reference a receipt_id. Payments are whatever the BAP business
+// does — simulated in every example in this repo; no live rails here.
+//
+// Environment / flags (flags win):
+//   BAP_BASE_URL       Base URL of the BAP business.
+//                      Default http://127.0.0.1:8791 (independent seller).
+//                      Non-loopback bases must use https, and discovery
+//                      endpoints must be same-origin with the base;
+//                      auth is never sent cross-origin.
+//                      Flag: --bap-base-url <url>
+//   HOST               Listen host. Default 127.0.0.1 (loopback only).
+//                      Flag: --host <host>
+//   PORT               Listen port. Default 8797. Flag: --port <n>
+//   POPPY_PUBLIC_URL   Public HTTPS origin advertised in poppy.json.
+//                      Default https://<bap business domain>.
+//                      Flag: --public-url <url>
+//   BAP_BEARER_TOKEN   Optional Authorization: Bearer <token> on BAP
+//                      requests, sent only to the configured BAP origin.
+//                      Never logged.
+//   BAP_AGENT_KEY_ID   key_id for the approval signing key.
+//                      Default "bap-pap-adapter-1".
+//   BAP_TIMEOUT_MS     Per-request BAP timeout. Default 15000.
+//   POPPY_ALLOW_INSECURE_SESSION_ISSUER
+//                      DEV/TEST ONLY. "1" allows Poppy-Session issuers
+//                      (CIMD client_id / jwks_uri) on http and/or
+//                      loopback/private hosts, so tests can mint real
+//                      session JWTs against a local identity document.
+//                      Never set in production: session verification
+//                      would trust identity documents from the local
+//                      network. Warned about at startup.
+import { createServer } from "node:http";
+import {
+  constants as cryptoConstants,
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  randomUUID,
+  sign,
+  verify,
+} from "node:crypto";
+import { lookup } from "node:dns/promises";
+
+const ADAPTER_NAME = "business-agent-protocol-pap-adapter";
+const ADAPTER_VERSION = "0.1.0";
+const POPPY_VERSION = "1.0";
+const BAP_EXTENSION = "businessagentprotocol.org/bap";
+
+function flagValue(name) {
+  const i = process.argv.indexOf(name);
+  return i !== -1 ? process.argv[i + 1] : undefined;
+}
+
+if (process.argv.includes("--help") || process.argv.includes("-h")) {
+  console.log(
+    "Usage: BAP_BASE_URL=http://127.0.0.1:8791 node server.mjs [--bap-base-url <url>] " +
+      "[--host <host>] [--port <n>] [--public-url <https-url>]\n" +
+      "Serves the Poppy 1.0 guest surface (poppy.json, conversations, tasks, feedback) " +
+      "for one BAP business. See adapters/pap/README.md section 9.",
+  );
+  process.exit(0);
+}
+
+const HOST = flagValue("--host") ?? process.env.HOST?.trim() ?? "127.0.0.1";
+const PORT = Number(flagValue("--port") ?? process.env.PORT ?? 8797);
+const BASE_URL = (flagValue("--bap-base-url") ?? process.env.BAP_BASE_URL ?? "http://127.0.0.1:8791").replace(/\/$/, "");
+const PUBLIC_URL = (flagValue("--public-url") ?? process.env.POPPY_PUBLIC_URL ?? "").replace(/\/$/, "");
+const BEARER_TOKEN = process.env.BAP_BEARER_TOKEN?.trim() || "";
+const TIMEOUT_MS = Number(process.env.BAP_TIMEOUT_MS ?? 15000);
+const ALLOW_INSECURE_ISSUER = process.env.POPPY_ALLOW_INSECURE_SESSION_ISSUER === "1";
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_CONVERSATIONS = 1000;
+const MAX_EVENTS_PER_CONVERSATION = 500;
+const MAX_REQUEST_IDS = 5000;
+const MAX_FEEDBACK = 1000;
+const SESSION_IAT_WINDOW_SECONDS = 300;
+
+// --- Adapter agent signing key (approval signatures) -----------------------
+// Ephemeral per process, like the A2A/MCP adapters. Production deployments
+// should use a persistent platform key resolvable from the agent platform's
+// own discovery document (spec/TRUST-AND-IDENTITY.md).
+const agentKeyId = process.env.BAP_AGENT_KEY_ID ?? "bap-pap-adapter-1";
+const { privateKey: agentPrivateKey, publicKey: agentPublicKey } = generateKeyPairSync("ed25519");
+const agentPublicKeyB64Url = agentPublicKey.export({ format: "jwk" }).x;
+
+// --- Canonical JSON + signature/hash verification --------------------------
+// spec/CANONICALIZATION.md: sorted keys recursively, no whitespace, safe
+// integers only, no lone surrogates. Same strict rules as the SDKs and the
+// A2A adapter.
+
+function canonical(value) {
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new Error("non-integer or unsafe number in signed/hashed object");
+    return String(value);
+  }
+  if (typeof value === "string") {
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = value.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error("lone surrogate in signed/hashed object");
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) throw new Error("lone surrogate in signed/hashed object");
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (typeof value === "object") {
+    const entries = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return "{" + entries.map(([k, v]) => canonical(k) + ":" + canonical(v)).join(",") + "}";
+  }
+  throw new Error("value is not canonicalizable JSON");
+}
+
+function signDoc(doc) {
+  const { signature: _prior, ...unsigned } = doc;
+  const value = sign(null, Buffer.from(canonical(unsigned), "utf8"), agentPrivateKey).toString("base64url");
+  return {
+    ...unsigned,
+    signature: { algorithm: "Ed25519", key_id: agentKeyId, value, signed_at: new Date().toISOString() },
+  };
+}
+
+const agentSigningKey = () => ({
+  key_id: agentKeyId, algorithm: "Ed25519", public_key: agentPublicKeyB64Url, status: "active",
+});
+const moneyEqual = (a, b) =>
+  Boolean(a && b && a.amount_minor === b.amount_minor && a.currency === b.currency);
+const paymentPurposeForQuote = (quote) =>
+  quote?.parameters?.payment_plan === "deposit" || quote?.payment?.timing === "deposit_then_balance"
+    ? "deposit"
+    : "full_payment";
+
+/** Signed cancel/dispute ownership body (same adapter key + approver). */
+function signedReceiptAction(action, receiptId, idempotencyKey, approver, reason) {
+  return signDoc({
+    receipt_id: receiptId,
+    idempotency_key: idempotencyKey,
+    action,
+    requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+    nonce: `nonce-${randomUUID()}`,
+    requested_at: new Date().toISOString(),
+    ...(reason ? { reason } : {}),
+    extensions: {
+      "org.businessagentprotocol.reference": { agent_signing_key: agentSigningKey() },
+    },
+  });
+}
+
+/**
+ * Verify a business-signed BAP document against discovery signing keys.
+ * Live documents (discovery, quote) require an `active` signer; archival
+ * documents (receipt) accept retiring/retired, and revoked only when
+ * signed before revocation. Mirrors the SDK verifier policy / A2A adapter.
+ */
+function verifyBusinessDoc(doc, signingKeys, { archival = false } = {}) {
+  const sig = doc?.signature;
+  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
+  const candidates = (Array.isArray(signingKeys) ? signingKeys : []).filter((k) => k?.key_id === sig.key_id && k?.algorithm === "Ed25519");
+  if (candidates.length !== 1) return false;
+  const key = candidates[0];
+  const status = key.status ?? "active";
+  if (archival) {
+    if (status === "pending") return false;
+    if (status === "revoked" && !(sig.signed_at && key.revoked_at && sig.signed_at < key.revoked_at)) return false;
+    if ((status === "retiring" || status === "retired") && key.valid_until && sig.signed_at > key.valid_until) return false;
+  } else if (status !== "active") return false;
+  try {
+    const { signature: _sig, ...unsigned } = doc;
+    const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.public_key }, format: "jwk" });
+    return verify(null, Buffer.from(canonical(unsigned), "utf8"), publicKey, Buffer.from(sig.value, "base64url"));
+  } catch {
+    return false;
+  }
+}
+
+function commitmentHashOf(quote) {
+  const { signature: _sig, commitment_hash: _hash, ...unsigned } = quote;
+  return createHash("sha256").update(canonical(unsigned), "utf8").digest("hex");
+}
+
+// --- BAP HTTP bridge (same containment rules as the A2A adapter) -----------
+
+class BapError extends Error {
+  constructor(message, body) {
+    super(message);
+    this.body = body; // schema-shaped BAP error object, when the business sent one
+  }
+}
+
+/** Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1. */
+function isLoopbackHost(hostname) {
+  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
+function isPrivateIp(ip) {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return (
+      a === 0 || a === 10 || a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    );
+  }
+  const lower = ip.toLowerCase();
+  return lower === "::1" || lower.startsWith("fe8") || lower.startsWith("fe9") ||
+    lower.startsWith("fea") || lower.startsWith("feb") ||
+    lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("::ffff:127.") ||
+    lower.startsWith("::ffff:10.") || lower.startsWith("::ffff:192.168.");
+}
+
+function requireBaseUrl() {
+  let base;
+  try {
+    base = new URL(BASE_URL);
+  } catch {
+    throw new BapError(`BAP_BASE_URL is not a valid URL: ${BASE_URL}`);
+  }
+  if (base.protocol !== "http:" && base.protocol !== "https:") {
+    throw new BapError(`BAP_BASE_URL must use http or https, not ${base.protocol}`);
+  }
+  if (base.username || base.password) {
+    throw new BapError("BAP_BASE_URL must not contain credentials; use BAP_BEARER_TOKEN instead.");
+  }
+  if (!isLoopbackHost(base.hostname) && base.protocol !== "https:") {
+    throw new BapError(
+      `BAP_BASE_URL must use https for a non-loopback business (got ${base.origin}); ` +
+        "http is only accepted for loopback development bases.",
+    );
+  }
+  return base;
+}
+
+/**
+ * Resolve a discovery endpoint URL against the configured base, with
+ * endpoint-origin containment: a (signed) discovery document must not be
+ * able to redirect this adapter — or its BAP bearer token — to another
+ * origin. Loopback dev exception: only pathname+query is taken and the
+ * request is rewritten onto the configured base origin; the named
+ * canonical host is never contacted. (Identical to the A2A adapter.)
+ */
+function resolveEndpoint(endpointUrl) {
+  const base = requireBaseUrl();
+  if (typeof endpointUrl !== "string" || endpointUrl.length === 0) {
+    throw new BapError("Discovery endpoint is missing or not a string.");
+  }
+  let endpoint;
+  try {
+    endpoint = new URL(endpointUrl, base);
+  } catch {
+    throw new BapError(`Discovery endpoint is not a valid URL: ${endpointUrl}`);
+  }
+  if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
+    throw new BapError(`Refusing discovery endpoint with non-http(s) scheme: ${endpointUrl}`);
+  }
+  if (endpoint.username || endpoint.password) {
+    throw new BapError(`Refusing credentialed discovery endpoint: ${endpoint.origin}`);
+  }
+  endpoint.hash = "";
+  if (isLoopbackHost(base.hostname)) {
+    const path = endpoint.pathname.replace(/\/$/, "") || "/";
+    return new URL(path + endpoint.search, base.origin).toString().replace(/\/$/, "");
+  }
+  if (endpoint.protocol !== "https:") {
+    throw new BapError(`Refusing non-https discovery endpoint for a non-loopback business: ${endpointUrl}`);
+  }
+  if (endpoint.origin !== base.origin) {
+    throw new BapError(
+      `Refusing cross-origin discovery endpoint ${endpoint.origin}: endpoints must be same-origin with BAP_BASE_URL (${base.origin}).`,
+    );
+  }
+  return endpoint.toString().replace(/\/$/, "");
+}
+
+async function bapRequest(method, url, body) {
+  // Defense in depth: every BAP request (and therefore the bearer token)
+  // goes to the configured base origin only. Redirects are refused rather
+  // than followed, so a 3xx cannot bounce the token to another origin.
+  const base = requireBaseUrl();
+  const target = new URL(url);
+  if (target.origin !== base.origin) {
+    throw new BapError(`Refusing cross-origin BAP request to ${target.origin}; only ${base.origin} is allowed and auth is never sent cross-origin.`);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      signal: controller.signal,
+      redirect: "error",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        ...(BEARER_TOKEN ? { authorization: `Bearer ${BEARER_TOKEN}` } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (err) {
+    const reason = err?.name === "AbortError" ? `timed out after ${TIMEOUT_MS}ms` : err?.message ?? String(err);
+    throw new BapError(`BAP request failed: ${method} ${url} — ${reason}`);
+  } finally {
+    clearTimeout(timer);
+  }
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new BapError(`BAP business returned non-JSON (HTTP ${res.status}) for ${method} ${url}: ${text.slice(0, 200)}`);
+  }
+  if (!res.ok) {
+    throw new BapError(json?.message ?? `BAP business returned HTTP ${res.status} for ${method} ${url}`, json);
+  }
+  return json;
+}
+
+// Discovery + capabilities, cached briefly: poppy.json is generated from
+// them, and every conversation needs the action endpoints + signing keys.
+let businessCache = null; // {at, discovery, capabilities, capabilitiesUrl, actionsUrl}
+const CACHE_MS = 30_000;
+
+async function business() {
+  if (businessCache && Date.now() - businessCache.at < CACHE_MS) return businessCache;
+  const base = requireBaseUrl();
+  const discovery = await bapRequest("GET", `${base.origin}${base.pathname.replace(/\/$/, "")}/.well-known/business-agent.json`);
+  if (!verifyBusinessDoc(discovery, discovery.signing_keys)) {
+    throw new BapError("Discovery document signature does not verify against its published signing keys; refusing to bridge an unverifiable business.");
+  }
+  const eps = discovery?.endpoints ?? {};
+  if (!eps.capabilities || !eps.actions) {
+    throw new BapError("Discovery document does not declare endpoints.capabilities and endpoints.actions.");
+  }
+  const capabilitiesUrl = resolveEndpoint(eps.capabilities);
+  const actionsUrl = resolveEndpoint(eps.actions);
+  const capsDoc = await bapRequest("GET", capabilitiesUrl);
+  const capabilities = Array.isArray(capsDoc?.capabilities) ? capsDoc.capabilities : [];
+  businessCache = { at: Date.now(), discovery, capabilities, capabilitiesUrl, actionsUrl };
+  return businessCache;
+}
+
+/**
+ * Public HTTPS origin advertised in poppy.json. Defaults to the BAP
+ * business's own domain (the identity anchor). An explicit
+ * POPPY_PUBLIC_URL must be https on that same host: a Poppy surface on a
+ * different domain than the BAP discovery document would be a different
+ * (untrusted) business, so it is refused rather than re-anchored.
+ */
+function publicBase(discovery) {
+  const domain = discovery?.business?.domain;
+  if (typeof domain !== "string" || !domain.includes(".")) {
+    throw new BapError("BAP discovery business.domain is missing or not a dotted domain; cannot anchor a poppy.json identity.");
+  }
+  if (!PUBLIC_URL) return `https://${domain.toLowerCase()}`;
+  let url;
+  try {
+    url = new URL(PUBLIC_URL);
+  } catch {
+    throw new BapError(`POPPY_PUBLIC_URL is not a valid URL: ${PUBLIC_URL}`);
+  }
+  if (url.protocol !== "https:") {
+    throw new BapError(`POPPY_PUBLIC_URL must use https (Poppy endpoints are HTTPS URLs); got ${url.origin}.`);
+  }
+  if (url.hostname.toLowerCase() !== domain.toLowerCase()) {
+    throw new BapError(
+      `POPPY_PUBLIC_URL host ${url.hostname} does not match the BAP business domain ${domain}; ` +
+        "poppy.json organization.domain, the BAP discovery domain, and the serving host must all match.",
+    );
+  }
+  return url.origin;
+}
+
+// --- poppy.json generation ---------------------------------------------------
+// Shape follows the upstream kit poppy schema (PAP 1.0): agent.protocols
+// entries are {type, endpoint, description}, apis entries carry a
+// description, extensions are lists of {version: string, ...} entries.
+// Only interfaces this process (or the BAP business behind it) actually
+// serves are advertised: no MCP API, no browser-session endpoint, no
+// OAuth issuer — advertising endpoints that do not exist would be a
+// false conformance claim.
+
+function poppyDocument({ discovery, capabilities }) {
+  const base = publicBase(discovery);
+  const biz = discovery.business ?? {};
+  const displayName = biz.display_name ?? biz.legal_name ?? biz.domain;
+  const eps = discovery.endpoints ?? {};
+  const capIds = capabilities.map((c) => c.capability_id).filter(Boolean);
+  const titles = capabilities.map((c) => c.title).filter(Boolean);
+  return {
+    protocol_version: POPPY_VERSION,
+    organization: { name: displayName, domain: biz.domain.toLowerCase() },
+    // Guest / signed-out only: no issuer, no sign-in. auth.disabled is
+    // the explicit declaration; protected-resource metadata agrees
+    // (authorization_servers: []).
+    auth: { disabled: true },
+    agent: {
+      protocols: [{
+        type: "poppy",
+        endpoint: `${base}/poppy/conversations`,
+        description:
+          `${displayName} business agent (AI): ${titles.join("; ") || capIds.join(", ")}. ` +
+          "Structured BAP intent goes in message.data.bap; binding quotes need hash-bound user approval before anything executes.",
+        access: "session",
+      }],
+    },
+    apis: eps.openapi
+      ? [{
+          type: "openapi",
+          url: eps.openapi,
+          description: `${displayName} structured actions (BAP capabilities) as OpenAPI`,
+        }]
+      : [],
+    tasks: { endpoint: `${base}/poppy/tasks` },
+    extensions: {
+      operations: [{ version: "3" }],
+      [BAP_EXTENSION]: [{
+        version: "1",
+        endpoint: `${base}/.well-known/business-agent.json`,
+        bap_versions: discovery.protocol_versions ?? [discovery.bap_version ?? "0.1"],
+        discovery_url: `${base}/.well-known/business-agent.json`,
+        endpoints: {
+          ...(eps.capabilities ? { capabilities: eps.capabilities } : {}),
+          ...(eps.actions ? { actions: eps.actions } : {}),
+        },
+        capabilities: capIds,
+        supported_action_types: discovery.supported_action_types ?? [],
+        ...(discovery.vertical_profiles ? { vertical_profiles: discovery.vertical_profiles } : {}),
+        conformance_level: discovery.conformance_level ?? null,
+        approval: { binding: "commitment_hash", operations_mapping: true },
+        session: {
+          guest_allowed: true,
+          sign_in: "none",
+          oauth_scopes: [],
+          pap_session_required: true,
+        },
+      }],
+    },
+  };
+}
+
+// --- Poppy-Session verification (Poppy 5.2 / 5.3, CIMD 4.1) ---------------
+// Verified before any claim is used: conversation ownership is the
+// verified (client_id, sub) pair. Unverified claims are never used to
+// attribute a request or look up state.
+
+class PoppyError extends Error {
+  constructor(status, error, errorDescription, extra = {}) {
+    super(errorDescription ?? error);
+    this.status = status;
+    this.error = error;
+    this.errorDescription = errorDescription;
+    this.extra = extra;
+  }
+}
+
+const invalidSession = (why) => new PoppyError(400, "invalid_session", why);
+
+function parseJwt(token, what) {
+  if (typeof token !== "string") throw invalidSession(`${what} is missing.`);
+  const parts = token.split(".");
+  if (parts.length !== 3) throw invalidSession(`${what} is not a compact JWT.`);
+  let header, claims;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  } catch {
+    throw invalidSession(`${what} header/payload is not base64url JSON.`);
+  }
+  if (!header || typeof header !== "object" || !claims || typeof claims !== "object") {
+    throw invalidSession(`${what} header/payload must be JSON objects.`);
+  }
+  return { header, claims, signingInput: `${parts[0]}.${parts[1]}`, signature: Buffer.from(parts[2], "base64url") };
+}
+
+function verifyJose(alg, jwk, signingInput, signature) {
+  let key;
+  try {
+    key = createPublicKey({ key: jwk, format: "jwk" });
+  } catch {
+    return false;
+  }
+  const data = Buffer.from(signingInput, "utf8");
+  try {
+    if (alg === "ES256") {
+      if (jwk.kty !== "EC" || jwk.crv !== "P-256") return false;
+      return verify("sha256", data, { key, dsaEncoding: "ieee-p1363" }, signature);
+    }
+    if (alg === "PS384") {
+      if (jwk.kty !== "RSA") return false;
+      return verify("sha384", data, {
+        key,
+        padding: cryptoConstants.RSA_PKCS1_PSS_PADDING,
+        saltLength: 48,
+        mgf1Hash: "sha384",
+      }, signature);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function ecThumbprint(jwk) {
+  // RFC 7638 for EC keys: required members in lexicographic order.
+  const canonicalJwk = JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y });
+  return createHash("sha256").update(canonicalJwk, "utf8").digest("base64url");
+}
+
+/**
+ * Fetch a personal agent's CIMD metadata / JWKS with SSRF containment:
+ * https only, no redirects, size/time caps, and (unless the dev flag is
+ * set) no loopback/private/link-local destinations. DNS is checked
+ * before connecting; a rebinding race between check and connect remains
+ * possible in principle and is a documented limit of this zero-dep
+ * implementation — the fetched document still has to name itself
+ * (client_id) and produce keys that verify the delegation signature.
+ */
+async function fetchIdentityJson(urlString, what) {
+  let url;
+  try {
+    url = new URL(urlString);
+  } catch {
+    throw invalidSession(`${what} is not a valid URL.`);
+  }
+  if (url.username || url.password) throw invalidSession(`${what} must not contain credentials.`);
+  const loopback = isLoopbackHost(url.hostname);
+  if (url.protocol !== "https:" && !(ALLOW_INSECURE_ISSUER && url.protocol === "http:" && loopback)) {
+    throw invalidSession(`${what} must be an https URL.`);
+  }
+  if (!ALLOW_INSECURE_ISSUER) {
+    if (loopback || isPrivateIp(url.hostname.replace(/^\[|\]$/g, ""))) {
+      throw invalidSession(`${what} points at a non-public address.`);
+    }
+    let addresses;
+    try {
+      addresses = await lookup(url.hostname, { all: true });
+    } catch {
+      throw invalidSession(`Cannot resolve ${what} host.`);
+    }
+    if (!addresses.length || addresses.some((a) => isPrivateIp(a.address))) {
+      throw invalidSession(`${what} resolves to a non-public address.`);
+    }
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  let res;
+  try {
+    res = await fetch(url, { signal: controller.signal, redirect: "error", headers: { accept: "application/json" } });
+  } catch {
+    throw invalidSession(`Cannot fetch ${what}.`);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) throw invalidSession(`${what} fetch returned HTTP ${res.status}.`);
+  const text = await res.text();
+  if (text.length > 256 * 1024) throw invalidSession(`${what} is too large.`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw invalidSession(`${what} is not JSON.`);
+  }
+}
+
+const identityCache = new Map(); // iss -> {at, keys: Map kid -> jwk}
+const IDENTITY_CACHE_MS = 5 * 60_000;
+
+async function issuerKeys(iss) {
+  const cached = identityCache.get(iss);
+  if (cached && Date.now() - cached.at < IDENTITY_CACHE_MS) return cached.keys;
+  const metadata = await fetchIdentityJson(iss, "client metadata document (iss)");
+  if (metadata?.client_id !== iss) {
+    throw invalidSession("Client metadata client_id does not equal the session iss.");
+  }
+  const jwksUri = metadata?.jwks_uri;
+  if (typeof jwksUri !== "string") throw invalidSession("Client metadata has no jwks_uri.");
+  let jwksUrl, issUrl;
+  try {
+    jwksUrl = new URL(jwksUri);
+    issUrl = new URL(iss);
+  } catch {
+    throw invalidSession("jwks_uri is not a valid URL.");
+  }
+  if (jwksUrl.hostname.toLowerCase() !== issUrl.hostname.toLowerCase()) {
+    throw invalidSession("jwks_uri must be on the same domain as client_id.");
+  }
+  const jwks = await fetchIdentityJson(jwksUri, "jwks_uri");
+  const keys = new Map();
+  for (const key of Array.isArray(jwks?.keys) ? jwks.keys : []) {
+    if (key && typeof key.kid === "string" && !("d" in key)) keys.set(key.kid, key);
+  }
+  if (!keys.size) throw invalidSession("jwks_uri publishes no usable public keys.");
+  identityCache.set(iss, { at: Date.now(), keys });
+  return keys;
+}
+
+const seenSessionJtis = new Map(); // iss\njti -> expiresAtMs
+
+function checkJtiReplay(iss, jti) {
+  const now = Date.now();
+  for (const [k, exp] of seenSessionJtis) if (exp < now) seenSessionJtis.delete(k);
+  const key = `${iss}\n${jti}`;
+  if (seenSessionJtis.has(key)) throw invalidSession("Session JWT jti was already used (replay).");
+  if (seenSessionJtis.size >= 10000) {
+    // Bounded: drop oldest insertions rather than grow without limit.
+    for (const k of seenSessionJtis.keys()) {
+      seenSessionJtis.delete(k);
+      if (seenSessionJtis.size < 9000) break;
+    }
+  }
+  seenSessionJtis.set(key, now + (SESSION_IAT_WINDOW_SECONDS * 2 + 60) * 1000);
+}
+
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+
+/**
+ * Verify the Poppy-Session header + Poppy-Version for one request.
+ * Returns {clientId, sub, sid, agentId} from verified claims only.
+ * `audience` is the company identifier: https://<organization.domain>
+ * (issuerless, Poppy 3.2).
+ */
+async function verifySession(req, url, audience) {
+  if (req.headers.authorization !== undefined) {
+    // Guest-only surface: no issuer exists that could have minted a
+    // valid access token, so any bearer token is invalid here. This is
+    // an OAuth token error (401 + challenge), not invalid_session.
+    throw new PoppyError(
+      401,
+      "invalid_token",
+      "This Poppy surface is guest/signed-out only and has no OAuth issuer; do not send an access token.",
+    );
+  }
+  const token = req.headers["poppy-session"];
+  if (typeof token !== "string" || !token) {
+    throw invalidSession("Poppy-Session header is required on conversation, tasks, and feedback requests.");
+  }
+  const version = req.headers["poppy-version"];
+  if (typeof version !== "string" || !/^1\.\d+$/.test(version.trim())) {
+    throw new PoppyError(400, "version_unsupported",
+      `Poppy-Version must declare a 1.x version this company serves (it serves ${POPPY_VERSION}).`);
+  }
+  const session = parseJwt(token.trim(), "Poppy-Session");
+  const { header, claims } = session;
+  if (header.typ !== "poppy-session+jwt" || header.alg !== "ES256" || typeof header.kid !== "string" ||
+      typeof header.poppy_dlg !== "string") {
+    throw invalidSession("Session JWT must be ES256, typ poppy-session+jwt, with kid and a poppy_dlg delegation.");
+  }
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  for (const field of ["iss", "aud", "sid", "sub", "htm", "htu", "jti"]) {
+    if (typeof claims[field] !== "string" || !claims[field]) throw invalidSession(`Session JWT is missing ${field}.`);
+  }
+  if (!Number.isInteger(claims.iat)) throw invalidSession("Session JWT iat must be integer Unix seconds.");
+  if (Math.abs(nowSeconds - claims.iat) > SESSION_IAT_WINDOW_SECONDS) {
+    throw invalidSession("Session JWT iat is outside the acceptance window.");
+  }
+  if (claims.aud !== audience) throw invalidSession("Session JWT aud is not this company's identifier.");
+  if (!ID_PATTERN.test(claims.sid)) throw invalidSession("Session JWT sid has invalid characters.");
+  if (claims.sub.length > 256) throw invalidSession("Session JWT sub is too long.");
+  if (claims.agent_id !== undefined && (typeof claims.agent_id !== "string" || claims.agent_id.length > 256)) {
+    throw invalidSession("Session JWT agent_id is invalid.");
+  }
+  if (claims.ath !== undefined) {
+    throw invalidSession("Session JWT carries ath but the request has no access token (guest surface).");
+  }
+  if (claims.htm !== req.method) throw invalidSession("Session JWT htm does not match the request method.");
+  // htu candidates: the advertised public origin (TLS-proxy deployment)
+  // and the origin this process actually received the request on
+  // (loopback development). Both name this deployment; nothing else does.
+  const scheme = req.socket?.encrypted ? "https" : "http";
+  const candidates = new Set([`${scheme}://${req.headers.host ?? ""}${url.pathname}`]);
+  try {
+    const { discovery } = await business();
+    candidates.add(`${publicBase(discovery)}${url.pathname}`);
+  } catch {
+    // Business unreachable: audience check already ran; htu can still be
+    // checked against the received origin, and the BAP call will fail
+    // honestly downstream.
+  }
+  if (!candidates.has(claims.htu)) throw invalidSession("Session JWT htu does not match the request URL.");
+
+  // Delegation: signed by a key from the issuer's jwks_uri, naming the
+  // delegated key that signed this session JWT (Poppy 5.2).
+  const delegation = parseJwt(header.poppy_dlg, "poppy_dlg delegation");
+  const dHeader = delegation.header;
+  const dClaims = delegation.claims;
+  if (dHeader.typ !== "poppy-delegation+jwt" || !["ES256", "PS384"].includes(dHeader.alg) ||
+      typeof dHeader.kid !== "string") {
+    throw invalidSession("Delegation must be ES256/PS384, typ poppy-delegation+jwt, with kid.");
+  }
+  if (dClaims.iss !== claims.iss) throw invalidSession("Delegation iss does not match session iss.");
+  const delegatedJwk = dClaims.cnf?.jwk;
+  if (!delegatedJwk || delegatedJwk.kty !== "EC" || delegatedJwk.crv !== "P-256" ||
+      typeof delegatedJwk.x !== "string" || typeof delegatedJwk.y !== "string" || "d" in delegatedJwk) {
+    throw invalidSession("Delegation cnf.jwk must be a public EC P-256 key.");
+  }
+  if (!Number.isInteger(dClaims.iat) || !Number.isInteger(dClaims.exp) ||
+      dClaims.exp <= nowSeconds || dClaims.exp - dClaims.iat > 24 * 3600 || dClaims.iat > nowSeconds + SESSION_IAT_WINDOW_SECONDS) {
+    throw invalidSession("Delegation iat/exp are invalid or it has expired.");
+  }
+  if (typeof dClaims.jti !== "string" || !dClaims.jti) throw invalidSession("Delegation is missing jti.");
+  const keys = await issuerKeys(claims.iss);
+  const issuerKey = keys.get(dHeader.kid);
+  if (!issuerKey) throw invalidSession("Delegation kid is not in the issuer's jwks_uri.");
+  if (!verifyJose(dHeader.alg, issuerKey, delegation.signingInput, delegation.signature)) {
+    throw invalidSession("Delegation signature does not verify.");
+  }
+  if (header.kid !== ecThumbprint(delegatedJwk)) {
+    throw invalidSession("Session JWT kid is not the delegated key's thumbprint.");
+  }
+  if (!verifyJose("ES256", delegatedJwk, session.signingInput, session.signature)) {
+    throw invalidSession("Session JWT signature does not verify.");
+  }
+  checkJtiReplay(claims.iss, claims.jti);
+  return { clientId: claims.iss, sub: claims.sub, sid: claims.sid, agentId: claims.agent_id ?? null };
+}
+
+/** Declared Poppy-Extensions: Map name -> version string. Unparseable = none (3.4). */
+function declaredExtensions(req) {
+  const header = req.headers["poppy-extensions"];
+  const declared = new Map();
+  if (typeof header !== "string") return declared;
+  // RFC 9651 List of Strings with a v parameter:
+  //   "operations";v="3", "links";v="1"
+  for (const match of header.matchAll(/"([^"\\]+)"\s*;\s*v="([^"\\]*)"/g)) {
+    declared.set(match[1], match[2]);
+  }
+  return declared;
+}
+
+// --- Conversations -----------------------------------------------------------
+
+const conversations = new Map(); // id -> conversation record
+const requestIds = new Map(); // owner\nrequestId -> {path, bodyHash, status, conversationId}
+const feedbackReports = []; // {task, description, at} — bounded, in-memory only
+
+const newId = (prefix) => `${prefix}${randomBytes(12).toString("base64url")}`;
+const ownerKeyOf = (session) => `${session.clientId}\n${session.sub}`;
+
+function newConversation(owner, { parentId = null } = {}) {
+  if (conversations.size >= MAX_CONVERSATIONS) {
+    // Evict oldest closed conversations first; never evict an open one.
+    for (const [id, conv] of conversations) {
+      if (conversations.size < MAX_CONVERSATIONS) break;
+      if (conv.closed) conversations.delete(id);
+    }
+    if (conversations.size >= MAX_CONVERSATIONS) {
+      throw new PoppyError(429, "rate_limited", "Too many open conversations; close one and retry.", { retryAfter: 30 });
+    }
+  }
+  const conv = {
+    id: newId("cnv_"),
+    owner,
+    parentId,
+    openDirectId: null,
+    events: [],
+    working: false,
+    handoff: "none",
+    responder: "agent",
+    closed: false,
+    context: {},
+    quote: null,
+    operationId: null,
+    approval: null,
+    approver: null,
+    receipt: null,
+    cancellation: null,
+    quoteAbandoned: false,
+    listeners: new Set(), // SSE response objects
+    createdAt: new Date().toISOString(),
+  };
+  conversations.set(conv.id, conv);
+  return conv;
+}
+
+function appendEvent(conv, event) {
+  const full = { id: newId("evt_"), created_at: new Date().toISOString(), ...event };
+  conv.events.push(full);
+  if (conv.events.length > MAX_EVENTS_PER_CONVERSATION) {
+    conv.events.splice(0, conv.events.length - MAX_EVENTS_PER_CONVERSATION);
+  }
+  for (const res of conv.listeners) {
+    try {
+      res.write(`id: ${full.id}\ndata: ${JSON.stringify(full)}\n\n`);
+    } catch {
+      conv.listeners.delete(res);
+    }
+  }
+  return full;
+}
+
+function appendStateEvent(conv) {
+  return appendEvent(conv, {
+    type: "state",
+    handoff: conv.handoff,
+    responder: conv.responder,
+    closed: conv.closed,
+  });
+}
+
+function appendCompanyMessage(conv, requestId, message) {
+  return appendEvent(conv, {
+    type: "message",
+    message: {
+      id: newId("msg_"),
+      role: "company",
+      author: { type: "agent" },
+      ...(requestId ? { as_of_request: requestId } : {}),
+      ...message,
+    },
+  });
+}
+
+function eventsResponse(conv, cursor) {
+  let start = 0;
+  if (cursor !== undefined && cursor !== null && cursor !== "") {
+    const idx = conv.events.findIndex((e) => e.id === cursor);
+    if (idx === -1) {
+      throw new PoppyError(400, "invalid_cursor", "Cursor is unknown or does not belong to this conversation.");
+    }
+    start = idx + 1;
+  }
+  const events = conv.events.slice(start);
+  return {
+    conversation_id: conv.id,
+    events,
+    cursor: events.length ? events[events.length - 1].id : (cursor || null),
+    has_more: false,
+    working: conv.working,
+    handoff: conv.handoff,
+    responder: conv.responder,
+    closed: conv.closed,
+  };
+}
+
+function parseWait(url) {
+  const raw = url.searchParams.get("wait");
+  if (raw === null) return null;
+  if (!/^\d+$/.test(raw)) {
+    throw new PoppyError(400, "invalid_request", "wait must be a whole number of seconds.");
+  }
+  return Math.min(Number(raw), 30); // cap, never reject for being large (8.5)
+}
+
+async function readEvents(conv, url) {
+  const wait = parseWait(url);
+  const cursor = url.searchParams.get("cursor");
+  let response = eventsResponse(conv, cursor);
+  if (wait && response.events.length === 0 && !conv.closed) {
+    const deadline = Date.now() + wait * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      response = eventsResponse(conv, cursor);
+      if (response.events.length || !conv.working) break;
+    }
+  }
+  return response;
+}
+
+function validateMessage(message, { required = true } = {}) {
+  if (message === undefined) {
+    if (required) throw new PoppyError(400, "invalid_request", "message is required.");
+    return null;
+  }
+  if (!message || typeof message !== "object" || Array.isArray(message)) {
+    throw new PoppyError(400, "invalid_request", "message must be an object.");
+  }
+  const authorType = message.author?.type;
+  if (!["agent", "human"].includes(authorType)) {
+    throw new PoppyError(400, "invalid_request", 'message.author.type must be "agent" or "human".');
+  }
+  if (authorType === "human" && (message.as_of_request !== undefined || message.as_of_cursor !== undefined)) {
+    throw new PoppyError(400, "invalid_request", "A human-authored message must not carry as_of_request/as_of_cursor.");
+  }
+  if (message.text !== undefined && typeof message.text !== "string") {
+    throw new PoppyError(400, "invalid_request", "message.text must be a string.");
+  }
+  if (message.data !== undefined && (!message.data || typeof message.data !== "object" || Array.isArray(message.data))) {
+    throw new PoppyError(400, "invalid_request", "message.data must be a JSON object.");
+  }
+  if (message.context !== undefined && (!message.context || typeof message.context !== "object" || Array.isArray(message.context))) {
+    throw new PoppyError(400, "invalid_request", "message.context must be a JSON object.");
+  }
+  if (message.extensions !== undefined &&
+      (!message.extensions || typeof message.extensions !== "object" || Array.isArray(message.extensions))) {
+    throw new PoppyError(400, "invalid_request", "message.extensions must be a JSON object.");
+  }
+  if (message.text === undefined && message.data === undefined &&
+      message.context === undefined && message.extensions === undefined) {
+    throw new PoppyError(400, "invalid_request", "A message must have at least one of text, data, context, or extensions.");
+  }
+  return message;
+}
+
+function validateRequestId(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new PoppyError(400, "invalid_request", "Request body must be a JSON object with an id.");
+  }
+  if (typeof body.id !== "string" || !ID_PATTERN.test(body.id)) {
+    throw new PoppyError(400, "invalid_request", "Request id is required and must be 1-256 URL-safe characters.");
+  }
+  return body.id;
+}
+
+/**
+ * Request-ID dedupe (8.3): same owner + id + path + body returns the
+ * original response without acting again; same id with a different path
+ * or body is request_id_conflict. Query parameters are not part of the
+ * path, so a retry may change cursor/wait.
+ */
+function dedupeLookup(owner, requestId, path, body) {
+  const key = `${owner}\n${requestId}`;
+  const bodyHash = createHash("sha256").update(canonical(body), "utf8").digest("hex");
+  const existing = requestIds.get(key);
+  if (existing) {
+    if (existing.path !== path || existing.bodyHash !== bodyHash) {
+      throw new PoppyError(409, "request_id_conflict",
+        "This request id was already accepted with a different path or body.");
+    }
+    return existing;
+  }
+  return { key, bodyHash, fresh: true };
+}
+
+function dedupeStore(lookupResult, path, status, conversationId) {
+  if (requestIds.size >= MAX_REQUEST_IDS) {
+    for (const k of requestIds.keys()) {
+      requestIds.delete(k);
+      if (requestIds.size < MAX_REQUEST_IDS - 500) break;
+    }
+  }
+  requestIds.set(lookupResult.key, { path, bodyHash: lookupResult.bodyHash, status, conversationId });
+}
+
+function ownedConversation(id, owner) {
+  const conv = conversations.get(id);
+  // Unknown and someone else's conversation are the same error (8.2/8.13).
+  if (!conv || conv.owner !== owner) {
+    throw new PoppyError(404, "conversation_not_found", "Conversation not found.");
+  }
+  return conv;
+}
+
+function assertConversationWritable(conv) {
+  if (conv.closed) {
+    throw new PoppyError(409, "conversation_closed", "This conversation is closed; start a new one.");
+  }
+  if (conv.openDirectId) {
+    throw new PoppyError(409, "direct_conversation_open",
+      "This conversation has an open Direct Conversation; send messages there.",
+      { conversation_id: conv.openDirectId });
+  }
+}
+
+// --- Approval construction (never auto-approve; mirrors A2A adapter) --------
+
+function fail(message) {
+  throw new BapError(message);
+}
+
+function requireObject(args, field) {
+  const value = args?.[field];
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail(`"${field}" is required and must be an object.`);
+  return value;
+}
+
+function requireString(args, field) {
+  const value = args?.[field];
+  if (typeof value !== "string" || value.length === 0) fail(`"${field}" is required and must be a non-empty string.`);
+  return value;
+}
+
+function requireHash(args, field) {
+  const hash = requireObject(args, field);
+  if (hash.algorithm !== "sha-256" || typeof hash.value !== "string" || !/^[0-9a-f]{64}$/.test(hash.value)) {
+    fail(`"${field}" must be {"algorithm":"sha-256","value":"<64 lowercase hex chars>"} copied exactly from the quote.`);
+  }
+  return { algorithm: "sha-256", value: hash.value };
+}
+
+function requireMoney(args, field) {
+  const money = requireObject(args, field);
+  if (!Number.isInteger(money.amount_minor) || money.amount_minor < 0 || typeof money.currency !== "string" || !/^[A-Z]{3}$/.test(money.currency)) {
+    fail(`"${field}" must be {"amount_minor":<integer>,"currency":"<ISO 4217, e.g. USD>"}.`);
+  }
+  return { amount_minor: money.amount_minor, currency: money.currency };
+}
+
+/**
+ * Build the signed BAP approval from a Poppy approval message. Two
+ * carriers, one rule set:
+ *  - message.data.bap {action:"approve", user_confirmed, commitment_hash,
+ *    approver, scope, payment_authorization, idempotency_key}
+ *  - message.extensions.operations.approval {operation_id, revision,
+ *    approver:"user"} (operations extension v3), where revision must be
+ *    the quote's commitment hash. Approver identity then defaults to the
+ *    verified session (sub + client_id) and scope to the quote cap +
+ *    required data fields — but user_confirmed and, when the quote
+ *    requires payment, an explicit payment_authorization in data.bap are
+ *    still mandatory. An operations "agent" approval is refused for
+ *    user-approval capabilities: agent-asserted approval is not
+ *    hash-bound user approval (README §6), and mandates are not
+ *    implemented here.
+ */
+function buildApproval(conv, payload, operationsApproval, session) {
+  const quote = conv.quote;
+  if (operationsApproval) {
+    if (operationsApproval.operation_id !== conv.operationId) {
+      fail("operations approval operation_id does not match the operation on this conversation.");
+    }
+    if (operationsApproval.revision !== quote.commitment_hash.value) {
+      fail("operations approval revision is not the quote commitment_hash; approval must bind to the exact quoted deal.");
+    }
+    if (operationsApproval.approver !== "user") {
+      fail('Refusing agent approval: this capability requires user approval of the exact commitment_hash. ' +
+        "An operations approver:\"agent\" assertion is not hash-bound user approval, and standing mandates are not implemented by this adapter.");
+    }
+    if (operationsApproval.approved_at !== undefined && !Number.isInteger(operationsApproval.approved_at)) {
+      fail("operations approval approved_at must be integer Unix seconds.");
+    }
+  }
+  if (payload.user_confirmed !== true) {
+    fail(
+      'Refusing to approve: data.bap.user_confirmed must be true. Show the user the exact quote (price, terms, expiry, ' +
+        "commitment_hash) and only send the approval after explicit confirmation. This adapter never auto-approves, " +
+        "and conversation text is never consent.",
+    );
+  }
+  const commitment_hash = payload.commitment_hash !== undefined
+    ? requireHash(payload, "commitment_hash")
+    : { algorithm: "sha-256", value: operationsApproval.revision };
+  if (commitment_hash.value !== quote.commitment_hash.value) {
+    fail("commitment_hash does not match the quote on this conversation; approval must bind to the exact quoted deal.");
+  }
+  const approver = payload.approver !== undefined
+    ? requireObject(payload, "approver")
+    : { type: "user", pseudonymous_id: session.sub, platform: session.clientId };
+  if (!["user", "delegate"].includes(approver.type)) fail('"approver.type" must be "user" or "delegate".');
+  requireString(approver, "pseudonymous_id");
+  requireString(approver, "platform");
+  const cap = quote.payment?.amount_cap;
+  if (!cap) fail("Quote carries no payment.amount_cap; refusing to approve without the canonical cap.");
+  const scope = payload.scope !== undefined
+    ? requireObject(payload, "scope")
+    : {
+        max_amount: cap,
+        data_fields_consented: (quote.data_required ?? []).filter((d) => d.required).map((d) => d.field),
+      };
+  const max_amount = requireMoney(scope, "max_amount");
+  if (!Array.isArray(scope.data_fields_consented) || scope.data_fields_consented.some((f) => typeof f !== "string")) {
+    fail('"scope.data_fields_consented" must be an array of data-field strings the user consented to share.');
+  }
+  const expires_at = payload.expires_at ?? quote.expires_at;
+  if (typeof expires_at !== "string" || Number.isNaN(Date.parse(expires_at))) fail('"expires_at" must be an ISO 8601 date-time.');
+  if (expires_at !== quote.expires_at) {
+    fail(`"expires_at" must equal the quote's expires_at (${quote.expires_at}).`);
+  }
+  if (!moneyEqual(max_amount, cap)) {
+    fail(
+      `scope.max_amount ${max_amount.amount_minor} ${max_amount.currency} must exactly equal ` +
+      `the quote payment amount_cap ${cap.amount_minor} ${cap.currency}.`,
+    );
+  }
+  if (payload.business !== undefined && canonical(payload.business) !== canonical(quote.business)) {
+    fail('"business" does not equal quote.business; refusing to approve a different business.');
+  }
+  const approval_method = payload.approval_method ?? "explicit_confirmation";
+  if (!["explicit_confirmation", "biometric", "passkey", "delegated_mandate"].includes(approval_method)) {
+    fail('"approval_method" is not a recognized approval method.');
+  }
+  let payment_authorization;
+  if (payload.payment_authorization !== undefined) {
+    const payment = requireObject(payload, "payment_authorization");
+    const paymentHash = requireHash(payment, "commitment_hash");
+    if (paymentHash.value !== commitment_hash.value) fail("Payment authorization must be bound to the same commitment_hash as the approval.");
+    const amount_cap = requireMoney(payment, "amount_cap");
+    if (!moneyEqual(amount_cap, cap)) {
+      fail(
+        `payment_authorization.amount_cap ${amount_cap.amount_minor} ${amount_cap.currency} must exactly equal ` +
+        `the quote payment amount_cap ${cap.amount_minor} ${cap.currency}.`,
+      );
+    }
+    const binding = {
+      quote_id: quote.quote_id,
+      business: quote.business,
+      payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      purpose: paymentPurposeForQuote(quote),
+      valid_until: quote.expires_at,
+    };
+    for (const [field, expected] of Object.entries(binding)) {
+      if (payment[field] !== undefined && canonical(payment[field]) !== canonical(expected)) {
+        fail(`payment_authorization.${field} does not match the quote/approver binding; refusing to approve.`);
+      }
+    }
+    payment_authorization = {
+      authorization_id: requireString(payment, "authorization_id"),
+      ...binding,
+      method: requireString(payment, "method"),
+      ...(payment.provider ? { provider: payment.provider } : {}),
+      token_reference: requireString(payment, "token_reference"),
+      amount_cap: cap,
+      commitment_hash: paymentHash,
+      status: requireString(payment, "status"),
+    };
+  } else if (quote.payment?.required) {
+    fail(
+      "Quote requires payment, but no payment_authorization was supplied in data.bap. " +
+      "This adapter never fabricates one (payments in this repo's examples are simulated; " +
+      "supply the wallet's authorization bound to the same commitment_hash and amount cap).",
+    );
+  }
+  conv.approver = { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform };
+  return signDoc({
+    protocol_version: "0.1",
+    approval_id: randomUUID(),
+    quote_id: quote.quote_id,
+    capability_id: quote.capability_id,
+    business: quote.business,
+    commitment_hash,
+    approver: { type: approver.type, pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+    approved_at: new Date().toISOString(),
+    expires_at,
+    single_use: true,
+    nonce: `nonce-${randomUUID()}`,
+    scope: {
+      max_amount: cap,
+      data_fields_consented: scope.data_fields_consented,
+      ...(scope.purpose ? { purpose: scope.purpose } : {}),
+    },
+    approval_method,
+    ...(payment_authorization ? { payment_authorization } : {}),
+    extensions: {
+      "org.businessagentprotocol.reference": { agent_signing_key: agentSigningKey() },
+    },
+  });
+}
+
+// --- Conversation message processing -----------------------------------------
+
+function moneyText(money) {
+  if (!money) return "";
+  return `${(money.amount_minor / 100).toFixed(2)} ${money.currency}`;
+}
+
+/** Summary rendered from the signed quote, never free-written (README §5). */
+function quoteSummary(quote) {
+  const termsSummary = quote.terms?.summary ?? "";
+  return (
+    `${termsSummary} Total ${moneyText(quote.price)}; approval cap ${moneyText(quote.payment?.amount_cap)}; ` +
+    `expires ${quote.expires_at}. Cancellation: ${quote.terms?.cancellation_policy ?? "see quote terms"}. ` +
+    `Commitment hash ${quote.commitment_hash.value}. Nothing is charged until the user approves this exact hash.`
+  );
+}
+
+function guidanceMessage(capabilities, extraText) {
+  const capIds = capabilities.map((c) => c.capability_id);
+  return {
+    text:
+      `${extraText ? `${extraText} ` : ""}` +
+      "Send structured BAP intent in message.data.bap: " +
+      '{"bap":{"action":"search","parameters":{...}}}, ' +
+      '{"bap":{"action":"quote","capability_id":"<id>","parameters":{...}}}, then approve the signed quote ' +
+      'with {"bap":{"action":"approve","user_confirmed":true,"commitment_hash":{...},"approver":{...},' +
+      '"scope":{...},"payment_authorization":{...},"idempotency_key":"..."}} or an operations-extension approval. ' +
+      `Capabilities: ${capIds.join(", ") || "none"}. Free text reaches support and never approves or executes anything.`,
+    data: { bap: { phase: "awaiting_structured_request", capabilities: capIds } },
+  };
+}
+
+async function processMessage(conv, message, session, declared) {
+  const payload = message.data?.bap && typeof message.data.bap === "object" && !Array.isArray(message.data.bap)
+    ? message.data.bap
+    : null;
+  const operationsDeclared = declared.get("operations") === "3";
+  const operationsApproval = message.extensions?.operations?.approval ?? null;
+
+  // Context-only update: recorded, no reply needed (8.4).
+  if (!payload && !operationsApproval && message.text === undefined &&
+      message.data === undefined && message.extensions === undefined) {
+    return null;
+  }
+
+  let biz;
+  try {
+    biz = await business();
+  } catch (err) {
+    return {
+      text: `The business is unreachable right now (${err.message}). Nothing was quoted, approved, or executed.`,
+      data: { bap: { phase: "error", error: err.body ?? { message: err.message } } },
+    };
+  }
+  const { discovery, capabilities, actionsUrl } = biz;
+
+  try {
+    if (operationsApproval && !operationsDeclared) {
+      return {
+        text: 'An operations approval arrived without declaring the extension. Declare Poppy-Extensions: "operations";v="3" ' +
+          "and resend; nothing was approved or executed.",
+        data: { bap: { phase: "approval_refused", reason: "operations extension not declared" } },
+      };
+    }
+
+    const action = payload?.action ?? (operationsApproval ? "approve" : undefined);
+
+    if (action === "search") {
+      const parameters = payload.parameters ?? {};
+      if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) {
+        fail('"parameters" must be an object.');
+      }
+      const result = await bapRequest("POST", `${actionsUrl}/search`, {
+        ...(payload.capability_id ? { capability_id: payload.capability_id } : {}),
+        parameters,
+      });
+      return {
+        text: `Found ${result.result_count ?? result.results?.length ?? 0} result(s). ` +
+          "Search results are indicative; only a signed quote binds price and terms.",
+        data: { bap: { phase: "search_results", result } },
+      };
+    }
+
+    if (action === "quote") {
+      if (conv.receipt) {
+        return {
+          text: "This conversation already executed and holds a signed receipt. Start a new conversation for a new order.",
+          data: { bap: { phase: "receipt", receipt_id: conv.receipt.receipt_id } },
+        };
+      }
+      const capability_id = requireString(payload, "capability_id");
+      const parameters = requireObject(payload, "parameters");
+      const quote = await bapRequest("POST", `${actionsUrl}/quote`, { capability_id, parameters });
+      if (!verifyBusinessDoc(quote, discovery.signing_keys)) {
+        return {
+          text: "The quote signature does not verify against the business signing keys; refusing to present it as binding.",
+          data: { bap: { phase: "verification_failed", quote_id: quote.quote_id ?? null } },
+        };
+      }
+      if (commitmentHashOf(quote) !== quote.commitment_hash?.value) {
+        return {
+          text: "The quote commitment_hash does not recompute from the quote; refusing to present it as binding.",
+          data: { bap: { phase: "verification_failed", quote_id: quote.quote_id ?? null } },
+        };
+      }
+      conv.quote = quote;
+      conv.approval = null;
+      conv.quoteAbandoned = false;
+      conv.operationId = `op_${String(quote.quote_id).replace(/[^A-Za-z0-9_-]/g, "")}`;
+      const summary = quoteSummary(quote);
+      const reply = {
+        text:
+          `Binding quote issued. ${summary} Show the user this exact quote and, only after explicit confirmation, ` +
+          "approve it in this conversation (data.bap approve with user_confirmed:true and the exact commitment_hash, " +
+          "or an operations-extension approval of this revision).",
+        data: {
+          bap: {
+            phase: "approval_required",
+            quote_id: quote.quote_id,
+            capability_id: quote.capability_id,
+            price: quote.price,
+            expires_at: quote.expires_at,
+            commitment_hash: quote.commitment_hash,
+            summary,
+            quote,
+          },
+        },
+      };
+      if (operationsDeclared) {
+        // Operations extension (v3): revision IS the commitment hash;
+        // terms embed the full signed quote (README §5).
+        reply.extensions = {
+          operations: {
+            operation: {
+              operation_id: conv.operationId,
+              revision: quote.commitment_hash.value,
+              summary,
+              terms: {
+                capability_id: quote.capability_id,
+                quote_id: quote.quote_id,
+                commitment_hash: quote.commitment_hash,
+                price: quote.price,
+                payment: quote.payment,
+                parameters: quote.parameters,
+                terms: quote.terms,
+                data_required: quote.data_required,
+                approval_requirement: quote.approval_requirement,
+                bap_quote: quote,
+              },
+              expires_at: quote.expires_at,
+            },
+          },
+        };
+      }
+      return reply;
+    }
+
+    if (action === "approve" || action === "approve_and_execute" || action === "execute") {
+      if (conv.receipt) {
+        // Idempotent at the adapter level too: re-approval returns the
+        // same receipt; the order is never executed twice.
+        return {
+          text: `Already executed. ${conv.receipt.outcome?.summary ?? "Receipt issued."}`,
+          data: { bap: { phase: "receipt", receipt: conv.receipt } },
+        };
+      }
+      if (!conv.quote || conv.quoteAbandoned) {
+        return {
+          text: "There is no live quote on this conversation to approve. Request a quote first; approval binds to its commitment_hash.",
+          data: { bap: { phase: "approval_refused", reason: "no live quote" } },
+        };
+      }
+      const approvePayload = payload ?? {};
+      try {
+        if (!conv.approval) {
+          const approval = buildApproval(conv, approvePayload, operationsApproval, session);
+          conv.approval = await bapRequest("POST", `${actionsUrl}/approve`, approval);
+        } else {
+          // Approval already recorded: still re-check the guardrails on
+          // the retry message before executing.
+          buildApproval(conv, approvePayload, operationsApproval, session);
+        }
+      } catch (err) {
+        return {
+          text: `Approval not completed; nothing was executed. ${err.message}`,
+          data: {
+            bap: {
+              phase: "approval_refused",
+              commitment_hash: conv.quote.commitment_hash,
+              error: err.body ?? { message: err.message },
+            },
+          },
+        };
+      }
+      if (approvePayload.execute === false) {
+        return {
+          text: "Approval recorded (single-use, hash-bound). Send data.bap {action:\"execute\", user_confirmed:true, idempotency_key:\"...\"} to execute.",
+          data: { bap: { phase: "approved", approval_id: conv.approval.approval_id, quote_id: conv.quote.quote_id } },
+        };
+      }
+      const idempotency_key = approvePayload.idempotency_key ?? `pap-${conv.id}`;
+      if (typeof idempotency_key !== "string" || idempotency_key.length < 8) {
+        return {
+          text: 'Execution not completed: "idempotency_key" must be at least 8 characters. Approval remains recorded.',
+          data: { bap: { phase: "approved", approval_id: conv.approval.approval_id } },
+        };
+      }
+      let receipt;
+      try {
+        receipt = await bapRequest("POST", `${actionsUrl}/execute`, {
+          quote_id: conv.quote.quote_id,
+          approval_id: conv.approval.approval_id,
+          idempotency_key,
+        });
+      } catch (err) {
+        return {
+          text: `Execution not completed. ${err.message} Retry with the same idempotency_key; execution is idempotent at the business.`,
+          data: { bap: { phase: "approved", error: err.body ?? { message: err.message } } },
+        };
+      }
+      if (!verifyBusinessDoc(receipt, discovery.signing_keys, { archival: true }) ||
+          receipt.commitment_hash?.value !== conv.quote.commitment_hash.value) {
+        return {
+          text: "The receipt does not verify against the business keys / approved commitment_hash; treating the outcome as unconfirmed. Resolve via status, do not assume success.",
+          data: { bap: { phase: "verification_failed", receipt_id: receipt.receipt_id ?? null } },
+        };
+      }
+      conv.receipt = receipt;
+      return {
+        text: `Executed. ${receipt.outcome?.summary ?? "Receipt issued."} Charged ${moneyText(receipt.amount_charged)}. ` +
+          "The signed receipt in data.bap.receipt is the proof of the exact approved deal.",
+        data: { bap: { phase: "receipt", receipt } },
+      };
+    }
+
+    if (action === "cancel") {
+      if (payload.user_confirmed !== true) {
+        return {
+          text: "Refusing to cancel without data.bap.user_confirmed:true. Confirm the cancellation (and refund terms) with the user first.",
+          data: { bap: { phase: "cancel_refused" } },
+        };
+      }
+      if (conv.cancellation) {
+        return {
+          text: `Already cancelled. ${conv.cancellation.outcome?.summary ?? ""}`,
+          data: { bap: { phase: "cancellation", receipt: conv.cancellation } },
+        };
+      }
+      if (!conv.receipt) {
+        conv.quoteAbandoned = true;
+        return {
+          text: "Quote abandoned before execution; no approval was executed and any hold expires on its own.",
+          data: { bap: { phase: "canceled_before_execution", quote_id: conv.quote?.quote_id ?? null } },
+        };
+      }
+      const approver = payload.approver ?? conv.approver ?? conv.approval?.approver;
+      if (!approver?.pseudonymous_id || !approver?.platform) {
+        return {
+          text: "Refusing to cancel without the approver who approved this order (cancel needs a signed ownership proof).",
+          data: { bap: { phase: "cancel_refused" } },
+        };
+      }
+      const cancellation = await bapRequest("POST", `${actionsUrl}/cancel`, signedReceiptAction(
+        "cancel",
+        conv.receipt.receipt_id,
+        payload.idempotency_key ?? `pap-cancel-${conv.id}`,
+        approver,
+        payload.reason,
+      ));
+      if (!verifyBusinessDoc(cancellation, discovery.signing_keys, { archival: true })) {
+        return {
+          text: "The cancellation receipt signature does not verify; treating the outcome as unconfirmed.",
+          data: { bap: { phase: "verification_failed", receipt_id: cancellation.receipt_id ?? null } },
+        };
+      }
+      conv.cancellation = cancellation;
+      return {
+        text: `Cancelled at the business. ${cancellation.outcome?.summary ?? ""}`,
+        data: { bap: { phase: "cancellation", receipt: cancellation } },
+      };
+    }
+
+    if (action === "status") {
+      const receipt_id = requireString(payload, "receipt_id");
+      const status = await bapRequest("GET", `${actionsUrl}/status/${encodeURIComponent(receipt_id)}`);
+      return {
+        text: `Status for receipt ${receipt_id}: ${status.status ?? "unknown"}.`,
+        data: { bap: { phase: "status", status } },
+      };
+    }
+
+    if (action === "support" || (!payload && typeof message.text === "string" && message.text.trim())) {
+      const text = action === "support" ? requireString(payload, "message") : message.text;
+      try {
+        const result = await bapRequest("POST", `${actionsUrl}/support`, {
+          message: text,
+          ...(payload?.receipt_id ? { receipt_id: payload.receipt_id } : {}),
+        });
+        return {
+          text: result.reply ?? result.message ?? "Support message recorded.",
+          data: {
+            bap: {
+              phase: "support",
+              ticket_id: result.ticket_id ?? null,
+              status: result.status ?? null,
+              handoff: result.handoff ?? null,
+              note: "Conversation never approves, executes, or expands consent; commitments go through quote -> approve -> execute.",
+            },
+          },
+        };
+      } catch {
+        return guidanceMessage(capabilities, "Support is unavailable at this business right now.");
+      }
+    }
+
+    if (payload) return guidanceMessage(capabilities, `Unsupported data.bap action "${String(action)}".`);
+    return guidanceMessage(capabilities);
+  } catch (err) {
+    return {
+      text: `That request could not be completed; nothing was approved or executed. ${err.message}`,
+      data: { bap: { phase: "error", error: err.body ?? { message: err.message } } },
+    };
+  }
+}
+
+/** Record the personal agent's message as an event, then process it. */
+async function acceptMessage(conv, requestId, message, session, declared) {
+  if (message.context) {
+    for (const [k, v] of Object.entries(message.context)) {
+      if (v === null) delete conv.context[k];
+      else conv.context[k] = v;
+    }
+  }
+  appendEvent(conv, {
+    type: "message",
+    message: {
+      id: requestId,
+      role: "user",
+      author: { type: message.author.type },
+      ...(message.as_of_cursor !== undefined && message.author.type === "agent"
+        ? { as_of_cursor: message.as_of_cursor } : {}),
+      ...(message.text !== undefined ? { text: message.text } : {}),
+      ...(message.data !== undefined ? { data: message.data } : {}),
+      ...(message.context !== undefined ? { context: message.context } : {}),
+      ...(message.extensions !== undefined ? { extensions: message.extensions } : {}),
+    },
+  });
+  conv.working = true;
+  try {
+    const reply = await processMessage(conv, message, session, declared);
+    if (reply) appendCompanyMessage(conv, requestId, reply);
+  } finally {
+    conv.working = false;
+  }
+}
+
+// --- HTTP server ---------------------------------------------------------------
+
+function sendJson(res, status, value, headers = {}) {
+  const body = JSON.stringify(value);
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(body),
+    "cache-control": "no-store",
+    ...headers,
+  });
+  res.end(body);
+}
+
+function sendPoppyError(res, err) {
+  const headers = {};
+  if (err.error === "invalid_token") {
+    headers["www-authenticate"] = 'Bearer error="invalid_token"';
+  }
+  if (err.extra?.retryAfter) headers["retry-after"] = String(err.extra.retryAfter);
+  const { retryAfter: _ignored, ...extra } = err.extra ?? {};
+  return sendJson(res, err.status, {
+    error: err.error,
+    ...(err.errorDescription ? { error_description: err.errorDescription } : {}),
+    ...extra,
+  }, headers);
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) {
+      throw new PoppyError(400, "invalid_request", "Request body too large.");
+    }
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new PoppyError(400, "invalid_request", "Request body must be JSON.");
+  }
+}
+
+async function audience() {
+  const { discovery } = await business();
+  const domain = discovery?.business?.domain;
+  if (typeof domain !== "string" || !domain.includes(".")) {
+    throw new BapError("BAP discovery business.domain is missing or not a dotted domain.");
+  }
+  return `https://${domain.toLowerCase()}`;
+}
+
+async function requireSession(req, url) {
+  return verifySession(req, url, await audience());
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const path = url.pathname.replace(/\/$/, "") || "/";
+  try {
+    if (req.method === "GET" && path === "/health") {
+      // Unauthenticated liveness only: no business/conversation details.
+      return sendJson(res, 200, { ok: true, adapter: ADAPTER_NAME, version: ADAPTER_VERSION });
+    }
+
+    if (req.method === "GET" && path === "/.well-known/poppy.json") {
+      try {
+        return sendJson(res, 200, poppyDocument(await business()),
+          { "cache-control": "public, max-age=60" });
+      } catch (err) {
+        return sendJson(res, 502, { error: "business_unavailable", error_description: err.message });
+      }
+    }
+
+    if (req.method === "GET" && path === "/.well-known/business-agent.json") {
+      try {
+        const { discovery } = await business();
+        return sendJson(res, 200, discovery, { "cache-control": "public, max-age=60" });
+      } catch (err) {
+        return sendJson(res, 502, { error: "business_unavailable", error_description: err.message });
+      }
+    }
+
+    if (req.method === "GET" && path === "/bap/capabilities") {
+      try {
+        const { capabilities } = await business();
+        return sendJson(res, 200, { capabilities }, { "cache-control": "public, max-age=60" });
+      } catch (err) {
+        return sendJson(res, 502, { error: "business_unavailable", error_description: err.message });
+      }
+    }
+
+    if (req.method === "GET" && path === "/bap/openapi.json") {
+      try {
+        const { discovery } = await business();
+        const openapiUrl = discovery.endpoints?.openapi;
+        if (!openapiUrl) return sendJson(res, 404, { error: "not_found", error_description: "The BAP business does not publish an OpenAPI document." });
+        const doc = await bapRequest("GET", resolveEndpoint(openapiUrl));
+        return sendJson(res, 200, doc, { "cache-control": "public, max-age=60" });
+      } catch (err) {
+        return sendJson(res, 502, { error: "business_unavailable", error_description: err.message });
+      }
+    }
+
+    if (req.method === "GET" && path === "/.well-known/oauth-protected-resource") {
+      // Issuerless guest declaration (Poppy 3.2): valid metadata with an
+      // empty authorization_servers list means the company has no issuer
+      // and offers no sign-in. resource is exactly https://{domain}.
+      try {
+        return sendJson(res, 200, {
+          resource: await audience(),
+          authorization_servers: [],
+          scopes_supported: [],
+        }, { "cache-control": "public, max-age=60" });
+      } catch (err) {
+        return sendJson(res, 502, { error: "business_unavailable", error_description: err.message });
+      }
+    }
+
+    if (path === "/.well-known/oauth-authorization-server" || path.startsWith("/oauth/")) {
+      // Honest stub: there is no authorization server behind this
+      // surface. Fake RFC 8414 metadata would send personal agents to
+      // token endpoints that do not exist; 501 says so plainly. The
+      // spec-shaped discovery signal is the protected-resource
+      // document above (no issuer = signed-out sessions only).
+      return sendJson(res, 501, {
+        error: "authorization_server_not_implemented",
+        error_description:
+          "This Poppy surface is guest/signed-out only: it has no OAuth issuer, offers no sign-in, " +
+          "and issues no tokens. See /.well-known/oauth-protected-resource (authorization_servers: []). " +
+          "Signed-out Poppy sessions (Poppy-Session header) are the only credential.",
+      });
+    }
+
+    // --- Tasks + feedback (Poppy 9) ---
+    if (req.method === "GET" && path === "/poppy/tasks") {
+      const session = await requireSession(req, url);
+      void session;
+      const { discovery } = await business();
+      const base = publicBase(discovery);
+      const excluded = (discovery.graceful_gaps?.unsupported ?? []).map((gap) => {
+        const task = String(gap.action ?? "unsupported task").replace(/[_-]+/g, " ");
+        const alternativeText = typeof gap.alternative === "string" ? gap.alternative : "";
+        const isUrl = /^https:\/\//.test(alternativeText);
+        return {
+          task: task.charAt(0).toUpperCase() + task.slice(1),
+          alternative: {
+            instructions: [gap.reason, isUrl ? "" : alternativeText].filter(Boolean).join(" ") ||
+              "Ask the business through its human fallback.",
+            ...(isUrl ? { references: [{ type: "web", url: alternativeText }] } : {}),
+          },
+        };
+      });
+      return sendJson(res, 200, {
+        excluded_tasks: excluded,
+        feedback: { endpoint: `${base}/poppy/feedback` },
+        // No skill_index: this adapter publishes no agent skills, and
+        // omitting it is the honest declaration.
+      }, { "cache-control": "private, no-store" });
+    }
+
+    if (req.method === "POST" && path === "/poppy/feedback") {
+      await requireSession(req, url);
+      const body = await readJsonBody(req);
+      if (typeof body?.task !== "string" || !body.task || body.task.length > 200 ||
+          typeof body?.description !== "string" || !body.description || body.description.length > 2000) {
+        throw new PoppyError(400, "invalid_request",
+          "Feedback requires task (string, at most 200 characters) and description (string, at most 2000 characters).");
+      }
+      feedbackReports.push({ task: body.task, description: body.description, at: new Date().toISOString() });
+      if (feedbackReports.length > MAX_FEEDBACK) feedbackReports.splice(0, feedbackReports.length - MAX_FEEDBACK);
+      res.writeHead(202, { "cache-control": "no-store" });
+      return res.end();
+    }
+
+    // --- Conversations (Poppy 8) ---
+    if (req.method === "POST" && path === "/poppy/conversations") {
+      const session = await requireSession(req, url);
+      const owner = ownerKeyOf(session);
+      const body = await readJsonBody(req);
+      const requestId = validateRequestId(body);
+      const dedupe = dedupeLookup(owner, requestId, path, body);
+      if (!dedupe.fresh) {
+        const conv = conversations.get(dedupe.conversationId);
+        if (parseWait(url) !== null && conv) return sendJson(res, dedupe.status, await readEvents(conv, url));
+        return sendJson(res, dedupe.status, { conversation_id: dedupe.conversationId });
+      }
+      let parent = null;
+      if (body.parent_conversation_id !== undefined) {
+        if (typeof body.parent_conversation_id !== "string" || !ID_PATTERN.test(body.parent_conversation_id)) {
+          throw new PoppyError(400, "invalid_request", "parent_conversation_id has invalid characters.");
+        }
+        parent = ownedConversation(body.parent_conversation_id, owner);
+        if (parent.parentId) {
+          throw new PoppyError(400, "invalid_request", "The parent conversation is itself a Direct Conversation.");
+        }
+        if (parent.closed) {
+          throw new PoppyError(409, "conversation_closed", "The parent conversation is closed.");
+        }
+        if (parent.openDirectId) {
+          throw new PoppyError(409, "direct_conversation_open",
+            "The parent conversation already has an open Direct Conversation.",
+            { conversation_id: parent.openDirectId });
+        }
+      }
+      if (body.user_requested_event_id !== undefined) {
+        if (!parent) {
+          throw new PoppyError(400, "invalid_request", "user_requested_event_id requires parent_conversation_id.");
+        }
+        const named = parent.events.find((e) => e.id === body.user_requested_event_id && e.type === "user_requested");
+        if (!named) {
+          throw new PoppyError(400, "invalid_request",
+            "user_requested_event_id does not name a user_requested event in the parent conversation.");
+        }
+      }
+      const message = validateMessage(body.message, { required: body.user_requested_event_id === undefined });
+      const conv = newConversation(owner, { parentId: parent?.id ?? null });
+      if (parent) {
+        parent.openDirectId = conv.id;
+        appendEvent(parent, { type: "direct_opened", conversation_id: conv.id });
+      }
+      dedupeStore(dedupe, path, 201, conv.id);
+      if (message) await acceptMessage(conv, requestId, message, session, declaredExtensions(req));
+      if (parseWait(url) !== null) return sendJson(res, 201, await readEvents(conv, url));
+      return sendJson(res, 201, { conversation_id: conv.id });
+    }
+
+    const convMatch = path.match(/^\/poppy\/conversations\/([A-Za-z0-9_-]{1,256})(\/messages|\/events|\/handoff\/cancel|\/handoff|\/close)?$/);
+    if (convMatch) {
+      const [, convId, sub] = convMatch;
+      const session = await requireSession(req, url);
+      const owner = ownerKeyOf(session);
+      const conv = ownedConversation(convId, owner);
+
+      if (req.method === "GET" && sub === "/events") {
+        if (String(req.headers.accept ?? "").includes("text/event-stream")) {
+          // SSE (8.6): backlog, then live events; Last-Event-ID wins
+          // over cursor. The stream is closed after 60s; clients
+          // reconnect with Last-Event-ID.
+          const cursor = req.headers["last-event-id"] ?? url.searchParams.get("cursor");
+          const backlog = eventsResponse(conv, cursor); // validates cursor first
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-store",
+            connection: "keep-alive",
+          });
+          for (const event of backlog.events) {
+            res.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
+          }
+          res.write(`event: working\ndata: ${JSON.stringify({ working: conv.working })}\n\n`);
+          conv.listeners.add(res);
+          const heartbeat = setInterval(() => {
+            try { res.write(": heartbeat\n\n"); } catch { /* closed below */ }
+          }, 15000);
+          const closeStream = () => {
+            clearInterval(heartbeat);
+            conv.listeners.delete(res);
+            try { res.end(); } catch { /* already closed */ }
+          };
+          const lifetime = setTimeout(closeStream, 60000);
+          req.on("close", () => {
+            clearTimeout(lifetime);
+            closeStream();
+          });
+          return;
+        }
+        return sendJson(res, 200, await readEvents(conv, url));
+      }
+
+      if (req.method === "POST" && (sub === "/messages" || sub === "/handoff" || sub === "/handoff/cancel" || sub === "/close")) {
+        const body = await readJsonBody(req);
+        const requestId = validateRequestId(body);
+        const dedupe = dedupeLookup(owner, requestId, path, body);
+        if (!dedupe.fresh) {
+          if (parseWait(url) !== null) return sendJson(res, dedupe.status, await readEvents(conv, url));
+          return sendJson(res, dedupe.status, { conversation_id: conv.id });
+        }
+
+        if (sub === "/messages") {
+          const message = validateMessage(body.message);
+          assertConversationWritable(conv);
+          dedupeStore(dedupe, path, 202, conv.id);
+          await acceptMessage(conv, requestId, message, session, declaredExtensions(req));
+        } else if (sub === "/handoff") {
+          assertConversationWritable(conv);
+          dedupeStore(dedupe, path, 202, conv.id);
+          if (conv.handoff !== "pending" && conv.responder !== "human") {
+            conv.handoff = "pending";
+            appendStateEvent(conv);
+            let fallback = "";
+            try {
+              const { discovery } = await business();
+              const hf = discovery.human_fallback ?? {};
+              fallback = [hf.url, hf.support_email].filter(Boolean).join(" / ");
+            } catch { /* fallback text is best-effort */ }
+            appendCompanyMessage(conv, requestId, {
+              text:
+                "A person has been requested. No human has joined yet — this adapter cannot conjure one; " +
+                `the business's human fallback is ${fallback || "listed in its BAP discovery document"}. ` +
+                "The AI assistant keeps answering meanwhile, and nothing about approval changes.",
+              data: { bap: { phase: "handoff_requested", responder: conv.responder } },
+            });
+          }
+        } else if (sub === "/handoff/cancel") {
+          assertConversationWritable(conv);
+          dedupeStore(dedupe, path, 202, conv.id);
+          if (conv.handoff === "pending") {
+            conv.handoff = "none";
+            appendStateEvent(conv);
+          }
+        } else if (sub === "/close") {
+          dedupeStore(dedupe, path, 202, conv.id);
+          if (!conv.closed) {
+            // Closing a parent also closes its open Direct Conversation.
+            if (conv.openDirectId) {
+              const direct = conversations.get(conv.openDirectId);
+              if (direct && !direct.closed) {
+                direct.closed = true;
+                direct.handoff = "none";
+                direct.working = false;
+                appendStateEvent(direct);
+              }
+              appendEvent(conv, { type: "direct_closed", conversation_id: conv.openDirectId });
+              conv.openDirectId = null;
+            }
+            conv.closed = true;
+            conv.handoff = "none";
+            conv.working = false;
+            appendStateEvent(conv);
+            if (conv.parentId) {
+              const parent = conversations.get(conv.parentId);
+              if (parent && parent.openDirectId === conv.id) {
+                parent.openDirectId = null;
+                appendEvent(parent, { type: "direct_closed", conversation_id: conv.id });
+              }
+            }
+          }
+        }
+        if (parseWait(url) !== null) return sendJson(res, 202, await readEvents(conv, url));
+        return sendJson(res, 202, { conversation_id: conv.id });
+      }
+
+      throw new PoppyError(405, "invalid_request", `Method not allowed: ${req.method} ${path}.`);
+    }
+
+    if (path === "/poppy/conversations" || path.startsWith("/poppy/")) {
+      throw new PoppyError(404, "not_found",
+        `Not found: ${req.method} ${path}. Conversations start at POST /poppy/conversations; tasks at GET /poppy/tasks.`);
+    }
+    return sendJson(res, 404, {
+      error: "not_found",
+      error_description: `Not found: ${req.method} ${path}. Try GET /.well-known/poppy.json.`,
+    });
+  } catch (err) {
+    if (err instanceof PoppyError) return sendPoppyError(res, err);
+    if (err instanceof BapError) {
+      return sendJson(res, 502, { error: "business_unavailable", error_description: err.message });
+    }
+    console.error(`[${ADAPTER_NAME}] unhandled error:`, err);
+    return sendJson(res, 500, { error: "internal_error", error_description: String(err?.message ?? err) });
+  }
+});
+
+if (ALLOW_INSECURE_ISSUER) {
+  console.error(
+    `[${ADAPTER_NAME}] WARNING: POPPY_ALLOW_INSECURE_SESSION_ISSUER=1 — session issuers on http/loopback/private ` +
+      "hosts are trusted for identity documents. Development/testing only; never set this in production.",
+  );
+}
+if (!isLoopbackHost(HOST)) {
+  console.error(
+    `[${ADAPTER_NAME}] WARNING: HOST=${HOST} exposes this adapter beyond loopback. Poppy-Session verification ` +
+      "still applies, but put TLS for the business domain in front of it before serving real personal agents.",
+  );
+}
+
+server.listen(PORT, HOST, () => {
+  const displayHost = HOST.includes(":") && !HOST.startsWith("[") ? `[${HOST}]` : HOST;
+  console.error(
+    `[${ADAPTER_NAME}] Poppy surface on http://${displayHost}:${PORT} ` +
+      `(poppy.json: /.well-known/poppy.json, conversations: /poppy/conversations, tasks: /poppy/tasks; ` +
+      `guest/signed-out only, no OAuth issuer); bridging BAP business at ${BASE_URL}`,
+  );
+});

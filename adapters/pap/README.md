@@ -1,20 +1,30 @@
 # BAP over PAP (Poppy) — Adapter
 
-Status: Draft 0.1. 2026-12-19.
+Status: Draft 0.1. 2026-12-20.
 
-> **Present-tense caveat — read this before the MUSTs.** This adapter is
-> a **specification mapping only**. There is no runnable PAP adapter code
-> in this repo (this directory is this document, [mapping.md](mapping.md),
-> and an illustrative [poppy.example.json](poppy.example.json)), nothing
-> here has been run against a live PAP implementation or PAP's own
-> validator, and no business or agent is known to implement it. The
-> present tense and RFC 2119 keywords below describe the *target*
-> behavior an implementation must have to claim BAP-over-PAP — not
-> behavior that exists today. (Contrast the MCP and A2A adapters in
-> sibling directories, which ship servers and tests.) Treat every field
-> name as unverified against current upstream PAP schemas until someone
-> implements this and reports back; that implementation report is
-> exactly the design-partner contribution BAP is seeking.
+> **Present-tense caveat — read this before the MUSTs.** BAP is Draft 0.1
+> with **zero adopters**, and no business or personal agent outside this
+> repo is known to implement BAP-over-PAP. This directory now ships a
+> **runnable live surface** ([server.mjs](server.mjs), zero-dependency
+> Node, with [test.mjs](test.mjs)) that wraps one BAP business and serves
+> Poppy 1.0 discovery, conversations, tasks, and feedback — but it is a
+> **guest/signed-out surface only**: no OAuth issuer, no sign-in, no
+> browser-join, no remote MCP, in-memory conversation state, and payments
+> are whatever the wrapped BAP business does (simulated in every example
+> in this repo; no live rails). It has been tested against this repo's
+> BAP seller with real signed Poppy-Session JWTs (79 checks), and its
+> generated `poppy.json` passed the upstream Poppy kit validator
+> **offline** on 2026-12-20 (upstream `1eef4ec`,
+> `check --file`: **8 passed, 0 failed, 0 warnings, 6 skipped** — the
+> skips are the network/host checks offline mode cannot run). That
+> validates the discovery document's shape only: the live validator has
+> **not** been run against a deployed HTTPS surface, and no real PAP
+> personal agent has talked to this code. Claim "BAP Draft 0.1
+> (self-tested); Poppy 1.0 discovery document passes upstream offline
+> check 2026-12-20; live Poppy surface untested by upstream" — never
+> "Poppy certified". The RFC 2119 keywords below describe the *target*
+> behavior for claiming BAP-over-PAP; §9 states exactly which parts the
+> shipped server does and does not implement.
 
 Normative companion to [spec/CORE.md](../../spec/CORE.md) and
 [spec/DISCOVERY-AND-VERIFICATION.md](../../spec/DISCOVERY-AND-VERIFICATION.md)
@@ -55,8 +65,10 @@ BAP-conformant at any level.
   BAP's intent is to align formats with them, not compete; this adapter
   will be revised rather than defended.
 - Field names in [poppy.example.json](poppy.example.json) follow the 1.0
-  discovery shape as researched; treat the example as illustrative until
-  checked against the current PAP schemas in the PAP repo.
+  discovery shape; the example and the live server's generated document
+  both pass the upstream kit validator's offline discovery check
+  (2026-12-20, §9). Live-surface field shapes follow the upstream 1.0
+  spec/schemas as read that day and are self-tested only.
 
 ## 3. Discovery coexistence: two well-known documents, one business
 
@@ -253,6 +265,93 @@ See [mapping.md](mapping.md) for the concept-by-concept table.
   attempt, summary/quote conflict.
 - PAP conformance itself is PAP's business; this adapter neither certifies
   nor requires it beyond the session mechanics BAP relies on.
+
+## 9. Live surface in this directory (`server.mjs`)
+
+Zero-dependency Node ≥ 18. It wraps one BAP business
+(`BAP_BASE_URL`, default the independent seller at
+`http://127.0.0.1:8791`) and listens on `127.0.0.1:8797` by default:
+
+```bash
+node ../../examples/independent-seller/server.mjs   # BAP seller :8791
+BAP_BASE_URL=http://127.0.0.1:8791 node server.mjs  # Poppy surface :8797
+curl http://127.0.0.1:8797/.well-known/poppy.json
+node test.mjs   # end-to-end: seller + adapter + signed Poppy sessions
+```
+
+Implemented, per Poppy 1.0 as researched upstream:
+
+- **Discovery.** `GET /.well-known/poppy.json` generated live from the
+  business's *verified signed* BAP discovery + capabilities, with BAP
+  cross-advertised via `extensions["businessagentprotocol.org/bap"]`
+  (discovery URL, capabilities, conformance level, hash-bound approval,
+  guest session). Only interfaces that exist are advertised: the poppy
+  conversation endpoint, the business's OpenAPI API, the tasks endpoint,
+  and the operations extension v3 — no MCP API, no browser-session
+  endpoint. Advertised URLs are HTTPS on the BAP business domain (the
+  identity anchor); a `POPPY_PUBLIC_URL` on any other host is refused.
+  The signed BAP discovery, capabilities, and OpenAPI documents are also
+  proxied (`/.well-known/business-agent.json`, `/bap/capabilities`,
+  `/bap/openapi.json`) so the cross-advertisement resolves on this host.
+- **Guest auth, honestly.** No OAuth issuer and no sign-in:
+  `auth: {disabled: true}` in `poppy.json`,
+  `/.well-known/oauth-protected-resource` lists
+  `authorization_servers: []`, and
+  `/.well-known/oauth-authorization-server` answers **501** rather than
+  fake RFC 8414 metadata. Bearer access tokens are rejected
+  (`invalid_token`) — no issuer exists that could have minted one.
+- **Session verification.** Conversation/tasks/feedback requests require
+  a `Poppy-Session` JWT verified per Poppy 5.2/5.3: ES256 signature by a
+  delegated key, delegation (ES256/PS384) signed by a key from the
+  CIMD `client_id`'s `jwks_uri`, audience = `https://<business domain>`,
+  `htm`/`htu` binding, `iat` window, `jti` replay rejection, and
+  `Poppy-Version` must declare 1.x (`version_unsupported` otherwise).
+  Conversation ownership is the verified `(client_id, sub)` pair.
+  `POPPY_ALLOW_INSECURE_SESSION_ISSUER=1` (dev/test only, warned at
+  startup) additionally trusts identity documents on http/loopback
+  hosts so tests can mint real session JWTs locally.
+- **Conversations (Poppy §8).** Start/message/events (cursor + `wait`
+  long-poll + SSE), handoff request/cancel, close, Direct Conversations
+  (parent linkage, `direct_opened`/`direct_closed`, parent blocked while
+  open), request-ID dedupe and `request_id_conflict`, and the §8.13
+  error shapes. Structured BAP intent rides in `message.data.bap`
+  (`search` / `quote` / `approve` / `cancel` / `status` / `support`);
+  free text goes to the business's BAP support action and **never**
+  approves or executes anything. Processing is synchronous: by the time
+  a client reads events, `working` has settled.
+- **Approval mapping (§5).** A quote reply carries the commitment hash
+  and a summary rendered from the signed quote; when the request
+  declares `"operations";v="3"`, it also carries an operations operation
+  whose **revision is the commitment hash** and whose terms embed the
+  full signed quote. Approval accepts `data.bap` approve fields and/or
+  an operations approval — and refuses, executing nothing, when
+  `user_confirmed` is not true, the hash/revision does not match, the
+  operations approver is `agent` (agent-asserted ≠ hash-bound user
+  approval; mandates are not implemented), the extension was not
+  declared, or a required payment authorization is missing (the adapter
+  never fabricates one). Approve → BAP approve + idempotent execute →
+  signed receipt in the reply; re-approval returns the same receipt.
+- **Tasks + feedback (Poppy §9).** `GET /poppy/tasks` maps the BAP
+  discovery `graceful_gaps` to `excluded_tasks` with alternatives and
+  advertises `POST /poppy/feedback` (202, validated lengths, in-memory
+  only). No `skill_index` is claimed.
+
+Not implemented / limits, honestly:
+
+- Sign-in and account access (Direct/Device/Mediated), OAuth scopes,
+  browser-join, website operations endpoint, remote MCP, push/streaming
+  beyond conversation SSE, and standing mandates/delegated approval.
+- Conversation, dedupe, and feedback state is in-memory and bounded; a
+  restart forgets conversations (BAP quotes/receipts live at the
+  business). Handoff pends and names the human fallback — no human
+  actually joins through this adapter.
+- The live upstream validator has not been run: it needs an HTTPS
+  deployment on a dotted host whose domain is the business's domain,
+  which the example seller (canonical `marenandoak.example.com`) is not.
+  Only the offline discovery check above has passed.
+- CIMD/JWKS fetching checks resolved addresses before connecting, but a
+  DNS-rebinding race between check and connect remains possible in this
+  zero-dependency implementation.
 
 ## Open questions
 
