@@ -9,11 +9,18 @@ verified locally before anything is presented for approval or acted on.
 Node ≥ 18, zero runtime dependencies — `node:crypto` and global `fetch`
 only. The package ships a compiled `dist/` (ESM JavaScript + `.d.ts`);
 TypeScript is a build-time devDependency only. Not yet published to npm
-(see [docs/PUBLISHING.md](../../docs/PUBLISHING.md)); from this repo:
+(see [docs/PUBLISHING.md](https://github.com/jingyao1991/business-agent-protocol/blob/main/docs/PUBLISHING.md)); from this repo:
 
 ```bash
 cd sdk/typescript && npm install && npm run build   # emits dist/
 ```
+
+Until it is published, the `@business-agent-protocol/sdk` import in the
+quickstart below resolves only in a project that has installed a locally
+packed tarball (`npm pack` in `sdk/typescript/`, then
+`npm install /path/to/business-agent-protocol-sdk-0.1.0.tgz` in your
+project) — a bare repo checkout does not put the package on your
+`node_modules` path.
 
 ## Quickstart
 
