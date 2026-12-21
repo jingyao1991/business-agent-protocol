@@ -16,10 +16,21 @@
 // should import this instead of copying either example.
 //
 // Honest limits: in-memory state is the caller's problem (this kit only
-// reads/records the Maps/Sets you pass in), Ed25519 only, payments are
-// simulated (token_reference is checked for shape, never charged), and
-// nothing here is published to a package registry.
+// reads/records the Maps/Sets you pass in), signing is Ed25519 (the
+// RECOMMENDED algorithm; verification accepts Ed25519/ES256/RS256 for
+// business, agent, and principal keys alike), payments are simulated
+// (token_reference is checked for shape, never charged), and nothing
+// here is published to a package registry.
 import crypto from "node:crypto";
+// Shared strict verifier (identity/verify.mjs, CANONICALIZATION §2.1).
+import { SIGNING_ALGORITHMS, verifyDocument, verifyWithSigningKey } from "../identity/verify.mjs";
+export { SIGNING_ALGORITHMS };
+import { isDuplicateJsonKeyError, parseJsonStrict } from "../identity/strict-json.mjs";
+
+// Re-exported so partner servers built on the kit parse inbound JSON
+// the same strict way readBody does (duplicate keys rejected at any
+// depth, KNOWN-ISSUES #9) without a second import path to learn.
+export { DuplicateJsonKeyError, isDuplicateJsonKeyError, parseJsonStrict } from "../identity/strict-json.mjs";
 
 // ---------- canonical JSON (spec/CANONICALIZATION.md: JCS subset) ----------
 // Safe integers only, UTF-16 code-unit key sort, minimal escaping via
@@ -79,19 +90,35 @@ export function generateEd25519KeyPair() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
   return { publicKey, privateKey, public_key: publicKey.export({ format: "jwk" }).x };
 }
+// Verify a signed document against one presented signing-key entry
+// ({key_id, algorithm, public_key, status?}) — business, agent, or
+// principal — via the shared strict verifier (identity/verify.mjs,
+// CANONICALIZATION §2.1): Ed25519/ES256/RS256, signature key_id AND
+// algorithm bound to the entry, strict unpadded base64url, DER-form
+// ES256 / PSS-as-RS256 refused, presented status must be "active" when
+// present. Returns false, never throws, on any defect.
+export function verifySignedDocument(obj, key) {
+  return verifyWithSigningKey(obj, key);
+}
+// Verify a signed document against a published signing_keys set
+// (business discovery/quote live, receipt/event archival). Exactly one
+// entry may carry the signature's key_id; algorithm/status policy per
+// identity/verify.mjs. Never throws.
+export function verifyAgainstSigningKeys(obj, keys, opts = {}) {
+  return verifyDocument(obj, keys, opts);
+}
 // Verify a signed document against a base64url raw Ed25519 public key.
-// Strict on shape: algorithm must be exactly "Ed25519" and the value
-// exactly 86 base64url chars (64 bytes, unpadded); anything else —
-// tampering, wrong key, non-canonical content — returns false, never
-// throws.
+// Strict on shape: algorithm must be exactly "Ed25519", strict unpadded
+// base64url, 64-byte signature; anything else — tampering, wrong key,
+// non-canonical content — returns false, never throws. (Kept for
+// existing callers; new code should present the full key entry to
+// verifySignedDocument so key_id/algorithm bind.)
 export function verifyEd25519(obj, pubB64) {
-  try {
-    const { signature, ...rest } = obj;
-    if (!signature || signature.algorithm !== "Ed25519") return false;
-    if (!/^[A-Za-z0-9_-]{86}$/.test(signature.value || "")) return false;
-    const key = crypto.createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: pubB64 }, format: "jwk" });
-    return crypto.verify(null, Buffer.from(canonicalize(rest), "utf8"), key, Buffer.from(signature.value, "base64url"));
-  } catch { return false; }
+  const sig = obj?.signature;
+  if (!sig || typeof sig.key_id !== "string" || !sig.key_id) return false;
+  return verifyDocument(obj, [{
+    key_id: sig.key_id, algorithm: "Ed25519", public_key: pubB64, status: "active",
+  }]);
 }
 
 // ---------- small predicates ----------
@@ -132,9 +159,11 @@ export function err(res, status, code, message, opts = {}) {
 // Read and parse a JSON-object request body with a byte cap (default
 // 256 KiB, as both servers). On any failure this writes the error
 // response itself and returns undefined; the caller just returns.
-// Rejects: oversize (413 payload_too_large), malformed JSON or a
-// non-object top level (400 malformed_json), and any non-canonical
-// leaf (400 non_canonical_number with the offending field path).
+// Rejects: oversize (413 payload_too_large), duplicate object keys at
+// any depth (400 duplicate_keys, before canonicalization --
+// KNOWN-ISSUES #9), malformed JSON or a non-object top level (400
+// malformed_json), and any non-canonical leaf (400
+// non_canonical_number with the offending field path).
 export async function readBody(req, res, { maxBytes = 256 * 1024 } = {}) {
   const chunks = []; let size = 0;
   for await (const c of req) {
@@ -143,8 +172,16 @@ export async function readBody(req, res, { maxBytes = 256 * 1024 } = {}) {
     chunks.push(c);
   }
   let parsed;
-  try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-  catch { err(res, 400, "bap.validation.malformed_json", "Body is not valid JSON"); return undefined; }
+  try { parsed = parseJsonStrict(Buffer.concat(chunks).toString("utf8")); }
+  catch (e) {
+    if (isDuplicateJsonKeyError(e)) {
+      err(res, 400, "bap.validation.duplicate_keys",
+        `Body contains duplicate JSON object key ${JSON.stringify(e.key)}; duplicate keys are rejected`);
+    } else {
+      err(res, 400, "bap.validation.malformed_json", "Body is not valid JSON");
+    }
+    return undefined;
+  }
   if (!isObj(parsed)) { err(res, 400, "bap.validation.malformed_json", "Body must be a JSON object"); return undefined; }
   const bad = findNonCanonical(parsed, "");
   if (bad) { err(res, 400, "bap.validation.non_canonical_number", `Non-canonical number at ${bad}`, { field_errors: [{ field: bad, issue: "must be a safe integer" }] }); return undefined; }
@@ -306,12 +343,30 @@ export function verifyApproval(a, q, state, opts = {}) {
       return fail(403, "bap.consent.signer_authority_unverifiable", "Platform-bound signer authority is extension-tier and cannot be resolved here");
     if (a.signer.public_key && ext?.public_key && a.signer.public_key !== ext.public_key)
       return fail(403, "bap.consent.signer_authority_unverifiable", "signer public_key does not match presented agent key");
+    if ((a.signer.algorithm !== undefined &&
+          (a.signer.algorithm !== a.signature?.algorithm ||
+           (ext?.algorithm !== undefined && a.signer.algorithm !== ext.algorithm))) ||
+        (a.signer.key_id !== undefined &&
+          (a.signer.key_id !== a.signature?.key_id ||
+           (ext?.key_id !== undefined && a.signer.key_id !== ext.key_id))))
+      return fail(403, "bap.consent.signer_authority_unverifiable", "signer key_id/algorithm does not match presented agent key");
   }
-  if (!isObj(ext) || typeof ext.public_key !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(ext.public_key) ||
-      (ext.algorithm !== undefined && ext.algorithm !== "Ed25519") ||
-      (ext.key_id !== undefined && a.signature?.key_id !== undefined && ext.key_id !== a.signature.key_id))
+  // Agent key parity (CANONICALIZATION §2.1): Ed25519/ES256/RS256 with
+  // the §2.1 public_key encoding for the named algorithm, bound to the
+  // signature's key_id and algorithm. A missing algorithm is the legacy
+  // Ed25519-only shape and is read as Ed25519 (never as whatever
+  // signature.algorithm claims).
+  const agentAlgorithm = ext?.algorithm ?? "Ed25519";
+  const publicKeyShape = agentAlgorithm === "Ed25519" ? /^[A-Za-z0-9_-]{43}$/
+    : agentAlgorithm === "ES256" ? /^[A-Za-z0-9_-]{122}$/ : /^[A-Za-z0-9_-]{392,}$/;
+  if (!isObj(ext) || typeof ext.public_key !== "string" || !publicKeyShape.test(ext.public_key) ||
+      !SIGNING_ALGORITHMS.includes(agentAlgorithm) ||
+      agentAlgorithm !== a.signature?.algorithm ||
+      typeof ext.key_id !== "string" || !ext.key_id ||
+      ext.key_id !== a.signature?.key_id ||
+      (ext.status !== undefined && ext.status !== "active"))
     return fail(403, "bap.consent.signer_authority_unverifiable", "Agent signing key extension missing or malformed");
-  if (!verifyEd25519(a, ext.public_key))
+  if (!verifySignedDocument(a, { ...ext, algorithm: agentAlgorithm }))
     return fail(403, "bap.consent.invalid_signature", "Approval signature does not verify");
   return { ok: true };
 }

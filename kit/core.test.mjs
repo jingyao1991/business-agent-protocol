@@ -11,10 +11,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { constants as cryptoConstants, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import {
   canonicalize, assertNoLoneSurrogate, sha256hex, hashOf, commitmentHash,
   createSigner, signObject, generateEd25519KeyPair, verifyEd25519,
+  verifySignedDocument, verifyAgainstSigningKeys,
   isObj, moneyEq, findNonCanonical, send, err, readBody, originRejected,
+  parseJsonStrict, isDuplicateJsonKeyError,
   createRateLimiter, verifyApproval, recordApproval, verifyExecuteBinding,
 } from "./core.mjs";
 
@@ -32,9 +35,11 @@ check("canonical vectors file carries 73 cases", vectors.cases.length === 73, `f
 let vecOk = 0;
 for (const c of vectors.cases) {
   // NaN/Infinity raw cases fail JSON.parse itself; the conformance
-  // runner counts that as rejection, and so does this test.
+  // runner counts that as rejection, and so does this test. Raw
+  // input_json goes through the strict parser: duplicate keys reject
+  // at parse time, before canonicalize (KNOWN-ISSUES #9).
   let input, parseFailed = false;
-  try { input = "input_json" in c ? JSON.parse(c.input_json) : c.input; }
+  try { input = "input_json" in c ? parseJsonStrict(c.input_json) : c.input; }
   catch { parseFailed = true; }
   if (c.error) {
     if (parseFailed || throws(() => canonicalize(input))) vecOk++;
@@ -130,6 +135,13 @@ const reqOf = (text) => (async function* () { yield Buffer.from(text, "utf8"); }
   res = mockRes();
   check("readBody malformed JSON -> 400 malformed_json",
     (await readBody(reqOf("{nope"), res)) === undefined && res.status === 400 && res.body.code === "bap.validation.malformed_json");
+  res = mockRes();
+  check("readBody duplicate keys (nested) -> 400 duplicate_keys, retryable false",
+    (await readBody(reqOf('{"a":{"b":1,"b":2}}'), res)) === undefined && res.status === 400 &&
+    res.body.code === "bap.validation.duplicate_keys" && res.body.category === "validation" &&
+    res.body.retryable === false);
+  check("kit re-exports the strict parser (duplicate detection by code)",
+    isDuplicateJsonKeyError((() => { try { parseJsonStrict('{"a":1,"\\u0061":2}'); } catch (e) { return e; } })()));
   res = mockRes();
   check("readBody non-object top level -> 400 malformed_json",
     (await readBody(reqOf("[1,2]"), res)) === undefined && res.status === 400 && res.body.code === "bap.validation.malformed_json");
@@ -393,6 +405,63 @@ refused("agent key_id != signature key_id -> 403 signer_authority_unverifiable",
     { ...record, scope: { max_amount: { amount_minor: 1, currency: "USD" } } }, q, { now: NOW });
   check("execute binding: cap no longer binds -> 403 cap_mismatch",
     !v.ok && v.status === 403 && v.code === "bap.consent.cap_mismatch");
+}
+
+// ---------- agent-key algorithm parity (ES256/RS256 approvals) ----------
+{
+  const makeParityAgent = (algorithm, key_id) => {
+    const { privateKey, publicKey } = algorithm === "ES256"
+      ? generateKeyPairSync("ec", { namedCurve: "P-256" })
+      : generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const entry = { key_id, algorithm, status: "active",
+      public_key: publicKey.export({ format: "der", type: "spki" }).toString("base64url") };
+    const signApproval = (unsigned, { sigAlgorithm = algorithm, sigKeyId = key_id,
+                                       encoding = "jose" } = {}) => {
+      const bytes = Buffer.from(canonicalize(unsigned), "utf8");
+      const value = (algorithm === "ES256"
+        ? cryptoSign("sha256", bytes, { key: privateKey,
+            dsaEncoding: encoding === "der" ? "der" : "ieee-p1363" })
+        : cryptoSign("sha256", bytes, { key: privateKey,
+            padding: encoding === "pss" ? cryptoConstants.RSA_PKCS1_PSS_PADDING
+                                         : cryptoConstants.RSA_PKCS1_PADDING,
+            ...(encoding === "pss" ? { saltLength: 32 } : {}) })
+      ).toString("base64url");
+      return { ...unsigned, signature: { algorithm: sigAlgorithm, key_id: sigKeyId,
+        value, signed_at: iso(NOW) } };
+    };
+    return { algorithm, entry, signApproval };
+  };
+  for (const algorithm of ["ES256", "RS256"]) {
+    const parity = makeParityAgent(algorithm, `agent-${algorithm.toLowerCase()}`);
+    const unsigned = (() => { const a = makeApproval(q); const { signature, ...rest } = a;
+      rest.extensions["org.businessagentprotocol.reference"].agent_signing_key = parity.entry;
+      return rest; })();
+    check(`${algorithm} agent approval accepted`,
+      verdict(parity.signApproval(unsigned), q).ok === true);
+    check(`${algorithm} verifySignedDocument binds presented key`,
+      verifySignedDocument(parity.signApproval(unsigned), parity.entry) === true &&
+      verifySignedDocument(parity.signApproval(unsigned),
+        { ...parity.entry, key_id: "other" }) === false);
+    const otherAlg = algorithm === "ES256" ? "RS256" : "ES256";
+    refused(`${algorithm} approval relabeled ${otherAlg} -> 403 signer_authority_unverifiable`,
+      parity.signApproval(unsigned, { sigAlgorithm: otherAlg }),
+      q, 403, "bap.consent.signer_authority_unverifiable");
+    refused(`${algorithm} approval relabeled none -> 403 signer_authority_unverifiable`,
+      parity.signApproval(unsigned, { sigAlgorithm: "none" }),
+      q, 403, "bap.consent.signer_authority_unverifiable");
+    refused(`${algorithm} approval key_id mismatch -> 403 signer_authority_unverifiable`,
+      parity.signApproval(unsigned, { sigKeyId: "agent-other" }),
+      q, 403, "bap.consent.signer_authority_unverifiable");
+    refused(`${algorithm === "ES256" ? "DER-form ES256" : "PSS-as-RS256"} approval -> 403 invalid_signature`,
+      parity.signApproval(unsigned, { encoding: algorithm === "ES256" ? "der" : "pss" }),
+      q, 403, "bap.consent.invalid_signature");
+    // Business-key set verification through the kit (discovery/quote shape).
+    const bizDoc = parity.signApproval({ quote_id: "q-biz", price: { ...CAP } });
+    check(`${algorithm} business document verifies against signing_keys set`,
+      verifyAgainstSigningKeys(bizDoc, [parity.entry]) === true &&
+      verifyAgainstSigningKeys(bizDoc, [{ ...parity.entry, algorithm: otherAlg }]) === false &&
+      verifyAgainstSigningKeys(bizDoc, [parity.entry, parity.entry]) === false);
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed (kit/core).`);

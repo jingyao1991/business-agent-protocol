@@ -115,7 +115,7 @@ fresh state would be vacuous.
 - **Platform-bound signer authority, grants/mandates, delegated
   approval**: extension-tier; the kit refuses them, it does not
   resolve them.
-- **ES256/RS256**: Ed25519 only. The multi-algorithm verifier lives
+- **ES256/RS256**: verification parity for business and agent keys; signing is Ed25519. The multi-algorithm verifier lives
   in `identity/verify.mjs` and is not integrated here.
 - **Transport hardening**: TLS, authentication, bind address (bind
   loopback by default, as pilot-partner does), a production rate
@@ -180,7 +180,7 @@ took the stricter side:
   without eviction. Persist and expire it yourself for anything
   real; note nonces/authorizations must be remembered at least as
   long as an approval could be replayed.
-- **Ed25519 only**, self-asserted agent keys only.
+- **Signing Ed25519 only**; verification accepts Ed25519/ES256/RS256. Self-asserted agent keys only.
 - **Simulated payments**: no provider, no capture, no refunds.
 - **Not published**: no package name, no version, no registry.
   Import by relative path from this repo. Draft 0.1 with zero
