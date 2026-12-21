@@ -3,13 +3,13 @@
   "version": "0.1",
   "date": "2026-12-20",
   "spec": "spec/CANONICALIZATION.md section 1 (RFC 8785 JCS subset: safe integers only, UTF-16 code-unit key sort, minimal escaping, no lone surrogates)",
-  "runner": "conformance/canonical-vectors.mjs (TypeScript SDK + reference implementation + Python SDK)",
+  "runner": "conformance/canonical-vectors.mjs (TypeScript SDK + reference implementation + Python SDK + validator)",
   "format": {
     "input": "parsed JSON value to canonicalize",
     "input_json": "raw JSON text to parse first; required for values a JSON file cannot carry losslessly (integers beyond float53, 4500.0 vs 4500, -0, lone-surrogate \\u escapes). A lone surrogate cannot appear literally in a UTF-8 JSON file, so those cases are double-encoded: this file contains the escape sequence as text inside input_json, and the runner's JSON parser materializes the lone surrogate in memory, where the canonicalizer must reject it.",
     "canonical": "expected canonical JSON text (UTF-8 bytes are hashed/signed)",
     "sha256": "SHA-256 hex of the canonical UTF-8 bytes",
-    "error": "true means canonicalization MUST reject (throw), never approximate"
+    "error": "true means parse + canonicalization MUST reject (throw), never approximate; for input_json cases the raw text is parsed with the receiver strict parser first (duplicate object keys reject at parse time, before canonicalization)"
   },
   "cases": [
     {
@@ -619,11 +619,10 @@
       "error": true
     },
     {
-      "name": "duplicate-keys-last-wins-parser-behavior",
+      "name": "reject-duplicate-keys",
       "input_json": "{\"a\":1,\"a\":2}",
-      "canonical": "{\"a\":2}",
-      "sha256": "7e8059f495589fcd981232cc11d00b00da3802c01d688fa1cf1f6bed6e5bb33c",
-      "note": "Canonical form is defined on the parsed value. Both JSON parsers here keep the last duplicate. Producers MUST NOT emit duplicate keys; receivers SHOULD reject them at parse time (not yet enforced by all BAP receivers -- see docs/KNOWN-ISSUES.md). This vector pins current parser agreement, not a license to emit duplicates."
+      "error": true,
+      "note": "Canonical form is defined on the parsed value, so duplicate keys must reject at parse time, before canonicalization: platform parsers keep the last duplicate, and a first-wins receiver would see a different document (parser divergence). Producers MUST NOT emit duplicate keys; receivers reject them at any depth with bap.validation.duplicate_keys (400, not retryable). Flipped from the former last-wins pin (docs/KNOWN-ISSUES.md #9)."
     }
   ]
 }
