@@ -220,8 +220,13 @@ async function e2e() {
       expectProbes: false, expectEnv: "production" },
     { name: "undeclared environment", opts: {}, extra: [],
       expectProbes: false, expectEnv: null },
+    // Tampering breaks the L1 discovery-signature check itself, so this
+    // case earns no level at all (achieved "none", --require L1 exits 1)
+    // -- unlike the other refused cases, whose signed discovery is valid
+    // and which therefore still earn L1 on read-only evidence. Granting
+    // L1 here would mean trusting an unverifiable discovery document.
     { name: "test declaration, tampered signature", opts: { environment: "test", tamperSignature: true }, extra: [],
-      expectProbes: false, expectEnv: "test" },
+      expectProbes: false, expectEnv: "test", expectAchieved: "none", expectExit: 1 },
     { name: "signed test declaration over plain HTTP (untrusted transport)",
       opts: { environment: "test" }, extra: [], expectProbes: false, expectEnv: "test" },
     { name: "production + exact-host override", opts: { environment: "production" },
@@ -248,12 +253,18 @@ async function e2e() {
         (report?.production_probe_override ?? null) === (c.expectOverride ?? null),
         `environment=${report?.environment} mutating=${report?.mutating_probes} override=${report?.production_probe_override}`);
       if (!c.expectProbes) {
-        check(`${c.name}: refused checks are SKIPPED (14), level capped at L1, gate loudly logged`,
-          report?.skipped === 14 && report?.achieved === "L1" &&
+        const expectAchieved = c.expectAchieved ?? "L1";
+        const expectExit = c.expectExit ?? 0;
+        check(`${c.name}: refused checks are SKIPPED (14), level capped at ${expectAchieved}, gate loudly logged`,
+          report?.skipped === 14 && report?.achieved === expectAchieved &&
           report.results.filter((r) => r.skipped).every((r) => r.pass === false) &&
           /TEST-MODE GATE/.test(stderr),
           `skipped=${report?.skipped} achieved=${report?.achieved} passed=${report?.passed}/${report?.total}`);
-        check(`${c.name}: --require L1 exits 0 on read-only evidence`, code === 0, `exit=${code}`);
+        check(`${c.name}: --require L1 exits ${expectExit} on read-only evidence`, code === expectExit, `exit=${code}`);
+        if (c.opts.tamperSignature) {
+          check(`${c.name}: discovery-signature L1 check itself failed (no level on unverifiable discovery)`,
+            report?.results.some((r) => r.level === "L1" && /discovery signature verifies/.test(r.name) && r.pass === false));
+        }
         check(`${c.name}: report records business_domain vs host mismatch (fake domain != remote host)`,
           report?.business_domain === "shop.example.com" && report?.domain_matches_host === false &&
           /does not match the validated host/.test(stderr));
