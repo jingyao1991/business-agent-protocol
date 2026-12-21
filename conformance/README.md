@@ -4,7 +4,7 @@ Checks whether a business endpoint actually does what the
 [Business Agent Protocol core spec](../spec/CORE.md) claims — the
 "does it do what it claims" harness. Zero dependencies, Node >= 18.
 The validator shares no code with the reference server: it re-implements
-canonical-JSON hashing and Ed25519 verification independently
+canonical-JSON hashing and Ed25519/ES256/RS256 verification independently
 ([`spec/CANONICALIZATION.md`](../spec/CANONICALIZATION.md) — the single
 definition: RFC 8785 (JCS) restricted to the signed-object subset, i.e.
 UTF-8, keys sorted lexicographically recursively, no whitespace, integers
@@ -28,7 +28,14 @@ Exit code is `0` when the achieved level meets `--require` (default `L4`),
 `1` otherwise — suitable for CI. `--json` emits a machine-readable report
 for registries/badges.
 
-## What it checks (27 checks)
+Offline vector artifacts (no server needed):
+
+```bash
+node canonical-vectors.mjs   # vectors/canonical.json: 73 cases, TS SDK + reference + Python SDK + validator
+node signature-vectors.mjs   # vectors/signatures.json: 17 Ed25519/ES256/RS256 cases, TS + Python SDKs
+```
+
+## What it checks (31 checks)
 
 - **L1 Discoverable** — discovery document at
   `/.well-known/business-agent.json`; protocol versions; business identity
@@ -52,7 +59,8 @@ for registries/badges.
   `capacity`, `policy`, `transient`, `business_fault`, `agent_fault`);
   execute without an idempotency key is rejected.
 - **L4 Full lifecycle** — status follow-up by receipt id with signed
-  lifecycle events; dispute returns a schema-shaped evidence bundle
+  lifecycle events; event replay from a cursor; dispute returns a
+  schema-shaped evidence bundle
   (discovery hash + signed quote/approval/receipt); cancel issues a
   signed cancellation receipt and is idempotent; status reflects the
   cancellation.
