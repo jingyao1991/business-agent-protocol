@@ -3,6 +3,7 @@
   "protocol_versions": [
     "0.1"
   ],
+  "environment": "test",
   "business": {
     "legal_name": "Example Bistro LLC",
     "display_name": "Example Bistro",
