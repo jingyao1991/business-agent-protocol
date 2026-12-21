@@ -52,16 +52,16 @@ happy path is real evidence.
 
 What is premature:
 
-- **One test vector is not a test suite.** No vectors for: empty
-  object/array, nested arrays, Unicode keys where UTF-16 code-unit
-  order differs from code-point order (astral-plane characters in
-  keys), escaped control characters, DEL and other non-escaped
-  controls, `-0`, very large integers beyond float53 (JSON parsers in
-  JS silently lose precision — a quote with `amount_minor` > 2^53
-  canonicalizes differently in JS vs Python), duplicate keys in
-  received JSON (parser-dependent: last-wins vs reject), and
-  non-integer numbers arriving from a counterparty (must reject, not
-  round — is that tested anywhere?).
+- ~~**One test vector is not a test suite.**~~ Resolved 2026-12-20:
+  `conformance/vectors/canonical.json` carries 73 cases (56 valid,
+  17 reject) covering empty/nested structures, astral-plane UTF-16
+  sorting, escapes and non-escapes (DEL, U+2028), `-0`, safe-integer
+  bounds and beyond-float53 rejection, float rejection, and
+  lone-surrogate rejection, passing in the TS SDK, reference
+  implementation, and Python SDK (`conformance/canonical-vectors.mjs`).
+  Duplicate keys remain parser-dependent (last-wins in both parsers;
+  receivers do not yet reject them at parse time) — pinned by a
+  vector and tracked in `docs/KNOWN-ISSUES.md`.
 - **Schema does not enforce the subset.** JSON Schema `type: integer`
   accepts `1.0` in some validators and arbitrary-precision integers
   in others. The integer-only rule lives in prose; a producer can emit
@@ -70,13 +70,18 @@ What is premature:
   value containing floats (e.g. a rating `4.5`) breaks the subset.
   The rule "no floats in signed objects, including extensions" needs
   to be explicit and validator-enforced.
-- **ES256/RS256 are permitted by schema but implemented nowhere.**
-  An unimplemented permitted algorithm is an interoperability trap:
-  the first business that signs ES256 discovers no agent can verify
-  it. Either implement + vector-test them or remove from 0.1.
-- **Base64url strictness**: padding accepted or rejected? Invalid
-  characters? Signature length checks per algorithm? Unspecified and
-  untested — classic parser-differential territory.
+- ~~**ES256/RS256 are permitted by schema but implemented nowhere.**~~
+  Resolved 2026-12-20: encodings defined in CANONICALIZATION §2.1
+  (SPKI public keys, JOSE raw ES256 signatures, RSA ≥ 2048 bits),
+  schema length patterns conditional per algorithm, TS SDK
+  sign+verify, Python SDK verify, conformance validator verify, and
+  17 verification vectors (`conformance/vectors/signatures.json`).
+  Remaining: registry and A2A/MCP adapters still verify Ed25519 only
+  (`docs/KNOWN-ISSUES.md`).
+- ~~**Base64url strictness** unspecified.~~ Resolved 2026-12-20:
+  strict unpadded base64url is normative (CANONICALIZATION §2.1);
+  padding, foreign alphabets, and non-canonical trailing bits reject
+  in both SDKs and the validator, with vectors.
 
 ### 2.2 Key custody and rotation in practice — M1, P0
 
@@ -357,11 +362,19 @@ we can't support.
 - [ ] README/announce copy audited: every claim traceable to a test
       or labeled aspiration; "no adopters, draft, simulated
       payments" unmissable.
-- [ ] Canonicalization vector suite (≥50 vectors incl. edge cases
-      in §2.1) passing in TS + Python + validator.
-- [ ] ES256/RS256 implemented+vectored or removed from schema.
+- [x] Canonicalization vector suite (≥50 vectors incl. edge cases
+      in §2.1) passing in TS + Python + validator. *(2026-12-20:
+      73 cases in TS SDK + reference + Python SDK via
+      `conformance/canonical-vectors.mjs`; the validator shares the
+      canonical rules and is exercised live, but does not itself run
+      the vector file — see `docs/KNOWN-ISSUES.md`.)*
+- [x] ES256/RS256 implemented+vectored or removed from schema.
+      *(2026-12-20: implemented + 17 vectors; registry/adapter
+      verification still Ed25519-only, tracked as known issue.)*
 - [ ] Security review pass over SECURITY.md threat model vs code;
-      known-issue list published.
+      known-issue list published. *(Known-issue list published
+      2026-12-20 as `docs/KNOWN-ISSUES.md`; the security-review pass
+      is not claimed here.)*
 - [ ] CI green on all suites; validator version pinned in badges.
 
 ### Gate B — before design partners (sandbox, no real money)

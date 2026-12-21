@@ -53,10 +53,15 @@ property.
 
 ### 1.2 Signature profile
 
-- Algorithms: `Ed25519` (REQUIRED to verify, RECOMMENDED to sign) and
-  `ES256` (OPTIONAL). `algorithm: "none"` MUST NOT be accepted anywhere.
-  Published `public_key` values are base64url-encoded raw public keys
-  (for Ed25519, the 32 raw bytes).
+- Algorithms: `Ed25519` (REQUIRED to verify, RECOMMENDED to sign),
+  `ES256` and `RS256` (OPTIONAL to sign; a verifier MUST verify them
+  or refuse the document, never ignore the signature).
+  `algorithm: "none"` MUST NOT be accepted anywhere. Encodings are
+  normative in [CANONICALIZATION.md](CANONICALIZATION.md) §2.1:
+  strict unpadded base64url throughout; Ed25519 `public_key` is the
+  32 raw bytes, ES256/RS256 `public_key` is DER SubjectPublicKeyInfo
+  (P-256 / RSA ≥ 2048 bits); ES256 signatures are JOSE raw `R||S`.
+  Agent/principal keys remain Ed25519-only in Draft 0.1.
 - Canonicalisation: **the single normative definition is
   [CANONICALIZATION.md](CANONICALIZATION.md)**. In short, the BAP canonical
   form is the RFC 8785 (JCS) canonical form restricted to the subset BAP

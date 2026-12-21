@@ -1,6 +1,6 @@
 # Canonicalization, Hashing, and Signing (Normative)
 
-Status: normative note for Draft 0.1, 2026-12-19. This document is the
+Status: normative note for Draft 0.1, 2026-12-19 (§2.1 algorithms and §6 vectors added 2026-12-20). This document is the
 **single definition** of the exact byte strings that are hashed and signed
 in BAP. Other documents (e.g. [TRUST-AND-IDENTITY.md](TRUST-AND-IDENTITY.md)
 §1.2) reference this definition rather than restating it. An implementation
@@ -15,7 +15,11 @@ deterministic fuzz corpus (nested objects, Unicode including astral-plane
 keys, key-order permutations, invalid-number/surrogate rejection) must
 canonicalize byte-identically in Python and Node, alongside a
 cross-implementation lifecycle matrix (SDKs × servers, MCP adapter,
-registry).
+registry). The named vector artifacts are
+`conformance/vectors/canonical.json` (73 cases, §6) and
+`conformance/vectors/signatures.json` (17 cases, §2.1), run by
+`conformance/canonical-vectors.mjs` and
+`conformance/signature-vectors.mjs`.
 
 Object shapes (field names, encodings) are defined by the normative JSON
 Schemas in `schemas/`; this document defines only how those objects are
@@ -86,15 +90,12 @@ carry a top-level `signature` object of the schema shape
 {"algorithm": "Ed25519", "key_id": "northwind-2026-1", "value": "<base64url>", "signed_at": "2026-12-19T18:00:00.000Z"}
 ```
 
-`algorithm` is `Ed25519` (REQUIRED to verify, RECOMMENDED to sign; `ES256`
-and `RS256` are permitted by the schema). `value` is the base64url-encoded
-signature. Signing keys are published in the discovery document's
-top-level `signing_keys[]` as
-`{key_id, algorithm, public_key, use, status, valid_from, valid_until}`,
-where **`public_key` is the base64url-encoded raw public key** for the
-named algorithm (for Ed25519, the 32 raw bytes — the JWK `x` value).
-This resolves the key-encoding question: no PEM, no JWK document required
-on the wire.
+`algorithm` is one of `Ed25519`, `ES256`, `RS256` (§2.1). `value` is the
+strict unpadded base64url-encoded signature. Signing keys are published
+in the discovery document's top-level `signing_keys[]` as
+`{key_id, algorithm, public_key, use, status, valid_from, valid_until}`;
+`public_key` encoding is defined per algorithm in §2.1. No PEM and no
+JWK document is required on the wire.
 
 To sign a document:
 
@@ -124,6 +125,69 @@ invalidates the signature.
 Agent-signed approvals follow the same rule over the whole approval
 object (minus `signature`) — the approval's `signature` is the approver
 platform's and MUST NOT be overwritten by the business.
+
+### 2.1 Algorithms and key/signature encodings (2026-12-20)
+
+The algorithm names are the JOSE names (RFC 7518), with JOSE signature
+encodings. There are exactly three; `none` and every other value MUST
+be refused wherever a signature or key is accepted.
+
+| Algorithm | Status | Signature (`signature.value`) | Published `public_key` |
+|---|---|---|---|
+| `Ed25519` | REQUIRED to verify, RECOMMENDED to sign | 64 bytes (86 base64url chars) | 32 raw bytes (43 chars) — the JWK `x` value |
+| `ES256` | OPTIONAL to sign; verifiers MUST verify it or refuse the document, never ignore the signature | ECDSA P-256 + SHA-256, JOSE raw `R\|\|S`, 64 bytes (86 chars); ASN.1 DER signatures MUST be rejected | DER SubjectPublicKeyInfo (SPKI, RFC 5280) naming EC P-256: 91 bytes (122 chars) |
+| `RS256` | OPTIONAL to sign; same verifier rule | RSASSA-PKCS1-v1_5 + SHA-256, modulus-sized, ≥256 bytes (≥342 chars); PSS (`PS256`) MUST NOT verify as RS256 | DER SPKI naming RSA, modulus ≥ 2048 bits: ≥294 bytes (≥392 chars) |
+
+Why SPKI for ES256/RS256 rather than JWK coordinates (`x`/`y`, `n`/`e`):
+`public_key` is a single string field, and SPKI is the one standard
+single-string encoding that carries the algorithm and curve/modulus
+with the key, so a key cannot be silently reinterpreted under a
+different algorithm or curve than it was published with. It imports
+directly in Node (`createPublicKey({format:"der",type:"spki"})`),
+Python `cryptography` (`load_der_public_key`), Go
+(`x509.ParsePKIXPublicKey`), and Java (`X509EncodedKeySpec`). Ed25519
+keeps its pre-existing raw encoding — changing it would break every
+published key for no benefit, since the raw form is already
+unambiguous at a fixed 32 bytes.
+
+Encoding and verification rules (all normative):
+
+- **Strict unpadded base64url** (RFC 4648 §5, no `=` padding) for both
+  `public_key` and `signature.value`. Producers MUST NOT emit padding;
+  verifiers MUST reject padding, non-alphabet characters, impossible
+  lengths, and non-canonical trailing bits (re-encoding the decoded
+  bytes must reproduce the string exactly). Lenient decoders (Node
+  `Buffer`, Python `urlsafe_b64decode`) accept all of these; accepting
+  them is a parser differential against strict verifiers.
+- **Algorithm binding.** `signature.algorithm` MUST equal the
+  `algorithm` of the published `signing_keys` entry identified by
+  `key_id`; a mismatch MUST be rejected even if the signature would
+  verify under some interpretation of the key bytes.
+- **SPKI contents.** An ES256 SPKI MUST name `id-ecPublicKey` with the
+  P-256 curve OID and an uncompressed on-curve point; other curves
+  (e.g. P-384) MUST be rejected. An RS256 SPKI MUST name
+  `rsaEncryption` with NULL parameters, an odd modulus of ≥ 2048 bits,
+  and an odd public exponent ≥ 3. Trailing bytes after the SPKI, and
+  non-canonical DER that does not round-trip, MUST be rejected.
+- **Schema enforcement.** `schemas/common.schema.json` (signature),
+  `schemas/discovery.schema.json`, and `schemas/manifest.schema.json`
+  (signing_keys) enforce the per-algorithm base64url lengths above
+  with conditional (`if`/`then`) patterns. Length is all JSON Schema
+  can check; SPKI contents and strict trailing bits are verifier
+  duties, exercised by `conformance/vectors/signatures.json`.
+- **Agent/principal keys are Ed25519-only in Draft 0.1.** The schema
+  pins `signer_authority` and mandate `principal_signing_key` to
+  Ed25519 raw keys; ES256/RS256 apply to business `signing_keys`
+  (discovery, quote, receipt, lifecycle event). Widening agent keys is
+  a future-version decision, not an oversight to improvise around.
+- **Implementation state (2026-12-20).** The TypeScript SDK signs and
+  verifies all three algorithms; the Python SDK verifies all three
+  (stdlib-only, `signing.py`) and signs Ed25519; the conformance
+  validator verifies all three for live businesses. Reference/example
+  servers and the gateway sign Ed25519 (the RECOMMENDED algorithm).
+  The registry and A2A/MCP adapters still verify Ed25519 only, so an
+  ES256/RS256-only business cannot yet list or transact through them —
+  tracked in `docs/KNOWN-ISSUES.md`, not hidden.
 
 ## 3. commitment_hash
 
@@ -179,6 +243,30 @@ in a signed request body (approval, grant issuance, quote parameters)
 with `bap.validation.non_canonical_number` — a validation error naming
 the field, never a misleading signature failure or a 500. Encode
 fractions as integer minor units / basis points or as strings.
+
+## 6. Vector artifacts (2026-12-20)
+
+- `conformance/vectors/canonical.json` — 73 cases (56 valid, 17
+  reject): UTF-16 key sorting incl. astral-plane keys where UTF-16 and
+  code-point order differ, Unicode (combining marks are *not*
+  normalized), minimal escaping incl. DEL/U+2028 non-escapes, safe-
+  integer bounds, float/unsafe-integer rejection, and lone-surrogate
+  rejection. Values a JSON file cannot carry losslessly (integers
+  beyond float53, `4500.0`, `-0`, lone-surrogate `\u` escapes — a lone
+  surrogate cannot appear literally in a UTF-8 file) are carried as
+  raw JSON text in `input_json` and materialized by each runner's own
+  parser. One case pins duplicate-key parser behavior (last-wins in
+  both parsers; producers MUST NOT emit duplicates — see
+  `docs/KNOWN-ISSUES.md`).
+- `conformance/vectors/signatures.json` — 17 verification cases:
+  valid Ed25519/ES256/RS256 plus tampered, padded-base64url,
+  algorithm-mismatch, `none`, DER-form ES256, P-384-as-ES256,
+  1024-bit RS256, and PSS-as-RS256 rejections. No private keys are
+  published; signing is exercised with fresh keys in the SDK tests.
+- Runners: `conformance/canonical-vectors.mjs` (TypeScript SDK +
+  reference implementation + Python SDK) and
+  `conformance/signature-vectors.mjs` (TypeScript + Python SDKs).
+  Both exit non-zero on any disagreement.
 
 ## Open questions
 
