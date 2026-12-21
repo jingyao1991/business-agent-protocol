@@ -8,6 +8,15 @@
 // endpoint. Only businesses currently passing are listed as verified.
 // Badges are signed, expire after 90 days by default, and must be re-proven.
 //
+// Seeding is honest or it does not happen: the bundled seed.json lists the
+// authors' own reference/demo implementations (fictional businesses, example
+// domains) as status:"reference" entries, served separately from listings
+// (GET /reference, GET /listings?status=reference). They are never verified
+// listings, never adopters (Draft 0.1: zero known adopters, stated with a
+// date in /registry.json counts), and never issued a badge. The loader
+// rejects any seed entry claiming otherwise. See README "Seeded reference
+// entries".
+//
 //   node server.mjs                 # listens on PORT (default 8790)
 //   REGISTRY_DOMAIN=registry.example.com node server.mjs
 //
@@ -21,19 +30,24 @@
 //   REGISTRY_ALLOW_LOCAL=1      accept http://127.0.0.1 base_url overrides
 //                               (local development / tests ONLY; production
 //                               registries must leave this off — see README)
+//   REGISTRY_SEED_FILE          seed file path (default: bundled seed.json
+//                               beside this file; "none" disables seeding)
 //
 // Storage is an in-memory Map by design: this is a prototype of the
 // verification semantics, not production persistence. See README.md.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
+import { verifyDocument } from "../identity/verify.mjs";
 
 const VALIDATOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "conformance", "validate.mjs");
 export const VALIDATOR_VERSION = "0.1.0";
 export const DEFAULT_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+export const DEFAULT_SEED_FILE = join(dirname(fileURLToPath(import.meta.url)), "seed.json");
+export const SEED_KINDS = ["reference_business", "example_business", "gateway"];
 const LEVELS = ["L1", "L2", "L3", "L4"];
 // Hard bounds on every attacker-influenced byte stream and stored field.
 // A submission is {domain, base_url}; a discovery/capabilities document and
@@ -80,15 +94,12 @@ function canonical(value) {
   throw new Error("value is not canonicalizable JSON");
 }
 const sha256Hex = (v) => createHash("sha256").update(canonical(v), "utf8").digest("hex");
-function verifyDoc(doc, publicKeyB64Url) {
-  const sig = doc?.signature;
-  if (!sig?.value || sig.algorithm !== "Ed25519" || typeof sig.key_id !== "string") return false;
-  const { signature, ...unsigned } = doc;
-  try {
-    const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKeyB64Url }, format: "jwk" });
-    return verify(null, Buffer.from(canonical(unsigned), "utf8"), key, Buffer.from(sig.value, "base64url"));
-  } catch { return false; }
-}
+// Discovery signatures verify through the shared strict verifier
+// (identity/verify.mjs, CANONICALIZATION §2.1): Ed25519, ES256, and
+// RS256 businesses list on equal footing. The registry's status rule is
+// the strict one -- the signer must be the exactly-one published key
+// with the signature's key_id, its algorithm must match the signature,
+// and its status must be explicitly "active" (requireExplicitStatus).
 
 
 // --- persistent signing keys (docs/KEY-CUSTODY.md) -------------------------
@@ -234,7 +245,9 @@ export function createRegistry(options = {}) {
     const status = statusOf(listing);
     return {
       ...listing,
+      kind: "listing", // vs seeded kind reference_business/example_business/gateway
       status,
+      verified: status === "verified",
       // A badge only asserts while the listing is currently verified.
       badge: status === "verified" ? listing.badge : null,
       badge_url: `/badge/${listing.domain}.svg`,
@@ -445,6 +458,207 @@ export function createRegistry(options = {}) {
     return out;
   }
 
+  // --- seeded reference entries (honest seeding) ------------------------------
+  // An empty registry signals a dead ecosystem, but a registry padded with
+  // fake "verified" listings is worse: it would spend the exact trust the
+  // badge exists to certify. So seeds live OUTSIDE the listings map, keyed
+  // by entry id (two Northwind implementations share one fictional domain),
+  // with status "reference", verified/adopter/real_business forced false,
+  // level and badge forced null. They are excluded from verified search,
+  // status=all, adopter/verified counts and badge issuance; the only ways
+  // to see them are GET /reference[/:id] and GET /listings?status=reference,
+  // both labelled. The loader is fail-closed: a seed file that tries to
+  // claim verification, a badge, a level, or a real (non-example) domain
+  // is rejected at startup, so seeding can never become a back door around
+  // POST /listings. A real business earns a listing the same way whether
+  // or not a seed entry shares its (example) domain.
+  const DEFAULT_SEED_NOTE = "Reference/demo entries are the protocol authors' own implementations with fictional businesses. They are not verified listings, not adopters, and carry no badge.";
+  const SEED_ENTRY_KEYS = new Set(["id", "kind", "status", "verified", "adopter", "real_business",
+    "display_name", "legal_name", "domain", "description", "source_path", "run_command",
+    "local_base_url", "vertical_profiles", "supported_action_types", "capabilities",
+    "local_conformance_note"]);
+  const SEED_DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+(example\.com|example)$/i;
+  const seedError = (msg) => new Error(`registry seed: ${msg}`);
+  const seedString = (v, max, label, required = false) => {
+    if (v === undefined || v === null) {
+      if (required) throw seedError(`${label} is required`);
+      return null;
+    }
+    if (typeof v !== "string" || v.length > max || (required && !v.length)) {
+      throw seedError(`${label} must be a string of at most ${max} chars`);
+    }
+    return v;
+  };
+  function normalizeSeedEntry(raw, seenIds) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw seedError("each entry must be an object");
+    for (const k of Object.keys(raw)) {
+      if (!SEED_ENTRY_KEYS.has(k)) {
+        throw seedError(`entry ${raw.id ?? "?"}: unknown field "${k}" (seed entries cannot carry badge/level/verification fields)`);
+      }
+    }
+    // Honesty fields may only ever say "not verified": anything else is a
+    // fake listing trying to enter through the seed file.
+    if (raw.status !== undefined && raw.status !== "reference") throw seedError(`entry ${raw.id ?? "?"}: status must be "reference", got ${JSON.stringify(raw.status)}`);
+    for (const flag of ["verified", "adopter", "real_business"]) {
+      if (raw[flag] !== undefined && raw[flag] !== false) throw seedError(`entry ${raw.id ?? "?"}: ${flag} must be false for a seed entry`);
+    }
+    if (typeof raw.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(raw.id)) throw seedError(`entry id must be a slug, got ${JSON.stringify(raw.id)}`);
+    if (seenIds.has(raw.id)) throw seedError(`duplicate entry id "${raw.id}"`);
+    seenIds.add(raw.id);
+    if (!SEED_KINDS.includes(raw.kind)) throw seedError(`entry ${raw.id}: kind must be one of ${SEED_KINDS.join("|")}`);
+    const displayName = seedString(raw.display_name, 200, `entry ${raw.id}: display_name`, true);
+    const legalName = boundedName(raw.legal_name);
+    if (legalName === undefined) throw seedError(`entry ${raw.id}: legal_name must be a string of at most 200 chars or null`);
+    let domain = null;
+    if (raw.domain !== undefined && raw.domain !== null) {
+      if (typeof raw.domain !== "string" || !SEED_DOMAIN_RE.test(raw.domain)) {
+        throw seedError(`entry ${raw.id}: seed domain must be a fictional example domain (*.example.com), got ${JSON.stringify(raw.domain)} — a real business earns a listing via POST /listings, never via seeding`);
+      }
+      domain = raw.domain.toLowerCase();
+    }
+    const localBaseUrl = seedString(raw.local_base_url, 64, `entry ${raw.id}: local_base_url`);
+    if (localBaseUrl !== null && !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(localBaseUrl)) {
+      throw seedError(`entry ${raw.id}: local_base_url must be http://127.0.0.1:<port> (seeds point at local runs, never at a live deployment)`);
+    }
+    const profiles = boundedStringArray(raw.vertical_profiles, 16, 64);
+    const actionTypes = boundedStringArray(raw.supported_action_types, 32, 64);
+    if (!profiles || !actionTypes) throw seedError(`entry ${raw.id}: vertical_profiles/supported_action_types exceed bounds`);
+    const rawCaps = raw.capabilities ?? [];
+    if (!Array.isArray(rawCaps) || rawCaps.length > 32) throw seedError(`entry ${raw.id}: capabilities must be an array of at most 32`);
+    const capabilities = rawCaps.map((c) => {
+      if (!c || typeof c !== "object" || Array.isArray(c) ||
+          Object.keys(c).some((k) => !["capability_id", "action_type", "title"].includes(k))) {
+        throw seedError(`entry ${raw.id}: capability entries carry only capability_id/action_type/title`);
+      }
+      return {
+        capability_id: seedString(c.capability_id, 128, `entry ${raw.id}: capability_id`, true),
+        action_type: seedString(c.action_type, 64, `entry ${raw.id}: capability action_type`),
+        title: seedString(c.title, 200, `entry ${raw.id}: capability title`),
+      };
+    });
+    return {
+      id: raw.id,
+      kind: raw.kind,
+      status: "reference",
+      verified: false,
+      adopter: false,
+      real_business: false,
+      display_name: displayName,
+      legal_name: legalName,
+      domain,
+      description: seedString(raw.description, 1000, `entry ${raw.id}: description`, true),
+      source_path: seedString(raw.source_path, 200, `entry ${raw.id}: source_path`),
+      run_command: seedString(raw.run_command, 200, `entry ${raw.id}: run_command`),
+      local_base_url: localBaseUrl,
+      vertical_profiles: profiles,
+      supported_action_types: actionTypes,
+      capabilities,
+      local_conformance_note: seedString(raw.local_conformance_note, 500, `entry ${raw.id}: local_conformance_note`),
+      // Forced, never read from the file: no registry-verified level, no
+      // badge, no verification timestamps. Local validator passes are
+      // described in local_conformance_note, not encoded as a level.
+      level: null,
+      badge: null,
+      verified_at: null,
+      expires_at: null,
+    };
+  }
+  function normalizeSeedEntries(raw) {
+    if (!Array.isArray(raw) || raw.length > 64) throw seedError("entries must be an array of at most 64");
+    const seenIds = new Set();
+    return raw.map((e) => normalizeSeedEntry(e, seenIds));
+  }
+  function loadSeed() {
+    if (options.seedEntries !== undefined && options.seedFile !== undefined) {
+      throw seedError("pass seedEntries or seedFile, not both");
+    }
+    if (options.seedEntries !== undefined) {
+      // Injected entries state no adopter count: only a seed file may make
+      // that dated claim, so known_adopters stays null here.
+      return { enabled: true, source: "injected", entries: normalizeSeedEntries(options.seedEntries),
+        knownAdopters: null, knownAdoptersAsOf: null, note: DEFAULT_SEED_NOTE };
+    }
+    const seedFile = options.seedFile; // undefined = bundled default
+    if (seedFile === null || seedFile === "" || seedFile === "none" || seedFile === "off") {
+      return { enabled: false, source: "disabled", entries: [], knownAdopters: null,
+        knownAdoptersAsOf: null, note: "Seeding disabled by the operator; no reference entries are served." };
+    }
+    const explicit = typeof seedFile === "string";
+    const path = explicit ? seedFile : DEFAULT_SEED_FILE;
+    if (!existsSync(path)) {
+      if (explicit) throw seedError(`seed file not found: ${path}`);
+      return { enabled: false, source: "default-missing", entries: [], knownAdopters: null,
+        knownAdoptersAsOf: null, note: "No bundled seed.json found; no reference entries are served." };
+    }
+    let doc;
+    try { doc = JSON.parse(readFileSync(path, "utf8")); }
+    catch (err) { throw seedError(`cannot parse ${path}: ${err.message}`); }
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw seedError(`${path}: top level must be an object`);
+    for (const k of Object.keys(doc)) {
+      if (!["version", "note", "known_adopters", "known_adopters_as_of", "entries"].includes(k)) {
+        throw seedError(`${path}: unknown top-level field "${k}"`);
+      }
+    }
+    if (doc.version !== 1) throw seedError(`${path}: version must be 1`);
+    if (!Number.isSafeInteger(doc.known_adopters) || doc.known_adopters < 0) {
+      throw seedError(`${path}: known_adopters must be a non-negative integer (stated explicitly, never inferred from listings)`);
+    }
+    if (typeof doc.known_adopters_as_of !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(doc.known_adopters_as_of)) {
+      throw seedError(`${path}: known_adopters_as_of must be a YYYY-MM-DD date (the adopter count is a dated statement, not a live computation)`);
+    }
+    return { enabled: true, source: explicit ? "file" : "bundled",
+      entries: normalizeSeedEntries(doc.entries),
+      knownAdopters: doc.known_adopters, knownAdoptersAsOf: doc.known_adopters_as_of,
+      note: seedString(doc.note, 1000, "seed note") ?? DEFAULT_SEED_NOTE };
+  }
+  const seed = loadSeed();
+  const referenceEntries = seed.entries;
+  const seedsForDomain = (domain) => referenceEntries.filter((e) => e.domain === domain);
+  const seedHint = (domain) => {
+    const matches = seedsForDomain(domain);
+    return matches.length ? {
+      reference_entries: matches.map((e) => ({ id: e.id, status: "reference", reference_url: `/reference/${e.id}` })),
+      detail: "this domain appears only as a seeded reference/demo entry, which is not a verified listing and carries no badge; see reference_entries",
+    } : {};
+  };
+  function publicSeed(entry) {
+    return { ...entry, reference_url: `/reference/${entry.id}`, listing_url: null, badge_url: null };
+  }
+  /** Honest counts: verified/lapsed/suspended are live listing states;
+   *  reference_entries counts seeds; known_adopters is the seed file's
+   *  dated statement (null when seeding is off), never derived by counting
+   *  listings or seeds — a submitted example domain is not an adopter. */
+  function registryCounts() {
+    const byStatus = { verified: 0, lapsed: 0, suspended: 0 };
+    for (const listing of listings.values()) byStatus[statusOf(listing)]++;
+    return {
+      verified_listings: byStatus.verified,
+      lapsed_listings: byStatus.lapsed,
+      suspended_listings: byStatus.suspended,
+      total_listings: listings.size,
+      reference_entries: referenceEntries.length,
+      known_adopters: seed.knownAdopters,
+      known_adopters_as_of: seed.knownAdoptersAsOf,
+    };
+  }
+  const seedMeta = () => ({
+    seeding_enabled: seed.enabled,
+    seed_source: seed.source,
+    note: seed.note,
+    reference_entries_are_verified_listings: false,
+    reference_entries_are_adopters: false,
+    badges_issued_for_reference_entries: false,
+  });
+  const SUBMISSION_INFO = {
+    submit: "POST /listings {domain}",
+    requirements: [
+      "serve a signed discovery document at https://<domain>/.well-known/business-agent.json whose business.domain matches the submitted domain",
+      "pass the public conformance validator (conformance/validate.mjs) against the live endpoint; the listing level is what the validator achieves, never self-declared",
+      "re-prove before the badge expires (POST /reverify/:domain); lapsed/suspended listings leave verified search",
+    ],
+    seeding_is_not_a_submission_path: "seed.json lists only the protocol authors' in-repo reference/demo implementations. Businesses must not be added there; a listing is earned via POST /listings or not at all.",
+  };
+
   /**
    * The verification pipeline. Returns { listing } on success or
    * { error, detail } — a business that cannot be verified is not listed.
@@ -466,10 +680,7 @@ export function createRegistry(options = {}) {
     if (!fields) {
       return { error: "discovery_fields_too_large", detail: "discovery document fields exceed registry bounds (names <=200 chars, <=16 profiles/signing keys, <=32 action types)" };
     }
-    const matches = (d.signing_keys ?? []).filter((k) => k.key_id === d.signature?.key_id);
-    const signingKey = matches.length === 1 && matches[0].algorithm === "Ed25519" && matches[0].status === "active"
-      ? matches[0] : null; // duplicate key_id is ambiguous: fail closed
-    if (!signingKey?.public_key || !verifyDoc(d, signingKey.public_key)) {
+    if (!verifyDocument(d, d.signing_keys, { requireExplicitStatus: true })) {
       return { error: "discovery_signature_invalid", detail: "discovery document signature does not verify against its published key" };
     }
 
@@ -577,7 +788,7 @@ export function createRegistry(options = {}) {
 
   async function reverify(domain, ip) {
     const existing = listings.get(domain);
-    if (!existing) return { httpStatus: 404, body: { error: "not_listed", domain } };
+    if (!existing) return { httpStatus: 404, body: { error: "not_listed", domain, ...seedHint(domain) } };
     // Same rate limit + concurrency cap as submit: reverify spawns the
     // validator against a third party, so an unauthenticated caller must
     // not be able to drive it in a loop (registry/business DoS, forced
@@ -605,17 +816,23 @@ export function createRegistry(options = {}) {
     } finally { gate.release(); }
   }
 
-  function badgeSvg(listing) {
-    const status = listing ? statusOf(listing) : "unlisted";
+  function badgeSvg(listing, domain) {
+    // A seeded reference entry never gets a badge: with no earned listing
+    // the SVG says "reference only", in grey, with no level. An earned
+    // listing for the same domain takes precedence — it was verified.
+    const isReference = !listing && seedsForDomain(domain).length > 0;
+    const status = listing ? statusOf(listing) : isReference ? "reference" : "unlisted";
     const label = "BAP";
-    const value = !listing ? "not listed"
+    const value = !listing ? (isReference ? "reference only" : "not listed")
       : status === "verified" ? `${listing.level} verified`
       : status; // lapsed | suspended
-    const color = status === "verified" ? "#1a7f37" : status === "suspended" ? "#cf222e" : "#9e6a03";
+    const color = status === "verified" ? "#1a7f37" : status === "suspended" ? "#cf222e"
+      : isReference ? "#6e7781" : "#9e6a03";
     const esc = (s) => String(s).replace(/[<>&"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]));
     const w = 46 + value.length * 7;
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="20" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
-      `<title>${esc(listing?.domain ?? "")} — BAP ${esc(value)}${listing ? `, expires ${esc(listing.expires_at)}` : ""}. ` +
+      `<title>${esc(listing?.domain ?? domain ?? "")} — BAP ${esc(value)}${listing ? `, expires ${esc(listing.expires_at)}` : ""}` +
+      `${isReference ? ". Seeded reference/demo entry: not a verified listing, no badge issued" : ""}. ` +
       `A badge image proves nothing; check the live registry record.</title>` +
       `<rect width="46" height="20" fill="#24292f"/><rect x="46" width="${w - 46}" height="20" fill="${color}"/>` +
       `<text x="23" y="14" fill="#fff" font-family="Verdana,sans-serif" font-size="11" text-anchor="middle">${esc(label)}</text>` +
@@ -654,7 +871,10 @@ export function createRegistry(options = {}) {
       if (req.method === "GET" && (path === "/" || path === "/registry.json")) {
         return send(res, 200, {
           registry: registryDomain,
-          description: "Verified-only Business Agent Protocol registry (prototype). Listings are earned by passing the public conformance validator; badges expire and must be re-proven. Conformance proves protocol behaviour, not business quality.",
+          description: "Verified-only Business Agent Protocol registry (prototype). Listings are earned by passing the public conformance validator; badges expire and must be re-proven. Seeded reference entries (GET /reference) are the authors' fictional demo implementations — not verified listings, not adopters, no badges. Conformance proves protocol behaviour, not business quality.",
+          counts: registryCounts(),
+          seeding: seedMeta(),
+          submission: SUBMISSION_INFO,
           badge_ttl_days: Math.round(ttlMs / 86400000),
           validator_version: VALIDATOR_VERSION,
           limits: {
@@ -668,7 +888,9 @@ export function createRegistry(options = {}) {
           signing_keys: publicSigningKeys(keySet.keys),
           endpoints: {
             submit: "POST /listings {domain}",
-            search: "GET /listings?capability=&action_type=&level=&status=verified|lapsed|suspended|all",
+            search: "GET /listings?capability=&action_type=&level=&status=verified|lapsed|suspended|all|reference",
+            reference_entries: "GET /reference (seeded reference/demo entries, never verified listings)",
+            reference_entry: "GET /reference/:id",
             listing: "GET /listings/:domain",
             badge: "GET /badge/:domain.svg",
             reverify: "POST /reverify/:domain",
@@ -692,6 +914,20 @@ export function createRegistry(options = {}) {
         const level = url.searchParams.get("level")?.toUpperCase();
         const status = url.searchParams.get("status") ?? "verified"; // verified-only by default
         if (level && !LEVELS.includes(level)) return send(res, 400, { error: "invalid_level", detail: "level must be L1|L2|L3|L4" });
+        if (!["verified", "lapsed", "suspended", "all", "reference"].includes(status)) {
+          return send(res, 400, { error: "invalid_status", detail: "status must be verified|lapsed|suspended|all|reference" });
+        }
+        if (status === "reference") {
+          // Seeds only, explicitly asked for. They carry no registry-verified
+          // level, so a level filter honestly matches none of them.
+          const results = (level ? [] : referenceEntries.map(publicSeed))
+            .filter((e) => !actionType || e.supported_action_types.includes(actionType) ||
+              e.capabilities.some((c) => c.action_type === actionType))
+            .filter((e) => !capability || e.capabilities.some((c) => c.capability_id === capability))
+            .sort((a, b) => a.id.localeCompare(b.id));
+          return send(res, 200, { count: results.length, listings: results,
+            meta: { status_filter: status, ...registryCounts(), ...seedMeta() } });
+        }
         const results = [...listings.values()]
           .map(publicListing)
           .filter((l) => status === "all" || l.status === status)
@@ -700,22 +936,38 @@ export function createRegistry(options = {}) {
             l.capabilities.some((c) => c.action_type === actionType))
           .filter((l) => !capability || l.capabilities.some((c) => c.capability_id === capability))
           // No pay-to-rank: deterministic alphabetical order, always.
+          // status=all means all listings; seeds are never mixed in.
           .sort((a, b) => a.domain.localeCompare(b.domain));
-        return send(res, 200, { count: results.length, listings: results });
+        return send(res, 200, { count: results.length, listings: results,
+          meta: { status_filter: status, ...registryCounts(), ...seedMeta() } });
+      }
+
+      if (req.method === "GET" && path === "/reference") {
+        const entries = referenceEntries.map(publicSeed).sort((a, b) => a.id.localeCompare(b.id));
+        return send(res, 200, { count: entries.length, entries,
+          meta: { ...registryCounts(), ...seedMeta() } });
+      }
+
+      const referenceMatch = path.match(/^\/reference\/(.+)$/);
+      if (req.method === "GET" && referenceMatch) {
+        const id = decodeURIComponent(referenceMatch[1]);
+        const entry = referenceEntries.find((e) => e.id === id);
+        if (!entry) return send(res, 404, { error: "reference_not_found", id });
+        return send(res, 200, publicSeed(entry));
       }
 
       const listingMatch = path.match(/^\/listings\/(.+)$/);
       if (req.method === "GET" && listingMatch) {
         const domain = decodeURIComponent(listingMatch[1]).toLowerCase();
         const listing = listings.get(domain);
-        if (!listing) return send(res, 404, { error: "not_listed", domain });
+        if (!listing) return send(res, 404, { error: "not_listed", domain, ...seedHint(domain) });
         return send(res, 200, publicListing(listing));
       }
 
       const badgeMatch = path.match(/^\/badge\/(.+)\.svg$/);
       if (req.method === "GET" && badgeMatch) {
         const domain = decodeURIComponent(badgeMatch[1]).toLowerCase();
-        return send(res, 200, badgeSvg(listings.get(domain) ?? null), "image/svg+xml");
+        return send(res, 200, badgeSvg(listings.get(domain) ?? null, domain), "image/svg+xml");
       }
 
       const reverifyMatch = path.match(/^\/reverify\/(.+)$/);
@@ -738,6 +990,7 @@ export function createRegistry(options = {}) {
   server.on("close", () => clearInterval(rateLimitSweeper));
 
   return { server, listings, registryDomain, keyId: keySet.active.key_id, registryPublicKey,
+    referenceEntries: referenceEntries.map(publicSeed), counts: registryCounts, seedMeta,
     signingKeys: publicSigningKeys(keySet.keys), keySource: keySet.source, statusOf,
     // Introspection for tests/ops: proves rate-limit state expires and
     // verification concurrency is capped, without exposing the maps.
@@ -747,18 +1000,22 @@ export function createRegistry(options = {}) {
 
 // --- main ----------------------------------------------------------------------
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { server, registryDomain } = createRegistry({
+  const registry = createRegistry({
     registryDomain: process.env.REGISTRY_DOMAIN ?? "registry.example.com",
     keyId: process.env.REGISTRY_KEY_ID ?? "registry-2026-1",
     keyFile: process.env.REGISTRY_KEY_FILE ?? process.env.BAP_KEY_FILE,
     privateKeyPem: process.env.REGISTRY_PRIVATE_KEY_PEM ?? process.env.BAP_PRIVATE_KEY_PEM,
     ttlMs: process.env.REGISTRY_TTL_MS ? Number(process.env.REGISTRY_TTL_MS) : DEFAULT_TTL_MS,
     allowLocalBaseUrls: process.env.REGISTRY_ALLOW_LOCAL === "1",
+    seedFile: process.env.REGISTRY_SEED_FILE, // unset = bundled seed.json; "none" disables
   });
+  const { server, registryDomain } = registry;
   const port = Number(process.env.PORT ?? 8790);
   server.listen(port, () => {
     console.log(`BAP verified registry (${registryDomain}) listening on http://127.0.0.1:${server.address().port}`);
     console.log(`Submit: POST /listings {"domain":"business.example.com"}  Search: GET /listings?capability=...`);
+    const counts = registry.counts();
+    console.log(`Seeded reference entries: ${counts.reference_entries} (reference/demo only — not verified listings, no badges); known adopters: ${counts.known_adopters ?? "not stated (seeding off)"}${counts.known_adopters_as_of ? ` as of ${counts.known_adopters_as_of}` : ""}`);
     if (process.env.REGISTRY_ALLOW_LOCAL === "1") console.log("WARNING: local base_url overrides enabled (development only)");
   });
 }

@@ -1,0 +1,179 @@
+{
+  "entries": [
+    {
+      "adopter": false,
+      "capabilities": [
+        {
+          "action_type": "reserve",
+          "capability_id": "appointment.reserve",
+          "title": "Reserve an appointment"
+        }
+      ],
+      "description": "Fictional appointment/reservation studio: the authors' TypeScript reference implementation of the core spec. Not a real business and not hosted at the example domain; run it locally to see signed discovery, quote/approve/execute, receipts, events and grants end to end. Needs Node >= 22.6 (native TypeScript type stripping).",
+      "display_name": "Northwind Studio",
+      "domain": "northwind-studio.example.com",
+      "id": "reference-northwind",
+      "kind": "reference_business",
+      "legal_name": "Northwind Studio LLC (example)",
+      "local_base_url": "http://127.0.0.1:8787",
+      "local_conformance_note": "Passes the public conformance validator at L4 when run locally (repo demo/tests). The registry has not verified a live deployment of it and issues no badge for this entry.",
+      "real_business": false,
+      "run_command": "node reference/typescript/src/server.ts",
+      "source_path": "reference/typescript",
+      "status": "reference",
+      "supported_action_types": [
+        "reserve",
+        "cancel",
+        "support"
+      ],
+      "verified": false,
+      "vertical_profiles": [
+        "appointments"
+      ]
+    },
+    {
+      "adopter": false,
+      "capabilities": [
+        {
+          "action_type": "order",
+          "capability_id": "product.order",
+          "title": "Order handmade ceramics"
+        },
+        {
+          "action_type": "search",
+          "capability_id": "product.search",
+          "title": "Search the catalog"
+        },
+        {
+          "action_type": "cancel",
+          "capability_id": "order.cancel",
+          "title": "Cancel an order"
+        },
+        {
+          "action_type": "support",
+          "capability_id": "order.status",
+          "title": "Order status"
+        },
+        {
+          "action_type": "support",
+          "capability_id": "shop.support",
+          "title": "Message the studio"
+        }
+      ],
+      "description": "Fictional independent ceramics seller: one zero-dependency Node process serving a human storefront and a BAP business agent from the same catalog/inventory. Not a real business and not hosted at the example domain; run it locally.",
+      "display_name": "Maren & Oak",
+      "domain": "marenandoak.example.com",
+      "id": "maren-and-oak-seller",
+      "kind": "example_business",
+      "legal_name": "Maren & Oak Studio LLC (example)",
+      "local_base_url": "http://127.0.0.1:8791",
+      "local_conformance_note": "Passes the public conformance validator at L4 (27/27) when run locally, per its README. The registry has not verified a live deployment of it and issues no badge for this entry.",
+      "real_business": false,
+      "run_command": "node examples/independent-seller/server.mjs",
+      "source_path": "examples/independent-seller",
+      "status": "reference",
+      "supported_action_types": [
+        "search",
+        "order",
+        "cancel",
+        "support"
+      ],
+      "verified": false,
+      "vertical_profiles": [
+        "retail"
+      ]
+    },
+    {
+      "adopter": false,
+      "capabilities": [
+        {
+          "action_type": "search",
+          "capability_id": "appointment.list_services",
+          "title": "List services"
+        },
+        {
+          "action_type": "search",
+          "capability_id": "appointment.search_availability",
+          "title": "Search appointment availability"
+        },
+        {
+          "action_type": "reserve",
+          "capability_id": "appointment.reserve",
+          "title": "Reserve an appointment"
+        },
+        {
+          "action_type": "modify",
+          "capability_id": "appointment.reschedule",
+          "title": "Reschedule an appointment"
+        },
+        {
+          "action_type": "cancel",
+          "capability_id": "appointment.cancel",
+          "title": "Cancel an appointment"
+        },
+        {
+          "action_type": "support",
+          "capability_id": "appointment.status",
+          "title": "Appointment status"
+        },
+        {
+          "action_type": "quote",
+          "capability_id": "appointment.request_quote",
+          "title": "Request a quote"
+        },
+        {
+          "action_type": "support",
+          "capability_id": "appointment.request_handoff",
+          "title": "Request a human handoff"
+        }
+      ],
+      "description": "Fictional studio implementing the appointments profile (eight capabilities, slot holds, deposit/late-cancel/no-show terms under an amount_cap). Shares its fictional name and example domain with reference-northwind; it is a separate implementation, and neither is a real business, an adopter, or a verified listing. Run it locally.",
+      "display_name": "Northwind Studio",
+      "domain": "northwind-studio.example.com",
+      "id": "northwind-appointments",
+      "kind": "reference_business",
+      "legal_name": "Northwind Studio LLC (example)",
+      "local_base_url": "http://127.0.0.1:8793",
+      "local_conformance_note": "Passes the public conformance validator at L4 (31/31) when run locally, per its README. The registry has not verified a live deployment of it and issues no badge for this entry.",
+      "real_business": false,
+      "run_command": "node examples/appointments/server.mjs",
+      "source_path": "examples/appointments",
+      "status": "reference",
+      "supported_action_types": [
+        "search",
+        "quote",
+        "reserve",
+        "modify",
+        "cancel",
+        "support"
+      ],
+      "verified": false,
+      "vertical_profiles": [
+        "appointments"
+      ]
+    },
+    {
+      "adopter": false,
+      "capabilities": [],
+      "description": "Multi-tenant gateway prototype: brands onboard once and get a hosted business agent under their own domain and delegated key, without implementing the protocol. It is infrastructure, not a business, so it has no domain, capabilities or badge of its own here; its demo tenants (gateway/demo.mjs) are fictional and none is an adopter or a verified listing.",
+      "display_name": "BAP hosted gateway (prototype)",
+      "domain": null,
+      "id": "hosted-gateway",
+      "kind": "gateway",
+      "legal_name": null,
+      "local_base_url": "http://127.0.0.1:8792",
+      "local_conformance_note": "Demo tenants pass the public conformance validator at L4 per hosted brand when run locally, per the gateway README. No hosted tenant is a real adopter, and the registry issues no badge for this entry.",
+      "real_business": false,
+      "run_command": "node gateway/server.mjs",
+      "source_path": "gateway",
+      "status": "reference",
+      "supported_action_types": [],
+      "verified": false,
+      "vertical_profiles": []
+    }
+  ],
+  "known_adopters": 0,
+  "known_adopters_as_of": "2026-12-20",
+  "note": "Draft 0.1 has zero known adopters. The entries below are the protocol authors' own reference/demo implementations with fictional businesses on example domains. They are NOT verified listings, NOT adopters, and carry NO badge: a listing is earned only by a live endpoint passing the public conformance validator from the registry's vantage point (POST /listings). Do not add a business here by pull request; submit its domain instead.",
+  "version": 1
+}
