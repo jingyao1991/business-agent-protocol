@@ -1,8 +1,8 @@
-// Canonicalization, hashing, and Ed25519 signing for BAP Draft 0.1.
+// Canonicalization, hashing, and signing (Ed25519/ES256/RS256) for BAP Draft 0.1.
 // Normative rules: spec/CANONICALIZATION.md. Zero dependencies (node:crypto).
-import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
+import { constants, createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 import type { KeyObject } from "node:crypto";
-import type { Hash, Signature, SigningKey } from "./types.ts";
+import type { Hash, Signature, SigningAlgorithm, SigningKey } from "./types.ts";
 
 /**
  * Canonical JSON: the RFC 8785 (JCS) form restricted to the subset BAP
@@ -83,44 +83,115 @@ export function hashesEqual(a: unknown, b: unknown): boolean {
   return Boolean(ha && hb && ha.algorithm === "sha-256" && hb.algorithm === "sha-256" && ha.value === hb.value);
 }
 
+export type { SigningAlgorithm };
+
 export interface KeyPair {
   key_id: string;
+  algorithm: SigningAlgorithm;
   privateKey: KeyObject;
-  /** base64url raw Ed25519 public key, as published in discovery signing_keys. */
+  /**
+   * Published `public_key` value (spec/CANONICALIZATION.md §2.1):
+   * Ed25519 = base64url of the 32 raw bytes (JWK `x`); ES256/RS256 =
+   * base64url of the DER SubjectPublicKeyInfo (SPKI).
+   */
   public_key: string;
 }
 
-export function generateKeyPair(key_id: string): KeyPair {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const jwk = publicKey.export({ format: "jwk" }) as { x?: string };
-  if (!jwk.x) throw new Error("failed to export Ed25519 public key");
-  return { key_id, privateKey, public_key: jwk.x };
+/**
+ * Strict unpadded base64url decoding (spec/CANONICALIZATION.md §2.1):
+ * rejects padding, non-alphabet characters, impossible lengths, and
+ * non-canonical trailing bits (re-encoding must round-trip). Node's
+ * Buffer decoder alone accepts all of those, which is a parser
+ * differential against strict verifiers. Returns null on any defect.
+ */
+export function decodeBase64UrlStrict(value: unknown): Buffer | null {
+  if (typeof value !== "string" || value.length === 0 || value.length % 4 === 1) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  const bytes = Buffer.from(value, "base64url");
+  return bytes.toString("base64url") === value ? bytes : null;
+}
+
+/**
+ * Generate a signing key pair. Ed25519 is the default and RECOMMENDED;
+ * ES256 (ECDSA P-256 + SHA-256) and RS256 (RSASSA-PKCS1-v1_5 + SHA-256,
+ * 2048-bit) exist for businesses whose KMS/HSM cannot do Ed25519.
+ */
+export function generateKeyPair(key_id: string, algorithm: SigningAlgorithm = "Ed25519"): KeyPair {
+  const { privateKey, publicKey } =
+    algorithm === "Ed25519" ? generateKeyPairSync("ed25519")
+    : algorithm === "ES256" ? generateKeyPairSync("ec", { namedCurve: "P-256" })
+    : generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const public_key = algorithm === "Ed25519"
+    ? (publicKey.export({ format: "jwk" }) as { x?: string }).x
+    : publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+  if (!public_key) throw new Error(`failed to export ${algorithm} public key`);
+  return { key_id, algorithm, privateKey, public_key };
 }
 
 /** The discovery-document signing_keys entry for a key pair. */
 export function signingKey(key: KeyPair, use?: SigningKey["use"]): SigningKey {
   return {
     key_id: key.key_id,
-    algorithm: "Ed25519",
+    algorithm: key.algorithm,
     public_key: key.public_key,
     ...(use ? { use } : {}),
     status: "active",
   };
 }
 
-function publicKeyObject(public_key: string): KeyObject {
-  return createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: public_key }, format: "jwk" });
+/**
+ * Import a published `public_key` for `algorithm`, enforcing the §2.1
+ * encoding exactly: Ed25519 raw 32 bytes; ES256 SPKI naming P-256;
+ * RS256 SPKI naming RSA with modulus >= 2048 bits. A key whose SPKI
+ * names a different algorithm/curve than claimed is rejected, never
+ * reinterpreted. Throws on any defect.
+ */
+function publicKeyObject(algorithm: SigningAlgorithm, public_key: string): KeyObject {
+  const bytes = decodeBase64UrlStrict(public_key);
+  if (!bytes) throw new Error("public_key is not strict unpadded base64url");
+  if (algorithm === "Ed25519") {
+    if (bytes.length !== 32) throw new Error("Ed25519 public_key must decode to 32 bytes");
+    return createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: public_key }, format: "jwk" });
+  }
+  const key = createPublicKey({ key: bytes, format: "der", type: "spki" });
+  // Re-export must round-trip: rejects trailing garbage / non-canonical DER
+  // that a lenient parser might accept differently from another verifier.
+  if (!key.export({ format: "der", type: "spki" }).equals(bytes)) {
+    throw new Error("public_key SPKI is not canonical DER");
+  }
+  if (algorithm === "ES256") {
+    if (key.asymmetricKeyType !== "ec" || key.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
+      throw new Error("ES256 public_key must be an EC P-256 SPKI");
+    }
+  } else {
+    const bits = key.asymmetricKeyDetails?.modulusLength ?? 0;
+    if (key.asymmetricKeyType !== "rsa" || bits < 2048) {
+      throw new Error("RS256 public_key must be an RSA SPKI with modulus >= 2048 bits");
+    }
+  }
+  return key;
 }
 
 /**
  * Sign a document: returns a copy with a schema-shaped `signature` over the
- * canonical document minus any prior `signature` field.
+ * canonical document minus any prior `signature` field. ES256 signatures
+ * are the JOSE raw form R||S (64 bytes), not ASN.1 DER.
  */
 export function sign<T extends Record<string, unknown>>(doc: T, key: KeyPair): T & { signature: Signature } {
   const { signature: _prior, ...unsigned } = doc;
-  const value = cryptoSign(null, Buffer.from(canonicalize(unsigned), "utf8"), key.privateKey).toString("base64url");
+  const message = Buffer.from(canonicalize(unsigned), "utf8");
+  const expectedType = key.algorithm === "Ed25519" ? "ed25519" : key.algorithm === "ES256" ? "ec" : "rsa";
+  if (key.privateKey.asymmetricKeyType !== expectedType) {
+    throw new Error(`private key type ${key.privateKey.asymmetricKeyType} does not match algorithm ${key.algorithm}`);
+  }
+  const value = (
+    key.algorithm === "Ed25519" ? cryptoSign(null, message, key.privateKey)
+    : key.algorithm === "ES256"
+      ? cryptoSign("sha256", message, { key: key.privateKey, dsaEncoding: "ieee-p1363" })
+      : cryptoSign("sha256", message, { key: key.privateKey, padding: constants.RSA_PKCS1_PADDING })
+  ).toString("base64url");
   const signature: Signature = {
-    algorithm: "Ed25519",
+    algorithm: key.algorithm,
     key_id: key.key_id,
     value,
     signed_at: new Date().toISOString(),
@@ -132,20 +203,34 @@ export function sign<T extends Record<string, unknown>>(doc: T, key: KeyPair): T
 export const signDocument = sign;
 
 /**
- * Verify a signed document against a base64url raw Ed25519 public key.
- * Returns false (never throws) on any mismatch or malformed input.
+ * Verify a signed document against a published `public_key` value. The
+ * algorithm is taken from `signature.algorithm`; callers that resolved
+ * the key from a signing_keys entry MUST also check that entry's
+ * algorithm equals it (or use verifyWithSigningKey) so a key cannot be
+ * reinterpreted under a different algorithm than it was published with.
+ * Returns false (never throws) on any mismatch or malformed input,
+ * including unknown/`none` algorithms and non-strict base64url.
  */
 export function verify(doc: Record<string, unknown>, public_key: string): boolean {
   const sig = doc.signature as Signature | undefined;
-  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
+  if (!sig || typeof sig.value !== "string") return false;
+  if (sig.algorithm !== "Ed25519" && sig.algorithm !== "ES256" && sig.algorithm !== "RS256") return false;
+  const sigBytes = decodeBase64UrlStrict(sig.value);
+  if (!sigBytes) return false;
+  if ((sig.algorithm === "Ed25519" || sig.algorithm === "ES256") && sigBytes.length !== 64) return false;
+  if (sig.algorithm === "RS256" && sigBytes.length < 256) return false;
   const { signature: _ignored, ...unsigned } = doc;
   try {
-    return cryptoVerify(
-      null,
-      Buffer.from(canonicalize(unsigned), "utf8"),
-      publicKeyObject(public_key),
-      Buffer.from(sig.value, "base64url"),
-    );
+    const key = publicKeyObject(sig.algorithm, public_key);
+    if (sig.algorithm === "RS256") {
+      const modulusBytes = Math.ceil((key.asymmetricKeyDetails?.modulusLength ?? 0) / 8);
+      if (sigBytes.length !== modulusBytes) return false;
+    }
+    const message = Buffer.from(canonicalize(unsigned), "utf8");
+    return sig.algorithm === "Ed25519" ? cryptoVerify(null, message, key, sigBytes)
+      : sig.algorithm === "ES256"
+        ? cryptoVerify("sha256", message, { key, dsaEncoding: "ieee-p1363" }, sigBytes)
+        : cryptoVerify("sha256", message, { key, padding: constants.RSA_PKCS1_PADDING }, sigBytes);
   } catch {
     return false;
   }
@@ -153,3 +238,17 @@ export function verify(doc: Record<string, unknown>, public_key: string): boolea
 
 /** Alias with a more explicit name. */
 export const verifyDocument = verify;
+
+/**
+ * Verify against a published signing_keys entry: the entry's key_id and
+ * algorithm must both match the document's signature, so the key is
+ * used exactly as published. Returns false on any mismatch.
+ */
+export function verifyWithSigningKey(
+  doc: Record<string, unknown>,
+  key: Pick<SigningKey, "key_id" | "algorithm" | "public_key">,
+): boolean {
+  const sig = doc.signature as Signature | undefined;
+  if (!sig || sig.key_id !== key.key_id || sig.algorithm !== key.algorithm) return false;
+  return verify(doc, key.public_key);
+}

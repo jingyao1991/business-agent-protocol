@@ -11,8 +11,11 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
+/** Signing algorithms (spec/CANONICALIZATION.md §2.1). Ed25519 is REQUIRED to verify and RECOMMENDED to sign; ES256/RS256 are OPTIONAL to sign and MUST be verified or refused, never ignored. */
+export type SigningAlgorithm = "Ed25519" | "ES256" | "RS256";
+
 export interface Signature {
-  algorithm: "Ed25519" | "ES256" | "RS256";
+  algorithm: SigningAlgorithm;
   key_id: string;
   /** base64url-encoded signature over the canonical unsigned document. */
   value: string;
@@ -36,8 +39,12 @@ export type RevocationReason = "compromise" | "loss" | "superseded" | "cessation
 
 export interface SigningKey {
   key_id: string;
-  algorithm: "Ed25519" | "ES256" | "RS256";
-  /** base64url raw public key (for Ed25519: the 32 raw bytes, JWK `x`). */
+  algorithm: SigningAlgorithm;
+  /**
+   * Published public key (spec/CANONICALIZATION.md §2.1), strict
+   * unpadded base64url: Ed25519 = 32 raw bytes (JWK `x`);
+   * ES256/RS256 = DER SubjectPublicKeyInfo.
+   */
   public_key: string;
   use?: "discovery" | "quote" | "receipt" | "event";
   /**
