@@ -15,6 +15,7 @@ Also collectable by pytest if available. Exit 0 = all pass.
 """
 
 import http.server
+import json
 import os
 import random
 import socket
@@ -43,8 +44,12 @@ from business_agent_protocol import (  # noqa: E402
     key_policy_violation,
     payment_purpose_for_quote,
     quote_terms_violation,
+    approval_preview,
+    format_money,
+    simulated_payment_authorization,
     sign_document,
     verify_document,
+    verify_with_signing_key,
 )
 from business_agent_protocol.ed25519 import _pure_sign, _pure_verify  # noqa: E402
 
@@ -130,6 +135,34 @@ def test_ed25519():
     tampered = {**doc, "price": {"amount_minor": 1}}
     check("tampered document rejected",
           not verify_document(tampered, keypair.public_key_b64url))
+
+
+def test_signature_vectors():
+    # conformance/vectors/signatures.json: Ed25519/ES256/RS256 valid +
+    # tampered/mislabelled/padded/wrong-curve/weak-key/PSS cases.
+    # Python signs Ed25519 only; ES256/RS256 are verify-only (signing.py).
+    path = REPO_ROOT / "conformance" / "vectors" / "signatures.json"
+    cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+    check("signature vectors cover ES256 and RS256 valid cases",
+          {"valid-ES256", "valid-RS256"} <= {c["name"] for c in cases})
+    for case in cases:
+        check(f"signature vector {case['name']}",
+              verify_with_signing_key(case["document"], case["signing_key"]) == case["valid"])
+
+
+def test_canonical_vectors():
+    # conformance/vectors/canonical.json, Python side (runner checks all).
+    path = REPO_ROOT / "conformance" / "vectors" / "canonical.json"
+    cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+    check("canonical vectors carry >= 50 cases", len(cases) >= 50)
+    for case in cases:
+        try:
+            value = json.loads(case["input_json"]) if "input_json" in case else case["input"]
+            result = canonical_json(value)
+        except Exception:
+            result = None
+        check(f"canonical vector {case['name']}",
+              result is None if case.get("error") else result == case["canonical"])
 
 
 def test_key_policy():
@@ -484,6 +517,17 @@ def test_lifecycle_against_reference_server():
             except BapVerificationError:
                 check(f"approve refuses {label}", True)
 
+        # Explicit empty consent must not be widened to the required
+        # set (cycle-14): the business refuses under-consent instead of
+        # the SDK silently consenting on the user's behalf.
+        if any(d.get("required") for d in quote.get("data_required") or []):
+            try:
+                client.approve(quote, commitment_hash=quote["commitment_hash"],
+                               data_fields_consented=[])
+                check("explicit data_fields_consented=[] is not widened", False)
+            except Exception:
+                check("explicit data_fields_consented=[] is not widened", True)
+
         approval = client.approve(
             quote,
             commitment_hash=quote["commitment_hash"],  # explicit, as shown to user
@@ -498,6 +542,9 @@ def test_lifecycle_against_reference_server():
         check("approval recorded, bound to commitment hash, signature intact",
               approval["commitment_hash"] == quote["commitment_hash"]
               and verify_document(approval, client.keypair.public_key_b64url))
+        check("approve default consent = quote's required data fields",
+              approval["scope"]["data_fields_consented"] == [
+                  d["field"] for d in quote.get("data_required", []) if d.get("required")])
         pay = approval.get("payment_authorization") or {}
         check("approval business + payment binding filled, caps equal quote cap",
               approval.get("business") == quote["business"]
@@ -551,9 +598,26 @@ def test_lifecycle_against_reference_server():
 def main():
     test_canonicalization_vector()
     test_ed25519()
+    test_signature_vectors()
+    test_canonical_vectors()
     test_key_policy()
     test_endpoint_containment()
     test_quote_terms()
+    # Cycle-6 ergonomics helpers (parity with TypeScript SDK).
+    check("format_money USD", format_money({"amount_minor": 4500, "currency": "USD"}) == "USD 45.00")
+    check("format_money zero-decimal", format_money({"amount_minor": 4500, "currency": "JPY"}) == "JPY 4500")
+    _q = {"capability_id": "appointment.reserve",
+          "business": {"domain": "n.example", "legal_name": "Northwind"},
+          "price": {"amount_minor": 4500, "currency": "USD"},
+          "payment": {"amount_cap": {"amount_minor": 4500, "currency": "USD"}},
+          "terms": {"summary": "Haircut", "cancellation_policy": "Free until 2h"},
+          "expires_at": "2030-01-01T10:05:00.000Z", "approval_requirement": "user_approval",
+          "data_required": [{"field": "user.pseudonymous_id"}],
+          "commitment_hash": {"algorithm": "sha-256", "value": "a" * 64}}
+    _p = approval_preview(_q)
+    check("approval_preview price/cap/hash", _p["price"] == "USD 45.00" and _p["commitment_hash"]["value"] == "a" * 64 and "USD 45.00" in _p["text"])
+    check("simulated_payment_authorization clearly simulated",
+          simulated_payment_authorization()["token_reference"] == "tok_simulated_test_only")
     test_lifecycle_against_reference_server()
     passed = sum(1 for _name, ok in CHECKS if ok)
     print(f"\n{passed}/{len(CHECKS)} checks passed — Python SDK lifecycle green.")
