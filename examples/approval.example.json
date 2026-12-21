@@ -60,7 +60,7 @@
   "signature": {
     "algorithm": "Ed25519",
     "key_id": "muse-platform-2026",
-    "value": "dGVzdGFwcHJvdmFsc2lnbmF0dXJldmFsdWU",
+    "value": "dGVzdGFwcHJvdmFsc2lnbmF0dXJldmFsdWUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "signed_at": "2026-12-19T18:07:00Z"
   },
   "protocol_version": "0.1"

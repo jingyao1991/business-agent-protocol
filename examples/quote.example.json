@@ -76,7 +76,7 @@
   "signature": {
     "algorithm": "Ed25519",
     "key_id": "bistro-2026-01",
-    "value": "dGVzdHNpZ25hdHVyZXZhbHVlZm9yZXhhbXBsZW9ubHk",
+    "value": "dGVzdHNpZ25hdHVyZXZhbHVlZm9yZXhhbXBsZW9ubHkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "signed_at": "2026-12-19T18:00:00Z"
   },
   "protocol_version": "0.1",
