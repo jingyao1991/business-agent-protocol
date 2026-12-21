@@ -6,8 +6,14 @@ approve the exact commitment, execute idempotently, and verify the signed
 receipt. Every business signature and the quote's `commitment_hash` are
 verified locally before anything is presented for approval or acted on.
 
-Node ≥ 22.6 (native TypeScript type stripping). No build step, no
-dependencies — `node:crypto` and global `fetch` only.
+Node ≥ 18, zero runtime dependencies — `node:crypto` and global `fetch`
+only. The package ships a compiled `dist/` (ESM JavaScript + `.d.ts`);
+TypeScript is a build-time devDependency only. Not yet published to npm
+(see [docs/PUBLISHING.md](../../docs/PUBLISHING.md)); from this repo:
+
+```bash
+cd sdk/typescript && npm install && npm run build   # emits dist/
+```
 
 ## Quickstart
 
@@ -69,6 +75,11 @@ cd reference/typescript && PORT=8787 node src/server.ts   # terminal 1
 cd sdk/typescript && npm test   # spawns the reference server itself
 ```
 
+Ergonomics helpers: `approvalPreview(quote)` (canonical approval-surface
+rendering: price, max charge, terms, expiry, data, hash),
+`formatMoney(money)`, and `simulatedPaymentAuthorization()` (demo/test
+only — Draft 0.1 has no live rails).
+
 ## API
 
 ### `BapClient`
@@ -112,13 +123,16 @@ import {
   hashesEqual,
   generateKeyPair,
   signingKey,     // discovery signing_keys entry for a key pair
-  sign,           // sign a document (Ed25519), returns copy with signature
+  sign,           // sign a document (Ed25519/ES256/RS256), returns copy with signature
   verify,         // verify a signed document against a base64url public key
 } from "@business-agent-protocol/sdk";
 ```
 
-`signDocument` / `verifyDocument` / `canonical` are aliases. Signing keys on
-the wire are base64url raw Ed25519 public keys (JWK `x`), per
+`signDocument` / `verifyDocument` / `canonical` are aliases;
+`verifyWithSigningKey(doc, entry)` additionally binds `key_id` and
+algorithm to the published entry. Signing keys on the wire are strict
+unpadded base64url: raw 32 bytes for Ed25519 (JWK `x`), DER
+SubjectPublicKeyInfo for ES256/RS256, per
 `spec/CANONICALIZATION.md`.
 
 ### Types
@@ -151,18 +165,23 @@ full JSON-Schema validation (see `tools/validate_live.py` and the
   named public host is never contacted. The bearer token / custom auth
   headers are sent only to the base origin, and redirects are refused
   rather than followed.
-- **Ed25519 only.** The schema permits ES256/RS256; this SDK verifies
-  Ed25519 (REQUIRED to verify in Draft 0.1) and throws on other algorithms.
+- **Algorithms.** Ed25519 is RECOMMENDED to sign; ES256/RS256 are
+  supported for businesses whose KMS/HSM cannot do Ed25519
+  (`generateKeyPair(keyId, "ES256" | "RS256")`). Verification accepts
+  exactly those three and rejects everything else, including `none`
+  and padded base64url (spec/CANONICALIZATION.md §2.1).
 - **Guest flow.** `bearerToken` is a pass-through seam for PAP/OAuth
   sessions; account linking itself is out of scope for the SDK.
-- **TypeScript source.** The package ships `.ts` source and relies on
-  Node ≥ 22.6 type stripping. A compiled `dist/` build will come with the
-  first npm publish; nothing is published yet.
+- **Compiled dist.** `npm run build` compiles `src/*.ts` to `dist/`
+  (ES2022 ESM + declarations, Node ≥ 18). In-repo development still runs
+  the `.ts` source directly via Node ≥ 22.6 type stripping; only the
+  test harness needs that newer Node.
 
 ## Test
 
 ```bash
-npm test
+npm test        # lifecycle test against the reference server (Node ≥ 22.6)
+npm run test:dist   # build + plain-Node smoke test of dist/ (Node ≥ 18)
 ```
 
 Spawns the reference server on a random port and drives the full lifecycle
