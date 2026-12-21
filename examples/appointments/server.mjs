@@ -51,15 +51,40 @@
 // persistent key (docs/KEY-CUSTODY.md). Serve behind HTTPS in production.
 import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { dirname, resolve } from "node:path";
 // Same shared OpenAPI builder the seller example uses, generated from this
 // server's actual capabilities() so x-bap capability_hash values match
 // signed discovery. Copying this directory standalone means copying
 // tools/compile_manifest.mjs too and adjusting the import path.
 import { buildOpenApi } from "../../tools/compile_manifest.mjs";
+import { isDuplicateJsonKeyError, parseJsonStrict } from "../../identity/strict-json.mjs";
+// Shared strict verifier (identity/verify.mjs, CANONICALIZATION §2.1):
+// Ed25519/ES256/RS256 for business, agent, and principal keys alike.
+// Copying this directory standalone means copying that file too.
+import { SIGNING_ALGORITHMS, verifyDocument, verifyWithSigningKey } from "../../identity/verify.mjs";
 
 const PORT = Number(process.env.PORT ?? 8793);
+// Discovery environment declaration (schemas/discovery.schema.json,
+// KNOWN-ISSUES #7): validators/registries run mutating probes only
+// against environment:"test" (or loopback / explicit operator
+// override). This is a prototype with simulated payments, so the
+// default is "test" -- but a deployment running with
+// NODE_ENV=production defaults to "production" (fail-safe: a real
+// deployment must opt into test probes explicitly with
+// BAP_ENVIRONMENT=test, never inherit them by forgetting to configure).
+// An invalid value fails startup rather than silently declaring either.
+const BAP_ENVIRONMENT = (() => {
+  const raw = process.env.BAP_ENVIRONMENT;
+  if (raw === undefined || raw === "") {
+    return process.env.NODE_ENV === "production" ? "production" : "test";
+  }
+  if (raw !== "test" && raw !== "production") {
+    throw new Error(`BAP_ENVIRONMENT must be "test" or "production", got ${JSON.stringify(raw)}`);
+  }
+  return raw;
+})();
+
 const PROTOCOL_VERSION = "0.1";
 const DOMAIN = "northwind-studio.example.com";
 const LEGAL_NAME = "Northwind Studio LLC (example)";
@@ -272,14 +297,19 @@ function signDoc(doc) {
   const value = sign(null, Buffer.from(canonical(unsigned), "utf8"), key.privateKey).toString("base64url");
   return { ...unsigned, signature: { algorithm: "Ed25519", key_id: key.key_id, value, signed_at: new Date().toISOString() } };
 }
-function verifyDoc(doc, public_key) {
+// Verify through the shared strict verifier (identity/verify.mjs,
+// CANONICALIZATION §2.1). `key` is a presented agent/principal key entry
+// ({key_id, algorithm, public_key, status?}): signature key_id AND
+// algorithm must equal the entry's, a presented status must be
+// "active", and Ed25519/ES256/RS256 all verify under strict encodings
+// (DER-form ES256 / PSS-as-RS256 refused). A bare public_key string is
+// a legacy form whose algorithm the caller names (default Ed25519,
+// never signature.algorithm alone).
+function verifyDoc(doc, key, algorithm = "Ed25519") {
+  if (key !== null && typeof key === "object") return verifyWithSigningKey(doc, key);
   const sig = doc?.signature;
-  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
-  const { signature: _ignored, ...unsigned } = doc;
-  try {
-    const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: public_key }, format: "jwk" });
-    return verify(null, Buffer.from(canonical(unsigned), "utf8"), pub, Buffer.from(sig.value, "base64url"));
-  } catch { return false; }
+  if (!sig || typeof sig !== "object" || typeof sig.key_id !== "string" || !sig.key_id) return false;
+  return verifyDocument(doc, [{ key_id: sig.key_id, algorithm, public_key: key, status: "active" }]);
 }
 
 // ------------------------------------------------------------------- time
@@ -499,8 +529,15 @@ async function readJson(req) {
   if (contentType !== "application/json") throw new RequestError(415, "validation",
     "unsupported_content_type", "Request body must be application/json.");
   let parsed;
-  try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-  catch { throw new RequestError(400, "validation", "invalid_json", "Request body is not valid JSON."); }
+  try {
+    // Duplicate keys at any depth reject before canonicalization
+    // (KNOWN-ISSUES #9); malformed JSON keeps invalid_json.
+    parsed = parseJsonStrict(Buffer.concat(chunks).toString("utf8"));
+  } catch (err) {
+    if (isDuplicateJsonKeyError(err)) throw new RequestError(400, "validation", "duplicate_keys",
+      `Request body contains duplicate JSON object key ${JSON.stringify(err.key)}; duplicate keys are rejected.`);
+    throw new RequestError(400, "validation", "invalid_json", "Request body is not valid JSON.");
+  }
   if (!isPlainObject(parsed)) throw new RequestError(400, "validation", "invalid_json",
     "Request body must be a JSON object.");
   return parsed;
@@ -886,6 +923,7 @@ function discoveryDoc() {
   return signDoc({
     bap_version: PROTOCOL_VERSION,
     protocol_versions: [PROTOCOL_VERSION],
+    environment: BAP_ENVIRONMENT,
     business: {
       legal_name: LEGAL_NAME,
       display_name: "Northwind Studio",
@@ -1755,6 +1793,7 @@ function validateApproval(body, quote, meta) {
     const agentKey = agentKeyOf(body);
     if (!booking || approver.pseudonymous_id !== booking.owner.pseudonymous_id ||
         approver.platform !== booking.owner.platform ||
+        agentKey?.algorithm !== booking.owner.agent_algorithm ||
         agentKey?.public_key !== booking.owner.agent_public_key) {
       return problem(403, "policy", "receipt_not_owned",
         "This quote acts on a booking owned by a different approver/agent key.");
@@ -1896,8 +1935,9 @@ async function handleApprove(req, res) {
   const issue = validateApproval(body, quote, record.meta);
   if (issue) return failProblem(res, issue);
   const agentKey = agentKeyOf(body) ?? {};
-  if (agentKey.algorithm !== "Ed25519" || typeof agentKey.public_key !== "string" ||
-      body.signature?.key_id !== agentKey.key_id || !verifyDoc(body, agentKey.public_key)) {
+  if (!SIGNING_ALGORITHMS.includes(agentKey.algorithm) || typeof agentKey.public_key !== "string" ||
+      body.signature?.algorithm !== agentKey.algorithm ||
+      body.signature?.key_id !== agentKey.key_id || !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_approval_signature",
       "Approval signature does not verify against the agent signing key.");
   }
@@ -1986,6 +2026,7 @@ function executeBooking(res, record, approval, idempotencyKey) {
       platform: approval.approver.platform,
       agent_public_key: agentKeyOf(approval)?.public_key,
       agent_key_id: agentKeyOf(approval)?.key_id,
+      agent_algorithm: agentKeyOf(approval)?.algorithm,
     },
     quote_id: quote.quote_id,
     approval_id: approval.approval_id,
@@ -2279,14 +2320,15 @@ function receiptOwnershipIssue(body, booking, action, alreadyCancelled = false) 
   if (body.action !== action ||
       requester.pseudonymous_id !== booking.owner.pseudonymous_id ||
       requester.platform !== booking.owner.platform ||
-      agentKey.algorithm !== "Ed25519" ||
+      !SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
+      agentKey.algorithm !== booking.owner.agent_algorithm ||
       agentKey.public_key !== booking.owner.agent_public_key ||
       (booking.owner.agent_key_id !== undefined && agentKey.key_id !== booking.owner.agent_key_id) ||
-      body.signature.algorithm !== "Ed25519" ||
+      body.signature.algorithm !== agentKey.algorithm ||
       body.signature.key_id !== agentKey.key_id ||
       typeof body.signature.value !== "string" ||
       body.nonce.length < 16 || body.nonce.length > 256 ||
-      !verifyDoc(body, agentKey.public_key)) {
+      !verifyDoc(body, agentKey)) {
     return { issue: invalid };
   }
   const nonceKey = [requester.pseudonymous_id, requester.platform, agentKey.public_key, body.nonce].join("|");

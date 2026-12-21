@@ -147,6 +147,7 @@ try {
   check("discovery signature verifies", verifyDoc(disc.json, businessKey), disc.json.business.domain);
   check("discovery declares appointments profile + L4",
     disc.json.vertical_profiles.includes("appointments") && disc.json.conformance_level === "L4");
+  check("discovery declares environment (test default; BAP_ENVIRONMENT overrides)", disc.json.environment === "test", disc.json.environment);
   const caps = (await call("GET", "/bap/capabilities")).json.capabilities;
   const expectedCaps = ["appointment.reserve", "appointment.list_services",
     "appointment.search_availability", "appointment.reschedule", "appointment.cancel",
