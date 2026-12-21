@@ -1,11 +1,20 @@
 # MCP adapter (Business Agent Protocol → Model Context Protocol)
 
-A zero-dependency Node MCP server (stdio, newline-delimited JSON-RPC 2.0)
-that bridges **one BAP business** to any MCP host — Claude Desktop,
-Claude Code, or another MCP client. It fetches the business's signed
-discovery document and typed capabilities and exposes the BAP lifecycle
-(quote → approve → execute → receipt) as MCP tools, so a model can
-transact with a business first-party instead of scraping its website.
+A zero-dependency Node MCP server that bridges **one BAP business** to
+any MCP host — Claude Desktop, Claude Code, or another MCP client. It
+fetches the business's signed discovery document and typed capabilities
+and exposes the BAP lifecycle (quote → approve → execute → receipt) as
+MCP tools, so a model can transact with a business first-party instead
+of scraping its website.
+
+Two transports, same tools and same approval safety:
+
+- **stdio** (`server.mjs`) — newline-delimited JSON-RPC 2.0, launched
+  by a local MCP host.
+- **Streamable HTTP** (`http-server.mjs`) — the remote-host binding:
+  `POST /mcp` JSON-RPC (protocol 2025-03-26 / 2025-06-18) with
+  `Mcp-Session-Id` sessions, for hosts that connect by URL. Binds
+  loopback by default; see "Remote (HTTP) transport" below.
 
 Node.js builtins only — no `npm install`. Requires Node >= 18 (global
 `fetch`).
@@ -22,17 +31,29 @@ node ../../reference/typescript/src/server.ts
 BAP_BASE_URL=http://127.0.0.1:8787 node server.mjs
 ```
 
-Or run the end-to-end test, which starts both and drives the adapter
-over stdio JSON-RPC exactly as an MCP host would:
+Or run the end-to-end tests, which start both and drive the adapter
+exactly as an MCP host would:
 
 ```bash
-node test.mjs        # or: npm test
+node test.mjs        # stdio transport (or: npm test)
+node http-test.mjs   # Streamable HTTP transport (or: npm run test:http)
 ```
 
 Expected: `initialize`, `tools/list`, `bap_discover`,
 `bap_list_capabilities`, `bap_quote`, refused approvals (missing
 commitment hash / no user confirmation), then approve → execute →
-receipt → status → cancel — all checks pass.
+receipt → status → cancel — all checks pass. The HTTP test (57 checks)
+additionally covers session assignment/enforcement, protocol-version
+negotiation, the Origin/Host DNS-rebinding guard, `GET /mcp` 405,
+`DELETE` session termination, execute-without-approval failure, and
+bearer auth. It is a protocol-level test written against the
+Streamable HTTP transport rules — **not** the official
+`@modelcontextprotocol/sdk` client (not vendored in this repo and not
+available offline when this was written; no network install was done)
+and not an upstream MCP conformance suite. Driving it with the
+official SDK client / a real remote host remains an open interop
+check, like the stdio host check in
+[`docs/CONFORMANCE-BY-BINDING.md`](../../docs/CONFORMANCE-BY-BINDING.md) §7.
 
 ## MCP client configuration
 
@@ -67,6 +88,60 @@ claude mcp add northwind-studio-bap \
 Launch `node server.mjs` with `BAP_BASE_URL` set; speak MCP over stdio
 (`initialize`, `tools/list`, `tools/call`). One adapter process bridges
 one business — run one per business, named for the business.
+
+## Remote (HTTP) transport
+
+```bash
+# terminal 1: reference BAP business on :8787 (as above)
+# terminal 2: the adapter over Streamable HTTP, loopback :8796
+BAP_BASE_URL=http://127.0.0.1:8787 node http-server.mjs
+# MCP endpoint: http://127.0.0.1:8796/mcp   (GET /health = liveness)
+```
+
+Point a remote-capable MCP host at that URL, e.g. Claude Code:
+
+```bash
+claude mcp add --transport http northwind-studio-bap http://127.0.0.1:8796/mcp
+```
+
+or the equivalent `{"type": "http", "url": "http://127.0.0.1:8796/mcp"}`
+server entry in hosts that take JSON config (add an
+`Authorization: Bearer …` header entry if `MCP_AUTH_TOKEN` is set).
+
+Transport behavior, honestly scoped:
+
+- `POST /mcp` only. `initialize` assigns an `Mcp-Session-Id`; clients
+  must send it back on every subsequent request (missing → 400,
+  unknown/expired → 404, re-initialize), `DELETE /mcp` terminates a
+  session, notifications get `202` with no body, and the
+  `MCP-Protocol-Version` header (2025-06-18) is validated against the
+  negotiated session version. Responses are single JSON bodies (or a
+  one-event SSE body if the client accepts `text/event-stream` but
+  not JSON).
+- **`GET /mcp` is 405**: no server-initiated SSE stream is offered
+  (tools only, `listChanged: false`, no sampling/elicitation), which
+  the transport allows a server to decline. JSON-RPC batching is
+  refused (removed from MCP in 2025-06-18). 2024-11-05 is not offered
+  on this transport (its HTTP binding was the old HTTP+SSE pair);
+  such clients negotiate to 2025-06-18 or disconnect.
+- **Loopback by default** (`HOST=127.0.0.1`, `PORT=8796`). Origin
+  validation is enforced on every request (same-host or
+  loopback-to-loopback or `MCP_ALLOWED_ORIGINS`; anything else → 403),
+  and a non-loopback `Host` header against a loopback bind is refused
+  — the DNS-rebinding guard. No CORS headers are emitted.
+- **Auth is a static bearer token, not OAuth.** `MCP_AUTH_TOKEN`, when
+  set, is required as `Authorization: Bearer …` on `/mcp`. That is
+  not the MCP OAuth 2.1 resource-server flow (no protected-resource
+  metadata, no per-user tokens); deployments needing OAuth must
+  terminate it in a gateway in front. Exposing beyond loopback
+  (`HOST=0.0.0.0`) without a token logs a startup warning — set the
+  token and put TLS in front first.
+- **One process = one business = one trusted host/tenant.** Sessions
+  are protocol sessions, not tenant isolation: stored quotes/approvers
+  and the ephemeral agent signing key are process-global, exactly as
+  in the stdio adapter. Do not expose one process to mutually
+  distrusting clients. Sessions live in memory (idle TTL
+  `MCP_SESSION_TTL_MS`, default 30 min) and die with the process.
 
 For a production business, point `BAP_BASE_URL` at its public origin,
 e.g. `https://studio.example`. The adapter reads
@@ -134,6 +209,11 @@ treats it that way:
 | `BAP_BEARER_TOKEN` | no | Sent as `Authorization: Bearer <token>` on BAP requests (e.g. a PAP/OAuth session token). Never logged. |
 | `BAP_AGENT_KEY_ID` | no | `key_id` for the adapter's approval signing key. Default `bap-mcp-adapter-1`. |
 | `BAP_TIMEOUT_MS` | no | Per-request timeout. Default `15000`. |
+| `HOST` | no (HTTP only) | Listen host. Default `127.0.0.1` (loopback only). |
+| `PORT` | no (HTTP only) | Listen port. Default `8796`. |
+| `MCP_AUTH_TOKEN` | no (HTTP only) | If set, `/mcp` requires `Authorization: Bearer <token>`. Static shared secret, not OAuth. Never logged. |
+| `MCP_ALLOWED_ORIGINS` | no (HTTP only) | Comma-separated exact `Origin` values additionally allowed past the DNS-rebinding guard. |
+| `MCP_SESSION_TTL_MS` | no (HTTP only) | Idle MCP session lifetime. Default `1800000` (30 min). |
 
 ## Deliberate simplifications
 
@@ -145,8 +225,11 @@ treats it that way:
   document ([`spec/TRUST-AND-IDENTITY.md`](../../spec/TRUST-AND-IDENTITY.md)).
 - **No account linking.** Guest flow only; `BAP_BEARER_TOKEN` is a
   pass-through seam for a PAP/OAuth session, not a login flow.
-- **Stdio transport only.** No HTTP/SSE MCP transport, no resources or
-  prompts — tools only, which is all the BAP lifecycle needs.
+- **Tools only, both transports.** No resources or prompts, no
+  server-initiated SSE stream (`GET /mcp` → 405), no JSON-RPC
+  batching, no MCP OAuth flow (static `MCP_AUTH_TOKEN` only) — see
+  "Remote (HTTP) transport" for the full list. Tools are all the BAP
+  lifecycle needs; the rest is deliberately not claimed.
 - **Discovery signature is verified by the adapter** (active signer,
   exactly one matching key) before its endpoints are trusted or
   followed. Quote/receipt signatures are passed through: the

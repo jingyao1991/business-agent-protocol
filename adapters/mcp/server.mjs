@@ -8,6 +8,9 @@
 //
 // Speaks MCP over stdio: newline-delimited JSON-RPC 2.0 on stdin/stdout.
 // All diagnostics go to stderr; stdout carries protocol messages only.
+// The same tools/logic are served over Streamable HTTP by
+// http-server.mjs, which imports handleMessage() from this module;
+// the stdio loop below only runs when this file is the entry point.
 //
 // The adapter bridges one BAP business (BAP_BASE_URL) to any MCP host
 // (Claude Desktop, Claude Code, other MCP clients). It fetches the
@@ -31,8 +34,9 @@
 // bap_approve (and bap_cancel) behind a real user approval surface —
 // a model deciding to call the tool is not user consent.
 //
-// Verification: the adapter verifies the business's Ed25519 signature on
-// the discovery document (active signer, exactly one matching key)
+// Verification: the adapter verifies the business's signature
+// (Ed25519/ES256/RS256, CANONICALIZATION §2.1) on the discovery
+// document (active signer, exactly one matching key)
 // before trusting its endpoints or returning it, and enforces
 // endpoint-origin containment (below). Quote/receipt signatures are
 // passed through for the host/agent to verify.
@@ -50,12 +54,17 @@
 //                      signing key. Default "bap-mcp-adapter-1".
 //   BAP_TIMEOUT_MS     (optional) Per-request timeout. Default 15000.
 import { createInterface } from "node:readline";
-import { createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { verifyDocument } from "../../identity/verify.mjs";
 
 const SERVER_NAME = "business-agent-protocol-mcp-adapter";
 const SERVER_VERSION = "0.1.0";
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+// Newest first. 2024-11-05 is stdio-only here: that revision's HTTP
+// transport was the separate HTTP+SSE endpoint pair, which this adapter
+// does not implement (http-server.mjs offers the 2025-03-26+ Streamable
+// HTTP transport only).
+export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const BASE_URL = (process.env.BAP_BASE_URL ?? "").replace(/\/$/, "");
 const BEARER_TOKEN = process.env.BAP_BEARER_TOKEN ?? "";
@@ -278,29 +287,18 @@ async function bapRequest(method, url, body) {
 }
 
 /**
- * Verify the discovery document's Ed25519 signature against its own
- * published signing keys. Discovery is a live document: the signer must
- * be exactly one published key with status `active` (pending/retiring/
- * retired/revoked/unknown never verify a fresh discovery — same policy
- * as the SDKs and the A2A adapter). Without this, anyone who can answer
- * at the base URL could hand the adapter attacker endpoints and keys.
+ * Verify the discovery document's signature against its own published
+ * signing keys, via the shared strict verifier (identity/verify.mjs,
+ * CANONICALIZATION §2.1: Ed25519/ES256/RS256, algorithm bound to the
+ * published key, strict unpadded base64url). Discovery is a live
+ * document: the signer must be exactly one published key with status
+ * `active` (pending/retiring/retired/revoked/unknown never verify a
+ * fresh discovery — same policy as the SDKs and the A2A adapter).
+ * Without this, anyone who can answer at the base URL could hand the
+ * adapter attacker endpoints and keys.
  */
 function verifyDiscoveryDoc(doc) {
-  const sig = doc?.signature;
-  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
-  const candidates = (Array.isArray(doc.signing_keys) ? doc.signing_keys : []).filter(
-    (k) => k?.key_id === sig.key_id && k?.algorithm === "Ed25519",
-  );
-  if (candidates.length !== 1) return false;
-  const key = candidates[0];
-  if ((key.status ?? "active") !== "active") return false;
-  try {
-    const { signature: _sig, ...unsigned } = doc;
-    const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.public_key }, format: "jwk" });
-    return verify(null, Buffer.from(canonical(unsigned), "utf8"), publicKey, Buffer.from(sig.value, "base64url"));
-  } catch {
-    return false;
-  }
+  return verifyDocument(doc, doc?.signing_keys);
 }
 
 async function discover() {
@@ -787,18 +785,23 @@ const TOOLS = [
 
 const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
 
-// --- MCP over stdio (newline-delimited JSON-RPC 2.0) ------------------------
+// --- MCP message handling (transport-agnostic) ------------------------------
+// handleMessage() is shared by the stdio loop below and the Streamable
+// HTTP transport in http-server.mjs. It returns the JSON-RPC response
+// object to send back, or null for notifications (no response). Tool
+// state (stored quotes/approvers) is process-global: one adapter process
+// bridges one BAP business for one trusted host/tenant, whichever
+// transport it serves; MCP sessions are protocol sessions, not tenant
+// isolation.
 
-function send(message) {
-  process.stdout.write(JSON.stringify(message) + "\n");
+export { SERVER_NAME, SERVER_VERSION };
+
+function resultMessage(id, result) {
+  return { jsonrpc: "2.0", id, result };
 }
 
-function sendResult(id, result) {
-  send({ jsonrpc: "2.0", id, result });
-}
-
-function sendError(id, code, message) {
-  send({ jsonrpc: "2.0", id, error: { code, message } });
+function errorMessage(id, code, message) {
+  return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
 function toolResult(value) {
@@ -818,30 +821,37 @@ function toolError(err) {
   };
 }
 
-async function handle(message) {
-  const { id, method, params } = message;
-  const isNotification = id === undefined || id === null;
+/**
+ * Handle one JSON-RPC message. `supportedVersions` lets a transport
+ * narrow protocol negotiation (HTTP excludes 2024-11-05, see above);
+ * an unsupported requested version negotiates down to the newest
+ * version the transport supports, per MCP lifecycle rules, and the
+ * client disconnects if it cannot speak that version.
+ */
+export async function handleMessage(message, { supportedVersions = SUPPORTED_PROTOCOL_VERSIONS } = {}) {
+  const { id, method, params } = message ?? {};
+  const isNotification = !message || !("id" in message);
 
   switch (method) {
     case "initialize": {
+      if (isNotification) return null;
       const requested = params?.protocolVersion;
-      sendResult(id, {
-        protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION,
+      return resultMessage(id, {
+        protocolVersion: supportedVersions.includes(requested) ? requested : supportedVersions[0],
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
         instructions:
           "Bridges one Business Agent Protocol business. Flow: bap_discover -> bap_list_capabilities -> bap_quote -> show the user the exact quote -> bap_approve (only after explicit user confirmation; never auto-approve) -> bap_execute -> bap_receipt/bap_status. Approval binds to the quote's commitment_hash.",
       });
-      return;
     }
     case "notifications/initialized":
     case "notifications/cancelled":
-      return; // notifications: no response
+      return null; // notifications: no response
     case "ping":
-      if (!isNotification) sendResult(id, {});
-      return;
+      return isNotification ? null : resultMessage(id, {});
     case "tools/list":
-      sendResult(id, {
+      if (isNotification) return null;
+      return resultMessage(id, {
         tools: TOOLS.map(({ name, description, inputSchema, annotations }) => ({
           name,
           description,
@@ -849,47 +859,55 @@ async function handle(message) {
           annotations,
         })),
       });
-      return;
     case "tools/call": {
+      if (isNotification) return null;
       const tool = TOOL_BY_NAME.get(params?.name);
-      if (!tool) {
-        sendError(id, -32602, `Unknown tool: ${String(params?.name)}`);
-        return;
-      }
+      if (!tool) return errorMessage(id, -32602, `Unknown tool: ${String(params?.name)}`);
       try {
         const value = await tool.handler(params?.arguments ?? {});
-        sendResult(id, toolResult(value));
+        return resultMessage(id, toolResult(value));
       } catch (err) {
         // Tool execution errors are results with isError, per MCP convention;
         // BAP error objects pass through unwrapped.
-        sendResult(id, toolError(err));
+        return resultMessage(id, toolError(err));
       }
-      return;
     }
     default:
-      if (!isNotification) sendError(id, -32601, `Method not found: ${String(method)}`);
+      return isNotification ? null : errorMessage(id, -32601, `Method not found: ${String(method)}`);
   }
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  let message;
-  try {
-    message = JSON.parse(trimmed);
-  } catch {
-    sendError(null, -32700, "Parse error: expected newline-delimited JSON-RPC 2.0.");
-    return;
-  }
-  handle(message).catch((err) => {
-    console.error(`[${SERVER_NAME}] unhandled error:`, err);
-    if (message?.id !== undefined && message?.id !== null) {
-      sendError(message.id, -32603, `Internal error: ${err?.message ?? String(err)}`);
-    }
-  });
-});
+// --- MCP over stdio (newline-delimited JSON-RPC 2.0) ------------------------
+// Only when run directly (`node server.mjs`); importing this module (as
+// http-server.mjs does) must not touch stdin/stdout.
 
-console.error(
-  `[${SERVER_NAME}] stdio MCP server ready; bridging BAP business at ${BASE_URL || "(BAP_BASE_URL not set)"}`,
-);
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let message;
+    try {
+      message = JSON.parse(trimmed);
+    } catch {
+      send(errorMessage(null, -32700, "Parse error: expected newline-delimited JSON-RPC 2.0."));
+      return;
+    }
+    handleMessage(message)
+      .then((response) => {
+        if (response) send(response);
+      })
+      .catch((err) => {
+        console.error(`[${SERVER_NAME}] unhandled error:`, err);
+        if (message && "id" in message) {
+          send(errorMessage(message.id, -32603, `Internal error: ${err?.message ?? String(err)}`));
+        }
+      });
+  });
+
+  console.error(
+    `[${SERVER_NAME}] stdio MCP server ready; bridging BAP business at ${BASE_URL || "(BAP_BASE_URL not set)"}`,
+  );
+}
