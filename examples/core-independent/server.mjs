@@ -37,6 +37,42 @@ function assertNoLoneSurrogate(s) {
   }
 }
 const sha256hex = s => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+
+// Strict JSON parse: duplicate object keys at any depth reject before
+// canonicalization (parser-divergence hole: last-wins vs first-wins
+// receivers would see different signed documents). Malformed JSON
+// throws the platform SyntaxError unchanged, so it keeps the
+// malformed_json code; duplicates in well-formed JSON throw with
+// code bap.validation.duplicate_keys. Independent copy of the rule --
+// this server imports nothing from the rest of the repo.
+export function parseJsonStrict(text) {
+  const value = JSON.parse(text);
+  const stack = []; // {keys:Set|null, expectingKey} per container
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '{') stack.push({ keys: new Set(), expectingKey: true });
+    else if (ch === '[') stack.push({ keys: null, expectingKey: false });
+    else if (ch === '}' || ch === ']') stack.pop();
+    else if (ch === ',') { const t = stack[stack.length - 1]; if (t?.keys) t.expectingKey = true; }
+    else if (ch === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      const t = stack[stack.length - 1];
+      if (t?.keys && t.expectingKey) {
+        const key = JSON.parse(text.slice(i, j + 1)); // decoded: "a" collides with "\u0061"
+        if (t.keys.has(key)) {
+          throw Object.assign(
+            new SyntaxError(`duplicate JSON object key ${JSON.stringify(key)}`),
+            { code: 'bap.validation.duplicate_keys', key });
+        }
+        t.keys.add(key);
+        t.expectingKey = false;
+      }
+      i = j;
+    }
+  }
+  return value;
+}
 const hashOf = obj => ({ algorithm: 'sha-256', value: sha256hex(canonicalize(obj)) });
 
 // ---------- keys / signing ----------
@@ -155,8 +191,13 @@ async function readBody(req, res) {
   const chunks = []; let size = 0;
   for await (const c of req) { size += c.length; if (size > 256 * 1024) { err(res, 413, 'bap.validation.payload_too_large', 'Request body too large'); return undefined; } chunks.push(c); }
   let parsed;
-  try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-  catch { err(res, 400, 'bap.validation.malformed_json', 'Body is not valid JSON'); return undefined; }
+  try { parsed = parseJsonStrict(Buffer.concat(chunks).toString('utf8')); }
+  catch (e) {
+    if (e?.code === 'bap.validation.duplicate_keys')
+      err(res, 400, 'bap.validation.duplicate_keys', `Body contains duplicate JSON object key ${JSON.stringify(e.key)}; duplicate keys are rejected`);
+    else err(res, 400, 'bap.validation.malformed_json', 'Body is not valid JSON');
+    return undefined;
+  }
   if (!isObj(parsed)) { err(res, 400, 'bap.validation.malformed_json', 'Body must be a JSON object'); return undefined; }
   const bad = findNonCanonical(parsed, '');
   if (bad) { err(res, 400, 'bap.validation.non_canonical_number', `Non-canonical number at ${bad}`, { field_errors: [{ field: bad, issue: 'must be a safe integer' }] }); return undefined; }

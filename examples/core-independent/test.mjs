@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
-import { canonicalize } from './server.mjs';
+import { canonicalize, parseJsonStrict } from './server.mjs';
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(`${cond ? 'ok' : 'FAIL'} - ${name}${extra ? ' ' + extra : ''}`); };
@@ -11,7 +11,7 @@ const check = (name, cond, extra = '') => { cond ? pass++ : fail++; console.log(
 const vectors = JSON.parse(fs.readFileSync(new URL('../../conformance/vectors/canonical.json', import.meta.url), 'utf8'));
 let vOk = 0, vBad = [];
 for (const c of vectors.cases) {
-  let input; try { input = 'input_json' in c ? JSON.parse(c.input_json) : c.input; }
+  let input; try { input = 'input_json' in c ? parseJsonStrict(c.input_json) : c.input; } // raw wire text: duplicate keys reject at parse, before canonicalize
   catch { if (c.error) { vOk++; continue; } vBad.push(c.name + ' (unparseable)'); continue; }
   try {
     const out = canonicalize(input);
@@ -50,6 +50,18 @@ try {
   check('commitment_hash recomputes', crypto.createHash('sha256').update(canonicalize(qrest), 'utf8').digest('hex') === commitment_hash.value);
   const badParam = await j('POST', '/bap/actions/quote', { capability_id: cap.capability_id, parameters: { quantity: 1, evil: 1 } });
   check('unknown parameter rejected w/ field_errors', badParam.status === 400 && !!badParam.body.field_errors);
+  const rawPost = async (raw) => {
+    const r = await fetch(B + '/bap/actions/quote', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: raw });
+    return { status: r.status, body: await r.json() };
+  };
+  const dupKeys = await rawPost('{"capability_id":"x","parameters":{"quantity":1,"quantity":2}}');
+  check('duplicate keys (nested) -> 400 duplicate_keys, not retryable',
+    dupKeys.status === 400 && dupKeys.body.code === 'bap.validation.duplicate_keys' &&
+    dupKeys.body.category === 'validation' && dupKeys.body.retryable === false);
+  const malformed = await rawPost('{nope');
+  check('malformed JSON keeps malformed_json',
+    malformed.status === 400 && malformed.body.code === 'bap.validation.malformed_json');
 
   // agent key + approval builder
   const agent = crypto.generateKeyPairSync('ed25519');
