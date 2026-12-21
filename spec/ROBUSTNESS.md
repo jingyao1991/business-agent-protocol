@@ -13,8 +13,9 @@ independent implementation exists, no real payment rail has moved
 money, no real user has approved a real deal on a real surface, no
 key has been rotated or revoked in anger, and the failure modes that
 actually hurt people — unknown outcome, double charge, approval
-misunderstanding, event loss, registry false confidence — are
-specified far better than they are tested. Treating 0.1 as
+misunderstanding, event loss, registry false confidence — are now
+fault-injection tested in-repo, but only by their authors, against
+simulated payments and no real users. Treating 0.1 as
 production-ready would be the single most damaging mistake available
 to this project.
 
@@ -91,17 +92,22 @@ TOFU pinning, delegation.
 
 What is premature:
 
-- **Every implementation uses ephemeral per-process keys.** Reference
-  server, seller example, SDKs, registry: restart = new identity.
-  No implementation has ever rotated a key, honored an overlap
-  window, processed a revocation, or pinned a key across restarts.
-  The entire lifecycle is unexercised code-path-free prose.
-- **Custody guidance is absent.** Where does a small business keep
-  the private key? HSM/KMS, encrypted file, gateway-held? What does
-  the kit tell a coding agent to generate, and where does that key
-  end up in a typical vibe-coded deployment (committed to git, most
-  likely)? A protocol whose reference kit produces keys that get
-  committed to public repos is a liability generator.
+- ~~**Every implementation uses ephemeral per-process keys.**~~
+  Partially resolved 2026-12-20: persistent key files
+  (`BAP_KEY_FILE` and equivalents) plus a rotation/revocation drill
+  (`conformance/key-lifecycle.mjs`, 27/27: restart keeps the key,
+  rotation publishes retiring+active, revocation removes private
+  material and post-`revoked_at` signatures fail for live docs;
+  registry badge key and gateway tenant keys included). Remaining:
+  persistence is opt-in — defaults are still ephemeral per-process
+  keys, so a careless deployment still gets restart = new identity,
+  and no key has been rotated/revoked outside drills.
+- ~~**Custody guidance is absent.**~~ Resolved 2026-12-20:
+  `docs/KEY-CUSTODY.md` (never commit key material, key file outside
+  repo/web root, rotation/revocation) and the kit points implementers
+  at it (`kit/SKILL.md`). Remaining: guidance is not enforcement — a
+  vibe-coded deployment can still commit a key; HSM/KMS custody is
+  described, not integrated.
 - **Compromise playbook is untested**: discovery doc signed by a
   compromised key pointing to attacker endpoints; revocation
   propagation time; what agents do with in-flight quotes signed
@@ -171,7 +177,7 @@ What is premature:
 - **Voice/non-visual approval** rules are written but have never
   been through accessibility review by anyone qualified.
 
-### 2.5 Unknown outcome and failure semantics — M1 (spec) / M2 (idempotency happy path), P0
+### 2.5 Unknown outcome and failure semantics — M2 (fault-injected in-repo; no independent implementation), P0
 
 What exists: [MULTIPARTY-AND-FAILURE.md](MULTIPARTY-AND-FAILURE.md)
 Part B — write-ahead idempotency keys, same-key retry, outcome
@@ -180,15 +186,22 @@ implement idempotent replay and test it.
 
 What is premature:
 
-- **No fault injection anywhere.** No test kills the server between
-  execute-commit and response, drops the connection mid-capture,
-  delays beyond client timeout, or partitions business from payment
-  provider. The unknown-outcome procedure has never been executed
-  against an actually-unknown outcome.
-- **Idempotency-key retention, scope, and collision semantics** are
-  under-specified in implementation: in-memory stores forget keys on
-  restart, so the exact scenario idempotency exists for (crash +
-  retry) currently double-executes.
+- ~~**No fault injection anywhere.**~~ Resolved in-repo 2026-12-20:
+  `conformance/faults.mjs` (81/81) injects dropped responses after
+  execute/approve/cancel commit, duplicate/concurrent delivery, and
+  clock skew through a real proxy; the unknown-outcome procedure
+  converges on the one original outcome. Remaining: no
+  business↔payment-provider partition or mid-capture drop (payments
+  are simulated), and no independent implementation has run it.
+- ~~**In-memory stores forget idempotency keys on restart.**~~
+  Resolved when persistence is enabled 2026-12-20:
+  `conformance/persistence-test.mjs` (63/63) SIGKILLs reference,
+  seller, and gateway tenant mid-flow; with `BAP_STATE_FILE` +
+  `BAP_KEY_FILE` the idempotent replay returns the same receipt.
+  Remaining: persistence is opt-in; the in-memory default still
+  loses keys on restart (asserted as an integrity boundary, not
+  survival), and retention/collision semantics beyond the drill are
+  thin.
 - **Async execution** (202 + poll/webhook) is specified, implemented
   nowhere; long-running fulfillment (shipping, services) has no
   exercised state machine beyond `processing`.
@@ -205,7 +218,7 @@ unknown outcome) by N participants. Recommendation: explicitly
 defer to post-1.0 or a profile, and say so in CORE open questions
 instead of implying near-term support.
 
-### 2.7 Events delivery — M1 (spec) / M2 (hash-chained log only), P1
+### 2.7 Events delivery — M2 (implemented + tested in prototypes; no real PA receiver), P1
 
 What exists: [EVENTS-AND-LIFECYCLE.md](EVENTS-AND-LIFECYCLE.md) —
 signed envelope, sequence + hash chain, subscription with ownership
@@ -242,13 +255,17 @@ What is premature:
 ### 2.8 Registry trust — M2, P0 for claims, P1 for code
 
 What exists: verified-only prototype, validator-earned levels,
-signed expiring badges, re-verification, suspension; 32/32 tests.
+signed expiring badges (carrying `validator_version`),
+re-verification, suspension; 85/85 tests.
 
 What is premature:
 
-- **In-memory, ephemeral registry key, no auth on submit/reverify
-  beyond rate limiting.** A badge signed by a key that changes on
-  restart, from a registry anyone can submit to, proves little.
+- **Prototype-grade registry operations.** Badge-key persistence +
+  rotation are drilled (`conformance/key-lifecycle.mjs`), but the
+  store is in-memory by default, there is no auth on submit/reverify
+  beyond rate limiting, and no hosted registry exists. A badge from a
+  registry anyone can submit to proves little beyond the validator
+  run it records.
 - **Validator-as-gatekeeper circularity**: listing level = whatever
   our validator checks; validator checks are happy-path-weighted
   (see §3). A business can pass L4 and still double-charge under
@@ -280,17 +297,20 @@ is run deliberately before 1.0.
 
 ### 2.10 Error taxonomy completeness — M2, P1
 
-Eight categories, `bap.<category>.<name>` codes, schema-enforced
-shape. But: only ~20 codes are actually used across spec + code;
-each spec doc "introduces" codes with no central registry file;
-no machine-readable code list to validate against; retryable/
-http_status consistency unchecked; field_errors conventions
-untested; unknown-code handling by clients unspecified (treat as
-category? as transient?); error messages "safe to show user" is
-unenforceable and untested for information leakage (existence
-oracles: `unknown_receipt` vs `receipt_not_owned` already leak
-differently). Taxonomy is a good skeleton with no completeness
-evidence.
+Nine categories, `bap.<category>.<name>` codes, schema-enforced
+shape. ~~No central registry file~~ Resolved 2026-12-20:
+`spec/error-registry.json` (197 active codes) + normative
+[ERROR-REGISTRY.md](ERROR-REGISTRY.md) (registration/deprecation,
+unknown-code client behaviour by category in §3, retry semantics)
++ CI checker (`tools/check_error_registry.mjs`, 23/23 checker tests;
+197 registered / 197 observed, 0 errors) scanning code+spec for
+unregistered or category-mismatched codes. Remaining: unknown-code
+client behaviour is specified but not yet test-proven in the SDKs;
+alias clusters remain registered as-emitted (ERROR-REGISTRY §8);
+field_errors conventions untested; error messages "safe to show
+user" is unenforceable and untested for information leakage
+(existence oracles: `unknown_receipt` vs `receipt_not_owned`
+already leak differently).
 
 ### 2.11 Rate limiting and abuse — M1, P1
 
@@ -340,14 +360,19 @@ verified property.
 
 ## 3. Test coverage map (summary)
 
-Full map in HARDENING-PLAN.md §4. Headline: ~190 automated checks
-across 8 CI suites, heavily weighted to happy path, schema shape,
-and signature verification. Negative tests exist for wrong-hash
-approval, tampered documents, sold-out, unverifiable registry
-submission. Absent: fault injection, fuzzing, property-based
-canonicalization, load/abuse, key rotation/revocation, webhook
-delivery, payment-rail simulation, version skew, privacy assertions,
-accessibility, independent-implementation interop.
+Full map in HARDENING-PLAN.md §4. Headline (2026-12-20): the CI
+workflow (`.github/workflows/ci.yml`) runs dozens of suites —
+validator, adversarial, fault injection (81/81), persistence
+(63/63), key lifecycle (27/27), webhook retry (18/18), event
+subscriptions/replay, grants, load smoke, SDKs, adapters (Poppy
+79/79, A2A 58/58, MCP stdio 35/35 + HTTP 57/57), registry (85/85),
+canonical/signature vectors, error-registry checker — heavily
+weighted to happy path, schema shape, and signature verification,
+all same-author. Still absent: fuzzing, property-based
+canonicalization, abuse flooding at scale, payment-rail simulation
+beyond the mock, version-skew drill, privacy assertions,
+accessibility review, and independent-implementation interop — the
+last being the binding constraint on every maturity rating above.
 
 ## 4. Hardening gates
 
@@ -364,33 +389,66 @@ we can't support.
       payments" unmissable.
 - [x] Canonicalization vector suite (≥50 vectors incl. edge cases
       in §2.1) passing in TS + Python + validator. *(2026-12-20:
-      73 cases in TS SDK + reference + Python SDK via
-      `conformance/canonical-vectors.mjs`; the validator shares the
-      canonical rules and is exercised live, but does not itself run
-      the vector file — see `docs/KNOWN-ISSUES.md`.)*
+      73 cases via `conformance/canonical-vectors.mjs` across four
+      implementations — TS SDK, reference, Python SDK, and the
+      validator's own canonicalizer, 73/73; see
+      `docs/KNOWN-ISSUES.md`.)*
 - [x] ES256/RS256 implemented+vectored or removed from schema.
-      *(2026-12-20: implemented + 17 vectors; registry/adapter
-      verification still Ed25519-only, tracked as known issue.)*
+      *(2026-12-20: implemented + 17 vectors; loop 13 wired the
+      shared verifier into registry/gateway/MCP/A2A — residual:
+      reference/example servers and PAP adapter still Ed25519-only,
+      `docs/KNOWN-ISSUES.md` #8.)*
 - [ ] Security review pass over SECURITY.md threat model vs code;
       known-issue list published. *(Known-issue list published
       2026-12-20 as `docs/KNOWN-ISSUES.md`; the security-review pass
       is not claimed here.)*
-- [ ] CI green on all suites; validator version pinned in badges.
+- [x] CI green on all suites; validator version pinned in badges.
+      *(2026-12-20: final head `84473a2` (~175 commits), CI #149 +
+      Pages #142 green, parent-verified — see
+      `docs/PROMOTION-READINESS.md`. Registry badges/listings carry
+      `validator_version` (`registry/server.mjs`). Green is per-head:
+      re-verify on the exact announce commit.)*
 
 ### Gate B — before design partners (sandbox, no real money)
 
 - [ ] Gate A passed.
-- [ ] Persistent state + persistent keys in reference implementation;
+- [x] Persistent state + persistent keys in reference implementation;
       rotation + revocation drill executed and documented.
+      *(2026-12-20: `conformance/persistence-test.mjs` 63/63 —
+      SIGKILL + torn-append restart for reference/seller/gateway,
+      idempotent replay returns the same receipt;
+      `conformance/key-lifecycle.mjs` 27/27 — key persistence,
+      rotation, revocation. Caveat: opt-in via `BAP_STATE_FILE` /
+      `BAP_KEY_FILE`; defaults remain in-memory/ephemeral.)*
 - [ ] Agent-key field in schema; approval verification binds platform
       identity; kit key-custody guidance (never commit keys).
-- [ ] Fault-injection suite: crash-during-execute, timeout-unknown,
+      *(Partial 2026-12-20: custody guidance done —
+      `docs/KEY-CUSTODY.md` + kit pointers. Still open: approval
+      schema has no agent-key field (extension-carried) and platform
+      identity is self-asserted; see `docs/KNOWN-ISSUES.md` #4.)*
+- [x] Fault-injection suite: crash-during-execute, timeout-unknown,
       duplicate delivery; unknown-outcome procedure proven.
-- [ ] Webhook delivery implemented end-to-end (subscribe, challenge,
+      *(2026-12-20: `conformance/faults.mjs` 81/81 — dropped
+      response after commit, duplicate/concurrent delivery, clock
+      skew, restart mid-flow; plus persistence 63/63. Caveat:
+      in-repo/same-author, payments simulated — no
+      business↔provider partition test.)*
+- [x] Webhook delivery implemented end-to-end (subscribe, challenge,
       deliver, retry, dedup, replay) with tests.
+      *(2026-12-20: `conformance/event-subscriptions.mjs` 93/93 —
+      signed registration/challenge, delivery retry/dead-letter,
+      expiry/renewal/unsubscribe, SIGKILL-restart persistence;
+      `conformance/webhook-retry.mjs` 18/18 — backoff, Retry-After,
+      DLQ/redrive, restart redelivery; `conformance/event-replay.mjs`
+      78/78. Caveat: no real PA receiver has run it.)*
 - [ ] Version-negotiation drill: 0.1 client vs 0.2-draft server and
       vice versa; unknown-field-in-signed-object rule decided+tested.
 - [ ] Error-code registry file; unknown-code client behavior tested.
+      *(Partial 2026-12-20: registry file done —
+      `spec/error-registry.json` 197 codes + `spec/ERROR-REGISTRY.md`
+      + CI checker 23/23, 0 errors; unknown-code behaviour specified
+      (ERROR-REGISTRY §3) but not yet test-proven in the SDKs, so
+      this box stays open.)*
 - [ ] Test-mode mandate for validator/registry probing.
 - [ ] At least one implementation or deep review by someone who
       didn't write the spec; ambiguities filed and resolved.
