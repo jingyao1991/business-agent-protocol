@@ -98,8 +98,8 @@ pre-built real-system servers, governance traction).
   attempt. In-repo AI; human estimate unvalidated.
 - Canonical vectors 73 × 4 implementations; signatures 17.
 - Identity resolver/parity tests green; zero live fetches.
-- Error registry 197 codes, checker in CI, 0 errors.
-- Core kit 90/90; pilot on kit 13/13, simulation validator L3.
+- Error registry 198 codes, checker in CI, 0 errors.
+- Core kit 106/106; pilot on kit 13/13, simulation validator L3.
 
 **Not evidence:** unaffiliated implementation, external review, live
 Poppy session, real MCP host, UCP validation, real payments, real
@@ -116,9 +116,7 @@ blocks announce/outreach. (4) Payments simulated, no legal review —
 Gate C not close. (5) Gate A remainder: security-review pass,
 hygiene decision, CI on final head.
 
-**P1 (fallback pool):** validator test-mode (#7) + duplicate-key
-rejection (#9), specced in 0.2 proposal; reference/PAP ES256 parity
-residual (#8); quote-stage data before consent + consent pinning;
+**P1 (fallback pool):** quote-stage data before consent + consent pinning;
 all-interfaces bind sweep; dispute-category list omissions;
 never-emitted codes; HTTPS live-validator run; MCP real host; A2A
 conformance suite; UCP beyond stub; human-time Core study; approval
@@ -146,8 +144,9 @@ Current: **below proof tier** (re-scored cycle 15).
 
 ## 6. Gates — all NOT passed
 
-A announce (security review, hygiene, final-head CI) · B design
-partners (A + unaffiliated proof + live identity + test-mode;
+A announce (claims audit, hygiene, final-head CI; security review
+done cycle 16 same-author) · B design
+partners (A + unaffiliated proof + live identity;
 pre-Gate-B sandbox conversations are a Jing call, labelled so) ·
 C live money (not close) · D 1.0.
 
