@@ -27,7 +27,7 @@ it" is a test result, not a logo.
 
 That's the layer the **Business Agent Protocol (BAP)** is designed to be:
 the general business contract layer designed to run *over* PAP sessions
-(mapping specified; no live Poppy session implemented yet), MCP, or
+(live guest surface implemented, 79/79 local checks; no HTTPS deployment, live validator, sign-in, or real PAP host yet), MCP, or
 plain HTTPS, and to bind payment authorization to commitments instead
 of replacing payment rails (payments simulated only today — no live
 rails, no AP2 mandate alignment yet).
@@ -57,15 +57,17 @@ it. What exists: a core spec draft, positioning and market research, JSON
 Schemas validated 22/22, a TypeScript reference implementation (business
 server + agent client; `bash reference/typescript/demo.sh` on Node ≥ 22.6
 runs the whole lifecycle plus validator in about a second), TypeScript
-and Python SDKs (70/70 and 74/74 checks), a capability-manifest compiler
+and Python SDKs (94/94 and 172/172 checks), a capability-manifest compiler
 and hosted-gateway prototype so small businesses don't have to implement
 the protocol themselves, and an in-repo conformance
 validator (shares no code with the reference server; self-tested) passing 31/31 checks at L4 against the reference server — so "we support it" is already a
 test result, not a logo, even at Draft 0.1. That is self-tested,
 not certification: zero independent implementations exist yet.
-Upstream evidence is narrow and dated — generated `poppy.json`
-passes the Poppy kit validator offline (2026-12-20, document shape
-only, no live Poppy surface) and the A2A adapter interoperates with
+Upstream evidence is narrow and dated — the Poppy live guest
+surface passes 79/79 local checks and the Poppy kit validator passes
+offline on its live-generated `poppy.json` (2026-12-20, 8/0/0/6; no
+HTTPS deployment, live validator, sign-in, or real PAP host) and the
+A2A adapter interoperates with
 the official `@a2a-js/sdk` 1.3.0 client (2026-12-20, conformance
 suite not run); see docs/CONFORMANCE-BY-BINDING.md for claim rules.
 The spec *will* change — pre-1.0 minor versions may break, and we

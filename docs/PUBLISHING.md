@@ -152,7 +152,7 @@ python3 tests/test_sdk.py                    # from repo root, as in CI
 ```
 
 Inspect contents before trusting them: the wheel should contain only
-`business_agent_protocol/{__init__,canonical,client,ed25519}.py`,
+`business_agent_protocol/{__init__,canonical,client,ed25519,signing}.py`,
 `py.typed`, and `dist-info/` (incl. `licenses/LICENSE`); the sdist adds
 `README.md`, `LICENSE`, `pyproject.toml`, `MANIFEST.in`, `tests/`.
 No `__pycache__`, no keys. Smoke-test the wheel in a clean venv:
