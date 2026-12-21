@@ -642,13 +642,16 @@
         "algorithm": {
           "type": "string",
           "enum": [
-            "Ed25519"
-          ]
+            "Ed25519",
+            "ES256",
+            "RS256"
+          ],
+          "description": "Agent/signer key algorithm (CANONICALIZATION.md section 2.1): the same three algorithms as business signing_keys; MUST equal signature.algorithm, the presenting agent_signing_key algorithm, and the resolved platform key algorithm."
         },
         "public_key": {
           "type": "string",
-          "description": "Base64url raw Ed25519 public key (32 bytes, 43 chars; agent/signer keys are Ed25519-only in Draft 0.1). When present MUST equal the resolved platform key and the presenting agent key.",
-          "pattern": "^[A-Za-z0-9_-]{43}$"
+          "description": "Strict unpadded base64url public key (CANONICALIZATION.md section 2.1): Ed25519 = 32 raw bytes (43 chars); ES256 = DER SubjectPublicKeyInfo for EC P-256 (91 bytes, 122 chars); RS256 = DER SubjectPublicKeyInfo for RSA modulus >= 2048 bits (>=294 bytes, >=392 chars). Length is enforced per algorithm below; SPKI contents are enforced by verifiers. When present MUST equal the resolved platform key and the presenting agent key.",
+          "pattern": "^[A-Za-z0-9_-]+$"
         }
       },
       "required": [
@@ -656,6 +659,65 @@
         "platform_domain",
         "key_id",
         "algorithm"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "algorithm": {
+                "const": "Ed25519"
+              }
+            },
+            "required": [
+              "algorithm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "public_key": {
+                "pattern": "^[A-Za-z0-9_-]{43}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "algorithm": {
+                "const": "ES256"
+              }
+            },
+            "required": [
+              "algorithm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "public_key": {
+                "pattern": "^[A-Za-z0-9_-]{122}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "algorithm": {
+                "const": "RS256"
+              }
+            },
+            "required": [
+              "algorithm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "public_key": {
+                "pattern": "^[A-Za-z0-9_-]{392,}$"
+              }
+            }
+          }
+        }
       ]
     },
     "mandate": {
@@ -800,21 +862,94 @@
               "minLength": 1
             },
             "algorithm": {
-              "const": "Ed25519"
+              "type": "string",
+              "enum": [
+                "Ed25519",
+                "ES256",
+                "RS256"
+              ],
+              "description": "Principal key algorithm (CANONICALIZATION.md section 2.1): the same three algorithms as business/agent keys; MUST equal principal_signature.algorithm."
             },
             "public_key": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_-]{43}$",
-              "description": "Base64url raw Ed25519 public key (32 bytes, 43 chars; principal keys are Ed25519-only in Draft 0.1)."
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "description": "Strict unpadded base64url public key (CANONICALIZATION.md section 2.1): Ed25519 = 32 raw bytes (43 chars); ES256 = DER SubjectPublicKeyInfo for EC P-256 (91 bytes, 122 chars); RS256 = DER SubjectPublicKeyInfo for RSA modulus >= 2048 bits (>=294 bytes, >=392 chars). Length is enforced per algorithm below; SPKI contents are enforced by verifiers."
             },
             "status": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "pending",
+                "active",
+                "retiring",
+                "retired",
+                "revoked"
+              ],
+              "description": "When present, only active verifies a live mandate presentation; any other status MUST be refused."
             }
           },
           "required": [
             "key_id",
             "algorithm",
             "public_key"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "algorithm": {
+                    "const": "Ed25519"
+                  }
+                },
+                "required": [
+                  "algorithm"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "public_key": {
+                    "pattern": "^[A-Za-z0-9_-]{43}$"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "algorithm": {
+                    "const": "ES256"
+                  }
+                },
+                "required": [
+                  "algorithm"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "public_key": {
+                    "pattern": "^[A-Za-z0-9_-]{122}$"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "algorithm": {
+                    "const": "RS256"
+                  }
+                },
+                "required": [
+                  "algorithm"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "public_key": {
+                    "pattern": "^[A-Za-z0-9_-]{392,}$"
+                  }
+                }
+              }
+            }
           ]
         },
         "principal_signature": {

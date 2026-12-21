@@ -443,6 +443,14 @@
     "conformance_level": {
       "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/conformance_level"
     },
+    "environment": {
+      "type": "string",
+      "enum": [
+        "test",
+        "production"
+      ],
+      "description": "Copied verbatim into signed discovery (schemas/discovery.schema.json). Absent means not-test: validators/registries refuse mutating probes. Declare \"test\" only for a sandbox endpoint that creates no real bookings/charges."
+    },
     "conversation_policy": {
       "additionalProperties": false,
       "properties": {

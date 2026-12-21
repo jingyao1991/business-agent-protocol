@@ -21,6 +21,14 @@
       "minItems": 1,
       "uniqueItems": true
     },
+    "environment": {
+      "type": "string",
+      "enum": [
+        "test",
+        "production"
+      ],
+      "description": "Deployment environment this endpoint serves (additive in 0.1; required in 0.2 per docs/0.2-PROPOSAL.md). \"test\": sandbox endpoint \u2014 conformance validators and registry re-verification may run mutating approve/execute/cancel/dispute probes, sandbox payment tokens (tok_test_/tok_sandbox_) are accepted, and no real booking or charge may be created. \"production\": real endpoint \u2014 validators/registries MUST NOT run mutating probes against it without an explicit operator override naming the host, and sandbox tokens must be refused. Absent or invalid means NOT test: mutating probes are refused (fail-safe for 0.1 endpoints that predate this field). The declaration is inside the signed document; a validator must only trust \"test\" when the discovery signature verifies. Declaring \"test\" while booking/charging for real is a conformance and trust violation."
+    },
     "business": {
       "type": "object",
       "additionalProperties": false,
@@ -348,11 +356,11 @@
         "event_retention_days": {
           "type": "integer",
           "minimum": 0,
-          "description": "Days lifecycle events are retained for replay (EVENTS-AND-LIFECYCLE.md §8); at least 30 or the dispute window, whichever is longer."
+          "description": "Days lifecycle events are retained for replay (EVENTS-AND-LIFECYCLE.md \u00a78); at least 30 or the dispute window, whichever is longer."
         },
         "authenticated_reads": {
           "type": "boolean",
-          "description": "True when receipt/status reads require a signed read request (BAP-Read-* headers) from the approval agent key; receipt_id alone is not a capability (TRUST-AND-IDENTITY.md §4.5)."
+          "description": "True when receipt/status reads require a signed read request (BAP-Read-* headers) from the approval agent key; receipt_id alone is not a capability (TRUST-AND-IDENTITY.md \u00a74.5)."
         },
         "signer_authority_required": {
           "type": "boolean",
