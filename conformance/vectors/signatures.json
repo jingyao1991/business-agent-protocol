@@ -1,0 +1,445 @@
+{
+  "name": "BAP signature verification vectors",
+  "version": "0.1",
+  "date": "2026-12-20",
+  "spec": "spec/CANONICALIZATION.md section 2.1 (Ed25519 raw key; ES256/RS256 SPKI DER key, strict unpadded base64url)",
+  "runner": "conformance/signature-vectors.mjs (TypeScript SDK + Python SDK)",
+  "note": "Verification vectors only: no private keys are published. Keys were generated for these vectors and discarded; signing is exercised with fresh keys in the SDK tests.",
+  "cases": [
+    {
+      "name": "valid-Ed25519",
+      "signing_key": {
+        "key_id": "vector-ed25519-1",
+        "algorithm": "Ed25519",
+        "public_key": "D3AuFO9ib86nYcGDZ8erPCkMaKJf6_gaRY1XfTKiWmI",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "vector-ed25519-1",
+          "value": "144M1rbh_tnn6VCXkogD0UOUKqiFbXXiTCOrfgoeGkxArCulkVucpid4IeGZJxp9AiJlDfqipw8LZaUTQ1d_CA",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "tampered-price-Ed25519",
+      "signing_key": {
+        "key_id": "vector-ed25519-1",
+        "algorithm": "Ed25519",
+        "public_key": "D3AuFO9ib86nYcGDZ8erPCkMaKJf6_gaRY1XfTKiWmI",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4501,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "vector-ed25519-1",
+          "value": "144M1rbh_tnn6VCXkogD0UOUKqiFbXXiTCOrfgoeGkxArCulkVucpid4IeGZJxp9AiJlDfqipw8LZaUTQ1d_CA",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "padded-base64url-signature-Ed25519",
+      "signing_key": {
+        "key_id": "vector-ed25519-1",
+        "algorithm": "Ed25519",
+        "public_key": "D3AuFO9ib86nYcGDZ8erPCkMaKJf6_gaRY1XfTKiWmI",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "vector-ed25519-1",
+          "value": "144M1rbh_tnn6VCXkogD0UOUKqiFbXXiTCOrfgoeGkxArCulkVucpid4IeGZJxp9AiJlDfqipw8LZaUTQ1d_CA==",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "Padding MUST be rejected (strict unpadded base64url)."
+    },
+    {
+      "name": "algorithm-mismatch-Ed25519",
+      "signing_key": {
+        "key_id": "vector-ed25519-1",
+        "algorithm": "Ed25519",
+        "public_key": "D3AuFO9ib86nYcGDZ8erPCkMaKJf6_gaRY1XfTKiWmI",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "ES256",
+          "key_id": "vector-ed25519-1",
+          "value": "144M1rbh_tnn6VCXkogD0UOUKqiFbXXiTCOrfgoeGkxArCulkVucpid4IeGZJxp9AiJlDfqipw8LZaUTQ1d_CA",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "signature.algorithm must equal the published key algorithm."
+    },
+    {
+      "name": "algorithm-none-rejected",
+      "signing_key": {
+        "key_id": "vector-ed25519-1",
+        "algorithm": "Ed25519",
+        "public_key": "D3AuFO9ib86nYcGDZ8erPCkMaKJf6_gaRY1XfTKiWmI",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "none",
+          "key_id": "vector-ed25519-1",
+          "value": "",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "valid-ES256",
+      "signing_key": {
+        "key_id": "vector-es256-1",
+        "algorithm": "ES256",
+        "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEthd6C9DlB2TLpT0IbbwMTuTWogCQLWpve0Qg5fz4uYfvgKUhgBEXf2h8VysDRSLigj4F9PxLtp1_JRNTgmO_LQ",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "ES256",
+          "key_id": "vector-es256-1",
+          "value": "u8O-3q1hSo1_IIV1JWv27FYlWEO95Jl9iZ1IEQFPG79b_SK3KBTMKnWHs2sDhEKBo8u9ILFEzYZ8VgvMXapJHg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "tampered-price-ES256",
+      "signing_key": {
+        "key_id": "vector-es256-1",
+        "algorithm": "ES256",
+        "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEthd6C9DlB2TLpT0IbbwMTuTWogCQLWpve0Qg5fz4uYfvgKUhgBEXf2h8VysDRSLigj4F9PxLtp1_JRNTgmO_LQ",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4501,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "ES256",
+          "key_id": "vector-es256-1",
+          "value": "u8O-3q1hSo1_IIV1JWv27FYlWEO95Jl9iZ1IEQFPG79b_SK3KBTMKnWHs2sDhEKBo8u9ILFEzYZ8VgvMXapJHg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "padded-base64url-signature-ES256",
+      "signing_key": {
+        "key_id": "vector-es256-1",
+        "algorithm": "ES256",
+        "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEthd6C9DlB2TLpT0IbbwMTuTWogCQLWpve0Qg5fz4uYfvgKUhgBEXf2h8VysDRSLigj4F9PxLtp1_JRNTgmO_LQ",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "ES256",
+          "key_id": "vector-es256-1",
+          "value": "u8O-3q1hSo1_IIV1JWv27FYlWEO95Jl9iZ1IEQFPG79b_SK3KBTMKnWHs2sDhEKBo8u9ILFEzYZ8VgvMXapJHg==",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "Padding MUST be rejected (strict unpadded base64url)."
+    },
+    {
+      "name": "algorithm-mismatch-ES256",
+      "signing_key": {
+        "key_id": "vector-es256-1",
+        "algorithm": "ES256",
+        "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEthd6C9DlB2TLpT0IbbwMTuTWogCQLWpve0Qg5fz4uYfvgKUhgBEXf2h8VysDRSLigj4F9PxLtp1_JRNTgmO_LQ",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "vector-es256-1",
+          "value": "u8O-3q1hSo1_IIV1JWv27FYlWEO95Jl9iZ1IEQFPG79b_SK3KBTMKnWHs2sDhEKBo8u9ILFEzYZ8VgvMXapJHg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "signature.algorithm must equal the published key algorithm."
+    },
+    {
+      "name": "es256-der-signature-rejected",
+      "signing_key": {
+        "key_id": "vector-es256-1",
+        "algorithm": "ES256",
+        "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEthd6C9DlB2TLpT0IbbwMTuTWogCQLWpve0Qg5fz4uYfvgKUhgBEXf2h8VysDRSLigj4F9PxLtp1_JRNTgmO_LQ",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "ES256",
+          "key_id": "vector-es256-1",
+          "value": "MEYCIQCSm5dzce6uDjERL4Uh3NRsl119omJrxseKk6dTt9bZ6gIhAOVwN0s2GgLPkkW8qilhgtZFDuPHc3UdJv",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "ES256 signature is JOSE raw R||S (64 bytes / 86 chars), never ASN.1 DER: DER-form bytes do not verify, and a full-length DER value also rejects on length."
+    },
+    {
+      "name": "es256-p384-key-rejected",
+      "signing_key": {
+        "key_id": "vector-es256-1",
+        "algorithm": "ES256",
+        "public_key": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAER56n-IFG4DohaekbwrYGz6b1IMYCa9StMirwnNyBr1D-0NCuVzpIbQxz-DB2zRODrv77rLLkJ4xLJbCaWPfCzTpWlD0jpIK5G7VIaavPovBUl9toVpifqWer55bWQXJu",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "ES256",
+          "key_id": "vector-es256-1",
+          "value": "u8O-3q1hSo1_IIV1JWv27FYlWEO95Jl9iZ1IEQFPG79b_SK3KBTMKnWHs2sDhEKBo8u9ILFEzYZ8VgvMXapJHg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "ES256 SPKI must name P-256; other curves reject even if schema length were bypassed."
+    },
+    {
+      "name": "valid-RS256",
+      "signing_key": {
+        "key_id": "vector-rs256-1",
+        "algorithm": "RS256",
+        "public_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0tmt9eoYiuZV_R_vh_QYnyc1YzuZkDAGs2j-tD8jHEVc4a4QlLGKMCXvgnwro3J_NOrmSCnu_LkcHkbTmMYfPN30ao1FXwCy6phiTGTFDd8MEVVa03ycx1_6Fbby1EOkOoJzlwQdGUwn9mJJbcv9CT8IDIf5e_IM-3ghsYkbK31JFSv0mLkQuIt2rpXS7D4mE_Ip8GM-ajPAGZ916HNkTysasyVVzBTVmGu0GVHPnK2ADVndfbItbnAHDpmgcDgRbOjokXdo1BTWNxGz0Rp1EVho4U1zkKI6K7vqanfDkd8_8Z7V1z5shsmcIre0MEaFgbCp5US9IZ8lmWYcKtrsxQIDAQAB",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "RS256",
+          "key_id": "vector-rs256-1",
+          "value": "N618X_SSdZhlLoMZArMrkXOLcngtSaAmx4lMsnS6tTNBbx9F5G7cpS3B6tp8PnRlG0ZLcbEApFGhlCRrfwjtlZSpns7fEEh9ZJpTaNrcQG-uic201vWOygXbVoWhys9dA_p41zBdwo5zRI-XROnYPxn62zYiazgEwu3DT07Go99kYIy2vOyvkaev4JrqoyUdkSxW1TlBSkrdYPzDlY-M-V2YIqEP9mCcCqhvR_gs2hOUub7B9wH8_oFg-oets0RI2e_Vmx_NxAJA7RqWTE9qkKAFS1qho57YlI_Z5YE0ZBh8qK6T3HvZhbVgBtK2Cw7vZ6FtskTHt71RIvBqOJxPmg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "tampered-price-RS256",
+      "signing_key": {
+        "key_id": "vector-rs256-1",
+        "algorithm": "RS256",
+        "public_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0tmt9eoYiuZV_R_vh_QYnyc1YzuZkDAGs2j-tD8jHEVc4a4QlLGKMCXvgnwro3J_NOrmSCnu_LkcHkbTmMYfPN30ao1FXwCy6phiTGTFDd8MEVVa03ycx1_6Fbby1EOkOoJzlwQdGUwn9mJJbcv9CT8IDIf5e_IM-3ghsYkbK31JFSv0mLkQuIt2rpXS7D4mE_Ip8GM-ajPAGZ916HNkTysasyVVzBTVmGu0GVHPnK2ADVndfbItbnAHDpmgcDgRbOjokXdo1BTWNxGz0Rp1EVho4U1zkKI6K7vqanfDkd8_8Z7V1z5shsmcIre0MEaFgbCp5US9IZ8lmWYcKtrsxQIDAQAB",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4501,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "RS256",
+          "key_id": "vector-rs256-1",
+          "value": "N618X_SSdZhlLoMZArMrkXOLcngtSaAmx4lMsnS6tTNBbx9F5G7cpS3B6tp8PnRlG0ZLcbEApFGhlCRrfwjtlZSpns7fEEh9ZJpTaNrcQG-uic201vWOygXbVoWhys9dA_p41zBdwo5zRI-XROnYPxn62zYiazgEwu3DT07Go99kYIy2vOyvkaev4JrqoyUdkSxW1TlBSkrdYPzDlY-M-V2YIqEP9mCcCqhvR_gs2hOUub7B9wH8_oFg-oets0RI2e_Vmx_NxAJA7RqWTE9qkKAFS1qho57YlI_Z5YE0ZBh8qK6T3HvZhbVgBtK2Cw7vZ6FtskTHt71RIvBqOJxPmg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "padded-base64url-signature-RS256",
+      "signing_key": {
+        "key_id": "vector-rs256-1",
+        "algorithm": "RS256",
+        "public_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0tmt9eoYiuZV_R_vh_QYnyc1YzuZkDAGs2j-tD8jHEVc4a4QlLGKMCXvgnwro3J_NOrmSCnu_LkcHkbTmMYfPN30ao1FXwCy6phiTGTFDd8MEVVa03ycx1_6Fbby1EOkOoJzlwQdGUwn9mJJbcv9CT8IDIf5e_IM-3ghsYkbK31JFSv0mLkQuIt2rpXS7D4mE_Ip8GM-ajPAGZ916HNkTysasyVVzBTVmGu0GVHPnK2ADVndfbItbnAHDpmgcDgRbOjokXdo1BTWNxGz0Rp1EVho4U1zkKI6K7vqanfDkd8_8Z7V1z5shsmcIre0MEaFgbCp5US9IZ8lmWYcKtrsxQIDAQAB",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "RS256",
+          "key_id": "vector-rs256-1",
+          "value": "N618X_SSdZhlLoMZArMrkXOLcngtSaAmx4lMsnS6tTNBbx9F5G7cpS3B6tp8PnRlG0ZLcbEApFGhlCRrfwjtlZSpns7fEEh9ZJpTaNrcQG-uic201vWOygXbVoWhys9dA_p41zBdwo5zRI-XROnYPxn62zYiazgEwu3DT07Go99kYIy2vOyvkaev4JrqoyUdkSxW1TlBSkrdYPzDlY-M-V2YIqEP9mCcCqhvR_gs2hOUub7B9wH8_oFg-oets0RI2e_Vmx_NxAJA7RqWTE9qkKAFS1qho57YlI_Z5YE0ZBh8qK6T3HvZhbVgBtK2Cw7vZ6FtskTHt71RIvBqOJxPmg==",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "Padding MUST be rejected (strict unpadded base64url)."
+    },
+    {
+      "name": "algorithm-mismatch-RS256",
+      "signing_key": {
+        "key_id": "vector-rs256-1",
+        "algorithm": "RS256",
+        "public_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0tmt9eoYiuZV_R_vh_QYnyc1YzuZkDAGs2j-tD8jHEVc4a4QlLGKMCXvgnwro3J_NOrmSCnu_LkcHkbTmMYfPN30ao1FXwCy6phiTGTFDd8MEVVa03ycx1_6Fbby1EOkOoJzlwQdGUwn9mJJbcv9CT8IDIf5e_IM-3ghsYkbK31JFSv0mLkQuIt2rpXS7D4mE_Ip8GM-ajPAGZ916HNkTysasyVVzBTVmGu0GVHPnK2ADVndfbItbnAHDpmgcDgRbOjokXdo1BTWNxGz0Rp1EVho4U1zkKI6K7vqanfDkd8_8Z7V1z5shsmcIre0MEaFgbCp5US9IZ8lmWYcKtrsxQIDAQAB",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "vector-rs256-1",
+          "value": "N618X_SSdZhlLoMZArMrkXOLcngtSaAmx4lMsnS6tTNBbx9F5G7cpS3B6tp8PnRlG0ZLcbEApFGhlCRrfwjtlZSpns7fEEh9ZJpTaNrcQG-uic201vWOygXbVoWhys9dA_p41zBdwo5zRI-XROnYPxn62zYiazgEwu3DT07Go99kYIy2vOyvkaev4JrqoyUdkSxW1TlBSkrdYPzDlY-M-V2YIqEP9mCcCqhvR_gs2hOUub7B9wH8_oFg-oets0RI2e_Vmx_NxAJA7RqWTE9qkKAFS1qho57YlI_Z5YE0ZBh8qK6T3HvZhbVgBtK2Cw7vZ6FtskTHt71RIvBqOJxPmg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "signature.algorithm must equal the published key algorithm."
+    },
+    {
+      "name": "rs256-1024bit-key-rejected",
+      "signing_key": {
+        "key_id": "vector-rs256-1",
+        "algorithm": "RS256",
+        "public_key": "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQD39vZYG7jEUB_ChcjEYlaeqQGMMd7bmv2DhhgF8Kknf0odUsx5I71C8JYW2Z7rs7VgJzauWFXIC3vPccLC2B4oMr-4-zUGzAR512eKL-zJZ2r-v7sVLRRfmygp6OZLHZh7kT48vJwlGxZ5Xg4g-lnvPkmUVcVdbRhUBWZLO1_nwQIDAQAB",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "RS256",
+          "key_id": "vector-rs256-1",
+          "value": "N618X_SSdZhlLoMZArMrkXOLcngtSaAmx4lMsnS6tTNBbx9F5G7cpS3B6tp8PnRlG0ZLcbEApFGhlCRrfwjtlZSpns7fEEh9ZJpTaNrcQG-uic201vWOygXbVoWhys9dA_p41zBdwo5zRI-XROnYPxn62zYiazgEwu3DT07Go99kYIy2vOyvkaev4JrqoyUdkSxW1TlBSkrdYPzDlY-M-V2YIqEP9mCcCqhvR_gs2hOUub7B9wH8_oFg-oets0RI2e_Vmx_NxAJA7RqWTE9qkKAFS1qho57YlI_Z5YE0ZBh8qK6T3HvZhbVgBtK2Cw7vZ6FtskTHt71RIvBqOJxPmg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "RS256 modulus must be >= 2048 bits."
+    },
+    {
+      "name": "rs256-pss-signature-rejected",
+      "signing_key": {
+        "key_id": "vector-rs256-1",
+        "algorithm": "RS256",
+        "public_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0tmt9eoYiuZV_R_vh_QYnyc1YzuZkDAGs2j-tD8jHEVc4a4QlLGKMCXvgnwro3J_NOrmSCnu_LkcHkbTmMYfPN30ao1FXwCy6phiTGTFDd8MEVVa03ycx1_6Fbby1EOkOoJzlwQdGUwn9mJJbcv9CT8IDIf5e_IM-3ghsYkbK31JFSv0mLkQuIt2rpXS7D4mE_Ip8GM-ajPAGZ916HNkTysasyVVzBTVmGu0GVHPnK2ADVndfbItbnAHDpmgcDgRbOjokXdo1BTWNxGz0Rp1EVho4U1zkKI6K7vqanfDkd8_8Z7V1z5shsmcIre0MEaFgbCp5US9IZ8lmWYcKtrsxQIDAQAB",
+        "status": "active"
+      },
+      "document": {
+        "protocol_version": "0.1",
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "issued_at": "2026-12-20T00:00:00.000Z",
+        "signature": {
+          "algorithm": "RS256",
+          "key_id": "vector-rs256-1",
+          "value": "BdP_iekUhHnVAFkEIY9sFAmw_SaM4u5TsiyhCtjrjn_I9hXwqBqpZ1Bl90LLUTTdHZ4P0JgFtRup9lFNQhpf8TYBDl4ei0lJreVcLHl3pZTBvOo6JlGMkBt7VAgiMNB1husARkF2mh12dAW555Bdee4jkanKCkg4JgQHyxHjXZy4DLAKsCd9oYYYYqIMJs_Y36GAoonLn6YnsC_URmFIsG_u9GyflokK4hrFV1qzwgwExD9na7s6UrLvsH_dw3hoXa_fM47KNDK69I-D_f-7fsH6mdTbALua1LOJ-YC5epq2hJK4_fOdJh1NOXNDhUn8pN5NosbEEzF-N4SroTmRrg",
+          "signed_at": "2026-12-20T00:00:00.000Z"
+        }
+      },
+      "valid": false,
+      "note": "RS256 is RSASSA-PKCS1-v1_5; PSS (PS256) is a different algorithm and must not verify."
+    }
+  ]
+}

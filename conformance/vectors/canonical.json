@@ -1,0 +1,629 @@
+{
+  "name": "BAP canonicalization vectors",
+  "version": "0.1",
+  "date": "2026-12-20",
+  "spec": "spec/CANONICALIZATION.md section 1 (RFC 8785 JCS subset: safe integers only, UTF-16 code-unit key sort, minimal escaping, no lone surrogates)",
+  "runner": "conformance/canonical-vectors.mjs (TypeScript SDK + reference implementation + Python SDK)",
+  "format": {
+    "input": "parsed JSON value to canonicalize",
+    "input_json": "raw JSON text to parse first; required for values a JSON file cannot carry losslessly (integers beyond float53, 4500.0 vs 4500, -0, lone-surrogate \\u escapes). A lone surrogate cannot appear literally in a UTF-8 JSON file, so those cases are double-encoded: this file contains the escape sequence as text inside input_json, and the runner's JSON parser materializes the lone surrogate in memory, where the canonicalizer must reject it.",
+    "canonical": "expected canonical JSON text (UTF-8 bytes are hashed/signed)",
+    "sha256": "SHA-256 hex of the canonical UTF-8 bytes",
+    "error": "true means canonicalization MUST reject (throw), never approximate"
+  },
+  "cases": [
+    {
+      "name": "null",
+      "input": null,
+      "canonical": "null",
+      "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+    },
+    {
+      "name": "true",
+      "input": true,
+      "canonical": "true",
+      "sha256": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b"
+    },
+    {
+      "name": "false",
+      "input": false,
+      "canonical": "false",
+      "sha256": "fcbcf165908dd18a9e49f7ff27810176db8e9f63b4352213741664245224f8aa"
+    },
+    {
+      "name": "empty-object",
+      "input": {},
+      "canonical": "{}",
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    {
+      "name": "empty-array",
+      "input": [],
+      "canonical": "[]",
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "name": "empty-string",
+      "input": "",
+      "canonical": "\"\"",
+      "sha256": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126"
+    },
+    {
+      "name": "string-plain",
+      "input": "hello",
+      "canonical": "\"hello\"",
+      "sha256": "5aa762ae383fbb727af3c7a36d4940a5b8c40a989452d2304fc958ff3f354e7a"
+    },
+    {
+      "name": "array-mixed",
+      "input": [
+        1,
+        "a",
+        true,
+        null,
+        [],
+        {}
+      ],
+      "canonical": "[1,\"a\",true,null,[],{}]",
+      "sha256": "9144cf0b97b05478fa9271fb6a28ab243fb3c7acd739375624343e9aac964f6d"
+    },
+    {
+      "name": "nested-object",
+      "input": {
+        "b": {
+          "d": 4,
+          "c": 3
+        },
+        "a": [
+          {
+            "z": 1,
+            "y": 2
+          }
+        ]
+      },
+      "canonical": "{\"a\":[{\"y\":2,\"z\":1}],\"b\":{\"c\":3,\"d\":4}}",
+      "sha256": "74533c1680093257b43f6af68624bbdcfa9469f4450751e0b37af56d5736d845"
+    },
+    {
+      "name": "array-order-preserved",
+      "input": [
+        3,
+        1,
+        2
+      ],
+      "canonical": "[3,1,2]",
+      "sha256": "51bda7ab4e44726cde71fcb6e4b515357059bb6b6dd5146d1fc50f73f11678c6"
+    },
+    {
+      "name": "nested-arrays",
+      "input": [
+        [
+          1,
+          [
+            2,
+            [
+              3
+            ]
+          ]
+        ],
+        []
+      ],
+      "canonical": "[[1,[2,[3]]],[]]",
+      "sha256": "e9aa57613acca9b617e817b8f650c8dd9d13e6f862b66672a4843656989679fa"
+    },
+    {
+      "name": "deep-nesting-20",
+      "input": {
+        "a": [
+          {
+            "a": [
+              {
+                "a": [
+                  {
+                    "a": [
+                      {
+                        "a": [
+                          {
+                            "a": [
+                              {
+                                "a": [
+                                  {
+                                    "a": [
+                                      {
+                                        "a": [
+                                          {
+                                            "a": [
+                                              {
+                                                "a": [
+                                                  {
+                                                    "a": [
+                                                      {
+                                                        "a": [
+                                                          {
+                                                            "a": [
+                                                              {
+                                                                "a": [
+                                                                  {
+                                                                    "a": [
+                                                                      {
+                                                                        "a": [
+                                                                          {
+                                                                            "a": [
+                                                                              {
+                                                                                "a": [
+                                                                                  {
+                                                                                    "a": [
+                                                                                      1
+                                                                                    ]
+                                                                                  }
+                                                                                ]
+                                                                              }
+                                                                            ]
+                                                                          }
+                                                                        ]
+                                                                      }
+                                                                    ]
+                                                                  }
+                                                                ]
+                                                              }
+                                                            ]
+                                                          }
+                                                        ]
+                                                      }
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "canonical": "{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[{\"a\":[1]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}",
+      "sha256": "45cf1c778bf1c55a104883ea0bcf2e340d646ad3f7a1a8c9b1baa7d8a52f14cb"
+    },
+    {
+      "name": "object-many-keys",
+      "input": {
+        "m": 1,
+        "a": 1,
+        "z": 1,
+        "aa": 1,
+        "aA": 1,
+        "A": 1,
+        "0": 1,
+        "_": 1,
+        "-": 1
+      },
+      "canonical": "{\"-\":1,\"0\":1,\"A\":1,\"_\":1,\"a\":1,\"aA\":1,\"aa\":1,\"m\":1,\"z\":1}",
+      "sha256": "19fe030a48233b9be8b02bcf975225e10604eb0148189d3c814ea4fd01ae88c5"
+    },
+    {
+      "name": "sort-ascii-case",
+      "input": {
+        "a": 1,
+        "Z": 2,
+        "A": 3,
+        "z": 4
+      },
+      "canonical": "{\"A\":3,\"Z\":2,\"a\":1,\"z\":4}",
+      "sha256": "2681e235bd257683adf53ec4cf8e88eeca2ce1730ab3687292ee81a1984b35ca"
+    },
+    {
+      "name": "sort-numeric-string-keys",
+      "input": {
+        "10": 1,
+        "2": 2,
+        "1": 3,
+        "02": 4
+      },
+      "canonical": "{\"02\":4,\"1\":3,\"10\":1,\"2\":2}",
+      "sha256": "c661cd01641eff44a92618c47f6a2565244cd16e89ad6334cd61da457a768af6"
+    },
+    {
+      "name": "sort-empty-key-first",
+      "input": {
+        "": 1,
+        "a": 2
+      },
+      "canonical": "{\"\":1,\"a\":2}",
+      "sha256": "9cf535828d5dbc2d87d9c4c0b99d9e7308b5fdbd22aac02bac1d60f6ac9aa127"
+    },
+    {
+      "name": "sort-prefix-keys",
+      "input": {
+        "ab": 1,
+        "a": 2,
+        "abc": 3,
+        "aB": 4
+      },
+      "canonical": "{\"a\":2,\"aB\":4,\"ab\":1,\"abc\":3}",
+      "sha256": "b7e1fe06d56c68a7f729dc59380763d75d5f20e0b858a91cd08ffd3569c87631"
+    },
+    {
+      "name": "sort-unicode-bmp",
+      "input": {
+        "é": 1,
+        "e": 2,
+        "€": 3,
+        "z": 4
+      },
+      "canonical": "{\"e\":2,\"z\":4,\"é\":1,\"€\":3}",
+      "sha256": "d13fccfb14ff8c4a056949927c31dbb9fff75683f9fbc30e4f74307b2ce761d6"
+    },
+    {
+      "name": "sort-astral-vs-bmp-private-use",
+      "input": {
+        "": 1,
+        "𐀀": 2
+      },
+      "canonical": "{\"𐀀\":2,\"\":1}",
+      "sha256": "9d4cdc71dda603c42f9b21d88d0c2ffc31a76cd1bd461d7359406cf169845f1e"
+    },
+    {
+      "name": "sort-astral-vs-replacement-char",
+      "input": {
+        "�": 1,
+        "😀": 2
+      },
+      "canonical": "{\"😀\":2,\"�\":1}",
+      "sha256": "ee25c27251f38d1794ae1ce44d35d4e801cd43fb05e12f1b34aff3de57a69848"
+    },
+    {
+      "name": "sort-two-astral",
+      "input": {
+        "😁": 1,
+        "😀": 2
+      },
+      "canonical": "{\"😀\":2,\"😁\":1}",
+      "sha256": "e1387910f0cbfd0658114d873a5385d21f16110b602ca16d2ef26b3b8d101814"
+    },
+    {
+      "name": "sort-key-with-space-and-punct",
+      "input": {
+        "a b": 1,
+        "a!b": 2,
+        "a": 3
+      },
+      "canonical": "{\"a\":3,\"a b\":1,\"a!b\":2}",
+      "sha256": "feec55866b5f8198b6da3b8df01d62a585d958d99fc86417c20fb1fd11554a65"
+    },
+    {
+      "name": "sort-nested-every-depth",
+      "input": {
+        "b": {
+          "b": 1,
+          "a": 2
+        },
+        "a": {
+          "d": 3,
+          "c": 4
+        }
+      },
+      "canonical": "{\"a\":{\"c\":4,\"d\":3},\"b\":{\"a\":2,\"b\":1}}",
+      "sha256": "a584b6d933a939a6425cafdf26b86026ca881e0e573286d373bca4f9f0839383"
+    },
+    {
+      "name": "escape-quote",
+      "input": "say \"hi\"",
+      "canonical": "\"say \\\"hi\\\"\"",
+      "sha256": "aef1996098a3f76eca737487cf23b5cb02d934c4f61bde4e185931eed7834050"
+    },
+    {
+      "name": "escape-backslash",
+      "input": "a\\b",
+      "canonical": "\"a\\\\b\"",
+      "sha256": "d6b4439bd2d0fecbb8aeb27d4370b0354683ea72adc84cca99b5fe80aa0b62d0"
+    },
+    {
+      "name": "escape-controls-short",
+      "input": "\b\f\n\r\t",
+      "canonical": "\"\\b\\f\\n\\r\\t\"",
+      "sha256": "88821412381596c0dc2c66e310ae7e66100d7e4196456e2e9f3d261d0b562746"
+    },
+    {
+      "name": "escape-control-0001",
+      "input": "a\u0001b",
+      "canonical": "\"a\\u0001b\"",
+      "sha256": "7e80ca438878817fbbb12b0a772a6be6a417961042fe7e30d5237ed310042633"
+    },
+    {
+      "name": "escape-control-001f",
+      "input": "\u001f",
+      "canonical": "\"\\u001f\"",
+      "sha256": "6e1f297fd3657440862f051f44e4bc0ee6b26348011e5891e91aa1aa7e9c0759"
+    },
+    {
+      "name": "escape-nul",
+      "input": "a\u0000b",
+      "canonical": "\"a\\u0000b\"",
+      "sha256": "9db18af7360cd5d03bddf6a34395bcbe2a9a0c79ef7c495e5bd149c3c490defe"
+    },
+    {
+      "name": "no-escape-del-007f",
+      "input": "ab",
+      "canonical": "\"ab\"",
+      "sha256": "373c8d06d55897183a658ec10f29e4f98a0c18f53e8d66cd4c1037caa00be0c2"
+    },
+    {
+      "name": "no-escape-slash",
+      "input": "a/b",
+      "canonical": "\"a/b\"",
+      "sha256": "f5effa31772a3689cb116700c569f4b72d765290968f099016a899ab6c1e4ee3"
+    },
+    {
+      "name": "unicode-accented",
+      "input": "café — naïve",
+      "canonical": "\"café — naïve\"",
+      "sha256": "90020b692b9bff17405a4db956782dad8bc2acd05251b943f4d064faaae7cfb4"
+    },
+    {
+      "name": "unicode-combining",
+      "input": "é",
+      "canonical": "\"é\"",
+      "sha256": "3d68ce21f2899a475713cdbe7562ba9bdb6b1dfde8af1f221bdff4a0935b53b2"
+    },
+    {
+      "name": "unicode-emoji-astral",
+      "input": "hi 😀",
+      "canonical": "\"hi 😀\"",
+      "sha256": "359ec0a7c78c8e5a94231a48b13cb3784dda05babec633804f18d80a2b294c37"
+    },
+    {
+      "name": "unicode-rtl",
+      "input": "مرحبا",
+      "canonical": "\"مرحبا\"",
+      "sha256": "1d69981de88a87f0b8029ac559854da54fcd18e1c82c54ce85a5ac40aa1ccee0"
+    },
+    {
+      "name": "unicode-cjk",
+      "input": "中文日本語",
+      "canonical": "\"中文日本語\"",
+      "sha256": "ceffbad2520dc8cfdc3139a2ef7e4241fcbfa3481bfb89ccfdb62c86ffd4b7fa"
+    },
+    {
+      "name": "no-escape-line-separators",
+      "input": "a b c",
+      "canonical": "\"a b c\"",
+      "sha256": "18c6bee2c10cadf5dec772e4b216f9060a21814a302ce989e183178afcf43e1a"
+    },
+    {
+      "name": "no-escape-nbsp",
+      "input": "a b",
+      "canonical": "\"a b\"",
+      "sha256": "2ec769a447d5f85528725f1e19a8fd9a41aac43043300effd63485406562e33b"
+    },
+    {
+      "name": "key-escaped-quote",
+      "input": {
+        "a\"b": 1
+      },
+      "canonical": "{\"a\\\"b\":1}",
+      "sha256": "bf7eee3c228f8b7fdfc1e47adab6d55a4f5d190e983dce87207152e5bf5e9667"
+    },
+    {
+      "name": "key-control-char",
+      "input": {
+        "a\nb": 1
+      },
+      "canonical": "{\"a\\nb\":1}",
+      "sha256": "aaf0f235accbde6e499c72edf426c3b82335246a71bd1b45898e4bdd0a2f5df7"
+    },
+    {
+      "name": "string-looks-like-json",
+      "input": "{\"a\":1}",
+      "canonical": "\"{\\\"a\\\":1}\"",
+      "sha256": "3dc4eef510cec9eda1ca361042e8152bd62c44288af2d9cc465cc217c381facd"
+    },
+    {
+      "name": "int-zero",
+      "input": 0,
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "int-one",
+      "input": 1,
+      "canonical": "1",
+      "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    },
+    {
+      "name": "int-negative",
+      "input": -42,
+      "canonical": "-42",
+      "sha256": "fec80006df0542549b4cbaafb8987eee00bb49bca396eefe9ac8be5b5928e8f6"
+    },
+    {
+      "name": "int-max-safe",
+      "input": 9007199254740991,
+      "canonical": "9007199254740991",
+      "sha256": "f40b423c2dd95ff2b2f027e22208f438cf7242862e5e746860e697308c9add26"
+    },
+    {
+      "name": "int-min-safe",
+      "input": -9007199254740991,
+      "canonical": "-9007199254740991",
+      "sha256": "4c933a456bb8f2e9894b2d0b26480439cd72d52fb8a27cbf8fd7f323f22c7815"
+    },
+    {
+      "name": "int-large",
+      "input": 123456789012345,
+      "canonical": "123456789012345",
+      "sha256": "e27a7686b8028cfee7b57d954c3abccfb2a701968925f52bbd482e77be5de0bb"
+    },
+    {
+      "name": "money-minor",
+      "input": 4500,
+      "canonical": "4500",
+      "sha256": "c746ee2edf45fa00fca8d08045b2575aac17cf3eeb3f2b0da5e5301fae8d1e47"
+    },
+    {
+      "name": "int-neg-zero-raw",
+      "input_json": "-0",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "int-fraction-zero-raw",
+      "input_json": "4500.0",
+      "canonical": "4500",
+      "sha256": "c746ee2edf45fa00fca8d08045b2575aac17cf3eeb3f2b0da5e5301fae8d1e47"
+    },
+    {
+      "name": "int-exponent-raw",
+      "input_json": "1e3",
+      "canonical": "1000",
+      "sha256": "40510175845988f13f6162ed8526f0b09f73384467fa855e1e79b44a56562a58"
+    },
+    {
+      "name": "int-exponent-plus-raw",
+      "input_json": "2.5e1",
+      "canonical": "25",
+      "sha256": "b7a56873cd771f2c446d369b649430b65a756ba278ff97ec81bb6f55b2e73569"
+    },
+    {
+      "name": "int-neg-zero-float-raw",
+      "input_json": "-0.0",
+      "canonical": "0",
+      "sha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9"
+    },
+    {
+      "name": "spec-example-quote-fragment",
+      "input": {
+        "quote_id": "11111111-1111-4111-8111-111111111111",
+        "capability_id": "appointment.reserve",
+        "status": "quoted",
+        "price": {
+          "amount_minor": 4500,
+          "currency": "USD"
+        },
+        "parameters": {
+          "party_size": 1,
+          "service_id": "haircut",
+          "starts_at": "2030-01-01T10:00:00.000Z"
+        },
+        "expires_at": "2030-01-01T10:05:00.000Z"
+      },
+      "canonical": "{\"capability_id\":\"appointment.reserve\",\"expires_at\":\"2030-01-01T10:05:00.000Z\",\"parameters\":{\"party_size\":1,\"service_id\":\"haircut\",\"starts_at\":\"2030-01-01T10:00:00.000Z\"},\"price\":{\"amount_minor\":4500,\"currency\":\"USD\"},\"quote_id\":\"11111111-1111-4111-8111-111111111111\",\"status\":\"quoted\"}",
+      "sha256": "0e1e89e485cab9c2e2312054c4b6a3c20e9ae8f48a512c754cdeb3f6249047d8"
+    },
+    {
+      "name": "object-with-null-and-bool-fields",
+      "input": {
+        "a": null,
+        "b": false,
+        "c": 0,
+        "d": ""
+      },
+      "canonical": "{\"a\":null,\"b\":false,\"c\":0,\"d\":\"\"}",
+      "sha256": "82a6b0a93d852663ffa78466d50ef05cac6c9918da7d3e58ca113c2990b6ebb9"
+    },
+    {
+      "name": "reject-float",
+      "input_json": "1.5",
+      "error": true
+    },
+    {
+      "name": "reject-float-negative",
+      "input_json": "-0.5",
+      "error": true
+    },
+    {
+      "name": "reject-float-in-object",
+      "input_json": "{\"ratio\":0.25}",
+      "error": true
+    },
+    {
+      "name": "reject-float-in-array",
+      "input_json": "[1,2.5]",
+      "error": true
+    },
+    {
+      "name": "reject-unsafe-int-2pow53",
+      "input_json": "9007199254740992",
+      "error": true
+    },
+    {
+      "name": "reject-unsafe-int-neg",
+      "input_json": "-9007199254740992",
+      "error": true
+    },
+    {
+      "name": "reject-unsafe-int-plus1",
+      "input_json": "9007199254740993",
+      "error": true
+    },
+    {
+      "name": "reject-huge-exponent",
+      "input_json": "1e100",
+      "error": true
+    },
+    {
+      "name": "reject-small-exponent",
+      "input_json": "1e-3",
+      "error": true
+    },
+    {
+      "name": "reject-nan",
+      "input_json": "NaN",
+      "error": true
+    },
+    {
+      "name": "reject-infinity",
+      "input_json": "Infinity",
+      "error": true
+    },
+    {
+      "name": "reject-lone-high-surrogate",
+      "input_json": "\"\\ud800\"",
+      "error": true
+    },
+    {
+      "name": "reject-lone-low-surrogate",
+      "input_json": "\"\\udc00\"",
+      "error": true
+    },
+    {
+      "name": "reject-lone-surrogate-in-key",
+      "input_json": "{\"\\ud800\":1}",
+      "error": true
+    },
+    {
+      "name": "reject-reversed-surrogate-pair",
+      "input_json": "\"\\udc00\\ud800\"",
+      "error": true
+    },
+    {
+      "name": "reject-lone-surrogate-nested",
+      "input_json": "{\"a\":[\"ok\",\"\\udfff\"]}",
+      "error": true
+    },
+    {
+      "name": "reject-trailing-lone-high",
+      "input_json": "\"abc\\ud83d\"",
+      "error": true
+    },
+    {
+      "name": "duplicate-keys-last-wins-parser-behavior",
+      "input_json": "{\"a\":1,\"a\":2}",
+      "canonical": "{\"a\":2}",
+      "sha256": "7e8059f495589fcd981232cc11d00b00da3802c01d688fa1cf1f6bed6e5bb33c",
+      "note": "Canonical form is defined on the parsed value. Both JSON parsers here keep the last duplicate. Producers MUST NOT emit duplicate keys; receivers SHOULD reject them at parse time (not yet enforced by all BAP receivers -- see docs/KNOWN-ISSUES.md). This vector pins current parser agreement, not a license to emit duplicates."
+    }
+  ]
+}
