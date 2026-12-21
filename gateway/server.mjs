@@ -117,7 +117,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
   createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes,
-  randomUUID, sign, timingSafeEqual, verify,
+  randomUUID, sign, timingSafeEqual,
 } from "node:crypto";
 import { resolve4, resolve6, resolveTxt } from "node:dns/promises";
 import { isIP } from "node:net";
@@ -142,6 +142,7 @@ import {
 // (tools/compile_manifest.mjs) — copying this directory standalone means
 // copying that file too and adjusting the import path.
 import { buildOpenApi } from "../tools/compile_manifest.mjs";
+import { SIGNING_ALGORITHMS, verifyDocument } from "../identity/verify.mjs";
 
 const PORT = Number(process.env.PORT ?? 8792);
 const PROTOCOL_VERSION = "0.1";
@@ -556,16 +557,33 @@ function signWith(key, doc) {
   const value = sign(null, Buffer.from(canonical(unsigned), "utf8"), key.privateKey).toString("base64url");
   return { ...unsigned, signature: { algorithm: "Ed25519", key_id: key.key_id, value, signed_at: new Date().toISOString() } };
 }
-function verifyDoc(doc, publicKeyB64) {
+// Document signatures verify through the shared strict verifier
+// (identity/verify.mjs, CANONICALIZATION §2.1). The single presented key
+// is wrapped as the one candidate key, bound to the signature's key_id
+// and to an algorithm the CALLER names -- never to signature.algorithm
+// alone, so a document cannot reinterpret a presented key under an
+// algorithm the caller did not authorize. `key` is either a published
+// signing_keys entry ({key_id, algorithm, public_key} -- a business key,
+// any of Ed25519/ES256/RS256) or a bare public_key string, in which case
+// `algorithm` defaults to Ed25519: every current bare-string call site is
+// an agent/principal key, which Draft 0.1 schemas pin to Ed25519, and
+// the approve path in particular has no separate signature.algorithm
+// check, so the Ed25519 default is what keeps an ES256/RS256 signature
+// from verifying under an Ed25519-labelled agent key. Status is
+// synthetic "active": a presented key carries no published status
+// lifecycle to enforce here (business signing_keys sets go through
+// verifyDocument directly, with their real statuses).
+function verifyDoc(doc, key, algorithm = "Ed25519") {
   const sig = doc?.signature;
-  if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
-  const { signature: _ignored, ...unsigned } = doc;
-  try {
-    const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKeyB64 }, format: "jwk" });
-    return verify(null, Buffer.from(canonical(unsigned), "utf8"), pub, Buffer.from(sig.value, "base64url"));
-  } catch {
-    return false;
-  }
+  if (!sig || typeof sig !== "object") return false;
+  const isEntry = key !== null && typeof key === "object";
+  if (isEntry && key.key_id !== undefined && key.key_id !== sig.key_id) return false;
+  return verifyDocument(doc, [{
+    key_id: sig.key_id,
+    algorithm: isEntry ? (key.algorithm ?? algorithm) : algorithm,
+    public_key: isEntry ? key.public_key : key,
+    status: "active",
+  }]);
 }
 
 // ---------------------------------------------------------------- tenants
@@ -4322,7 +4340,8 @@ function signerAuthorityIssue(body, presenterPlatform, signedAtMs) {
   const signature = isPlainObject(body.signature) ? body.signature : undefined;
   if (!isPlainObject(signer) || !SIGNER_AUTHORITIES.has(String(signer.authority)) ||
       typeof signer.platform_domain !== "string" || !signer.platform_domain ||
-      signer.algorithm !== "Ed25519" ||
+      !SIGNING_ALGORITHMS.includes(signer.algorithm) ||
+      signer.algorithm !== signature?.algorithm ||
       typeof signer.key_id !== "string" || !signer.key_id ||
       signer.key_id !== signature?.key_id ||
       (agentKey !== undefined && signer.key_id !== agentKey.key_id) ||
@@ -4355,7 +4374,8 @@ function signerAuthorityIssue(body, presenterPlatform, signedAtMs) {
   }
   const resolved = platform.keys.find((k) => isPlainObject(k) && k.key_id === signer.key_id);
   const presentedPublicKey = signer.public_key ?? agentKey?.public_key;
-  if (!resolved || resolved.algorithm !== "Ed25519" ||
+  if (!resolved || !SIGNING_ALGORITHMS.includes(resolved.algorithm) ||
+      resolved.algorithm !== signer.algorithm ||
       typeof resolved.public_key !== "string" ||
       presentedPublicKey !== resolved.public_key ||
       resolved.status !== "active" ||
