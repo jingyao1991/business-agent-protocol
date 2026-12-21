@@ -40,8 +40,14 @@ jobs:
       - name: Reference implementation demo (L4 conformance)
         run: bash reference/typescript/demo.sh
 
-      - name: MCP adapter end-to-end test
+      - name: MCP adapter end-to-end test (stdio)
         run: node adapters/mcp/test.mjs
+
+      - name: MCP adapter end-to-end test (Streamable HTTP)
+        run: node adapters/mcp/http-test.mjs
+
+      - name: Poppy (PAP) adapter end-to-end test
+        run: node adapters/pap/test.mjs
 
       - name: A2A adapter end-to-end test
         run: node adapters/a2a/test.mjs
@@ -58,6 +64,27 @@ jobs:
 
       - name: Independent seller example tests
         run: node examples/independent-seller/test.mjs
+
+      - name: Appointments reference server tests (8 capabilities, slot holds, deposit/fees, reschedule/cancel)
+        run: node examples/appointments/test.mjs
+
+      - name: Independent Core Profile implementation (spec-only build, validator L3)
+        run: |
+          node examples/core-independent/test.mjs
+          PORT=18792 node examples/core-independent/server.mjs &
+          SRV=$!
+          sleep 1
+          node conformance/validate.mjs http://127.0.0.1:18792 --require L3
+          kill $SRV
+
+      - name: Independent Core Profile implementation, Python (spec-only build, validator L3)
+        run: |
+          python3 -m unittest discover -s examples/core-independent-python
+          PORT=18793 python3 examples/core-independent-python/server.py &
+          SRV=$!
+          sleep 1
+          node conformance/validate.mjs http://127.0.0.1:18793 --require L3
+          kill $SRV
 
       - name: Hosted gateway tests (tenants, isolation, webhooks)
         run: node gateway/test.mjs
@@ -127,6 +154,39 @@ jobs:
 
       - name: Cycle-5 JSONL compaction (snapshot+tail replay, crash safety, corrupt/torn snapshot, old logs, byte cap)
         run: node conformance/cycle5-compaction.mjs
+
+      - name: Inspector CLI (discover/capabilities/quote/dry-run, never approves)
+        run: node tools/bap.test.mjs
+
+      - name: Verified 5-minute quickstart (inspector dry-run + agent lifecycle, timed)
+        run: node examples/quickstart/verify.mjs
+
+      - name: Design-partner sandbox (seller + appointments + reference, inspector + lifecycle, clean shutdown)
+        run: node tools/sandbox.test.mjs
+
+      - name: Pilot-partner simulation (fictional cleaning partner, keygen -> compile -> serve -> inspector -> SDK -> validator L3)
+        run: node examples/pilot-partner/test.mjs
+
+      - name: Shared Core server kit (73 canonical vectors, sign/verify tamper, approval accept/refuse matrix)
+        run: node kit/core.test.mjs
+
+      - name: Partner keygen (first key file 0600, manifest public half, overwrite refused)
+        run: node tools/keygen.test.mjs
+
+      - name: Canonicalization vectors (73 cases, TS SDK + reference + Python SDK)
+        run: node conformance/canonical-vectors.mjs
+
+      - name: Signature vectors (Ed25519/ES256/RS256, tamper/padding/mislabel rejection, TS + Python)
+        run: node conformance/signature-vectors.mjs
+
+      - name: Identity resolver (CIMD/Web Bot Auth live fetch, SSRF/cache/pinning, RFC 9421 verify)
+        run: node identity/resolver.test.mjs
+
+      - name: Verifier parity (Ed25519/ES256/RS256 shared verifier, registry/gateway/adapters)
+        run: node identity/verify.test.mjs
+
+      - name: Error-code registry (every bap.* code registered, category/http/retryable consistent)
+        run: node tools/check_error_registry.mjs && node tools/check_error_registry.test.mjs
 
       - name: Docs site build (internal links + served llms.txt links resolve, dead links fail)
         run: node site/build.mjs
