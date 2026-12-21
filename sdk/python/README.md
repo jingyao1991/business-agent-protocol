@@ -87,6 +87,9 @@ pathnames are rewritten onto the base origin (same host/port) and the
 named public host is never contacted. Auth headers are sent only to
 the base origin, and redirects are refused rather than followed.
 
+Ergonomics helpers: `approval_preview(quote)`, `format_money(money)`,
+and `simulated_payment_authorization()` (demo/test only).
+
 ## API
 
 `BapClient(base_url, *, keypair=None, agent_key_id=..., pseudonymous_id=None,
@@ -117,7 +120,7 @@ from business_agent_protocol import (
     commitment_hash, hashes_equal,  # quote commitment binding
     Ed25519KeyPair, generate_keypair,
     ed25519_sign, ed25519_verify,
-    sign_document, verify_document, # schema-shaped signature objects
+    sign_document, verify_document, verify_with_signing_key, # Ed25519 sign; Ed25519/ES256/RS256 verify
     b64url_encode, b64url_decode,
 )
 ```
@@ -125,8 +128,10 @@ from business_agent_protocol import (
 ## Test
 
 Starts the TypeScript reference server as a subprocess and drives the
-full lifecycle, plus the canonicalization test vector from
-`spec/CANONICALIZATION.md` and RFC 8032 Ed25519 vectors:
+full lifecycle, plus the canonicalization/signature vector artifacts
+(`conformance/vectors/`) and RFC 8032 Ed25519 vectors. Signing is
+Ed25519-only; verification also accepts ES256/RS256 business keys
+(spec/CANONICALIZATION.md §2.1):
 
 ```bash
 python3 sdk/python/tests/test_sdk.py   # 24/24 checks
