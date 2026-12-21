@@ -8,6 +8,8 @@ See sdk/python/README.md for a quickstart.
 from .canonical import (
     canonical_json,
     canonicalize,
+    DuplicateKeyError,
+    parse_json_strict,
     CAPABILITY_SEMANTIC_FIELDS,
     capability_hash,
     commitment_hash,
@@ -52,6 +54,8 @@ __all__ = [
     "b64url_encode",
     "canonical_json",
     "canonicalize",
+    "DuplicateKeyError",
+    "parse_json_strict",
     "capability_hash",
     "CAPABILITY_SEMANTIC_FIELDS",
     "commitment_hash",

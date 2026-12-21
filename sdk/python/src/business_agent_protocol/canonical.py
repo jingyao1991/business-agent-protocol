@@ -20,6 +20,8 @@ from .signing import decode_base64url_strict, es256_verify, rs256_verify
 __all__ = [
     "canonicalize",
     "canonical_json",
+    "DuplicateKeyError",
+    "parse_json_strict",
     "sha256_hash",
     "commitment_hash",
     "capability_hash",
@@ -29,6 +31,52 @@ __all__ = [
     "verify_document",
     "verify_with_signing_key",
 ]
+
+
+class DuplicateKeyError(ValueError):
+    """Duplicate JSON object key in well-formed JSON text.
+
+    Carries the registered code ``bap.validation.duplicate_keys``
+    (400, not retryable) that a BAP server surfaces for the same
+    condition, plus the duplicated (decoded) ``key``.
+    """
+
+    code = "bap.validation.duplicate_keys"
+
+    def __init__(self, key: str):
+        super().__init__(
+            f"duplicate JSON object key {key!r}; duplicate keys are "
+            "rejected before canonicalization"
+        )
+        self.key = key
+
+
+def parse_json_strict(text: str) -> Any:
+    """Parse JSON text, rejecting duplicate object keys at any depth.
+
+    Canonical form is defined on the parsed value, and ``json.loads``
+    keeps the last duplicate: a business emitting duplicates could
+    show this client a different signed document than another
+    receiver sees (KNOWN-ISSUES #9). Receivers therefore reject
+    duplicates before canonicalization or signature verification.
+
+    Two passes: plain ``json.loads`` first, so malformed JSON raises
+    exactly what it raised before; then ``json.loads`` with an
+    ``object_pairs_hook`` that refuses a repeated decoded key
+    (``"a"`` collides with ``"\\u0061"``). Returns what
+    ``json.loads`` returns for duplicate-free input.
+    """
+    json.loads(text)
+
+    def hook(pairs: list) -> dict:
+        obj: dict = {}
+        for key, value in pairs:
+            if key in obj:
+                raise DuplicateKeyError(key)
+            obj[key] = value
+        return obj
+
+    return json.loads(text, object_pairs_hook=hook)
 
 
 def _utf16_sort_key(key: str) -> bytes:

@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
-from .canonical import capability_hash, commitment_hash, hashes_equal, sign_document, verify_document, verify_with_signing_key
+from .canonical import DuplicateKeyError, capability_hash, commitment_hash, hashes_equal, parse_json_strict, sign_document, verify_document, verify_with_signing_key
 from .ed25519 import Ed25519KeyPair
 
 __all__ = [
@@ -472,11 +472,23 @@ class BapClient:
         opener = urllib.request.build_opener(_RefuseRedirects())
         try:
             with opener.open(request, timeout=self.timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
+                # Strict: duplicate keys at any depth reject before
+                # any signature/hash check reads the document
+                # (KNOWN-ISSUES #9); never present it for approval.
+                return parse_json_strict(response.read().decode("utf-8"))
+        except DuplicateKeyError as err:
+            raise BapVerificationError(
+                f"business response from {url} contains duplicate JSON "
+                f"keys (bap.validation.duplicate_keys, key {err.key!r}); "
+                "refusing the document"
+            ) from None
         except urllib.error.HTTPError as err:
             raw = err.read().decode("utf-8", "replace")
             try:
-                parsed = json.loads(raw)
+                # An error body with duplicate keys is not a document
+                # whose code/category can be trusted; it falls back
+                # to the raw body, exactly like a non-JSON error.
+                parsed = parse_json_strict(raw)
             except ValueError:
                 parsed = raw
             raise BapError(err.code, parsed) from None
