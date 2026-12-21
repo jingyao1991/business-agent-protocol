@@ -15,6 +15,7 @@ from .canonical import (
     sha256_hash,
     sign_document,
     verify_document,
+    verify_with_signing_key,
 )
 from .client import (
     BapClient,
@@ -25,6 +26,9 @@ from .client import (
     money_equal,
     payment_purpose_for_quote,
     quote_terms_violation,
+    format_money,
+    approval_preview,
+    simulated_payment_authorization,
 )
 from .ed25519 import (
     USING_CRYPTOGRAPHY,
@@ -60,8 +64,12 @@ __all__ = [
     "money_equal",
     "payment_purpose_for_quote",
     "quote_terms_violation",
+    "format_money",
+    "approval_preview",
+    "simulated_payment_authorization",
     "sha256_hash",
     "sign_document",
     "verify_document",
+    "verify_with_signing_key",
     "__version__",
 ]

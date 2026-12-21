@@ -25,7 +25,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
-from .canonical import capability_hash, commitment_hash, hashes_equal, sign_document, verify_document
+from .canonical import capability_hash, commitment_hash, hashes_equal, sign_document, verify_document, verify_with_signing_key
 from .ed25519 import Ed25519KeyPair
 
 __all__ = [
@@ -37,6 +37,9 @@ __all__ = [
     "money_equal",
     "payment_purpose_for_quote",
     "quote_terms_violation",
+    "format_money",
+    "approval_preview",
+    "simulated_payment_authorization",
 ]
 
 #: Document classes for the signing-key status policy. "discovery" and
@@ -273,6 +276,66 @@ def quote_terms_violation(quote: Any) -> Optional[str]:
     return None
 
 
+def format_money(money: Any) -> str:
+    """Human-readable money from integer minor units: {4500,'USD'} ->
+    'USD 45.00'. Assumes 2-decimal currencies; zero-decimal currencies
+    (JPY/KRW/...) render the raw minor amount so a price is never
+    silently misstated."""
+    if not _is_money(money):
+        return f"{(money or {}).get('amount_minor')} {(money or {}).get('currency')} (invalid money)"
+    if money["currency"] in ("JPY", "KRW", "VND", "CLP", "ISK"):
+        return f"{money['currency']} {money['amount_minor']}"
+    return f"{money['currency']} {money['amount_minor'] // 100}.{money['amount_minor'] % 100:02d}"
+
+
+def approval_preview(quote: Mapping[str, Any]) -> dict:
+    """Everything an approval surface must render, from a verified quote:
+    business, price, worst-case cap, terms, cancellation, expiry,
+    approval requirement, data shared, and the exact commitment hash to
+    pass back to approve(). Includes a plain-text rendering. Pure
+    function; approves nothing. Mirrors the TypeScript SDK."""
+    business = (quote.get("business") or {}).get("legal_name") or \
+        (quote.get("business") or {}).get("domain") or "unknown business"
+    data_required = [d.get("field") for d in quote.get("data_required") or []]
+    lines = [
+        f"{business} — {quote.get('capability_id')}",
+        f"Price: {format_money(quote['price'])} "
+        f"(max charge {format_money(quote['payment']['amount_cap'])})",
+        f"Terms: {quote['terms']['summary']}",
+        f"Cancellation: {quote['terms']['cancellation_policy']}",
+        f"Expires: {quote.get('expires_at')}",
+        f"Approval required: {quote.get('approval_requirement')}",
+        f"Data shared: {', '.join(data_required) if data_required else 'none'}",
+        f"Commitment hash: {quote['commitment_hash']['value']}",
+    ]
+    return {
+        "business": business,
+        "capability_id": quote.get("capability_id"),
+        "price": format_money(quote["price"]),
+        "max_charge": format_money(quote["payment"]["amount_cap"]),
+        "terms_summary": quote["terms"]["summary"],
+        "cancellation_policy": quote["terms"]["cancellation_policy"],
+        "expires_at": quote.get("expires_at"),
+        "approval_requirement": quote.get("approval_requirement"),
+        "data_required": data_required,
+        "commitment_hash": quote["commitment_hash"],
+        "text": "\n".join(lines),
+    }
+
+
+def simulated_payment_authorization() -> dict:
+    """Simulated payment authorization for demos/tests ONLY (Draft 0.1
+    has no live rails). Binding fields are filled/verified by approve()
+    from the quote. Never use expecting real payment."""
+    return {
+        "authorization_id": f"auth_sim_{uuid.uuid4()}",
+        "method": "card_wallet",
+        "provider": "bap-simulated-wallet",
+        "token_reference": "tok_simulated_test_only",
+        "status": "authorized",
+    }
+
+
 def _is_loopback_host(hostname: Optional[str]) -> bool:
     """Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1."""
     host = (hostname or "").lower().rstrip(".")
@@ -486,7 +549,7 @@ class BapClient:
         )
         if violation is not None:
             raise BapVerificationError(f"{what}: {violation}")
-        if not verify_document(doc, entry["public_key"]):
+        if not verify_with_signing_key(doc, entry):
             raise BapVerificationError(f"{what}: signature does not verify")
 
     # -- lifecycle -----------------------------------------------------------
@@ -496,14 +559,14 @@ class BapClient:
         doc = self._request("GET", f"{self.base_url}/.well-known/business-agent.json")
         if not isinstance(doc, dict):
             raise BapVerificationError("discovery document is not a JSON object")
-        # Keep every published Ed25519 entry, whatever its status:
+        # Keep every published entry (Ed25519/ES256/RS256), whatever its status:
         # pending/retiring/retired/revoked entries still matter for
         # the verification policy (archival bounds, fail-closed
         # pending). Only the policy check decides usability, per
         # document kind. Duplicate key_ids are ambiguous -- reject.
         entries: dict[str, dict] = {}
         for entry in doc.get("signing_keys") or []:
-            if not isinstance(entry, Mapping) or entry.get("algorithm") != "Ed25519":
+            if not isinstance(entry, Mapping) or entry.get("algorithm") not in ("Ed25519", "ES256", "RS256"):
                 continue
             key_id, public_key = entry.get("key_id"), entry.get("public_key")
             if not key_id or not public_key:
@@ -517,7 +580,7 @@ class BapClient:
         self._business_keys = {k: v["public_key"] for k, v in entries.items()}
         if not any(e.get("status") == "active" for e in entries.values()):
             raise BapVerificationError(
-                "discovery document publishes no active Ed25519 signing_keys"
+                "discovery document publishes no active signing_keys"
             )
         # Discovery is a live document: its signer must be active.
         self._verify_business_doc(doc, "discovery document", "discovery")
@@ -626,6 +689,11 @@ class BapClient:
         ``purpose``, ``valid_until`` -- filled from the verified
         quote/approver); if present they must match. Token references
         only -- never raw payment credentials.
+
+        ``data_fields_consented`` defaults to exactly the quote's
+        required ``data_required`` fields; that default is the user's
+        consent to release them, so render them first (see
+        ``approval_preview``) or pass the list explicitly.
         """
         self._ensure_discovered()
         self._verify_quote(quote)
@@ -651,10 +719,24 @@ class BapClient:
                 f"amount_cap {cap['amount_minor']} {cap['currency']}"
             )
         scope_doc["max_amount"] = cap
-        scope_doc.setdefault(
-            "data_fields_consented",
-            data_fields_consented or ["user.pseudonymous_id"],
-        )
+        # Default consent is exactly the fields the quote declares
+        # required (e.g. service.address for a cleaning visit). This is
+        # consent, not a convenience default: the approval surface MUST
+        # have rendered those fields (approval_preview lists them)
+        # before approve() is called, and a business adding a required
+        # field to a later quote widens this default without any code
+        # change here -- pass data_fields_consented explicitly to pin
+        # the set. An explicit empty list means "consent to nothing"
+        # and must never be widened to the required set (cycle-14).
+        required_fields = list(dict.fromkeys(
+            d["field"] for d in (quote.get("data_required") or [])
+            if isinstance(d, dict) and d.get("required") and d.get("field")
+        ))
+        if data_fields_consented is not None:
+            default_consent = list(data_fields_consented)
+        else:
+            default_consent = required_fields or ["user.pseudonymous_id"]
+        scope_doc.setdefault("data_fields_consented", default_consent)
         if purpose and "purpose" not in scope_doc:
             scope_doc["purpose"] = purpose
         payment = None
