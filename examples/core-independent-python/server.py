@@ -95,6 +95,34 @@ def canonicalize(value, field=""):
 def sha256_hex(value):
     return hashlib.sha256(canonicalize(value).encode('utf-8')).hexdigest()
 
+class DuplicateKeyError(ValueError):
+    """Duplicate JSON object key in a request body (any depth)."""
+    code = "bap.validation.duplicate_keys"
+    def __init__(self, key):
+        super().__init__(f"duplicate JSON object key {key!r}")
+        self.key = key
+
+def parse_json_strict(text):
+    """json.loads, rejecting duplicate object keys at any depth.
+
+    Duplicate keys are a parser-divergence hole (last-wins vs
+    first-wins receivers see different signed documents), so they
+    reject before canonicalization. Two passes: plain loads first so
+    malformed JSON keeps its existing error, then loads with an
+    object_pairs_hook that refuses a repeated (decoded) key.
+    Independent copy of the rule -- this server imports nothing from
+    the rest of the repo.
+    """
+    json.loads(text)
+    def hook(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise DuplicateKeyError(key)
+            obj[key] = value
+        return obj
+    return json.loads(text, object_pairs_hook=hook)
+
 def find_noncanonical(value, field=""):
     """Return dotted path of first non-canonical number/string, or None."""
     try:
@@ -895,7 +923,11 @@ def make_handler(app):
                     "request body exceeds 256 KiB")
             raw = self.rfile.read(length) if length else b""
             try:
-                body = json.loads(raw.decode('utf-8'))
+                body = parse_json_strict(raw.decode('utf-8'))
+            except DuplicateKeyError as e:
+                err("bap.validation.duplicate_keys", 400,
+                    f"request body contains duplicate JSON object key "
+                    f"{e.key!r}; duplicate keys are rejected")
             except Exception:
                 err("bap.validation.malformed_json", 400, "malformed JSON")
             if not isinstance(body, dict):

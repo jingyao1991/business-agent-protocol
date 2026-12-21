@@ -40,7 +40,9 @@ class Vectors(unittest.TestCase):
             with self.subTest(case=case["name"]):
                 if "input_json" in case:
                     try:
-                        value = json.loads(case["input_json"])
+                        # Raw wire text: duplicate keys reject at
+                        # parse, before canonicalize.
+                        value = srv.parse_json_strict(case["input_json"])
                     except Exception:
                         self.assertTrue(case.get("error")); continue
                 else:
@@ -243,6 +245,13 @@ class Lifecycle(unittest.TestCase):
     def test_transport_floor(self):
         st, e, _ = req(self.port, "POST", "/bap/actions/quote", raw=b"{nope")
         self.assertEqual((st, e["code"]), (400, "bap.validation.malformed_json"))
+        st, e, _ = req(self.port, "POST", "/bap/actions/quote",
+                       raw=b'{"capability_id":"x","parameters":'
+                           b'{"quantity":1,"quantity":2}}')
+        self.assertEqual((st, e["code"]),
+                         (400, "bap.validation.duplicate_keys"))
+        self.assertEqual(e["category"], "validation")
+        self.assertFalse(e["retryable"])
         st, e, _ = req(self.port, "POST", "/bap/actions/quote",
                        {"capability_id": "nope.nope", "parameters": {}})
         self.assertEqual(e["code"], "bap.validation.unknown_capability")
