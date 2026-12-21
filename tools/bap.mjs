@@ -22,7 +22,7 @@
 // charged, or executed.
 //
 // Exit codes: 0 ok, 1 business/verification error, 2 usage error.
-import { BapClient, approvalPreview, } from "../sdk/typescript/src/index.ts";
+import { BapClient, DuplicateJsonKeyError, approvalPreview, parseJsonStrict } from "../sdk/typescript/src/index.ts";
 
 const HELP = `bap — inspect a Business Agent Protocol business (Draft 0.1, read-only)
 
@@ -48,8 +48,12 @@ function parseArgs(argv) {
     if (arg === "--json") flags.json = true;
     else if (arg === "--params") {
       if (i + 1 >= argv.length) fail("--params needs a JSON value", 2);
-      try { flags.params = JSON.parse(argv[++i]); }
-      catch { fail("--params is not valid JSON", 2); }
+      try { flags.params = parseJsonStrict(argv[++i]); }
+      catch (err) {
+        fail(err instanceof DuplicateJsonKeyError
+          ? `--params contains duplicate JSON keys (bap.validation.duplicate_keys, key ${JSON.stringify(err.key)})`
+          : "--params is not valid JSON", 2);
+      }
     } else if (arg === "--help" || arg === "-h") { console.log(HELP); process.exit(0); }
     else if (arg.startsWith("--")) fail(`unknown flag ${arg}`, 2);
     else positional.push(arg);

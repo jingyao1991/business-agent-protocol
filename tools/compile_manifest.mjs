@@ -80,6 +80,12 @@ export function validateManifest(m) {
     req(m.signing_keys.some((k) => isObj(k) && k.status === "active"), "at least one signing key must be active");
   }
   req(["L1","L2","L3","L4"].includes(m.conformance_level), "conformance_level must be L1..L4");
+  // environment is consent/safety-bearing (it gates validator mutating
+  // probes): if declared it must be exactly test|production, and it is
+  // copied into signed discovery below -- never silently dropped, never
+  // fabricated when absent (absent = not test, fail-safe).
+  req(m.environment === undefined || m.environment === "test" || m.environment === "production",
+    'environment must be "test" or "production" when declared');
   req(isObj(m.policies) && isHttps(m.policies?.data_use_url), "policies.data_use_url (https) required");
   req(isObj(m.human_fallback) && isHttps(m.human_fallback?.url), "human_fallback.url (https) required");
   req(typeof m.updated_at === "string" && !Number.isNaN(Date.parse(m.updated_at)), "updated_at (date-time) required for deterministic output");
@@ -848,6 +854,7 @@ export function compileManifest(m) {
   // BAP discovery: only schema-known fields survive (must-ignore the rest).
   const businessAgent = {
     bap_version: "0.1", protocol_versions: ["0.1"],
+    ...(m.environment ? { environment: m.environment } : {}),
     business: pick(m.business, ["legal_name","display_name","domain","identifiers","service_areas"]),
     signing_keys: m.signing_keys.map((k) => pick(k, ["key_id","algorithm","public_key","use","status","valid_from","valid_until","revoked_at","revocation_reason"])),
     endpoints: pick(ep, ["connect","capabilities","actions","conversation","webhooks","keys","events","grants","openapi"]),
