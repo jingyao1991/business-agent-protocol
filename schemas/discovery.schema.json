@@ -87,8 +87,8 @@
           },
           "public_key": {
             "type": "string",
-            "minLength": 1,
-            "description": "Base64url-encoded raw public key or JWK thumbprint reference; exact encoding per algorithm profile."
+            "description": "Strict unpadded base64url (spec/CANONICALIZATION.md section 2.1): Ed25519 = 32 raw bytes (43 chars, JWK x); ES256 = DER SubjectPublicKeyInfo for EC P-256 (91 bytes, 122 chars); RS256 = DER SubjectPublicKeyInfo for RSA modulus >= 2048 bits (>=294 bytes, >=392 chars). Length is enforced per algorithm below; SPKI contents are enforced by verifiers.",
+            "pattern": "^[A-Za-z0-9_-]+$"
           },
           "use": {
             "type": "string",
@@ -139,6 +139,65 @@
           "algorithm",
           "public_key",
           "status"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "algorithm": {
+                  "const": "Ed25519"
+                }
+              },
+              "required": [
+                "algorithm"
+              ]
+            },
+            "then": {
+              "properties": {
+                "public_key": {
+                  "pattern": "^[A-Za-z0-9_-]{43}$"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "algorithm": {
+                  "const": "ES256"
+                }
+              },
+              "required": [
+                "algorithm"
+              ]
+            },
+            "then": {
+              "properties": {
+                "public_key": {
+                  "pattern": "^[A-Za-z0-9_-]{122}$"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "algorithm": {
+                  "const": "RS256"
+                }
+              },
+              "required": [
+                "algorithm"
+              ]
+            },
+            "then": {
+              "properties": {
+                "public_key": {
+                  "pattern": "^[A-Za-z0-9_-]{392,}$"
+                }
+              }
+            }
+          }
         ]
       },
       "minItems": 1

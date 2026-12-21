@@ -71,8 +71,8 @@
         },
         "value": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9_-]+={0,2}$",
-          "description": "Base64url-encoded signature over the canonical form of the containing object with the signature field removed (canonicalization: see spec)."
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Strict unpadded base64url signature (padding MUST NOT be emitted and MUST be rejected by verifiers): 64 bytes / 86 chars for Ed25519 and ES256 (raw R||S); modulus-sized, >=256 bytes / >=342 chars, for RS256."
         },
         "signed_at": {
           "type": "string",
@@ -83,6 +83,66 @@
         "algorithm",
         "key_id",
         "value"
+      ],
+      "description": "Signature over the canonical form of the containing object with the signature field removed (spec/CANONICALIZATION.md sections 2-2.1). Ed25519 is REQUIRED to verify and RECOMMENDED to sign; ES256 (ECDSA P-256+SHA-256, JOSE raw R||S) and RS256 (RSASSA-PKCS1-v1_5+SHA-256, modulus >=2048 bits) are OPTIONAL to sign. algorithm 'none' and any other value MUST be refused.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "algorithm": {
+                "const": "Ed25519"
+              }
+            },
+            "required": [
+              "algorithm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "pattern": "^[A-Za-z0-9_-]{86}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "algorithm": {
+                "const": "ES256"
+              }
+            },
+            "required": [
+              "algorithm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "pattern": "^[A-Za-z0-9_-]{86}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "algorithm": {
+                "const": "RS256"
+              }
+            },
+            "required": [
+              "algorithm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "value": {
+                "pattern": "^[A-Za-z0-9_-]{342,}$"
+              }
+            }
+          }
+        }
       ]
     },
     "business_ref": {
@@ -587,8 +647,8 @@
         },
         "public_key": {
           "type": "string",
-          "minLength": 1,
-          "description": "Base64url raw public key; when present MUST equal the resolved platform key and the presenting agent key."
+          "description": "Base64url raw Ed25519 public key (32 bytes, 43 chars; agent/signer keys are Ed25519-only in Draft 0.1). When present MUST equal the resolved platform key and the presenting agent key.",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
         }
       },
       "required": [
@@ -744,7 +804,8 @@
             },
             "public_key": {
               "type": "string",
-              "minLength": 1
+              "pattern": "^[A-Za-z0-9_-]{43}$",
+              "description": "Base64url raw Ed25519 public key (32 bytes, 43 chars; principal keys are Ed25519-only in Draft 0.1)."
             },
             "status": {
               "type": "string"
