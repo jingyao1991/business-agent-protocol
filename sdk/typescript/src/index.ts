@@ -39,6 +39,7 @@ export {
 } from "./crypto.ts";
 export type { KeyPair, SigningAlgorithm } from "./crypto.ts";
 export { BapError, BapVerificationError } from "./errors.ts";
+export { DuplicateJsonKeyError, parseJsonStrict } from "./strict-json.ts";
 export type {
   ActionType,
   Approval,

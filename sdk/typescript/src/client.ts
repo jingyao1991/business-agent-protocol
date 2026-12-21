@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalize, capabilityHash, commitmentHash, generateKeyPair, hashesEqual, sign, signingKey, verify, verifyWithSigningKey } from "./crypto.ts";
 import type { KeyPair } from "./crypto.ts";
 import { BapError, BapVerificationError } from "./errors.ts";
+import { DuplicateJsonKeyError, parseJsonStrict } from "./strict-json.ts";
 import type {
   Approval,
   Approver,
@@ -934,8 +935,16 @@ export class BapClient {
     const text = await res.text();
     let json: Record<string, unknown>;
     try {
-      json = JSON.parse(text) as Record<string, unknown>;
-    } catch {
+      // Strict: duplicate keys at any depth reject before any
+      // signature/hash check reads the document (KNOWN-ISSUES #9).
+      json = parseJsonStrict(text) as Record<string, unknown>;
+    } catch (err) {
+      if (err instanceof DuplicateJsonKeyError) {
+        throw new BapVerificationError(
+          `business response from ${url} contains duplicate JSON keys ` +
+            `(bap.validation.duplicate_keys, key ${JSON.stringify(err.key)}); refusing the document`,
+        );
+      }
       throw new BapError(res.status, { message: `non-JSON response from ${url}: ${text.slice(0, 200)}` });
     }
     if (!res.ok) throw new BapError(res.status, json);

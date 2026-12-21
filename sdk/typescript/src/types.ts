@@ -99,6 +99,12 @@ export type ApprovalRequirement = "none" | "user_approval" | "strong_approval";
 export interface Discovery {
   bap_version: "0.1";
   protocol_versions: string[];
+  /** Deployment environment (additive in 0.1). "test" = sandbox: no real
+   * bookings/charges, sandbox tokens accepted, validator mutating probes
+   * allowed. "production" or absent = not test: mutating probes refused
+   * without an explicit operator override. Only trust "test" from a
+   * signature-verified discovery document. */
+  environment?: "test" | "production";
   business: BusinessRef;
   signing_keys: SigningKey[];
   endpoints: { capabilities: string; actions: string; [key: string]: string };
@@ -254,7 +260,8 @@ export interface SignerAuthority {
   platform_domain: string;
   client_id?: string;
   key_id: string;
-  algorithm: "Ed25519";
+  /** Same three algorithms as business/agent keys (CANONICALIZATION §2.1). */
+  algorithm: SigningAlgorithm;
   public_key?: string;
   [key: string]: unknown;
 }
