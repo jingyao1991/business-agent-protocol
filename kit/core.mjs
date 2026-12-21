@@ -1,0 +1,347 @@
+// Shared Core server kit for the Business Agent Protocol (Draft 0.1,
+// zero adopters). Zero dependencies, Node >= 18, ESM only.
+//
+// This module is the consent-bearing floor that examples/pilot-partner
+// and examples/core-independent each used to copy-paste: canonical JSON,
+// commitment hashing, Ed25519 sign/verify, the error envelope, the capped
+// body reader, the fixed-window rate limiter, and the full approval
+// verification sequence (hash / expiry / cap / consent fields /
+// single-use / payment binding / signer floor). Extracted faithfully:
+// where the two servers agreed, wire behaviour and error codes are
+// unchanged; where they differed, the stricter behaviour won and the
+// divergence is documented in kit/README-core.md.
+//
+// examples/core-independent deliberately does NOT import this kit: its
+// value is proving the spec alone is implementable. New partner servers
+// should import this instead of copying either example.
+//
+// Honest limits: in-memory state is the caller's problem (this kit only
+// reads/records the Maps/Sets you pass in), Ed25519 only, payments are
+// simulated (token_reference is checked for shape, never charged), and
+// nothing here is published to a package registry.
+import crypto from "node:crypto";
+
+// ---------- canonical JSON (spec/CANONICALIZATION.md: JCS subset) ----------
+// Safe integers only, UTF-16 code-unit key sort, minimal escaping via
+// JSON.stringify, lone surrogates rejected in strings and keys.
+export function canonicalize(v) {
+  if (v === null) return "null";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number") {
+    if (!Number.isSafeInteger(v)) throw new Error("non-canonical number");
+    return String(v === 0 ? 0 : v); // -0 -> 0
+  }
+  if (typeof v === "string") { assertNoLoneSurrogate(v); return JSON.stringify(v); }
+  if (Array.isArray(v)) return "[" + v.map(canonicalize).join(",") + "]";
+  if (typeof v === "object") {
+    const keys = Object.keys(v).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return "{" + keys.map((k) => { assertNoLoneSurrogate(k); return JSON.stringify(k) + ":" + canonicalize(v[k]); }).join(",") + "}";
+  }
+  throw new Error("non-canonical value");
+}
+export function assertNoLoneSurrogate(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const d = s.charCodeAt(i + 1);
+      if (!(d >= 0xdc00 && d <= 0xdfff)) throw new Error("lone surrogate");
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) throw new Error("lone surrogate");
+  }
+}
+
+// ---------- hashing ----------
+export const sha256hex = (s) => crypto.createHash("sha256").update(s, "utf8").digest("hex");
+// Commitment hash of a document as it stands at call time. Callers hash
+// the quote before adding commitment_hash/signature (both absent then).
+export const hashOf = (obj) => ({ algorithm: "sha-256", value: sha256hex(canonicalize(obj)) });
+export const commitmentHash = hashOf;
+export const nowISO = () => new Date().toISOString();
+
+// ---------- Ed25519 signing ----------
+// Sign a document: strips any existing `signature`, canonicalizes the
+// rest, and returns a copy carrying the signature envelope. The wire
+// shape ({algorithm, key_id, value base64url, signed_at}) is unchanged
+// from both example servers.
+export function signObject(obj, { privateKey, keyId, now = nowISO } = {}) {
+  const { signature, ...rest } = obj;
+  const value = crypto.sign(null, Buffer.from(canonicalize(rest), "utf8"), privateKey).toString("base64url");
+  return { ...rest, signature: { algorithm: "Ed25519", key_id: keyId, value, signed_at: now() } };
+}
+// Bind a key once, sign many documents: const sign = createSigner({...}).
+export function createSigner({ privateKey, keyId, now } = {}) {
+  if (!privateKey || !keyId) throw new TypeError("createSigner requires { privateKey, keyId }");
+  return (obj) => signObject(obj, { privateKey, keyId, now });
+}
+// Fresh Ed25519 pair with the public half in the wire encoding (raw
+// 32 bytes, base64url — the JWK `x` value discovery publishes).
+export function generateEd25519KeyPair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  return { publicKey, privateKey, public_key: publicKey.export({ format: "jwk" }).x };
+}
+// Verify a signed document against a base64url raw Ed25519 public key.
+// Strict on shape: algorithm must be exactly "Ed25519" and the value
+// exactly 86 base64url chars (64 bytes, unpadded); anything else —
+// tampering, wrong key, non-canonical content — returns false, never
+// throws.
+export function verifyEd25519(obj, pubB64) {
+  try {
+    const { signature, ...rest } = obj;
+    if (!signature || signature.algorithm !== "Ed25519") return false;
+    if (!/^[A-Za-z0-9_-]{86}$/.test(signature.value || "")) return false;
+    const key = crypto.createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: pubB64 }, format: "jwk" });
+    return crypto.verify(null, Buffer.from(canonicalize(rest), "utf8"), key, Buffer.from(signature.value, "base64url"));
+  } catch { return false; }
+}
+
+// ---------- small predicates ----------
+export const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+// Money equality is exact: same minor units AND same currency. A cap
+// that is merely "not exceeded" is a mismatch (cap equality rule).
+export const moneyEq = (a, b) => isObj(a) && isObj(b) && a.amount_minor === b.amount_minor && a.currency === b.currency;
+// First non-canonical leaf (unsafe/non-integer number, lone-surrogate
+// string) as a dotted path, or null. Preserved from both servers,
+// including its gap: object *keys* are not scanned here, so a
+// lone-surrogate key passes readBody and is only rejected later — by
+// canonicalize itself (signing/verify) or by unknown-field checks.
+// See README-core.md "Preserved gaps".
+export function findNonCanonical(v, path) {
+  if (typeof v === "number" && !Number.isSafeInteger(v)) return path || "(root)";
+  if (typeof v === "string") { try { assertNoLoneSurrogate(v); } catch { return path || "(root)"; } }
+  if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) { const r = findNonCanonical(v[i], `${path}[${i}]`); if (r) return r; } }
+  if (isObj(v)) for (const k of Object.keys(v)) { const r = findNonCanonical(v[k], path ? `${path}.${k}` : k); if (r) return r; }
+  return null;
+}
+
+// ---------- HTTP envelope ----------
+export function send(res, status, obj, headers = {}) {
+  res.writeHead(status, { "Content-Type": "application/json", "BAP-Protocol-Version": "0.1", ...headers });
+  res.end(JSON.stringify(obj));
+}
+// Error envelope: category is derived from the code's middle segment
+// (bap.<category>.<name>), retryable defaults false.
+export function err(res, status, code, message, opts = {}) {
+  send(res, status, {
+    code, category: code.split(".")[1], message, retryable: !!opts.retryable,
+    occurred_at: nowISO(), http_status: status,
+    ...(opts.field_errors ? { field_errors: opts.field_errors } : {}),
+    ...(opts.retry_after_seconds != null ? { retry_after_seconds: opts.retry_after_seconds } : {}),
+  }, opts.headers);
+}
+
+// Read and parse a JSON-object request body with a byte cap (default
+// 256 KiB, as both servers). On any failure this writes the error
+// response itself and returns undefined; the caller just returns.
+// Rejects: oversize (413 payload_too_large), malformed JSON or a
+// non-object top level (400 malformed_json), and any non-canonical
+// leaf (400 non_canonical_number with the offending field path).
+export async function readBody(req, res, { maxBytes = 256 * 1024 } = {}) {
+  const chunks = []; let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > maxBytes) { err(res, 413, "bap.validation.payload_too_large", "Request body too large"); return undefined; }
+    chunks.push(c);
+  }
+  let parsed;
+  try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { err(res, 400, "bap.validation.malformed_json", "Body is not valid JSON"); return undefined; }
+  if (!isObj(parsed)) { err(res, 400, "bap.validation.malformed_json", "Body must be a JSON object"); return undefined; }
+  const bad = findNonCanonical(parsed, "");
+  if (bad) { err(res, 400, "bap.validation.non_canonical_number", `Non-canonical number at ${bad}`, { field_errors: [{ field: bad, issue: "must be a safe integer" }] }); return undefined; }
+  return parsed;
+}
+
+// Cross-origin POST guard (core-independent had it, pilot-partner did
+// not; the kit takes the stricter side). True means reject with
+// 403 bap.policy.origin_rejected. No Origin header (non-browser
+// agents) is allowed; an unparseable Origin is rejected.
+export function originRejected(req) {
+  const origin = req.headers?.origin;
+  if (!origin) return false;
+  try { return new URL(origin).host !== req.headers.host; }
+  catch { return true; }
+}
+
+// ---------- rate limiting ----------
+// Fixed-window per-key limiter, defaulting to both servers' declared
+// 600/minute. Deliberately crude, preserved as-is: the whole map is
+// cleared once it exceeds maxEntries (so a flood of distinct keys
+// resets everyone's count), and windows are wall-clock aligned, so a
+// burst straddling a boundary can pass up to 2x the limit. It is a
+// backstop, not a quota system; put a real limiter in front for
+// production. `now` is injectable for tests.
+export function createRateLimiter({ limit = 600, windowMs = 60000, maxEntries = 10000, now = Date.now } = {}) {
+  const rl = new Map();
+  return function rateLimited(ip) {
+    const w = Math.floor(now() / windowMs), k = ip + ":" + w;
+    const n = (rl.get(k) || 0) + 1; rl.set(k, n);
+    if (rl.size > maxEntries) rl.clear();
+    return n > limit;
+  };
+}
+
+// ---------- approval verification ----------
+// The closed set of top-level approval fields. Anything else is an
+// unknown critical field; extensions must be namespaced keys.
+export const APPROVAL_KEYS = new Set(["approval_id", "quote_id", "capability_id", "business", "grant_id", "commitment_hash", "approver", "approved_at", "expires_at", "single_use", "nonce", "scope", "approval_method", "payment_authorization", "protocol_version", "signature", "extensions", "signer", "mandate"]);
+
+const fail = (status, code, message) => ({ ok: false, status, code, message });
+const nowMsOf = (opts) => (typeof opts.now === "function" ? opts.now() : (opts.now ?? Date.now()));
+
+function requireApprovalState(state) {
+  if (!state || !(state.approvals instanceof Map) ||
+      !(state.seenNonces instanceof Set) || !(state.usedAuthIds instanceof Set))
+    throw new TypeError(
+      "approval state must be { approvals: Map, seenNonces: Set, usedAuthIds: Set } " +
+      "persisted across requests — without it replay/single-use checks are vacuous");
+}
+
+// Verify an approval against the quote it claims to approve, in the
+// exact check order both servers used (first failure wins; status,
+// code, and message are wire-identical). Pure check: mutates nothing.
+// On { ok: true } the caller MUST recordApproval() before responding,
+// or the same approval/nonce/authorization can be replayed.
+//
+//   verifyApproval(approval, quoteOrUndefined, state, { now }?)
+//
+// `quote` is the stored quote for approval.quote_id, or undefined if
+// unknown (that case is part of the sequence: 404 unknown_quote, but
+// only after the field/version/delegation checks). `state` is the
+// caller's persistent { approvals, seenNonces, usedAuthIds }.
+// `now` (ms epoch or () => ms) is injectable for tests.
+//
+// What it does NOT do: look up the quote, persist anything, charge a
+// payment, resolve platform-bound signer authority (extension-tier,
+// refused), or check business rules (stock, slots, pricing).
+export function verifyApproval(a, q, state, opts = {}) {
+  requireApprovalState(state);
+  const { approvals, seenNonces, usedAuthIds } = state;
+  const now = nowMsOf(opts);
+  for (const k of Object.keys(a)) if (!APPROVAL_KEYS.has(k))
+    return fail(400, "bap.validation.unknown_critical_field", `Unknown field ${k} in approval`);
+  if (isObj(a.extensions)) for (const k of Object.keys(a.extensions))
+    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k))
+      return fail(400, "bap.validation.unknown_critical_field", `Non-namespaced extension key ${k}`);
+  if (a.protocol_version !== undefined && a.protocol_version !== "0.1")
+    return fail(400, "bap.validation.unsupported_version", "Unsupported protocol_version");
+  if (a.grant_id !== undefined || a.mandate !== undefined || a.approval_method === "delegated_mandate" || a.approver?.type === "delegate")
+    return fail(403, "bap.consent.delegated_approval_not_supported", "Grant/mandate/delegate approval is extension-tier; explicit user approval required");
+  if (!q) return fail(404, "bap.validation.unknown_quote", "Unknown quote_id");
+  if (Date.parse(q.expires_at) <= now) return fail(410, "bap.consent.quote_expired", "Quote expired");
+  if (!isObj(a.commitment_hash) || a.commitment_hash.algorithm !== "sha-256" || a.commitment_hash.value !== q.commitment_hash.value)
+    return fail(403, "bap.consent.commitment_hash_mismatch", "commitment_hash does not match the quote");
+  if (a.capability_id !== q.capability_id || a.business?.domain !== q.business.domain)
+    return fail(403, "bap.consent.commitment_hash_mismatch", "capability_id/business do not match the quote");
+  if (a.single_use !== true) return fail(403, "bap.consent.approval_replay", "single_use must be true");
+  if (typeof a.approval_id !== "string" || typeof a.nonce !== "string" || a.nonce.length < 16)
+    return fail(400, "bap.validation.invalid_approval", "approval_id and nonce (>=16 chars) required");
+  if (approvals.has(a.approval_id)) return fail(409, "bap.consent.approval_already_recorded", "approval_id already recorded");
+  if (seenNonces.has(a.nonce)) return fail(409, "bap.consent.approval_replay", "nonce already seen");
+  const approvedAt = Date.parse(a.approved_at), expiresAt = Date.parse(a.expires_at);
+  if (!approvedAt || Math.abs(now - approvedAt) > 5 * 60 * 1000)
+    return fail(403, "bap.consent.approval_expired", "approved_at outside ±5 minute tolerance");
+  if (!expiresAt || expiresAt <= now) return fail(410, "bap.consent.approval_expired", "Approval expired");
+  if (expiresAt > Date.parse(q.expires_at)) return fail(403, "bap.consent.approval_expired", "Approval expires after quote");
+  if (!isObj(a.approver) || a.approver.type !== "user" || !a.approver.pseudonymous_id || !a.approver.platform ||
+      Object.keys(a.approver).some((k) => !["type", "pseudonymous_id", "platform"].includes(k)))
+    return fail(403, "bap.consent.invalid_approver", "approver must be {type:\"user\",pseudonymous_id,platform}");
+  if (!["explicit_confirmation", "biometric", "passkey"].includes(a.approval_method))
+    return fail(403, "bap.consent.strong_approval_required", "Unsupported approval_method");
+  // Stricter side of a divergence: core-independent enforced
+  // strong_approval quotes, pilot-partner (user_approval only) never
+  // had the branch. Keyed off the quote, so user_approval quotes are
+  // unaffected. See README-core.md.
+  if (q.approval_requirement === "strong_approval" && !["biometric", "passkey"].includes(a.approval_method))
+    return fail(403, "bap.consent.strong_approval_required", "Strong approval required");
+  if (!moneyEq(a.scope?.max_amount, q.payment.amount_cap))
+    return fail(403, "bap.consent.cap_mismatch", "scope.max_amount must exactly equal quote payment.amount_cap");
+  const consented = a.scope?.data_fields_consented;
+  if (!Array.isArray(consented)) return fail(400, "bap.validation.invalid_approval", "scope.data_fields_consented required");
+  const declared = new Set(q.data_required.map((d) => d.field));
+  for (const d of q.data_required) if (d.required && !consented.includes(d.field))
+    return fail(403, "bap.consent.required_data_not_consented", `Required field ${d.field} not consented`);
+  for (const f of consented) if (!declared.has(f))
+    return fail(403, "bap.policy.data_overcollection", `Consented field ${f} beyond declared data_required`);
+  // One live approval per quote (re-approval allowed once the prior
+  // approval has expired or been consumed).
+  for (const prev of approvals.values())
+    if (prev.quote_id === q.quote_id && !prev._consumed && Date.parse(prev.expires_at) > now)
+      return fail(409, "bap.consent.approval_already_recorded", "Quote already has a live approval");
+  // Payment binding floor: the authorization must be bound to this
+  // commitment, at exactly the quote cap, by an offered method, alive
+  // no longer than the approval/quote, single-use, and an opaque
+  // provider token — never a raw credential.
+  if (q.payment.required) {
+    const pa = a.payment_authorization;
+    if (!isObj(pa)) return fail(403, "bap.payment.payment_authorization_invalid", "payment_authorization required");
+    if (pa.commitment_hash?.value !== q.commitment_hash.value || pa.commitment_hash?.algorithm !== "sha-256")
+      return fail(403, "bap.payment.binding_mismatch", "payment_authorization not bound to commitment_hash");
+    if (!moneyEq(pa.amount_cap, q.payment.amount_cap))
+      return fail(403, "bap.payment.cap_mismatch", "payment_authorization amount_cap must exactly equal quote cap");
+    if (!q.payment.methods.includes(pa.method))
+      return fail(403, "bap.payment.payment_authorization_invalid", "method not among quote payment.methods");
+    if (!pa.valid_until || Date.parse(pa.valid_until) > expiresAt || Date.parse(pa.valid_until) > Date.parse(q.expires_at))
+      return fail(403, "bap.payment.authorization_expired", "valid_until must be <= approval and quote expiry");
+    if (Date.parse(pa.valid_until) <= now)
+      return fail(403, "bap.payment.authorization_expired", "payment_authorization expired");
+    if (pa.quote_id !== undefined && pa.quote_id !== q.quote_id)
+      return fail(403, "bap.payment.binding_mismatch", "payment_authorization quote_id mismatch");
+    if (pa.business !== undefined && pa.business?.domain !== q.business.domain)
+      return fail(403, "bap.payment.binding_mismatch", "payment_authorization payee mismatch");
+    if (pa.payer !== undefined && pa.payer?.pseudonymous_id !== a.approver.pseudonymous_id)
+      return fail(403, "bap.payment.binding_mismatch", "payment_authorization payer mismatch");
+    if (pa.grant_id !== undefined || pa.mandate_ref !== undefined)
+      return fail(403, "bap.payment.binding_mismatch", "Grant/mandate-backed authorization is extension-tier");
+    if (typeof pa.token_reference !== "string" || !pa.token_reference || /^[0-9 -]{13,25}$/.test(pa.token_reference))
+      return fail(403, "bap.payment.payment_authorization_invalid", "token_reference must be an opaque provider token, never a raw credential");
+    if (!pa.authorization_id || usedAuthIds.has(pa.authorization_id))
+      return fail(409, "bap.payment.authorization_reused", "payment_authorization already used");
+  }
+  // Signer floor: self-asserted agent key in the reference extension,
+  // consistent with any signer block, signature must verify over the
+  // whole approval. Platform-bound authority is extension-tier.
+  const ext = a.extensions?.["org.businessagentprotocol.reference"]?.agent_signing_key;
+  if (a.signer !== undefined) {
+    if (a.signer?.authority !== "self_asserted")
+      return fail(403, "bap.consent.signer_authority_unverifiable", "Platform-bound signer authority is extension-tier and cannot be resolved here");
+    if (a.signer.public_key && ext?.public_key && a.signer.public_key !== ext.public_key)
+      return fail(403, "bap.consent.signer_authority_unverifiable", "signer public_key does not match presented agent key");
+  }
+  if (!isObj(ext) || typeof ext.public_key !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(ext.public_key) ||
+      (ext.algorithm !== undefined && ext.algorithm !== "Ed25519") ||
+      (ext.key_id !== undefined && a.signature?.key_id !== undefined && ext.key_id !== a.signature.key_id))
+    return fail(403, "bap.consent.signer_authority_unverifiable", "Agent signing key extension missing or malformed");
+  if (!verifyEd25519(a, ext.public_key))
+    return fail(403, "bap.consent.invalid_signature", "Approval signature does not verify");
+  return { ok: true };
+}
+
+// Record a verified approval: marks the approval_id, nonce, and
+// payment authorization as seen so none can be replayed, and stores
+// the approval unconsumed for execute. Call only after
+// verifyApproval returned ok, and before responding to the client.
+// Returns the stored record (approval plus _consumed: false).
+export function recordApproval(a, state) {
+  requireApprovalState(state);
+  const record = { ...a, _consumed: false };
+  state.approvals.set(a.approval_id, record);
+  state.seenNonces.add(a.nonce);
+  if (a.payment_authorization?.authorization_id) state.usedAuthIds.add(a.payment_authorization.authorization_id);
+  return record;
+}
+
+// Execute-time binding re-check, in both servers' order: the stored
+// approval must be unconsumed, quote and approval unexpired, and the
+// approval must still bind the quote's commitment hash and cap.
+// Idempotency-key handling and business capacity checks stay with the
+// caller (they differ per business); mark _consumed = true only after
+// this passes and any capacity check passes, before side effects.
+export function verifyExecuteBinding(a, q, opts = {}) {
+  const now = nowMsOf(opts);
+  if (a._consumed) return fail(409, "bap.consent.approval_replay", "Approval already consumed by a different idempotency key");
+  if (Date.parse(q.expires_at) <= now) return fail(410, "bap.consent.quote_expired", "Quote expired");
+  if (Date.parse(a.expires_at) <= now) return fail(410, "bap.consent.approval_expired", "Approval expired");
+  if (a.commitment_hash.value !== q.commitment_hash.value || !moneyEq(a.scope.max_amount, q.payment.amount_cap))
+    return fail(403, "bap.consent.cap_mismatch", "Approval no longer binds this quote");
+  return { ok: true };
+}

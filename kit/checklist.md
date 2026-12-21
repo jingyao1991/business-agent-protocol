@@ -58,7 +58,7 @@ Record evidence (command output, URLs, dates) in
 - [ ] Capability list retrievable; every capability typed: input/output
       JSON Schemas, pricing, commitment, approval requirement,
       `data_required` (minimum set), idempotency, rate limits, error codes
-- [ ] Validator-safe `example_input` in reference extension, sandbox-safe
+- [ ] Validator-safe `example_input` under a reverse-domain extension (own namespace fine), sandbox-safe
 
 ## 3. L2 — Quotable
 

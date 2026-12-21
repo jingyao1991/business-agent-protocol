@@ -240,8 +240,10 @@ Serve `GET <endpoints.capabilities>` returning typed capabilities per
 - Objects are closed (`additionalProperties: false`): additions go in
   `extensions` under a reverse-domain key. For validator compatibility,
   include a harmless example input:
-  `extensions["org.businessagentprotocol.reference"].example_input` with a
-  valid, sandbox-safe input (the validator quotes/books/cancels with it).
+  `example_input` under any reverse-domain extension (your own namespace
+  is fine; the reference examples use
+  `org.businessagentprotocol.reference`) with a valid, sandbox-safe input
+  (the validator and inspector quote with it).
 
 ## Step 4 — Quote → Approve → Execute → Receipt (L2–L4)
 
