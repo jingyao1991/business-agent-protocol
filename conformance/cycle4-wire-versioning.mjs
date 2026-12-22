@@ -32,30 +32,30 @@ for (const name of ["maren-and-oak", "northwind-appointments"]) {
   const api = out["openapi.json"];
   check(`${name}: compiler emits openapi.json (6 bindings)`,
     Object.keys(out).length === 6 && api.openapi === "3.1.0");
-  const core = ["/bap/actions/quote", "/bap/actions/approve", "/bap/actions/execute",
-    "/bap/actions/receipts/{receipt_id}", "/bap/actions/status/{receipt_id}",
-    "/bap/actions/cancel", "/bap/events", "/bap/events/subscriptions",
-    "/bap/events/subscriptions/{subscription_id}/renew", "/bap/grants",
-    "/bap/grants/{grant_id}/revoke", "/bap/grants/{grant_id}/audit"];
+  const core = ["/merchant-agent-protocol/actions/quote", "/merchant-agent-protocol/actions/approve", "/merchant-agent-protocol/actions/execute",
+    "/merchant-agent-protocol/actions/receipts/{receipt_id}", "/merchant-agent-protocol/actions/status/{receipt_id}",
+    "/merchant-agent-protocol/actions/cancel", "/merchant-agent-protocol/events", "/merchant-agent-protocol/events/subscriptions",
+    "/merchant-agent-protocol/events/subscriptions/{subscription_id}/renew", "/merchant-agent-protocol/grants",
+    "/merchant-agent-protocol/grants/{grant_id}/revoke", "/merchant-agent-protocol/grants/{grant_id}/audit"];
   check(`${name}: OpenAPI covers core lifecycle endpoints`,
     core.every((p) => api.paths[p] && Object.keys(api.paths[p]).length >= 1),
     core.filter((p) => !api.paths[p]).join(","));
   check(`${name}: OpenAPI capability operations carry approval semantics + hash`,
     manifest.capabilities.every((cap) => {
-      const op = api.paths[`/bap/capabilities/${cap.capability_id}`]?.post;
-      return op && op["x-bap"].approval_requirement === cap.approval_requirement &&
-        op["x-bap"].binding_quote === cap.commitment.binding_quote &&
-        hashesEqual(op["x-bap"].capability_hash,
-          out["business-agent.json"].capabilities.find((c) => c.capability_id === cap.capability_id).capability_hash) &&
+      const op = api.paths[`/merchant-agent-protocol/capabilities/${cap.capability_id}`]?.post;
+      return op && op["x-merchant-agent-protocol"].approval_requirement === cap.approval_requirement &&
+        op["x-merchant-agent-protocol"].binding_quote === cap.commitment.binding_quote &&
+        hashesEqual(op["x-merchant-agent-protocol"].capability_hash,
+          out["merchant-agent-protocol.json"].capabilities.find((c) => c.capability_id === cap.capability_id).capability_hash) &&
         (cap.approval_requirement === "none" || /NOT an execution/.test(op.description));
     }));
   check(`${name}: OpenAPI error taxonomy + schema refs`,
-    api.info["x-bap-error-taxonomy"].categories.length === 8 &&
+    api.info["x-merchant-agent-protocol-error-taxonomy"].categories.length === 8 &&
     api.components.schemas.Quote.$ref.endsWith("/quote.schema.json") &&
     api.components.schemas.Error.$ref.endsWith("/error.schema.json") &&
-    api.info["x-bap-approval-semantics"].execute_without_approval === false);
+    api.info["x-merchant-agent-protocol-approval-semantics"].execute_without_approval === false);
   check(`${name}: discovery advertises the emitted openapi endpoint`,
-    out["business-agent.json"].endpoints.openapi.endsWith("/bap/openapi.json"));
+    out["merchant-agent-protocol.json"].endpoints.openapi.endsWith("/merchant-agent-protocol/openapi.json"));
 }
 
 // --- Live servers -----------------------------------------------------------
@@ -90,7 +90,7 @@ async function call(base, method, path, body) {
   let json = null; try { json = await res.json(); } catch {}
   return { status: res.status, ok: res.ok, json };
 }
-const ext = (agent) => ({ "org.businessagentprotocol.reference": { agent_signing_key: agent.key } });
+const ext = (agent) => ({ "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agent.key } });
 
 function buildApproval(agent, approver, quote, capabilityId, mutate) {
   const cap = quote.payment.amount_cap;
@@ -107,7 +107,7 @@ function buildApproval(agent, approver, quote, capabilityId, mutate) {
       payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
       purpose: quote.parameters?.payment_plan === "deposit" ? "deposit" : "full_payment",
       valid_until: quote.expires_at, method: "card_wallet", provider: "cycle4-wallet",
-      token_reference: "tok_cycle4_only", amount_cap: cap,
+      token_reference: "tok_test_cycle4_only", amount_cap: cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
     extensions: ext(agent),
@@ -119,8 +119,8 @@ function buildApproval(agent, approver, quote, capabilityId, mutate) {
 async function exercise(label, base, prefix, capabilityId, parameters, grantScope) {
   const agent = makeAgent(`cycle4-${label}`);
   const approver = { type: "user", pseudonymous_id: `user_cycle4_${label}`, platform: "cycle4-harness" };
-  const discovery = (await call(base, "GET", `${prefix}/.well-known/business-agent.json`)).json;
-  const caps = (await call(base, "GET", `${prefix}/bap/capabilities`)).json?.capabilities ?? [];
+  const discovery = (await call(base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`)).json;
+  const caps = (await call(base, "GET", `${prefix}/merchant-agent-protocol/capabilities`)).json?.capabilities ?? [];
   check(`${label}: signed discovery binds capability hashes`,
     Array.isArray(discovery.capabilities) && discovery.capabilities.length === caps.length &&
     discovery.capabilities.every((listed) => {
@@ -139,7 +139,7 @@ async function exercise(label, base, prefix, capabilityId, parameters, grantScop
     const params = parameters.starts_at
       ? { ...parameters, starts_at: new Date(Date.parse(parameters.starts_at) + (seq++) * 86400_000).toISOString() }
       : parameters;
-    return call(base, "POST", `${prefix}/bap/actions/quote`,
+    return call(base, "POST", `${prefix}/merchant-agent-protocol/actions/quote`,
       { capability_id: capabilityId, parameters: params, protocol_version: "0.1", ...extra });
   };
   const quoteRes = await newQuote();
@@ -153,22 +153,22 @@ async function exercise(label, base, prefix, capabilityId, parameters, grantScop
 
   const badVersionQuote = await newQuote({ protocol_version: "9.9" });
   check(`${label}: quote request with unsupported protocol_version refused`,
-    badVersionQuote.json?.code === "bap.validation.unsupported_version", badVersionQuote.json?.code ?? "");
+    badVersionQuote.json?.code === "merchant-agent-protocol.validation.unsupported_version", badVersionQuote.json?.code ?? "");
 
-  const badApproval = await call(base, "POST", `${prefix}/bap/actions/approve`,
+  const badApproval = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`,
     buildApproval(agent, approver, quote, capabilityId, (a) => { a.protocol_version = "9.9"; }));
   check(`${label}: approval with unsupported protocol_version refused, no state change`,
-    badApproval.json?.code === "bap.validation.unsupported_version", badApproval.json?.code ?? "");
+    badApproval.json?.code === "merchant-agent-protocol.validation.unsupported_version", badApproval.json?.code ?? "");
 
   const approval = buildApproval(agent, approver, quote, capabilityId);
-  const approved = await call(base, "POST", `${prefix}/bap/actions/approve`, approval);
+  const approved = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`, approval);
   check(`${label}: approval with protocol_version 0.1 accepted (quote not burned by refusal)`,
     approved.ok, approved.json?.code ?? "");
-  const exec = await call(base, "POST", `${prefix}/bap/actions/execute`,
+  const exec = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`,
     { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `cycle4_${randomUUID()}` });
   check(`${label}: receipt carries protocol_version`,
     exec.ok && exec.json?.protocol_version === "0.1", exec.json?.code ?? "");
-  const status = await call(base, "GET", `${prefix}/bap/actions/status/${exec.json.receipt_id}`);
+  const status = await call(base, "GET", `${prefix}/merchant-agent-protocol/actions/status/${exec.json.receipt_id}`);
   check(`${label}: lifecycle events carry protocol_version`,
     status.ok && (status.json.lifecycle_events ?? []).length > 0 &&
     status.json.lifecycle_events.every((e) => e.protocol_version === "0.1"));
@@ -186,10 +186,10 @@ async function exercise(label, base, prefix, capabilityId, parameters, grantScop
         terms_hash: sha256Hash(terms) },
       nonce: `grantnonce-${randomUUID()}`, extensions: ext(agent) });
   };
-  const badGrant = await call(base, "POST", `${prefix}/bap/grants`, grantBody("9.9"));
+  const badGrant = await call(base, "POST", `${prefix}/merchant-agent-protocol/grants`, grantBody("9.9"));
   check(`${label}: grant with unsupported protocol_version refused`,
-    badGrant.json?.code === "bap.validation.unsupported_version", badGrant.json?.code ?? "");
-  const grant = await call(base, "POST", `${prefix}/bap/grants`, grantBody("0.1"));
+    badGrant.json?.code === "merchant-agent-protocol.validation.unsupported_version", badGrant.json?.code ?? "");
+  const grant = await call(base, "POST", `${prefix}/merchant-agent-protocol/grants`, grantBody("0.1"));
   check(`${label}: issued grant carries protocol_version`,
     grant.ok && grant.json?.grant?.protocol_version === "0.1", grant.json?.code ?? "");
 }

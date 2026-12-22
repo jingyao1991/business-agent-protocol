@@ -403,7 +403,10 @@ function isPublicIp(address) {
   // v4-mapped / NAT64 judged by the embedded IPv4 (mapped-private blocked).
   if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return isPublicIp(embedded);
   if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return isPublicIp(embedded);
-  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0x1) return isPublicIp(embedded);
+  // Local-use NAT64 64:ff9b:1::/48 embeds the IPv4 at bits 48+, not
+  // the tail; judging the tail waves through metadata/loopback
+  // embeddings. Not globally routable: refuse outright.
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0x1) return false;
   if ((g[0] & 0xe000) !== 0x2000) return false; // global unicast 2000::/3 only
   if (g[0] === 0x2001 && (g[1] === 0 || g[1] === 1 || g[1] === 2 || g[1] === 0xdb8 ||
       (g[1] >= 0x10 && g[1] <= 0x2f))) return false; // Teredo/assignments/bench/doc/ORCHID
@@ -508,7 +511,7 @@ function createGuardedCaller({ baseUrl, allowPrivateAddresses = false,
     return addresses;
   }
 
-  function defaultTransport(url, { method, headers, body, addresses }) {
+  function defaultTransport(url, { method, headers, body, addresses, timeoutMs: budgetMs }) {
     const host = normalizeHost(url.hostname);
     const request = url.protocol === "https:" ? httpsRequest : httpRequest;
     return new Promise((resolvePromise, rejectPromise) => {
@@ -552,8 +555,8 @@ function createGuardedCaller({ baseUrl, allowPrivateAddresses = false,
         res.on("error", (err) => settle(rejectPromise, err));
       });
       const deadline = setTimeout(() => {
-        req.destroy(new SsrfGuardError("fetch_timeout", `call timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        req.destroy(new SsrfGuardError("fetch_timeout", `call timed out after ${budgetMs}ms`));
+      }, budgetMs);
       deadline.unref?.();
       req.on("error", (err) => settle(rejectPromise, err));
       req.end(body);
@@ -581,10 +584,14 @@ function createGuardedCaller({ baseUrl, allowPrivateAddresses = false,
   async function call(method, path, body) {
     try {
       const { url, host } = parseTarget(String(baseUrl).replace(/\/$/, "") + path);
+      // One overall deadline across DNS + transport.
+      const startedAt = Date.now();
       const addresses = await resolveValidated(host);
+      const remainingMs = timeoutMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) guardReject("fetch_timeout", `call timed out after ${timeoutMs}ms`);
       const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
       const response = await (transport ?? defaultTransport)(url, {
-        method, addresses, timeoutMs, maxBytes, body: payload,
+        method, addresses, timeoutMs: remainingMs, maxBytes, body: payload,
         headers: {
           "content-type": "application/json",
           "user-agent": "merchant-agent-protocol-validator/0.1",

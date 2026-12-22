@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Business Agent Protocol fault-injection harness.
+// Merchant Agent Protocol fault-injection harness.
 // Zero dependencies: Node.js builtins only.
 //
 // adversarial.mjs asks "can an attacker break it?"; this asks "does it
@@ -34,8 +34,8 @@
 //     state is in-memory — old quote/approval/receipt unknown after
 //     restart (taxonomy 404, never 5xx, never phantom/double order),
 //     inventory resets, committed order lost (documented gap); signing
-//     keys survive with BAP_KEY_FILE (docs/KEY-CUSTODY.md). With
-//     BAP_STATE_FILE + BAP_KEY_FILE, restart mid-flow and after commit
+//     keys survive with MERCHANT_AGENT_PROTOCOL_KEY_FILE (docs/KEY-CUSTODY.md). With
+//     MERCHANT_AGENT_PROTOCOL_STATE_FILE + MERCHANT_AGENT_PROTOCOL_KEY_FILE, restart mid-flow and after commit
 //     must survive fully. Reference persistence: persistence-test.mjs.
 //
 // Usage: node faults.mjs [--json]   (spawns seller + gateway + short-TTL
@@ -115,7 +115,7 @@ const paymentPurpose = (quote) =>
   quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance"
     ? "deposit" : "full_payment";
 
-// --- generic BAP client for seller-shaped endpoints -------------------------
+// --- generic Merchant Agent Protocol client for seller-shaped endpoints -------------------------
 class Client {
   constructor(base) { this.base = base.replace(/\/$/, ""); this.businessKey = ""; }
   async call(method, path, body) {
@@ -129,14 +129,14 @@ class Client {
     return { status: res.status, ok: res.ok, json };
   }
   async discover() {
-    const r = await this.call("GET", "/.well-known/business-agent.json");
+    const r = await this.call("GET", "/.well-known/merchant-agent-protocol.json");
     const key = (r.json?.signing_keys ?? []).find((k) => k.status === "active") ?? r.json?.signing_keys?.[0];
     this.businessKey = key?.public_key ?? "";
     this.discovery = r.json;
     return r;
   }
   quote(items, extra = {}) {
-    return this.call("POST", "/bap/actions/quote",
+    return this.call("POST", "/merchant-agent-protocol/actions/quote",
       { capability_id: "product.order", parameters: { items, ...extra } });
   }
   buildApproval(quote, mutate) {
@@ -160,13 +160,13 @@ class Client {
         payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
         purpose: paymentPurpose(quote), valid_until: quote.expires_at,
         method: "card_wallet", provider: "faults-harness",
-        token_reference: "tok_faults_test_only",
+        token_reference: "tok_test_faults_only",
         amount_cap: clone(quote.payment.amount_cap),
         commitment_hash: clone(quote.commitment_hash),
         status: "authorized",
       },
       extensions: {
-        "org.businessagentprotocol.reference": {
+        "io.github.jingyao1991.merchant-agent-protocol.reference": {
           agent_signing_key: { key_id: agent.key_id, algorithm: "Ed25519", public_key: agent.public_key, status: "active" },
         },
       },
@@ -175,9 +175,9 @@ class Client {
     approverByApproval.set(approval.approval_id, approval.approver);
     return agent.signDoc(approval);
   }
-  approve(approval) { return this.call("POST", "/bap/actions/approve", approval); }
+  approve(approval) { return this.call("POST", "/merchant-agent-protocol/actions/approve", approval); }
   async execute(quote, approval, key = `fault_${randomUUID()}`) {
-    const r = await this.call("POST", "/bap/actions/execute",
+    const r = await this.call("POST", "/merchant-agent-protocol/actions/execute",
       { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: key });
     if (r.ok && r.json?.receipt_id) {
       approverByReceipt.set(r.json.receipt_id,
@@ -188,11 +188,11 @@ class Client {
   cancel(receiptId, key = `fault_cancel_${randomUUID()}`) {
     const approver = approverByReceipt.get(receiptId);
     if (!approver) throw new Error(`no approver stored for receipt ${receiptId}; cannot sign cancel ownership proof`);
-    return this.call("POST", "/bap/actions/cancel", agent.signDoc({
+    return this.call("POST", "/merchant-agent-protocol/actions/cancel", agent.signDoc({
       receipt_id: receiptId, idempotency_key: key, action: "cancel",
       requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
       nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(),
-      extensions: { "org.businessagentprotocol.reference": {
+      extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": {
         agent_signing_key: { key_id: agent.key_id, algorithm: "Ed25519", public_key: agent.public_key, status: "active" },
       } },
     }));
@@ -215,7 +215,7 @@ class Client {
   }
 }
 const isTaxonomy = (r) =>
-  r.json && typeof r.json.code === "string" && r.json.code.startsWith("bap.") &&
+  r.json && typeof r.json.code === "string" && r.json.code.startsWith("merchant-agent-protocol.") &&
   typeof r.json.category === "string" && typeof r.json.retryable === "boolean";
 const expectReject = (name, r, category) =>
   check(name, !r.ok && r.status >= 400 && r.status < 500 && isTaxonomy(r) &&
@@ -318,7 +318,7 @@ async function main() {
     const approval = viaProxy.buildApproval(q);
     check("dropped execute: approval recorded", (await viaProxy.approve(approval)).ok);
     const key = `fault_${randomUUID()}`;
-    proxy.dropNext("/bap/actions/execute");
+    proxy.dropNext("/merchant-agent-protocol/actions/execute");
     let dropped = false;
     try { await viaProxy.execute(q, approval, key); } catch { dropped = true; }
     check("dropped execute: client sees network failure (outcome unknown)", dropped);
@@ -339,7 +339,7 @@ async function main() {
     expectReject("dropped execute: retry with a NEW key is consent-rejected, not a second order",
       await viaProxy.execute(q, approval), "consent");
     // Dropped cancel response: retry converges, restock exactly once.
-    proxy.dropNext("/bap/actions/cancel");
+    proxy.dropNext("/merchant-agent-protocol/actions/cancel");
     let cancelDropped = false;
     try { await viaProxy.cancel(retry.json.receipt_id); } catch { cancelDropped = true; }
     check("dropped cancel: client sees network failure", cancelDropped);
@@ -359,7 +359,7 @@ async function main() {
   {
     const q = (await viaProxy.quote([{ sku: "oak-trivet", quantity: 1 }])).json;
     const approval = viaProxy.buildApproval(q);
-    proxy.dropNext("/bap/actions/approve");
+    proxy.dropNext("/merchant-agent-protocol/actions/approve");
     let dropped = false;
     try { await viaProxy.approve(approval); } catch { dropped = true; }
     check("dropped approve: client sees network failure", dropped);
@@ -505,7 +505,7 @@ async function main() {
 
   // ---- quote expiry releases hold (short-TTL seller) ---------------------------
   {
-    const shortSeller = await spawnServer(sellerScript, { BAP_QUOTE_TTL_MS: "1500" });
+    const shortSeller = await spawnServer(sellerScript, { MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS: "1500" });
     const c = new Client(shortSeller.base);
     await c.discover();
     const q = (await c.quote([{ sku: "studio-teapot", quantity: 1 }])).json;
@@ -545,7 +545,7 @@ async function main() {
       };
       if (!payload || !verifyDoc(payload, receiverState.brandKey)) return reject(401, "bad_signature");
       if (payload.brand_domain !== receiverState.brandDomain ||
-          req.headers["x-bap-brand"] !== receiverState.brandDomain) return reject(401, "brand_mismatch");
+          req.headers["x-merchant-agent-protocol-brand"] !== receiverState.brandDomain) return reject(401, "brand_mismatch");
       if (Math.abs(now - Date.parse(payload.occurred_at)) > 5 * 60_000) return reject(400, "stale");
       if (receiverState.seen.has(payload.event_id)) return reject(200, "duplicate");
       receiverState.seen.add(payload.event_id);
@@ -583,7 +583,7 @@ async function main() {
     const deliver = async (payload, { now = null, brand = domain } = {}) => {
       const res = await fetch(`${receiverBase}/webhook${now ? `?now=${now}` : ""}`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-bap-event": payload?.type ?? "order.created", "x-bap-brand": brand },
+        headers: { "content-type": "application/json", "x-merchant-agent-protocol-event": payload?.type ?? "order.created", "x-merchant-agent-protocol-brand": brand },
         body: JSON.stringify(payload),
       });
       let json = null;
@@ -661,7 +661,7 @@ async function main() {
   // Server restart mid-flow (no persistence yet — documented gap)
   // =========================================================================
   {
-    notes.push("restart: without BAP_STATE_FILE seller state is in-memory and lost on restart (integrity boundary asserted, not survival); with BAP_STATE_FILE+BAP_KEY_FILE survival is asserted. Reference persistence: conformance/persistence-test.mjs.");
+    notes.push("restart: without MERCHANT_AGENT_PROTOCOL_STATE_FILE seller state is in-memory and lost on restart (integrity boundary asserted, not survival); with MERCHANT_AGENT_PROTOCOL_STATE_FILE+MERCHANT_AGENT_PROTOCOL_KEY_FILE survival is asserted. Reference persistence: conformance/persistence-test.mjs.");
     const port = await freePort();
     let inst = await spawnServer(sellerScript, {}, port);
     let c = new Client(inst.base);
@@ -687,7 +687,7 @@ async function main() {
     inst = await spawnServer(sellerScript, {}, port);
     c = new Client(inst.base);
     await c.discover();
-    const statusAfter = await c.call("GET", `/bap/actions/status/${receipt.receipt_id}`);
+    const statusAfter = await c.call("GET", `/merchant-agent-protocol/actions/status/${receipt.receipt_id}`);
     expectReject("restart (gap): committed receipt unknown after restart (order lost, not duplicated)",
       statusAfter, "validation");
     expectReject("restart: retrying execute with original idempotency key creates no second order",
@@ -700,38 +700,38 @@ async function main() {
     const again = await c.buy([{ sku: "oak-trivet", quantity: 1 }]);
     check("restart: fresh order succeeds in new process", Boolean(again.receipt?.receipt_id));
 
-    // With BAP_KEY_FILE the signing identity survives restart (state does not).
-    const keyDir = mkdtempSync(join(tmpdir(), "bap-faults-keys-"));
+    // With MERCHANT_AGENT_PROTOCOL_KEY_FILE the signing identity survives restart (state does not).
+    const keyDir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-faults-keys-"));
     try {
       const keyFile = join(keyDir, "seller-keys.json");
-      let kin = await spawnServer(sellerScript, { BAP_KEY_FILE: keyFile });
+      let kin = await spawnServer(sellerScript, { MERCHANT_AGENT_PROTOCOL_KEY_FILE: keyFile });
       let kc = new Client(kin.base);
       await kc.discover();
       const persistedKey = kc.businessKey;
       const kOrder = await kc.buy([{ sku: "speckled-mug", quantity: 1 }]);
       await killAndWait(kin.child);
-      kin = await spawnServer(sellerScript, { BAP_KEY_FILE: keyFile });
+      kin = await spawnServer(sellerScript, { MERCHANT_AGENT_PROTOCOL_KEY_FILE: keyFile });
       kc = new Client(kin.base);
       await kc.discover();
-      check("restart: discovery signing key survives restart with BAP_KEY_FILE",
+      check("restart: discovery signing key survives restart with MERCHANT_AGENT_PROTOCOL_KEY_FILE",
         kc.businessKey === persistedKey && verifyDoc(kc.discovery, kc.businessKey));
       check("restart: pre-restart receipt still verifies against the persisted key",
         verifyDoc(kOrder.receipt, kc.businessKey));
-      const kStatus = await kc.call("GET", `/bap/actions/status/${kOrder.receipt.receipt_id}`);
+      const kStatus = await kc.call("GET", `/merchant-agent-protocol/actions/status/${kOrder.receipt.receipt_id}`);
       expectReject("restart (gap): order state still lost with persisted keys (key persistence != state persistence)",
         kStatus, "validation");
     } finally {
       rmSync(keyDir, { recursive: true, force: true });
     }
 
-    // With BAP_STATE_FILE + BAP_KEY_FILE, restart mid-flow and after a
+    // With MERCHANT_AGENT_PROTOCOL_STATE_FILE + MERCHANT_AGENT_PROTOCOL_KEY_FILE, restart mid-flow and after a
     // committed order must SURVIVE: same key, quote/approval executable,
     // receipt retrievable, idempotent retry returns the original.
-    const stateDir = mkdtempSync(join(tmpdir(), "bap-faults-state-"));
+    const stateDir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-faults-state-"));
     try {
       const env = {
-        BAP_STATE_FILE: join(stateDir, "state.jsonl"),
-        BAP_KEY_FILE: join(stateDir, "keys.json"),
+        MERCHANT_AGENT_PROTOCOL_STATE_FILE: join(stateDir, "state.jsonl"),
+        MERCHANT_AGENT_PROTOCOL_KEY_FILE: join(stateDir, "keys.json"),
       };
       let sin = await spawnServer(sellerScript, env);
       let sc = new Client(sin.base);
@@ -753,7 +753,7 @@ async function main() {
       sin = await spawnServer(sellerScript, env);
       sc = new Client(sin.base);
       await sc.discover();
-      const sStatus = await sc.call("GET", `/bap/actions/status/${sExec.json?.receipt_id}`);
+      const sStatus = await sc.call("GET", `/merchant-agent-protocol/actions/status/${sExec.json?.receipt_id}`);
       check("restart+persistence: committed receipt/status survives second restart",
         sStatus.ok && sStatus.json?.status === "completed");
       const sRetry = await sc.execute(sq, sApproval, sKey);
@@ -782,7 +782,7 @@ main()
     if (asJson) {
       console.log(JSON.stringify({ passed, failed, notes, results }, null, 2));
     } else {
-      console.log("\nBusiness Agent Protocol fault-injection harness\n");
+      console.log("\nMerchant Agent Protocol fault-injection harness\n");
       for (const r of results) {
         console.log(`  ${r.pass ? "PASS" : "FAIL"}  ${r.name}${r.detail ? `  (${r.detail})` : ""}`);
       }
