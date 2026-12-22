@@ -11,8 +11,8 @@
 // headers + subscription secret, type/subject filtering, no backfill,
 // retry-then-deliver, dead-letter, expiry + renewal (re-challenge),
 // unsubscribe, management-token auth, and persistence across SIGKILL
-// restart (subscription + token + delivery resume from BAP_STATE_FILE).
-// Retry schedule compressed via BAP_EVENT_DELIVERY_RETRY_DELAYS_MS.
+// restart (subscription + token + delivery resume from MERCHANT_AGENT_PROTOCOL_STATE_FILE).
+// Retry schedule compressed via MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_RETRY_DELAYS_MS.
 //
 // Usage: node event-subscriptions.mjs   (exit 0 = green; CI runs this)
 import { spawn } from "node:child_process";
@@ -76,7 +76,7 @@ const receiptAction = (identity, action, receiptId, key, extra = {}) => signWith
   receipt_id: receiptId, idempotency_key: key, action,
   requester: { type: "user", pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
   nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
-  extensions: { "org.businessagentprotocol.reference": { agent_signing_key: identity.agentKey } },
+  extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: identity.agentKey } },
 });
 function makeApproval(identity, quote, capabilityId) {
   return signWith(identity, {
@@ -100,7 +100,7 @@ function makeApproval(identity, quote, capabilityId) {
       token_reference: "tok_test_only", amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: identity.agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: identity.agentKey } },
   });
 }
 function makeSubscription(identity, fields) {
@@ -108,7 +108,7 @@ function makeSubscription(identity, fields) {
     scopes: ["events.read"], event_types: ["cancellation.*"],
     subscriber: { pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
     nonce: `subnonce-${randomUUID()}`,
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: identity.agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: identity.agentKey } },
     ...fields,
   });
 }
@@ -160,12 +160,12 @@ function spawnServer(label, script, env) {
   const child = spawn(process.execPath, [script], {
     env: {
       ...process.env, PORT: "0",
-      BAP_EVENT_DELIVERY_RETRY_DELAYS_MS: "40,80",
-      BAP_EVENT_CHALLENGE_TIMEOUT_MS: "2000",
+      MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_RETRY_DELAYS_MS: "40,80",
+      MERCHANT_AGENT_PROTOCOL_EVENT_CHALLENGE_TIMEOUT_MS: "2000",
       // Local receiver fixtures are loopback: explicit dev opt-in
       // (cycle-4 SSRF guard refuses loopback callbacks by default).
-      BAP_ALLOW_LOOPBACK_CALLBACKS: "1",
-      BAP_EVENT_DELIVERY_TIMEOUT_MS: "2000",
+      MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS: "1",
+      MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_TIMEOUT_MS: "2000",
       ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -184,7 +184,7 @@ function spawnServer(label, script, env) {
   return { child, ready };
 }
 
-const tmp = mkdtempSync(join(tmpdir(), "bap-event-subs-"));
+const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-event-subs-"));
 const children = [];
 const receivers = [];
 let slotDay = 1;
@@ -197,7 +197,7 @@ async function runSuite(cfg) {
   const recvBase = await new Promise((r) =>
     receiver.server.listen(0, "127.0.0.1", () => r(`http://127.0.0.1:${receiver.server.address().port}`)));
   const stateFile = join(tmp, `${label}.jsonl`);
-  let srv = spawnServer(label, cfg.script, { BAP_STATE_FILE: stateFile, ...cfg.env });
+  let srv = spawnServer(label, cfg.script, { MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile, ...cfg.env });
   children.push(srv.child);
   let base = await srv.ready;
   const prefix = cfg.prefix ?? "";
@@ -213,19 +213,19 @@ async function runSuite(cfg) {
   }
   const bearer = (token) => ({ authorization: `Bearer ${token}` });
   if (cfg.onboard) await cfg.onboard(base);
-  const discovery = (await call("GET", "/.well-known/business-agent.json")).json;
+  const discovery = (await call("GET", "/.well-known/merchant-agent-protocol.json")).json;
   check(label, "discovery advertises events endpoint",
     typeof discovery?.endpoints?.webhooks === "string" &&
-    discovery.endpoints.webhooks.endsWith("/bap/events/subscriptions"),
+    discovery.endpoints.webhooks.endsWith("/merchant-agent-protocol/events/subscriptions"),
     discovery?.endpoints?.webhooks);
 
   async function buy() {
-    const quote = (await call("POST", "/bap/actions/quote", cfg.quoteBody())).json;
+    const quote = (await call("POST", "/merchant-agent-protocol/actions/quote", cfg.quoteBody())).json;
     if (!quote?.quote_id) throw new Error(`${label} quote failed: ${JSON.stringify(quote)}`);
     const approval = makeApproval(alice, quote, cfg.capabilityId);
-    const ap = await call("POST", "/bap/actions/approve", approval);
+    const ap = await call("POST", "/merchant-agent-protocol/actions/approve", approval);
     if (!ap.ok) throw new Error(`${label} approve failed: ${JSON.stringify(ap.json)}`);
-    const exec = await call("POST", "/bap/actions/execute", {
+    const exec = await call("POST", "/merchant-agent-protocol/actions/execute", {
       quote_id: quote.quote_id, approval_id: approval.approval_id,
       idempotency_key: `exec_${randomUUID()}`,
     });
@@ -233,53 +233,53 @@ async function runSuite(cfg) {
     return exec.json;
   }
   const cancel = async (receiptId) => {
-    const r = await call("POST", "/bap/actions/cancel",
+    const r = await call("POST", "/merchant-agent-protocol/actions/cancel",
       receiptAction(alice, "cancel", receiptId, `cancel_${randomUUID()}`));
     if (!r.ok) throw new Error(`${label} cancel failed: ${JSON.stringify(r.json)}`);
     return r.json;
   };
   const subscribe = (identity, fields) =>
-    call("POST", "/bap/events/subscriptions", makeSubscription(identity, fields));
+    call("POST", "/merchant-agent-protocol/events/subscriptions", makeSubscription(identity, fields));
 
   const receipt1 = await buy();
 
   // --- negative: scope / event-type / signature / subject -------------------
   let r = await subscribe(alice, { endpoint: `${recvBase}/good`, scopes: ["receipts.read"] });
   check(label, "missing events.read scope rejected (wrong scope)",
-    r.status === 403 && r.json?.code === "bap.policy.subscription_scope_exceeded", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.subscription_scope_exceeded", JSON.stringify(r.json));
   r = await subscribe(alice, { endpoint: `${recvBase}/good`, scopes: ["events.read", "payments.write"] });
   check(label, "extra scope rejected (wrong scope)",
-    r.status === 403 && r.json?.code === "bap.policy.subscription_scope_exceeded");
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.subscription_scope_exceeded");
   r = await subscribe(alice, { endpoint: `${recvBase}/good`, event_types: ["travel.*"] });
   check(label, "ungranted event namespace rejected (wrong scope)",
-    r.status === 403 && r.json?.code === "bap.policy.subscription_scope_exceeded");
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.subscription_scope_exceeded");
   const forged = makeSubscription(alice, { endpoint: `${recvBase}/good` });
   forged.endpoint = `${recvBase}/wrong`; // tamper after signing
-  r = await call("POST", "/bap/events/subscriptions", forged);
+  r = await call("POST", "/merchant-agent-protocol/events/subscriptions", forged);
   check(label, "forged/tampered registration signature rejected",
-    r.status === 403 && r.json?.code === "bap.consent.invalid_subscription_signature", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.consent.invalid_subscription_signature", JSON.stringify(r.json));
   r = await subscribe(bob, {
     endpoint: `${recvBase}/good`, subject_filter: { receipt_ids: [receipt1.receipt_id] },
   });
   check(label, "other user's receipt subject rejected",
-    r.status === 403 && r.json?.code === "bap.policy.subject_not_in_scope");
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.subject_not_in_scope");
   const aliceOtherKey = makeIdentity(alice.pseudonymous_id);
   r = await subscribe(aliceOtherKey, {
     endpoint: `${recvBase}/good`, subject_filter: { receipt_ids: [receipt1.receipt_id] },
   });
   check(label, "right pseudonymous id but wrong agent key rejected",
-    r.status === 403 && r.json?.code === "bap.policy.subject_not_in_scope");
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.subject_not_in_scope");
   r = await subscribe(alice, { endpoint: "http://example.com/events" });
   check(label, "non-HTTPS non-loopback endpoint rejected",
-    r.status === 400 && r.json?.code === "bap.validation.invalid_endpoint");
+    r.status === 400 && r.json?.code === "merchant-agent-protocol.validation.invalid_endpoint");
   r = await subscribe(alice, { endpoint: "https://127.0.0.1:9/events" });
   check(label, "private-IP endpoint rejected (SSRF guard)",
-    r.status === 400 && r.json?.code === "bap.validation.invalid_endpoint");
+    r.status === 400 && r.json?.code === "merchant-agent-protocol.validation.invalid_endpoint");
 
   // --- challenge: wrong echo never activates --------------------------------
   r = await subscribe(alice, { endpoint: `${recvBase}/wrong` });
   check(label, "wrong challenge echo rejected, not activated",
-    r.status === 422 && r.json?.code === "bap.policy.subscription_challenge_failed", JSON.stringify(r.json));
+    r.status === 422 && r.json?.code === "merchant-agent-protocol.policy.subscription_challenge_failed", JSON.stringify(r.json));
   check(label, "challenge was signed by the business",
     challengesAt(receiver.hits, "/wrong").length === 1 &&
     verifyBusinessSig(challengesAt(receiver.hits, "/wrong")[0].body, discovery));
@@ -298,10 +298,10 @@ async function runSuite(cfg) {
   const mainToken = main.json.management_token;
   const challengeHit = challengesAt(receiver.hits, "/good").at(-1);
   check(label, "challenge headers + secret + signature",
-    challengeHit.headers["bap-event-type"] === "business.subscription_challenge" &&
-    challengeHit.headers["bap-subscription-id"] === mainId &&
-    challengeHit.headers["bap-subscription-secret"] === secret &&
-    challengeHit.headers["bap-signature"] === challengeHit.body.signature.value &&
+    challengeHit.headers["merchant-agent-protocol-event-type"] === "business.subscription_challenge" &&
+    challengeHit.headers["merchant-agent-protocol-subscription-id"] === mainId &&
+    challengeHit.headers["merchant-agent-protocol-subscription-secret"] === secret &&
+    challengeHit.headers["merchant-agent-protocol-signature"] === challengeHit.body.signature.value &&
     verifyBusinessSig(challengeHit.body, discovery));
 
   const flaky = await subscribe(alice, { endpoint: `${recvBase}/flaky` });
@@ -315,7 +315,7 @@ async function runSuite(cfg) {
     flaky.status === 201 && dead.status === 201 && filtered.status === 201);
 
   // --- list / renew auth -------------------------------------------------------
-  const listPath = `/bap/events/subscriptions?subscriber_id=${alice.pseudonymous_id}&platform=${alice.platform}`;
+  const listPath = `/merchant-agent-protocol/events/subscriptions?subscriber_id=${alice.pseudonymous_id}&platform=${alice.platform}`;
   r = await call("GET", listPath, undefined, bearer(mainToken));
   check(label, "list returns subscriber's subscriptions without secrets",
     r.ok && r.json.subscriptions.some((s) => s.subscription_id === mainId) &&
@@ -323,9 +323,9 @@ async function runSuite(cfg) {
   r = await call("GET", listPath, undefined, bearer("wrong-token-wrong-token-wrong"));
   check(label, "list with wrong management token rejected", r.status === 403);
   const newExpiry = new Date(Date.now() + 10 * 86400_000).toISOString();
-  r = await call("POST", `/bap/events/subscriptions/${mainId}/renew`, { expires_at: newExpiry }, bearer(mainToken));
+  r = await call("POST", `/merchant-agent-protocol/events/subscriptions/${mainId}/renew`, { expires_at: newExpiry }, bearer(mainToken));
   check(label, "renew extends expiry", r.ok && r.json.expires_at === newExpiry, JSON.stringify(r.json));
-  r = await call("POST", `/bap/events/subscriptions/${mainId}/renew`,
+  r = await call("POST", `/merchant-agent-protocol/events/subscriptions/${mainId}/renew`,
     { expires_at: new Date(Date.now() + 200 * 86400_000).toISOString() }, bearer(mainToken));
   check(label, "renew beyond 90 days rejected", r.status === 400);
 
@@ -341,8 +341,8 @@ async function runSuite(cfg) {
   check(label, "cancellation event delivered signed with headers + secret",
     delivered.body.event_type === "cancellation.completed" &&
     delivered.body.subject.receipt_id === receipt1.receipt_id &&
-    delivered.headers["bap-event-id"] === delivered.body.event_id &&
-    delivered.headers["bap-subscription-secret"] === secret &&
+    delivered.headers["merchant-agent-protocol-event-id"] === delivered.body.event_id &&
+    delivered.headers["merchant-agent-protocol-subscription-secret"] === secret &&
     verifyBusinessSig(delivered.body, discovery));
   check(label, "no backfill of pre-activation events, type filter honoured",
     eventsAt(receiver.hits, "/good").every((h) => h.body.event_type === "cancellation.completed"));
@@ -360,7 +360,7 @@ async function runSuite(cfg) {
 
   // --- renewal of expired re-challenges; subject filter -------------------------
   const challengesBefore = challengesAt(receiver.hits, "/filtered").length;
-  r = await call("POST", `/bap/events/subscriptions/${filtered.json.subscription_id}/renew`,
+  r = await call("POST", `/merchant-agent-protocol/events/subscriptions/${filtered.json.subscription_id}/renew`,
     { expires_at: new Date(Date.now() + 86400_000).toISOString() }, bearer(filtered.json.management_token));
   check(label, "renewing expired subscription re-challenges and reactivates",
     r.ok && r.json.status === "active" &&
@@ -374,16 +374,16 @@ async function runSuite(cfg) {
 
   // --- unsubscribe + persistence across restart ----------------------------------
   for (const sub of [filtered, flaky, dead]) {
-    const d = await call("DELETE", `/bap/events/subscriptions/${sub.json.subscription_id}`,
+    const d = await call("DELETE", `/merchant-agent-protocol/events/subscriptions/${sub.json.subscription_id}`,
       undefined, bearer(sub.json.management_token));
     if (!d.ok) throw new Error(`${label} delete failed: ${JSON.stringify(d.json)}`);
   }
-  r = await call("DELETE", `/bap/events/subscriptions/${mainId}`, undefined, bearer("wrong-token-wrong-token"));
+  r = await call("DELETE", `/merchant-agent-protocol/events/subscriptions/${mainId}`, undefined, bearer("wrong-token-wrong-token"));
   check(label, "delete with wrong token rejected", r.status === 403);
 
   srv.child.kill("SIGKILL");
   await sleep(200);
-  srv = spawnServer(label, cfg.script, { BAP_STATE_FILE: stateFile, ...cfg.env });
+  srv = spawnServer(label, cfg.script, { MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile, ...cfg.env });
   children.push(srv.child);
   base = await srv.ready;
   r = await call("GET", listPath, undefined, bearer(mainToken));
@@ -395,7 +395,7 @@ async function runSuite(cfg) {
   await waitFor(() => eventsAt(receiver.hits, "/good").length >= 3, `${label} post-restart delivery`);
   check(label, "delivery resumes after restart", true);
 
-  r = await call("DELETE", `/bap/events/subscriptions/${mainId}`, undefined, bearer(mainToken));
+  r = await call("DELETE", `/merchant-agent-protocol/events/subscriptions/${mainId}`, undefined, bearer(mainToken));
   check(label, "unsubscribe succeeds", r.ok && r.json.status === "deleted");
   const receipt4 = await buy();
   await cancel(receipt4.receipt_id);

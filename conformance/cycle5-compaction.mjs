@@ -6,7 +6,7 @@
 //   execute x2 -> cancel one (webhook/subscription delivery) -> many
 //   subscription renewals (redundant upsert records bloat the log)
 //   -> SIGKILL, plant a stale compaction tmp file, restart with
-//      BAP_STATE_COMPACT_BYTES=1 (startup compaction)
+//      MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES=1 (startup compaction)
 //   -> file shrinks, exactly one snapshot record, 0600, tmp cleaned,
 //      signing key unchanged
 //   -> receipt + idempotent replay + approval replay rejected +
@@ -60,7 +60,7 @@ const alice = {
     public_key: publicKey.export({ format: "jwk" }).x, status: "active",
   },
 };
-const ext = { "org.businessagentprotocol.reference": { agent_signing_key: alice.agentKey } };
+const ext = { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: alice.agentKey } };
 const signDoc = (unsigned) => ({
   ...unsigned,
   signature: {
@@ -172,11 +172,11 @@ const children = [];
 function startServer(script, stateFile, extraEnv = {}) {
   const proc = spawn(process.execPath, [join(root, script)], {
     env: {
-      ...process.env, PORT: "0", BAP_STATE_FILE: stateFile,
-      BAP_ALLOW_LOOPBACK_CALLBACKS: "1",
-      BAP_EVENT_DELIVERY_RETRY_DELAYS_MS: "60000,60000",
-      BAP_EVENT_CHALLENGE_TIMEOUT_MS: "2000",
-      BAP_EVENT_DELIVERY_TIMEOUT_MS: "2000",
+      ...process.env, PORT: "0", MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile,
+      MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS: "1",
+      MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_RETRY_DELAYS_MS: "60000,60000",
+      MERCHANT_AGENT_PROTOCOL_EVENT_CHALLENGE_TIMEOUT_MS: "2000",
+      MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_TIMEOUT_MS: "2000",
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -231,14 +231,14 @@ const stateLines = (file) =>
   readFileSync(file, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
 const snapshotRecords = (file) => stateLines(file).filter((r) => r.type === "snapshot");
 
-const NO_COMPACT = { BAP_STATE_COMPACT_BYTES: "0", BAP_STATE_COMPACT_RECORDS: "0" };
-const FORCE_COMPACT = { BAP_STATE_COMPACT_BYTES: "1", BAP_STATE_COMPACT_RECORDS: "0" };
+const NO_COMPACT = { MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES: "0", MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_RECORDS: "0" };
+const FORCE_COMPACT = { MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES: "1", MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_RECORDS: "0" };
 let slotDay = 1;
 
 async function scenario(cfg) {
   const label = cfg.name;
   console.log(`\n== ${label} ==`);
-  const dir = mkdtempSync(join(tmpdir(), "bap-compaction-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-compaction-"));
   const stateFile = join(dir, "state.jsonl");
   const receiver = makeReceiver();
   const recvBase = await new Promise((r) =>
@@ -250,12 +250,12 @@ async function scenario(cfg) {
     let base = await srv.base;
     const prefix = cfg.prefix ? await cfg.prefix(base, recvBase) : "";
     const api = (method, path, body, headers) => call(base, method, prefix + path, body, headers);
-    const discovery = (await api("GET", "/.well-known/business-agent.json")).json;
+    const discovery = (await api("GET", "/.well-known/merchant-agent-protocol.json")).json;
     currentBusiness = { domain: discovery.business.domain, legal_name: discovery.business.legal_name };
     const keyBefore = discovery.signing_keys[0].public_key;
 
     const quote = async () => {
-      const q = await api("POST", "/bap/actions/quote", cfg.quoteBody());
+      const q = await api("POST", "/merchant-agent-protocol/actions/quote", cfg.quoteBody());
       if (!q.ok) throw new Error(`[${label}] quote failed: ${q.text}`);
       return q.json;
     };
@@ -267,13 +267,13 @@ async function scenario(cfg) {
       dataFields: (q0.data_required ?? []).map((d) => d.field),
       spendingCap: { amount_minor: price * 10, currency: q0.price.currency },
     });
-    const grantRes = await api("POST", "/bap/grants", grantReq);
+    const grantRes = await api("POST", "/merchant-agent-protocol/grants", grantReq);
     check(label, "grant issued", grantRes.status === 201 && grantRes.json?.grant?.grant_id,
       grantRes.text.slice(0, 200));
     const grantId = grantRes.json.grant.grant_id;
     const grantToken = grantRes.json.management_token;
 
-    const subRes = await api("POST", "/bap/events/subscriptions", signDoc({
+    const subRes = await api("POST", "/merchant-agent-protocol/events/subscriptions", signDoc({
       endpoint: `${recvBase}/good`,
       scopes: ["events.read"], event_types: ["cancellation.*"],
       subscriber: { pseudonymous_id: alice.pseudonymous_id, platform: alice.platform },
@@ -287,19 +287,19 @@ async function scenario(cfg) {
     const executeFresh = async (grantBound) => {
       const q = await quote();
       const approval = makeApproval(q, cfg.capabilityId, grantBound ? grantId : null);
-      const approved = await api("POST", "/bap/actions/approve", approval);
+      const approved = await api("POST", "/merchant-agent-protocol/actions/approve", approval);
       if (!approved.ok) throw new Error(`[${label}] approve failed: ${approved.text}`);
       const execBody = {
         quote_id: q.quote_id, approval_id: approval.approval_id,
         idempotency_key: `compact-${randomUUID()}`,
       };
-      const exec = await api("POST", "/bap/actions/execute", execBody);
+      const exec = await api("POST", "/merchant-agent-protocol/actions/execute", execBody);
       if (!exec.ok) throw new Error(`[${label}] execute failed: ${exec.text}`);
       return { quote: q, approval, execBody, receipt: exec.json };
     };
     const first = await executeFresh(true);
     const second = await executeFresh(true);
-    const cancel = await api("POST", "/bap/actions/cancel",
+    const cancel = await api("POST", "/merchant-agent-protocol/actions/cancel",
       receiptAction("cancel", second.receipt.receipt_id, `compact-cancel-${randomUUID()}`));
     check(label, "cancel succeeds", cancel.ok && cancel.json.status === "cancelled",
       cancel.text.slice(0, 200));
@@ -310,13 +310,13 @@ async function scenario(cfg) {
 
     // Redundant upserts: renewals append a full subscription snapshot each.
     for (let i = 0; i < 40; i++) {
-      const renewed = await api("POST", `/bap/events/subscriptions/${subId}/renew`,
+      const renewed = await api("POST", `/merchant-agent-protocol/events/subscriptions/${subId}/renew`,
         { expires_at: new Date(Date.now() + 31 * 86400_000 + i * 12 * 3600_000).toISOString() },
         bearer(subToken));
       if (!renewed.ok) throw new Error(`[${label}] renew ${i} failed: ${renewed.text}`);
     }
-    const status1 = await api("GET", `/bap/actions/status/${first.receipt.receipt_id}`);
-    const status2 = await api("GET", `/bap/actions/status/${second.receipt.receipt_id}`);
+    const status1 = await api("GET", `/merchant-agent-protocol/actions/status/${first.receipt.receipt_id}`);
+    const status2 = await api("GET", `/merchant-agent-protocol/actions/status/${second.receipt.receipt_id}`);
     const maxSeqBefore = Math.max(
       ...(status1.json.lifecycle_events ?? []).map((e) => e.sequence),
       ...(status2.json.lifecycle_events ?? []).map((e) => e.sequence));
@@ -343,40 +343,40 @@ async function scenario(cfg) {
       check(label, "snapshot carries keys/meta/tenant state",
         cfg.snapshotStateCheck(snaps[0].state));
     }
-    const disc2 = await api("GET", "/.well-known/business-agent.json");
+    const disc2 = await api("GET", "/.well-known/merchant-agent-protocol.json");
     check(label, "signing key unchanged after compaction",
       disc2.ok && disc2.json.signing_keys[0].public_key === keyBefore);
     check(label, "pre-compaction receipt still verifies",
       verifyDoc(first.receipt, keyBefore));
 
-    const replay = await api("POST", "/bap/actions/execute", first.execBody);
+    const replay = await api("POST", "/merchant-agent-protocol/actions/execute", first.execBody);
     check(label, "idempotent replay returns same receipt after compaction",
       replay.ok && replay.json.receipt_id === first.receipt.receipt_id,
       replay.text.slice(0, 200));
-    const fetched = await api("GET", `/bap/actions/receipts/${first.receipt.receipt_id}`);
+    const fetched = await api("GET", `/merchant-agent-protocol/actions/receipts/${first.receipt.receipt_id}`);
     check(label, "receipt retrievable after compaction",
       fetched.ok && fetched.json.receipt_id === first.receipt.receipt_id);
-    const approvalReplay = await api("POST", "/bap/actions/approve", first.approval);
+    const approvalReplay = await api("POST", "/merchant-agent-protocol/actions/approve", first.approval);
     check(label, "approval replay still rejected after compaction",
       !approvalReplay.ok && /approval_replay|approval_already/.test(approvalReplay.json?.code ?? ""),
       approvalReplay.text.slice(0, 200));
-    const reexecute = await api("POST", "/bap/actions/execute",
+    const reexecute = await api("POST", "/merchant-agent-protocol/actions/execute",
       { ...first.execBody, idempotency_key: `compact-${randomUUID()}` });
     check(label, "consumed approval cannot re-execute after compaction",
       !reexecute.ok && /approval_already_used/.test(reexecute.json?.code ?? ""),
       reexecute.text.slice(0, 200));
-    const grantReplay = await api("POST", "/bap/grants", grantReq);
+    const grantReplay = await api("POST", "/merchant-agent-protocol/grants", grantReq);
     check(label, "grant nonce replay still rejected after compaction",
       grantReplay.status === 409, grantReplay.text.slice(0, 200));
-    const listPath = `/bap/grants?grantor_id=${alice.pseudonymous_id}&platform=${alice.platform}`;
+    const listPath = `/merchant-agent-protocol/grants?grantor_id=${alice.pseudonymous_id}&platform=${alice.platform}`;
     const grantList = await api("GET", listPath, undefined, bearer(grantToken));
     check(label, "grant survives compaction (list + token)",
       grantList.ok && grantList.json.grants.some((g) => g.grant_id === grantId && g.status === "active"));
-    const audit = await api("GET", `/bap/grants/${grantId}/audit`, undefined, bearer(grantToken));
+    const audit = await api("GET", `/merchant-agent-protocol/grants/${grantId}/audit`, undefined, bearer(grantToken));
     check(label, "grant audit survives compaction",
       audit.ok && audit.json.audit.some((a) => a.action === "grant.issued"));
     const subList = await api("GET",
-      `/bap/events/subscriptions?subscriber_id=${alice.pseudonymous_id}&platform=${alice.platform}`,
+      `/merchant-agent-protocol/events/subscriptions?subscriber_id=${alice.pseudonymous_id}&platform=${alice.platform}`,
       undefined, bearer(subToken));
     check(label, "subscription survives compaction",
       subList.ok && subList.json.subscriptions.some((s) => s.subscription_id === subId));
@@ -384,7 +384,7 @@ async function scenario(cfg) {
       check(label, "inventory exact after compaction",
         (await cfg.inventory(base, prefix)) === inventoryBefore);
     }
-    const statusAfter = await api("GET", `/bap/actions/status/${second.receipt.receipt_id}`);
+    const statusAfter = await api("GET", `/merchant-agent-protocol/actions/status/${second.receipt.receipt_id}`);
     check(label, "cancelled status + events survive compaction",
       statusAfter.ok && statusAfter.json.status === "cancelled" &&
       (statusAfter.json.lifecycle_events ?? []).length >= 5);
@@ -395,7 +395,7 @@ async function scenario(cfg) {
     // log is not re-serialized on every append): once the tail is
     // meaningful, pre-append compaction folds it back into the snapshot.
     for (let i = 0; i < 100; i++) {
-      const renewed = await api("POST", `/bap/events/subscriptions/${subId}/renew`,
+      const renewed = await api("POST", `/merchant-agent-protocol/events/subscriptions/${subId}/renew`,
         { expires_at: new Date(Date.now() + 52 * 86400_000 + i * 3600_000).toISOString() },
         bearer(subToken));
       if (!renewed.ok) throw new Error(`[${label}] post-compaction renew failed: ${renewed.text}`);
@@ -406,7 +406,7 @@ async function scenario(cfg) {
 
     // Event sequence continuity across the snapshot boundary.
     const third = await executeFresh(false);
-    const status3 = await api("GET", `/bap/actions/status/${third.receipt.receipt_id}`);
+    const status3 = await api("GET", `/merchant-agent-protocol/actions/status/${third.receipt.receipt_id}`);
     const seqs3 = (status3.json.lifecycle_events ?? []).map((e) => e.sequence);
     check(label, "event sequences continue past pre-compaction max",
       seqs3.length >= 4 && Math.min(...seqs3) > maxSeqBefore &&
@@ -414,7 +414,7 @@ async function scenario(cfg) {
       `max before ${maxSeqBefore}, new ${seqs3.join(",")}`);
 
     // Grant revoke cascade on compacted state.
-    const revoke = await api("POST", `/bap/grants/${grantId}/revoke`,
+    const revoke = await api("POST", `/merchant-agent-protocol/grants/${grantId}/revoke`,
       { reason: "compaction harness" }, bearer(grantToken));
     check(label, "grant revoke cascade stops bound subscription",
       revoke.ok && (revoke.json.cascade?.subscriptions_stopped ?? []).includes(subId),
@@ -430,18 +430,18 @@ async function scenario(cfg) {
     check(label, "second compaction: file does not grow",
       statSync(stateFile).size <= sizeBeforeSecond,
       `${sizeBeforeSecond} -> ${statSync(stateFile).size} bytes`);
-    const replay3 = await api("POST", "/bap/actions/execute", third.execBody);
+    const replay3 = await api("POST", "/merchant-agent-protocol/actions/execute", third.execBody);
     check(label, "idempotent replay after second compaction",
       replay3.ok && replay3.json.receipt_id === third.receipt.receipt_id);
     const grantList2 = await api("GET", listPath, undefined, bearer(grantToken));
     check(label, "revoked grant + cascade persist after second compaction",
       grantList2.ok && grantList2.json.grants.some(
         (g) => g.grant_id === grantId && g.status === "revoked"));
-    const audit2 = await api("GET", `/bap/grants/${grantId}/audit`, undefined, bearer(grantToken));
+    const audit2 = await api("GET", `/merchant-agent-protocol/grants/${grantId}/audit`, undefined, bearer(grantToken));
     check(label, "revocation audit persists after second compaction",
       audit2.ok && audit2.json.audit.some((a) => /revoked/.test(a.action)));
     const subList2 = await api("GET",
-      `/bap/events/subscriptions?subscriber_id=${alice.pseudonymous_id}&platform=${alice.platform}`,
+      `/merchant-agent-protocol/events/subscriptions?subscriber_id=${alice.pseudonymous_id}&platform=${alice.platform}`,
       undefined, bearer(subToken));
     check(label, "cascade-stopped subscription stays stopped",
       !subList2.ok || subList2.json.subscriptions.every(
@@ -476,25 +476,25 @@ async function scenario(cfg) {
     // --- Phase E: old-format log without snapshot still loads ----------------
     srv = startServer(cfg.script, oldLogCopy, { ...cfg.env, ...NO_COMPACT });
     base = await srv.base;
-    const oldReplay = await api("POST", "/bap/actions/execute", first.execBody);
+    const oldReplay = await api("POST", "/merchant-agent-protocol/actions/execute", first.execBody);
     check(label, "old-format log (no snapshot) loads + idempotent replay",
       oldReplay.ok && oldReplay.json.receipt_id === first.receipt.receipt_id,
       oldReplay.text.slice(0, 200));
-    const oldApprovalReplay = await api("POST", "/bap/actions/approve", first.approval);
+    const oldApprovalReplay = await api("POST", "/merchant-agent-protocol/actions/approve", first.approval);
     check(label, "old-format log: approval replay still rejected",
       !oldApprovalReplay.ok);
     await killHard(srv.proc);
 
     // --- Phase F: byte cap binds new work; safety cancel still appends -------
     srv = startServer(cfg.script, stateFile,
-      { ...cfg.env, ...FORCE_COMPACT, BAP_STATE_MAX_BYTES: "1" });
+      { ...cfg.env, ...FORCE_COMPACT, MERCHANT_AGENT_PROTOCOL_STATE_MAX_BYTES: "1" });
     base = await srv.base;
-    const cappedQuote = await api("POST", "/bap/actions/quote", cfg.quoteBody());
+    const cappedQuote = await api("POST", "/merchant-agent-protocol/actions/quote", cfg.quoteBody());
     check(label, "byte cap still refuses new commitments after compaction",
       cappedQuote.status === 429 &&
       /state_capacity/.test(cappedQuote.json?.code ?? ""),
       cappedQuote.text.slice(0, 200));
-    const safetyCancel = await api("POST", "/bap/actions/cancel",
+    const safetyCancel = await api("POST", "/merchant-agent-protocol/actions/cancel",
       receiptAction("cancel", first.receipt.receipt_id, `compact-safety-${randomUUID()}`));
     check(label, "safety record (cancel) still appends over the byte cap",
       safetyCancel.ok && safetyCancel.json.status === "cancelled",
@@ -502,7 +502,7 @@ async function scenario(cfg) {
     await killHard(srv.proc);
     srv = startServer(cfg.script, stateFile, { ...cfg.env, ...NO_COMPACT });
     base = await srv.base;
-    const finalStatus = await api("GET", `/bap/actions/status/${first.receipt.receipt_id}`);
+    const finalStatus = await api("GET", `/merchant-agent-protocol/actions/status/${first.receipt.receipt_id}`);
     check(label, "over-cap safety cancel persists across restart",
       finalStatus.ok && finalStatus.json.status === "cancelled");
     await killHard(srv.proc);

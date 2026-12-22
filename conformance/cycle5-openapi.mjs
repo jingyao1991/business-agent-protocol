@@ -10,7 +10,7 @@
 // discovery. This harness spawns all three and proves, per server:
 // discovery advertises it (inside the signature), the document serves
 // 200 as OpenAPI 3.1 with the core lifecycle + one operation per
-// capability, every x-bap capability_hash equals the signed-discovery
+// capability, every x-merchant-agent-protocol capability_hash equals the signed-discovery
 // hash, approval semantics survive, the base URL is the public/brand
 // origin, and the route sits in the read rate-limit bucket. Gateway:
 // tenant isolation (no cross-tenant name/domain/hash leakage), unknown
@@ -61,26 +61,26 @@ async function call(base, method, path, body, headers = {}) {
 }
 
 const CORE_PATHS = [
-  "/.well-known/business-agent.json", "/bap/capabilities",
-  "/bap/actions/quote", "/bap/actions/approve", "/bap/actions/execute",
-  "/bap/actions/receipts/{receipt_id}", "/bap/actions/status/{receipt_id}",
-  "/bap/actions/cancel", "/bap/actions/dispute",
-  "/bap/events", "/bap/events/subscriptions",
-  "/bap/events/subscriptions/{subscription_id}",
-  "/bap/events/subscriptions/{subscription_id}/renew",
-  "/bap/grants", "/bap/grants/{grant_id}",
-  "/bap/grants/{grant_id}/revoke", "/bap/grants/{grant_id}/audit",
+  "/.well-known/merchant-agent-protocol.json", "/merchant-agent-protocol/capabilities",
+  "/merchant-agent-protocol/actions/quote", "/merchant-agent-protocol/actions/approve", "/merchant-agent-protocol/actions/execute",
+  "/merchant-agent-protocol/actions/receipts/{receipt_id}", "/merchant-agent-protocol/actions/status/{receipt_id}",
+  "/merchant-agent-protocol/actions/cancel", "/merchant-agent-protocol/actions/dispute",
+  "/merchant-agent-protocol/events", "/merchant-agent-protocol/events/subscriptions",
+  "/merchant-agent-protocol/events/subscriptions/{subscription_id}",
+  "/merchant-agent-protocol/events/subscriptions/{subscription_id}/renew",
+  "/merchant-agent-protocol/grants", "/merchant-agent-protocol/grants/{grant_id}",
+  "/merchant-agent-protocol/grants/{grant_id}/revoke", "/merchant-agent-protocol/grants/{grant_id}/audit",
 ];
 
 /** Full per-business assertions; returns { disc, api } for isolation checks. */
 async function exercise(label, base, prefix) {
-  const disc = (await call(base, "GET", `${prefix}/.well-known/business-agent.json`)).json;
+  const disc = (await call(base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`)).json;
   const origin = `https://${disc.business.domain}`;
   check(`${label}: signed discovery advertises endpoints.openapi on the public/brand origin`,
-    disc.endpoints?.openapi === `${origin}/bap/openapi.json` && discoverySignatureVerifies(disc),
+    disc.endpoints?.openapi === `${origin}/merchant-agent-protocol/openapi.json` && discoverySignatureVerifies(disc),
     disc.endpoints?.openapi ?? "missing");
 
-  const res = await call(base, "GET", `${prefix}/bap/openapi.json`);
+  const res = await call(base, "GET", `${prefix}/merchant-agent-protocol/openapi.json`);
   const api = res.json;
   check(`${label}: GET openapi.json serves 200 JSON`, res.status === 200 &&
     res.contentType.includes("application/json") && !!api, `status ${res.status}`);
@@ -89,45 +89,45 @@ async function exercise(label, base, prefix) {
   check(`${label}: OpenAPI 3.1 with base URL = public/brand origin`,
     api.openapi === "3.1.0" && api.servers?.[0]?.url === origin &&
     api.info?.title?.includes(disc.business.display_name) &&
-    api.externalDocs?.url === `${origin}/.well-known/business-agent.json`,
+    api.externalDocs?.url === `${origin}/.well-known/merchant-agent-protocol.json`,
     api.servers?.[0]?.url ?? "no servers[0]");
 
   check(`${label}: core lifecycle paths present`,
     CORE_PATHS.every((p) => api.paths?.[p] && Object.keys(api.paths[p]).length >= 1),
     CORE_PATHS.filter((p) => !api.paths?.[p]).join(","));
 
-  const caps = (await call(base, "GET", `${prefix}/bap/capabilities`)).json?.capabilities ?? [];
+  const caps = (await call(base, "GET", `${prefix}/merchant-agent-protocol/capabilities`)).json?.capabilities ?? [];
   const capOpIds = Object.keys(api.paths ?? {})
-    .filter((p) => p.startsWith("/bap/capabilities/"))
-    .map((p) => p.slice("/bap/capabilities/".length)).sort();
+    .filter((p) => p.startsWith("/merchant-agent-protocol/capabilities/"))
+    .map((p) => p.slice("/merchant-agent-protocol/capabilities/".length)).sort();
   check(`${label}: exactly one operation per discovery capability, no extras`,
     JSON.stringify(capOpIds) ===
       JSON.stringify((disc.capabilities ?? []).map((c) => c.capability_id).sort()),
     capOpIds.join(","));
 
-  check(`${label}: per-capability x-bap hash equals signed-discovery hash`,
+  check(`${label}: per-capability x-merchant-agent-protocol hash equals signed-discovery hash`,
     (disc.capabilities ?? []).every((listed) => {
-      const op = api.paths[`/bap/capabilities/${listed.capability_id}`]?.post;
-      const meta = (api.info["x-bap-capabilities"] ?? [])
+      const op = api.paths[`/merchant-agent-protocol/capabilities/${listed.capability_id}`]?.post;
+      const meta = (api.info["x-merchant-agent-protocol-capabilities"] ?? [])
         .find((c) => c.capability_id === listed.capability_id);
-      return op && hashesEqual(op["x-bap"]?.capability_hash, listed.capability_hash) &&
+      return op && hashesEqual(op["x-merchant-agent-protocol"]?.capability_hash, listed.capability_hash) &&
         meta && hashesEqual(meta.capability_hash, listed.capability_hash);
     }));
 
   check(`${label}: approval semantics preserved (requirement, binding, quote-not-execution note)`,
     caps.every((cap) => {
-      const op = api.paths[`/bap/capabilities/${cap.capability_id}`]?.post;
+      const op = api.paths[`/merchant-agent-protocol/capabilities/${cap.capability_id}`]?.post;
       if (!op) return false;
       const note = cap.approval_requirement === "none"
         ? /cannot commit/.test(op.description)
         : /NOT an execution/.test(op.description) && /commitment_hash/.test(op.description);
-      return op["x-bap"]?.approval_requirement === cap.approval_requirement &&
-        op["x-bap"]?.binding_quote === cap.commitment.binding_quote &&
-        op["x-bap"]?.approval_binding === "commitment_hash" && note;
-    }) && api.info["x-bap-approval-semantics"]?.execute_without_approval === false);
+      return op["x-merchant-agent-protocol"]?.approval_requirement === cap.approval_requirement &&
+        op["x-merchant-agent-protocol"]?.binding_quote === cap.commitment.binding_quote &&
+        op["x-merchant-agent-protocol"]?.approval_binding === "commitment_hash" && note;
+    }) && api.info["x-merchant-agent-protocol-approval-semantics"]?.execute_without_approval === false);
 
   check(`${label}: error taxonomy + canonical schema refs`,
-    api.info["x-bap-error-taxonomy"]?.categories?.length === 8 &&
+    api.info["x-merchant-agent-protocol-error-taxonomy"]?.categories?.length === 8 &&
     api.components?.schemas?.Quote?.$ref?.endsWith("/quote.schema.json") &&
     api.components?.schemas?.Error?.$ref?.endsWith("/error.schema.json") &&
     api.components?.schemas?.Discovery?.$ref?.endsWith("/discovery.schema.json"));
@@ -138,13 +138,13 @@ async function exercise(label, base, prefix) {
 /** Read-bucket proof: burst 1 at 1/minute, second immediate GET is 429. */
 async function rateLimitCheck(label, args, env, prefix, prepare) {
   const base = await start(args, { ...env,
-    BAP_RATE_LIMIT_READ_PER_MINUTE: "1", BAP_RATE_LIMIT_READ_BURST: "1" });
+    MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_READ_PER_MINUTE: "1", MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_READ_BURST: "1" });
   if (prepare) await prepare(base);
-  const first = await call(base, "GET", `${prefix}/bap/openapi.json`);
-  const second = await call(base, "GET", `${prefix}/bap/openapi.json`);
+  const first = await call(base, "GET", `${prefix}/merchant-agent-protocol/openapi.json`);
+  const second = await call(base, "GET", `${prefix}/merchant-agent-protocol/openapi.json`);
   check(`${label}: openapi.json is in the read rate-limit bucket`,
     first.status === 200 && second.status === 429 &&
-    second.json?.code === "bap.policy.rate_limited",
+    second.json?.code === "merchant-agent-protocol.policy.rate_limited",
     `${first.status} then ${second.status} ${second.json?.code ?? ""}`);
 }
 
@@ -175,25 +175,25 @@ try {
   check("gateway: tenant isolation — no cross-tenant name/domain/hash leakage",
     !betaJson.includes("Alpha Shop") && !betaJson.includes("alpha.example.com") &&
     !alphaJson.includes("Beta Shop") && !alphaJson.includes("beta.example.com") &&
-    (beta.api.info["x-bap-capabilities"] ?? [])
+    (beta.api.info["x-merchant-agent-protocol-capabilities"] ?? [])
       .every((c) => !alphaHashes.has(c.capability_hash.value)));
 
-  const unknown = await call(gwBase, "GET", "/brands/nope.example.com/bap/openapi.json");
+  const unknown = await call(gwBase, "GET", "/brands/nope.example.com/merchant-agent-protocol/openapi.json");
   check("gateway: unknown tenant openapi is 404 unknown_brand",
-    unknown.status === 404 && unknown.json?.code === "bap.validation.unknown_brand",
+    unknown.status === 404 && unknown.json?.code === "merchant-agent-protocol.validation.unknown_brand",
     `${unknown.status} ${unknown.json?.code ?? ""}`);
 
   await onboard(gwBase, "gamma.example.com", "Gamma Shop", "soap");
   await call(gwBase, "POST", "/admin/brands/gamma.example.com/suspend", {},
     { "x-admin-token": "cycle5-admin" });
-  const suspended = await call(gwBase, "GET", "/brands/gamma.example.com/bap/openapi.json");
+  const suspended = await call(gwBase, "GET", "/brands/gamma.example.com/merchant-agent-protocol/openapi.json");
   check("gateway: suspended tenant openapi is 410 brand_suspended",
-    suspended.status === 410 && suspended.json?.code === "bap.business_fault.brand_suspended",
+    suspended.status === 410 && suspended.json?.code === "merchant-agent-protocol.business_fault.brand_suspended",
     `${suspended.status} ${suspended.json?.code ?? ""}`);
 
   const gwIndex = (await call(gwBase, "GET", "/")).json;
   check("gateway: root index advertises the tenant openapi route",
-    gwIndex.endpoints?.brand_openapi === "GET /brands/:domain/bap/openapi.json");
+    gwIndex.endpoints?.brand_openapi === "GET /brands/:domain/merchant-agent-protocol/openapi.json");
 
   await rateLimitCheck("reference", ["reference/typescript/src/server.ts"], {}, "");
   await rateLimitCheck("seller", ["examples/independent-seller/server.mjs"], {}, "");

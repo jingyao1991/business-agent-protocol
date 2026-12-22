@@ -45,7 +45,7 @@ function runJs(parse, fn, c) {
 const pyScript = `
 import json, sys
 sys.path.insert(0, ${JSON.stringify(join(root, "sdk", "python", "src"))})
-from business_agent_protocol.canonical import canonical_json, parse_json_strict
+from merchant_agent_protocol.canonical import canonical_json, parse_json_strict
 doc = json.load(open(${JSON.stringify(join(here, "vectors", "canonical.json"))}, encoding="utf-8"))
 out = []
 for c in doc["cases"]:

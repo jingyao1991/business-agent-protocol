@@ -2,7 +2,7 @@
 // Event replay harness (spec/EVENTS-AND-LIFECYCLE.md §8).
 //
 // For each server (reference, independent seller, gateway tenant), with
-// BAP_EVENTS_TOKEN set and BAP_STATE_FILE persistence:
+// MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN set and MERCHANT_AGENT_PROTOCOL_STATE_FILE persistence:
 //   execute -> subject replay requires bearer token + events.read scope
 //   (401/403 fail-closed) -> signed envelopes identical to status events,
 //   sequence-ordered, hash-chained -> after_sequence exclusive ->
@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = "event-replay-test-token";
-const AUTH = { authorization: `Bearer ${TOKEN}`, "bap-scopes": "events.read" };
+const AUTH = { authorization: `Bearer ${TOKEN}`, "merchant-agent-protocol-scopes": "events.read" };
 let passed = 0;
 function check(name, cond, detail = "") {
   if (!cond) throw new Error(`FAIL: ${name} ${detail}`);
@@ -62,7 +62,7 @@ function receiptAction(action, receiptId, key, extra = {}) {
     receipt_id: receiptId, idempotency_key: key, action,
     requester: { type: "user", pseudonymous_id: "user_event_replay", platform: "event-replay-harness" },
     nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
     value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
@@ -86,7 +86,7 @@ function makeApproval(quote) {
       method: "card_wallet", provider: "test-wallet", token_reference: "tok_test_only",
       amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash, status: "authorized" },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
     value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
@@ -94,7 +94,7 @@ function makeApproval(quote) {
 }
 function startServer(script, stateFile, extraEnv = {}) {
   const proc = spawn(process.execPath, [join(root, script)], {
-    env: { ...process.env, PORT: "0", BAP_STATE_FILE: stateFile, BAP_EVENTS_TOKEN: TOKEN, ...extraEnv },
+    env: { ...process.env, PORT: "0", MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile, MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN: TOKEN, ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
@@ -127,12 +127,12 @@ async function call(base, method, path, body, headers = {}) {
   return { ok: res.ok, status: res.status, json, text };
 }
 async function transact(base, prefix, quoteBody) {
-  const quote = await call(base, "POST", `${prefix}/bap/actions/quote`, quoteBody);
+  const quote = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/quote`, quoteBody);
   if (!quote.ok) throw new Error(`quote failed: ${quote.text}`);
   const approval = makeApproval(quote.json);
-  const approved = await call(base, "POST", `${prefix}/bap/actions/approve`, approval);
+  const approved = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`, approval);
   if (!approved.ok) throw new Error(`approve failed: ${approved.text}`);
-  const exec = await call(base, "POST", `${prefix}/bap/actions/execute`,
+  const exec = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`,
     { quote_id: quote.json.quote_id, approval_id: approval.approval_id,
       idempotency_key: `replay-${randomUUID()}` });
   if (!exec.ok) throw new Error(`execute failed: ${exec.text}`);
@@ -141,15 +141,15 @@ async function transact(base, prefix, quoteBody) {
 
 async function scenario(cfg) {
   console.log(`\n== ${cfg.name} ==`);
-  const dir = mkdtempSync(join(tmpdir(), "bap-event-replay-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-event-replay-"));
   const stateFile = join(dir, "state.jsonl");
   let srv = startServer(cfg.script, stateFile, cfg.env);
   try {
     let base = await srv.base;
     const prefix = cfg.prefix ? await cfg.prefix(base) : "";
-    const disc = await call(base, "GET", `${prefix}/.well-known/business-agent.json`);
+    const disc = await call(base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`);
     check("discovery advertises events endpoint + retention + scope",
-      disc.ok && /\/bap\/events$/.test(disc.json.endpoints?.events ?? "") &&
+      disc.ok && /\/merchant-agent-protocol\/events$/.test(disc.json.endpoints?.events ?? "") &&
       disc.json.policies?.event_retention_days === 30 &&
       (disc.json.scopes_supported ?? []).some((s) => s.id === "events.read"),
       disc.text.slice(0, 200));
@@ -157,21 +157,21 @@ async function scenario(cfg) {
 
     const receipt = await transact(base, prefix, cfg.quoteBody);
     const receipt2 = await transact(base, prefix, cfg.quoteBody2);
-    const status = await call(base, "GET", `${prefix}/bap/actions/status/${receipt.receipt_id}`);
+    const status = await call(base, "GET", `${prefix}/merchant-agent-protocol/actions/status/${receipt.receipt_id}`);
     const statusEvents = status.json.lifecycle_events;
     check("status carries last_sequence (§9 gap detection)",
       status.json.last_sequence === statusEvents.at(-1).sequence);
 
-    const subj = `${prefix}/bap/events?subject=receipt:${receipt.receipt_id}`;
+    const subj = `${prefix}/merchant-agent-protocol/events?subject=receipt:${receipt.receipt_id}`;
     const noAuth = await call(base, "GET", subj);
     check("subject replay without token -> 401", noAuth.status === 401 &&
-      noAuth.json.code === "bap.consent.event_replay_unauthorized", noAuth.text.slice(0, 160));
+      noAuth.json.code === "merchant-agent-protocol.consent.event_replay_unauthorized", noAuth.text.slice(0, 160));
     const wrong = await call(base, "GET", subj, undefined,
-      { authorization: "Bearer wrong", "bap-scopes": "events.read" });
+      { authorization: "Bearer wrong", "merchant-agent-protocol-scopes": "events.read" });
     check("subject replay with wrong token -> 401", wrong.status === 401);
     const noScope = await call(base, "GET", subj, undefined, { authorization: `Bearer ${TOKEN}` });
     check("token without events.read scope -> 403", noScope.status === 403 &&
-      noScope.json.code === "bap.consent.event_replay_scope_required", noScope.text.slice(0, 160));
+      noScope.json.code === "merchant-agent-protocol.consent.event_replay_scope_required", noScope.text.slice(0, 160));
 
     const replay = await call(base, "GET", subj, undefined, AUTH);
     check("subject replay returns status events byte-identical, signed, ordered",
@@ -210,52 +210,52 @@ async function scenario(cfg) {
       walked.every((id, i) => id === statusEvents[i].event_id));
     const firstPage = await call(base, "GET", `${subj}&limit=2`, undefined, AUTH);
     const mismatch = await call(base, "GET",
-      `${prefix}/bap/events?subject=receipt:${receipt2.receipt_id}&cursor=${encodeURIComponent(firstPage.json.next_cursor)}`,
+      `${prefix}/merchant-agent-protocol/events?subject=receipt:${receipt2.receipt_id}&cursor=${encodeURIComponent(firstPage.json.next_cursor)}`,
       undefined, AUTH);
     check("cursor bound to query (mismatch -> 400)", mismatch.status === 400 &&
-      mismatch.json.code === "bap.validation.cursor_query_mismatch", mismatch.text.slice(0, 160));
+      mismatch.json.code === "merchant-agent-protocol.validation.cursor_query_mismatch", mismatch.text.slice(0, 160));
 
     for (const [name, path, code] of [
-      ["missing query", `${prefix}/bap/events`, "missing_replay_query"],
-      ["bad subject", `${prefix}/bap/events?subject=travel:x`, "invalid_subject"],
-      ["bad since", `${prefix}/bap/events?since=nope`, "invalid_since"],
+      ["missing query", `${prefix}/merchant-agent-protocol/events`, "missing_replay_query"],
+      ["bad subject", `${prefix}/merchant-agent-protocol/events?subject=travel:x`, "invalid_subject"],
+      ["bad since", `${prefix}/merchant-agent-protocol/events?since=nope`, "invalid_since"],
       ["bad after_sequence", `${subj}&after_sequence=1.5`, "invalid_after_sequence"],
       ["bad limit", `${subj}&limit=0`, "invalid_limit"],
       ["bad cursor", `${subj}&cursor=%%%`, "invalid_cursor"],
     ]) {
       const r = await call(base, "GET", path, undefined, AUTH);
       check(`invalid replay refused: ${name}`, r.status === 400 &&
-        r.json.code === `bap.validation.${code}`, r.text.slice(0, 160));
+        r.json.code === `merchant-agent-protocol.validation.${code}`, r.text.slice(0, 160));
     }
     const unknown = await call(base, "GET",
-      `${prefix}/bap/events?subject=receipt:${randomUUID()}`, undefined, AUTH);
+      `${prefix}/merchant-agent-protocol/events?subject=receipt:${randomUUID()}`, undefined, AUTH);
     check("unknown receipt -> 404", unknown.status === 404 &&
-      unknown.json.code === "bap.validation.unknown_receipt");
+      unknown.json.code === "merchant-agent-protocol.validation.unknown_receipt");
     if (cfg.crossTenantPrefix) {
       const other = await cfg.crossTenantPrefix(base);
       const leak = await call(base, "GET",
-        `${other}/bap/events?subject=receipt:${receipt.receipt_id}`, undefined, AUTH);
+        `${other}/merchant-agent-protocol/events?subject=receipt:${receipt.receipt_id}`, undefined, AUTH);
       check("tenant isolation: other brand cannot replay receipt", leak.status === 404,
         leak.text.slice(0, 160));
     }
 
     const sincePast = new Date(Date.now() - 3600_000).toISOString();
-    const sinceNoAuth = await call(base, "GET", `${prefix}/bap/events?since=${sincePast}`);
+    const sinceNoAuth = await call(base, "GET", `${prefix}/merchant-agent-protocol/events?since=${sincePast}`);
     check("cross-subject since without auth -> 401", sinceNoAuth.status === 401);
     const since = await call(base, "GET",
-      `${prefix}/bap/events?since=${encodeURIComponent(sincePast)}&limit=500`, undefined, AUTH);
+      `${prefix}/merchant-agent-protocol/events?since=${encodeURIComponent(sincePast)}&limit=500`, undefined, AUTH);
     const subjects = new Set(since.json.events.map((e) => e.subject.receipt_id));
     check("since catch-up spans subjects, sequence-ordered",
       since.ok && subjects.has(receipt.receipt_id) && subjects.has(receipt2.receipt_id) &&
       since.json.events.every((e, i) => i === 0 || e.sequence > since.json.events[i - 1].sequence),
       since.text.slice(0, 200));
     const sinceFuture = await call(base, "GET",
-      `${prefix}/bap/events?since=${encodeURIComponent(new Date(Date.now() + 3600_000).toISOString())}`,
+      `${prefix}/merchant-agent-protocol/events?since=${encodeURIComponent(new Date(Date.now() + 3600_000).toISOString())}`,
       undefined, AUTH);
     check("since in future -> empty, no gap",
       sinceFuture.ok && sinceFuture.json.count === 0 && sinceFuture.json.gap.detected === false);
 
-    const cancel = await call(base, "POST", `${prefix}/bap/actions/cancel`,
+    const cancel = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/cancel`,
       receiptAction("cancel", receipt.receipt_id, `replay-cancel-${randomUUID()}`));
     check("cancel succeeds", cancel.ok, cancel.text.slice(0, 160));
     const afterCancel = await call(base, "GET",
@@ -278,7 +278,7 @@ async function scenario(cfg) {
     // Retention window shrinks to 1ms: everything pruned, gap must surface.
     await killHard(srv.proc);
     await new Promise((r) => setTimeout(r, 20));
-    srv = startServer(cfg.script, stateFile, { ...cfg.env, BAP_EVENT_RETENTION_MS: "1" });
+    srv = startServer(cfg.script, stateFile, { ...cfg.env, MERCHANT_AGENT_PROTOCOL_EVENT_RETENTION_MS: "1" });
     base = await srv.base;
     const pruned = await call(base, "GET", subj, undefined, AUTH);
     check("retention expiry -> gap detected, not silent truncation",
@@ -287,7 +287,7 @@ async function scenario(cfg) {
       pruned.json.gap.pruned_event_count === fullBefore.json.count &&
       /status/.test(pruned.json.gap.recovery), pruned.text.slice(0, 240));
     const prunedSince = await call(base, "GET",
-      `${prefix}/bap/events?since=${encodeURIComponent(sincePast)}`, undefined, AUTH);
+      `${prefix}/merchant-agent-protocol/events?since=${encodeURIComponent(sincePast)}`, undefined, AUTH);
     check("since before retention window -> gap detected",
       prunedSince.ok && prunedSince.json.gap.detected === true);
   } finally {
@@ -337,21 +337,21 @@ await scenario({
 // No-token mode: subject replay via receipt capability, since fails closed.
 {
   console.log("\n== no-token mode (seller) ==");
-  const dir = mkdtempSync(join(tmpdir(), "bap-event-replay-notoken-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-event-replay-notoken-"));
   const srv = startServer("examples/independent-seller/server.mjs",
-    join(dir, "state.jsonl"), { BAP_EVENTS_TOKEN: "" });
+    join(dir, "state.jsonl"), { MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN: "" });
   try {
     const base = await srv.base;
     const receipt = await transact(base, "", {
       capability_id: "product.order",
       parameters: { items: [{ sku: "speckled-mug", quantity: 1 }], shipping_region: "CA" } });
-    const subj = await call(base, "GET", `/bap/events?subject=receipt:${receipt.receipt_id}`);
+    const subj = await call(base, "GET", `/merchant-agent-protocol/events?subject=receipt:${receipt.receipt_id}`);
     check("no-token subject replay works (receipt capability)",
       subj.ok && subj.json.count >= 4, subj.text.slice(0, 160));
     const since = await call(base, "GET",
-      `/bap/events?since=${encodeURIComponent(new Date(Date.now() - 3600_000).toISOString())}`);
+      `/merchant-agent-protocol/events?since=${encodeURIComponent(new Date(Date.now() - 3600_000).toISOString())}`);
     check("no-token cross-subject since fails closed (401)", since.status === 401 &&
-      since.json.code === "bap.consent.event_replay_unauthorized", since.text.slice(0, 160));
+      since.json.code === "merchant-agent-protocol.consent.event_replay_unauthorized", since.text.slice(0, 160));
   } finally {
     await killHard(srv.proc);
     rmSync(dir, { recursive: true, force: true });
