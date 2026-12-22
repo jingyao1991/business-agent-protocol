@@ -143,7 +143,13 @@ defect.
 - Approval requests MUST be rate-limited per user (platform policy) and
   batched where possible; approval fatigue is a security vulnerability.
   A PA SHOULD warn when a business generates repeated near-identical
-  quotes requiring approval.
+  quotes requiring approval. Reference PA-side brake (cycle 18,
+  `kit/core.mjs` `createApprovalGate`): per-business and global prompt
+  budgets per hour, identical-commitment dedupe (a commitment already
+  presented or declined is never re-prompted as new), and a decline
+  cooldown for the same business+capability+amount. The gate never
+  approves; over-budget prompts are batched/deferred, and the reason is
+  the PA's own record, not a signal to the business.
 
 Conformance: approval-surface requirements are tested by attestation +
 spot audit (TRUST-AND-IDENTITY §4.3), not by the business-side suite.

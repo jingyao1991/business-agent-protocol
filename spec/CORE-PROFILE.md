@@ -450,8 +450,12 @@ shadow-bans), request bodies over **256 KiB** are refused `413`
 (`merchant-agent-protocol.validation.request_too_large`) before parsing, rate limits are
 keyed per source IP at minimum (per agent key additionally when
 presented) over the declared window, quote/hold abuse is bounded by the
-declared limits and short
-quote expiry, and responses carry `Merchant-Agent-Protocol-Protocol-Version` (§8). Reputation
+declared limits, short quote expiry, and the signed/unsigned hold tiers
+of TRUST-AND-IDENTITY §6.5 (discovery `policies.abuse_policy` declares
+them; a claimed signed quote request that does not verify is refused,
+never downgraded), existence-oracle masking applies wherever a read or
+management endpoint requires proof (TRUST-AND-IDENTITY §4.5), and
+responses carry `Merchant-Agent-Protocol-Protocol-Version` (§8). Reputation
 systems, proof-of-intent ladders, and deposit-based abuse economics beyond
 the quoted terms are extension-tier.
 
