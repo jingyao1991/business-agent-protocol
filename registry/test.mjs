@@ -95,8 +95,8 @@ appendFileSync(${JSON.stringify(validatorCallsFile)}, JSON.stringify({
   secretInEnv: Boolean(process.env.REGISTRY_PRIVATE_KEY_PEM),
 }) + "\\n");
 console.log(JSON.stringify({ achieved: "L1", passed: 12, total: 31, skipped: override ? 0 : 19,
-  environment: null, mutating_probes: override ? "ran" : "refused",
-  quote_probes: override ? "ran" : "refused", ssrf_guard: "public",
+  mutating_probes: override ? "ran" : "refused",
+  quote_probes: override ? "ran" : "refused", ssrf_guard: "loopback",
   production_probe_override: override ? override.split("=")[1] : null,
   results: [{ level: "L1", name: "fake", pass: true }] }));
 `);
@@ -383,6 +383,15 @@ async function hardeningTests() {
       check("corrupt state file fails closed at startup",
         throwsWith({ stateFile: corrupt, keyPair: registryKeyPair,
           allowLocalBaseUrls: true }, /corrupt JSON/));
+      // A listing missing expires_at/level/badge must not load as
+      // verified-forever (Date.parse(undefined) is NaN; now > NaN is
+      // false). Corrupt listing entries fail closed like corrupt JSON.
+      const corruptListing = join(fixtureDir, "registry-corrupt-listing.json");
+      writeFileSync(corruptListing, JSON.stringify({ version: 1, listings: [
+        { domain: "ghost.example.com", history: [] }] }));
+      check("state listing without level/expiry/badge fails closed at startup",
+        throwsWith({ stateFile: corruptListing, keyPair: registryKeyPair,
+          allowLocalBaseUrls: true }, /malformed or duplicate listing/));
     }
   } finally {
     for (const close of closers.reverse()) await close().catch(() => {});
@@ -611,6 +620,24 @@ async function seedTests() {
           { domain: "sandbox.example.com", base_url: testBiz.base });
         check("test discovery: environment recorded in listing + badge",
           r4.status === 201 && r4.json.environment === "test" && r4.json.badge.environment === "test");
+
+        // Content flip between registry discovery fetch and validator
+        // fetch: report describes a different environment/business
+        // than the listing would claim. Refused, never badged.
+        const flipValidator = join(fixtureDir, "flip-validator.mjs");
+        writeFileSync(flipValidator,
+          `console.log(JSON.stringify({ achieved: "L4", passed: 31, total: 31, skipped: 0,` +
+          ` business_domain: "other.example.com", environment: "test",` +
+          ` mutating_probes: "ran", quote_probes: "ran", ssrf_guard: "loopback",` +
+          ` results: [{ level: "L1", name: "fake", pass: true }] }));\n`);
+        const regFlip = track(await startRegistry({ validatorPath: flipValidator }));
+        const flipBiz = track(await fakeBusiness("flip.example.com",
+          { mutate: (d) => { d.environment = "production"; } }));
+        const rFlip = await call(regFlip.base, "POST", "/listings",
+          { domain: "flip.example.com", base_url: flipBiz.base });
+        check("validator report mismatching registry discovery -> 422, not listed/badged",
+          rFlip.status === 422 && rFlip.json.error === "validator_report_mismatch",
+          `${rFlip.status} ${rFlip.json.error ?? ""}`);
 
         const badPath = await call(reg.base, "GET", "/listings/%E0%A4%A");
         check("malformed percent-encoding -> 400 invalid_path, not 500",

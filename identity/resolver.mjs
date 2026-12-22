@@ -197,9 +197,11 @@ function isPublicIpv6(s) {
   if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
     return isPublicIpv4(embeddedV4());
   }
-  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0x1) {
-    return isPublicIpv4(embeddedV4());
-  }
+  // Local-use NAT64 64:ff9b:1::/48 (RFC 8215) is not globally
+  // routable and embeds the IPv4 at bits 48+ (not in the last 32
+  // bits), so judging the tail would wave through e.g.
+  // 64:ff9b:1:a9fe:a9fe::808:808 -> 169.254.169.254. Refuse outright.
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0x1) return false;
   // Everything else must be global unicast 2000::/3. This excludes
   // unspecified/loopback (::, ::1), ULA fc00::/7, link-local fe80::/10,
   // multicast ff00::/8, discard 100::/64, SRv6 5f00::/16, etc.

@@ -46,6 +46,9 @@ for (const [name, url, code] of [
   ["obfuscated loopback literal refused (URL-normalized)", "https://0x7f000001/", "non_public_address"],
   ["IPv6 loopback literal refused", "https://[::1]/", "non_public_address"],
   ["IPv4-mapped private literal refused", "https://[::ffff:127.0.0.1]/", "non_public_address"],
+  // Local-use NAT64 embeds the IPv4 at bits 48+: this literal's tail
+  // looks public (8.8.8.8) but it translates to 169.254.169.254.
+  ["local-use NAT64 metadata literal refused", "https://[64:ff9b:1:a9fe:a9fe::808:808]/", "non_public_address"],
 ]) {
   if (code === null) {
     check(`${name} (shape passes; DNS guard decides)`,
@@ -61,7 +64,8 @@ check("public IP literal + FQDN pass shape",
   parseGuardedUrl("https://Shop.Example.COM./").host === "shop.example.com");
 check("isPublicIp classification spot checks",
   isPublicIp(PUBLIC) && !isPublicIp("192.168.1.1") && !isPublicIp("100.64.0.1") &&
-  !isPublicIp("::ffff:10.0.0.1") && !isPublicIp("fe80::1") && isPublicIp("2606:4700:4700::1111"));
+  !isPublicIp("::ffff:10.0.0.1") && !isPublicIp("fe80::1") && isPublicIp("2606:4700:4700::1111") &&
+  !isPublicIp("64:ff9b:1:a9fe:a9fe::808:808") && !isPublicIp("64:ff9b::a9fe:a9fe"));
 
 console.log("Mock DNS: private / mixed / rebinding answers never reach transport");
 for (const [name, answers] of [
@@ -72,6 +76,7 @@ for (const [name, answers] of [
   ["mixed public+loopback-AAAA answers poison the set", [PUBLIC, "::1"]],
   ["IPv4-mapped private answer", ["::ffff:127.0.0.1"]],
   ["CGNAT answer", ["100.64.1.2"]],
+  ["local-use NAT64 loopback-embedding answer", ["64:ff9b:1:7f00:1::808:808"]],
 ]) {
   const capture = [];
   await expectBlock(name,
@@ -193,6 +198,20 @@ console.log("Loopback / private-operator modes + real pinned transport");
   } finally {
     await new Promise((r) => { server.closeAllConnections?.(); server.close(r); });
   }
+}
+
+console.log("One overall deadline across DNS + transport");
+{
+  let transportBudget = null;
+  const res = await guardedFetch("https://shop.example.com/", {
+    timeoutMs: 200,
+    dnsLookup: async () => { await new Promise((r) => setTimeout(r, 120)); return [{ address: PUBLIC }]; },
+    transport: async (url, opts) => { transportBudget = opts.timeoutMs;
+      return { status: 200, headers: {}, body: "{}" }; },
+  });
+  check("slow DNS consumes the budget; transport gets only the remainder",
+    res.ok && transportBudget !== null && transportBudget <= 100,
+    `transportBudget=${transportBudget}ms of 200ms`);
 }
 
 console.log(`\n${passed}/${passed + failed} checks passed`);

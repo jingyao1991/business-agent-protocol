@@ -133,7 +133,7 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
 - [registry/](registry/): verified-registry prototype — verified-only
   listings, signed 90-day expiring badges, re-verification, suspension,
   4 labelled reference seed entries (never verified, no badges),
-  known_adopters: 0 as of 2026-12-20 (85/85 checks). Prototype only,
+  known_adopters: 0 as of 2026-12-20 (113/113 checks). Prototype only,
   not a hosted service.
 - Sandbox: `node tools/sandbox.mjs` (docs/SANDBOX.md) — reference +
   seller + appointments locally, simulated payments.

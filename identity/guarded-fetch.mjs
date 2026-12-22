@@ -272,7 +272,12 @@ export async function guardedFetch(rawUrl, {
   transport = undefined,
 } = {}) {
   const { url, host } = parseGuardedUrl(rawUrl, { mode, label });
+  // One overall deadline: DNS consumes part of the budget and the
+  // transport gets only what remains (not a second full timeoutMs).
+  const startedAt = Date.now();
   const addresses = await resolveValidated(host, { mode, dnsLookup, timeoutMs, label });
+  const remainingMs = timeoutMs - (Date.now() - startedAt);
+  if (remainingMs <= 0) reject("fetch_timeout", `${label} fetch timed out after ${timeoutMs}ms`);
   const payload = body === undefined || body === null ? undefined
     : Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
   const sendHeaders = {
@@ -284,7 +289,8 @@ export async function guardedFetch(rawUrl, {
   let response;
   try {
     response = await (transport ?? defaultTransport)(url, {
-      method, headers: sendHeaders, body: payload, addresses, timeoutMs, maxBytes,
+      method, headers: sendHeaders, body: payload, addresses,
+      timeoutMs: remainingMs, maxBytes,
     });
   } catch (err) {
     if (err instanceof GuardedFetchError) throw err;

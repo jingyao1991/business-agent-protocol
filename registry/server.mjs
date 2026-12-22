@@ -298,9 +298,19 @@ export function createRegistry(options = {}) {
       throw new Error(`REGISTRY_STATE_FILE ${stateFile}: expected {version:1, listings:[...]} (max 10000); refusing to start`);
     }
     for (const listing of parsed.listings) {
+      // A listing that cannot prove when it was verified, at what
+      // level, and when it lapses must never load as "verified"
+      // (Date.parse of a missing expires_at is NaN, and now() > NaN
+      // is false — corrupt state would otherwise verify forever).
       if (!listing || typeof listing.domain !== "string" ||
           !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(listing.domain) ||
-          listings.has(listing.domain) || !Array.isArray(listing.history)) {
+          listings.has(listing.domain) || !Array.isArray(listing.history) ||
+          !LEVELS.includes(listing.level) ||
+          !Number.isFinite(Date.parse(listing.verified_at)) ||
+          !Number.isFinite(Date.parse(listing.expires_at)) ||
+          !listing.badge || typeof listing.badge !== "object" ||
+          listing.badge.domain !== listing.domain ||
+          listing.badge.level !== listing.level) {
         throw new Error(`REGISTRY_STATE_FILE ${stateFile}: malformed or duplicate listing entry; refusing to start`);
       }
       listings.set(listing.domain, listing);
@@ -357,7 +367,8 @@ export function createRegistry(options = {}) {
   /** Derived status: a verified listing past expires_at is lapsed, always. */
   function statusOf(listing) {
     if (listing.suspended) return "suspended";
-    if (now() > Date.parse(listing.expires_at)) return "lapsed";
+    const expiresAt = Date.parse(listing.expires_at);
+    if (!Number.isFinite(expiresAt) || now() > expiresAt) return "lapsed";
     return "verified";
   }
 
@@ -851,6 +862,24 @@ export function createRegistry(options = {}) {
     }
     const failingChecks = (report.results ?? []).filter((r) => !r?.pass)
       .slice(0, 32).map((r) => clip(`${r?.level}: ${r?.name}`, 200));
+    // Cross-check the validator's own view against the discovery this
+    // registry fetched: a domain that flips content between the two
+    // fetches (split-horizon DNS, content switching) must not earn a
+    // badge whose environment/probes describe a different document
+    // than the listing, nor a level earned against another business.
+    // Fields are checked when present (the in-repo validator always
+    // emits them); ssrf_guard must be the mode this registry expects.
+    const expectedGuard = allowLocalBaseUrls && isLoopbackHost(new URL(base).hostname)
+      ? "loopback" : "public";
+    if ((report.business_domain !== undefined && report.business_domain !== domain) ||
+        ("environment" in report && report.environment !== environment) ||
+        (report.ssrf_guard !== undefined && report.ssrf_guard !== expectedGuard)) {
+      return { error: "validator_report_mismatch",
+        detail: clip(`validator report (business_domain=${report.business_domain ?? "?"}, ` +
+          `environment=${report.environment ?? "?"}, ssrf_guard=${report.ssrf_guard ?? "?"}) ` +
+          `does not match registry discovery (domain=${domain}, ` +
+          `environment=${environment ?? "undeclared"}, ssrf_guard=${expectedGuard}); refusing to list`) };
+    }
     if (!LEVELS.includes(report.achieved)) {
       return { error: "conformance_failed", detail: clip(`achieved ${report.achieved}; failing: ${failingChecks.join("; ") || "unknown"}`) };
     }
@@ -1214,7 +1243,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     seedFile: process.env.REGISTRY_SEED_FILE, // unset = bundled seed.json; "none" disables
     environment: process.env.REGISTRY_ENVIRONMENT ??
       process.env.MERCHANT_AGENT_PROTOCOL_ENVIRONMENT ??
-      (process.env.NODE_ENV === "production" ? "production" : "test"),
+      (["production", "prod"].includes(String(process.env.NODE_ENV ?? "").trim().toLowerCase()) ? "production" : "test"),
     stateFile: process.env.REGISTRY_STATE_FILE,
   });
   const { server, registryDomain } = registry;
