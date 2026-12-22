@@ -87,6 +87,40 @@ export function validateManifest(m) {
   req(m.environment === undefined || m.environment === "test" || m.environment === "production",
     'environment must be "test" or "production" when declared');
   req(isObj(m.policies) && isHttps(m.policies?.data_use_url), "policies.data_use_url (https) required");
+  // abuse_policy (cycle-18, TRUST-AND-IDENTITY §6): declared hold tiers are
+  // part of the signed discovery contract; validate shape, never drop or
+  // fabricate. Unknown fields are refused (they could carry a limit the
+  // compiler would silently not emit).
+  const ABUSE_POLICY_FIELDS = ["signed_quote_requests","unsigned_live_holds_per_ip",
+    "signed_live_holds_per_agent","unsigned_hold_ttl_seconds","signed_hold_ttl_seconds",
+    "unsigned_global_hold_percent","contention_adaptive","proof_of_intent",
+    "holds_concurrent_per_user"];
+  const abusePolicyIssue = (ap, at) => {
+    if (!isObj(ap)) return `${at} must be an object`;
+    for (const k of Object.keys(ap))
+      if (!ABUSE_POLICY_FIELDS.includes(k)) return `${at}: unknown field ${k} would be silently dropped`;
+    if (ap.signed_quote_requests !== undefined &&
+        !["optional","required","unsupported"].includes(ap.signed_quote_requests))
+      return `${at}.signed_quote_requests must be optional|required|unsupported`;
+    if (ap.proof_of_intent !== undefined &&
+        !["none","approval","payment-hold","deposit"].includes(ap.proof_of_intent))
+      return `${at}.proof_of_intent must be none|approval|payment-hold|deposit`;
+    for (const k of ["unsigned_live_holds_per_ip","signed_live_holds_per_agent",
+        "unsigned_hold_ttl_seconds","signed_hold_ttl_seconds","holds_concurrent_per_user"])
+      if (ap[k] !== undefined && !(Number.isSafeInteger(ap[k]) && ap[k] >= 1))
+        return `${at}.${k} must be a positive integer`;
+    if (ap.unsigned_global_hold_percent !== undefined &&
+        !(Number.isSafeInteger(ap.unsigned_global_hold_percent) &&
+          ap.unsigned_global_hold_percent >= 1 && ap.unsigned_global_hold_percent <= 100))
+      return `${at}.unsigned_global_hold_percent must be an integer 1-100`;
+    if (ap.contention_adaptive !== undefined && typeof ap.contention_adaptive !== "boolean")
+      return `${at}.contention_adaptive must be a boolean`;
+    return null;
+  };
+  if (isObj(m.policies) && m.policies.abuse_policy !== undefined) {
+    const issue = abusePolicyIssue(m.policies.abuse_policy, "policies.abuse_policy");
+    if (issue) errs.push(issue);
+  }
   req(isObj(m.human_fallback) && isHttps(m.human_fallback?.url), "human_fallback.url (https) required");
   req(typeof m.updated_at === "string" && !Number.isNaN(Date.parse(m.updated_at)), "updated_at (date-time) required for deterministic output");
   req(Array.isArray(m.capabilities) && m.capabilities.length >= 1, "capabilities must be a non-empty array");
@@ -109,9 +143,13 @@ export function validateManifest(m) {
       req(isObj(c.idempotency) && typeof c.idempotency.required === "boolean", `${at}.idempotency.required required`);
       // Unknown capability fields are consent-bearing (they could carry a
       // consent/price/safety condition this compiler would silently drop).
-      const CAP_FIELDS = ["capability_id","version","action_type","title","description","tags","examples","input_schema","output_schema","pricing","commitment","approval_requirement","data_required","idempotency","rate_limits","sla","error_codes","vertical_profiles","deprecated","deprecation_date","scopes","extensions"];
+      const CAP_FIELDS = ["capability_id","version","action_type","title","description","tags","examples","input_schema","output_schema","pricing","commitment","approval_requirement","data_required","idempotency","rate_limits","abuse_policy","sla","error_codes","vertical_profiles","deprecated","deprecation_date","scopes","extensions"];
       for (const k of Object.keys(c))
         if (!CAP_FIELDS.includes(k)) errs.push(`${at} (${c.capability_id}): unknown capability field ${k} is consent-bearing; refusing to silently drop it`);
+      if (c.abuse_policy !== undefined) {
+        const issue = abusePolicyIssue(c.abuse_policy, `${at}.abuse_policy`);
+        if (issue) errs.push(issue);
+      }
       if (isObj(c.commitment)) for (const k of Object.keys(c.commitment))
         if (!["binding_quote","hold_duration_seconds","cancellation_policy"].includes(k))
           errs.push(`${at} (${c.capability_id}): unknown commitment field ${k} is consent-bearing`);
@@ -281,7 +319,7 @@ const uniqSorted = (arr) => [...new Set(arr)].sort();
 // capability ids, so approval_requirement/pricing/data_required could change
 // between discovery and quote with nothing to check against. The fix is a
 // hash over the semantic projection below (descriptive/volatile fields —
-// title, description, tags, examples, rate_limits, sla, extensions — are
+// title, description, tags, examples, rate_limits, abuse_policy, sla, extensions — are
 // excluded; everything price/consent/identity-bearing is included), carried
 // in signed discovery, on each served capability, and inside the signed
 // quote (so the approval's commitment_hash binds it transitively).
@@ -868,6 +906,10 @@ export function compileManifest(m) {
     policies: {
       ...pick(m.policies, ["data_use_url","agent_conduct_url","terms_url","retention_days"]),
       ...(isObj(m.policies.rate_limits) ? { rate_limits: pick(m.policies.rate_limits, ["requests_per_minute","burst"]) } : {}),
+      ...(isObj(m.policies.abuse_policy) ? { abuse_policy: pick(m.policies.abuse_policy,
+        ["signed_quote_requests","unsigned_live_holds_per_ip","signed_live_holds_per_agent",
+         "unsigned_hold_ttl_seconds","signed_hold_ttl_seconds","unsigned_global_hold_percent",
+         "contention_adaptive","proof_of_intent","holds_concurrent_per_user"]) } : {}),
     },
     ...(Array.isArray(m.verification_claims) && m.verification_claims.length
       ? { verification_claims: m.verification_claims.map((c) => pick(c, ["claim","issuer","subject","evidence_url","issued_at","expires_at","details","issuer_signature"])) } : {}),
