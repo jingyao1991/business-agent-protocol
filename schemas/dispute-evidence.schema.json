@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://businessagentprotocol.org/schemas/0.1/dispute-evidence.schema.json",
-  "title": "BAP Dispute Evidence Bundle",
+  "$id": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/dispute-evidence.schema.json",
+  "title": "Merchant Agent Protocol Dispute Evidence Bundle",
   "description": "Evidence for a dispute: the discovery document version relied on, plus the signed quote, approval, and receipt, and the lifecycle events. Liability defaults: business bound by signed quotes/receipts; PA platform bound by approval integrity; user bound by approved commitments.",
   "type": "object",
   "additionalProperties": false,
@@ -54,7 +54,7 @@
       "format": "uuid"
     },
     "claim_amount": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
     },
     "requested_resolution": {
       "type": "string",
@@ -74,14 +74,14 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "bap_version": {
+            "merchant_agent_protocol_version": {
               "type": "string",
               "enum": [
                 "0.1"
               ]
             },
             "document_hash": {
-              "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+              "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
             },
             "captured_at": {
               "type": "string",
@@ -94,28 +94,28 @@
             }
           },
           "required": [
-            "bap_version",
+            "merchant_agent_protocol_version",
             "document_hash",
             "captured_at"
           ]
         },
         "quote": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/quote.schema.json"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/quote.schema.json"
         },
         "approval": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/approval.schema.json"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/approval.schema.json"
         },
         "receipt": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/receipt.schema.json"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/receipt.schema.json"
         },
         "lifecycle_events": {
           "type": "array",
           "items": {
-            "$ref": "https://businessagentprotocol.org/schemas/0.1/lifecycle-event.schema.json"
+            "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/lifecycle-event.schema.json"
           }
         },
         "transcript_hash": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
         },
         "payment_references": {
           "type": "array",
@@ -124,12 +124,12 @@
           }
         },
         "payment_authorization": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/payment_authorization"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/payment_authorization"
         },
         "payment_records": {
           "type": "array",
           "items": {
-            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/payment_record"
+            "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/payment_record"
           }
         }
       },
@@ -152,13 +152,13 @@
           "type": "string"
         },
         "refund_amount": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
         }
       },
       "required": []
     },
     "extensions": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/extensions"
     }
   },
   "required": [

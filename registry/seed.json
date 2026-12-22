@@ -60,7 +60,7 @@
           "title": "Message the studio"
         }
       ],
-      "description": "Fictional independent ceramics seller: one zero-dependency Node process serving a human storefront and a BAP business agent from the same catalog/inventory. Not a real business and not hosted at the example domain; run it locally.",
+      "description": "Fictional independent ceramics seller: one zero-dependency Node process serving a human storefront and a Merchant Agent Protocol Merchant Agent Protocol from the same catalog/inventory. Not a real business and not hosted at the example domain; run it locally.",
       "display_name": "Maren & Oak",
       "domain": "marenandoak.example.com",
       "id": "maren-and-oak-seller",
@@ -155,8 +155,8 @@
     {
       "adopter": false,
       "capabilities": [],
-      "description": "Multi-tenant gateway prototype: brands onboard once and get a hosted business agent under their own domain and delegated key, without implementing the protocol. It is infrastructure, not a business, so it has no domain, capabilities or badge of its own here; its demo tenants (gateway/demo.mjs) are fictional and none is an adopter or a verified listing.",
-      "display_name": "BAP hosted gateway (prototype)",
+      "description": "Multi-tenant gateway prototype: brands onboard once and get a hosted Merchant Agent Protocol under their own domain and delegated key, without implementing the protocol. It is infrastructure, not a business, so it has no domain, capabilities or badge of its own here; its demo tenants (gateway/demo.mjs) are fictional and none is an adopter or a verified listing.",
+      "display_name": "Merchant Agent Protocol hosted gateway (prototype)",
       "domain": null,
       "id": "hosted-gateway",
       "kind": "gateway",

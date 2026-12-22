@@ -12,7 +12,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -79,7 +79,7 @@ function verifyBadge(badge, publicKeyB64Url) {
 // --- hardening fixtures -------------------------------------------------------
 // A signed discovery document + a fake validator let the hardening cases run
 // fast and deterministically (the real validator path is covered above).
-const fixtureDir = mkdtempSync(join(tmpdir(), "bap-registry-test-"));
+const fixtureDir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-registry-test-"));
 const fakeValidator = join(fixtureDir, "validator.mjs");
 writeFileSync(fakeValidator,
   `console.log(JSON.stringify({ achieved: "L1", passed: 1, total: 1, results: [{ level: "L1", name: "fake", pass: true }] }));\n`);
@@ -94,8 +94,9 @@ appendFileSync(${JSON.stringify(validatorCallsFile)}, JSON.stringify({
   argv: process.argv.slice(2),
   secretInEnv: Boolean(process.env.REGISTRY_PRIVATE_KEY_PEM),
 }) + "\\n");
-console.log(JSON.stringify({ achieved: "L1", passed: 17, total: 31, skipped: override ? 0 : 14,
+console.log(JSON.stringify({ achieved: "L1", passed: 12, total: 31, skipped: override ? 0 : 19,
   environment: null, mutating_probes: override ? "ran" : "refused",
+  quote_probes: override ? "ran" : "refused", ssrf_guard: "public",
   production_probe_override: override ? override.split("=")[1] : null,
   results: [{ level: "L1", name: "fake", pass: true }] }));
 `);
@@ -106,11 +107,11 @@ const registryKeyPair = generateKeyPairSync("ed25519");
 function signedDiscovery(domain, mutate) {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const doc = {
-    bap_version: "0.1",
+    merchant_agent_protocol_version: "0.1",
     business: { legal_name: "Fake Co", display_name: "Fake", domain },
     signing_keys: [{ key_id: "fake-1", algorithm: "Ed25519", status: "active",
       public_key: publicKey.export({ format: "jwk" }).x }],
-    endpoints: { capabilities: `https://${domain}/bap/capabilities`, actions: `https://${domain}/bap/actions` },
+    endpoints: { capabilities: `https://${domain}/merchant-agent-protocol/capabilities`, actions: `https://${domain}/merchant-agent-protocol/actions` },
     conformance_level: "L1",
     vertical_profiles: ["appointments"],
     supported_action_types: ["reserve"],
@@ -127,14 +128,14 @@ async function fakeBusiness(domain, opts = {}) {
     caps: opts.caps ?? { capabilities: [{ capability_id: "appointment.reserve", action_type: "reserve", title: "Reserve" }] } };
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://fake.local").pathname;
-    if (path === "/.well-known/business-agent.json") {
+    if (path === "/.well-known/merchant-agent-protocol.json") {
       state.hits.discovery++;
       if (state.hang) await new Promise((r) => state.releases.push(r));
       if (opts.redirectDiscoveryTo) { res.writeHead(302, { location: opts.redirectDiscoveryTo }); return res.end(); }
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(opts.bigDiscovery ? JSON.stringify({ pad: "x".repeat(5000) }) : JSON.stringify(state.doc));
     }
-    if (path === "/bap/capabilities") {
+    if (path === "/merchant-agent-protocol/capabilities") {
       state.hits.caps++;
       if (opts.redirectCapsTo) { res.writeHead(302, { location: opts.redirectCapsTo }); return res.end(); }
       res.writeHead(200, { "content-type": "application/json" });
@@ -181,9 +182,9 @@ async function hardeningTests() {
         body: '{"domain":"dup.example.com","domain":"dup2.example.com"}',
       });
       const dupJson = await dupRes.json();
-      check("duplicate keys -> 400 duplicate_keys (bap.validation.duplicate_keys)",
+      check("duplicate keys -> 400 duplicate_keys (merchant-agent-protocol.validation.duplicate_keys)",
         dupRes.status === 400 && dupJson.error === "duplicate_keys" &&
-        /bap\.validation\.duplicate_keys/.test(dupJson.detail), `${dupRes.status} ${dupJson.error}`);
+        /merchant-agent-protocol\.validation\.duplicate_keys/.test(dupJson.detail), `${dupRes.status} ${dupJson.error}`);
       const biz2 = track(await fakeBusiness("caps-redirect.example.com", { redirectCapsTo: targetUrl }));
       const r2 = await call(reg.base, "POST", "/listings", { domain: "caps-redirect.example.com", base_url: biz2.base });
       check("capabilities 302 -> listed with empty index, target never fetched",
@@ -300,6 +301,88 @@ async function hardeningTests() {
         `before=${sizeBefore} after=${reg.registry.rateLimitStateSize()}`);
       const again = await call(reg.base, "POST", "/listings", { domain: "expire-a.example.com", base_url: a.base });
       check("domain can verify again after its window expires", again.status === 200);
+    }
+
+    console.log("Cycle-17 R7: aggregate verification buckets (per-IP, per-domain)");
+    {
+      const reg = track(await startRegistry({
+        verificationRateLimit: 100, verificationRateLimitPerIp: 2,
+        verificationRateLimitPerDomain: 100 }));
+      const results = [];
+      for (const domain of ["agg-a.example.com", "agg-b.example.com", "agg-c.example.com"]) {
+        const biz = track(await fakeBusiness(domain));
+        results.push(await call(reg.base, "POST", "/listings", { domain, base_url: biz.base }));
+      }
+      check("rotating domains from one IP capped by per-IP aggregate bucket",
+        results[0].status === 201 && results[1].status === 201 &&
+        results[2].status === 429 && results[2].json.error === "rate_limited",
+        results.map((r) => r.status).join(","));
+      const sizes = reg.registry.rateLimitBucketSizes();
+      check("pair/IP/domain buckets all tracked", sizes.pair === 2 && sizes.ip === 1 && sizes.domain === 2,
+        JSON.stringify(sizes));
+    }
+    {
+      const reg = track(await startRegistry({
+        verificationRateLimit: 100, verificationRateLimitPerIp: 100,
+        verificationRateLimitPerDomain: 2 }));
+      const biz = track(await fakeBusiness("agg-domain.example.com"));
+      const s1 = await call(reg.base, "POST", "/listings",
+        { domain: "agg-domain.example.com", base_url: biz.base });
+      const v1 = await call(reg.base, "POST", "/reverify/agg-domain.example.com");
+      const v2 = await call(reg.base, "POST", "/reverify/agg-domain.example.com");
+      check("per-domain aggregate bucket caps verification across endpoints",
+        s1.status === 201 && v1.status === 200 && v2.status === 429,
+        `${s1.status}/${v1.status}/${v2.status}`);
+    }
+
+    console.log("Cycle-17 R8: persistent listings state + production posture");
+    {
+      const stateFile = join(fixtureDir, "registry-state.json");
+      const reg1 = track(await startRegistry({ stateFile }));
+      const biz = track(await fakeBusiness("persist.example.com"));
+      const submitted = await call(reg1.base, "POST", "/listings",
+        { domain: "persist.example.com", base_url: biz.base });
+      check("listing persisted to state file (0600)",
+        submitted.status === 201 && existsSync(stateFile) &&
+        (statSync(stateFile).mode & 0o777) === 0o600);
+      await reg1.close();
+      const reg2 = track(await startRegistry({ stateFile }));
+      const restored = await call(reg2.base, "GET", "/listings/persist.example.com");
+      check("listing + badge survive registry restart via state file",
+        restored.status === 200 && restored.json.status === "verified" &&
+        Boolean(restored.json.badge?.signature?.value));
+      const info = await call(reg2.base, "GET", "/registry.json");
+      check("registry.json declares environment/state/key posture + aggregate limits",
+        info.json.limits.environment === "test" &&
+        info.json.limits.state_persistence === "file" &&
+        info.json.limits.verification_rate_limit_per_hour_per_ip > 0 &&
+        info.json.limits.verification_rate_limit_per_hour_per_domain > 0);
+    }
+    {
+      const throwsWith = (opts, pattern) => {
+        try { createRegistry({ validatorPath: fakeValidator, ...opts }); return false; }
+        catch (err) { return pattern.test(err.message); }
+      };
+      const prodState = join(fixtureDir, "registry-prod-state.json");
+      check("production without state file refuses startup",
+        throwsWith({ environment: "production", keyPair: registryKeyPair,
+          allowLocalBaseUrls: false }, /REGISTRY_STATE_FILE/));
+      check("production with ephemeral badge key refuses startup",
+        throwsWith({ environment: "production", stateFile: prodState,
+          allowLocalBaseUrls: false }, /persistent badge-signing key/));
+      check("production with loopback base_url relaxation refuses startup",
+        throwsWith({ environment: "production", stateFile: prodState,
+          keyPair: registryKeyPair, allowLocalBaseUrls: true }, /REGISTRY_ALLOW_LOCAL unset/));
+      const prod = createRegistry({ environment: "production", stateFile: prodState,
+        keyPair: registryKeyPair, allowLocalBaseUrls: false, validatorPath: fakeValidator });
+      check("production with persistent key + state starts",
+        prod.environment === "production" && prod.stateFile === prodState);
+      prod.server.close();
+      const corrupt = join(fixtureDir, "registry-corrupt-state.json");
+      writeFileSync(corrupt, "{not json");
+      check("corrupt state file fails closed at startup",
+        throwsWith({ stateFile: corrupt, keyPair: registryKeyPair,
+          allowLocalBaseUrls: true }, /corrupt JSON/));
     }
   } finally {
     for (const close of closers.reverse()) await close().catch(() => {});
@@ -485,10 +568,12 @@ async function seedTests() {
         check("production discovery: listing + signed badge record environment and refused probes",
           r.json.environment === "production" &&
           r.json.validator.mutating_probes === "refused" &&
+          r.json.validator.quote_probes === "refused" &&
           r.json.validator.production_probe_override === null &&
-          r.json.validator.skipped === 14 &&
+          r.json.validator.skipped === 19 &&
           r.json.badge.environment === "production" &&
-          r.json.badge.mutating_probes === "refused");
+          r.json.badge.mutating_probes === "refused" &&
+          r.json.badge.quote_probes === "refused");
         check("validator child does not inherit registry secrets via env",
           calls()[before]?.secretInEnv === false);
 
@@ -504,8 +589,10 @@ async function seedTests() {
           r2.status === 201 &&
           (calls()[before2]?.argv ?? []).includes("--allow-production-probes=prod2.example.com") &&
           r2.json.validator.mutating_probes === "ran" &&
+          r2.json.validator.quote_probes === "ran" &&
           r2.json.validator.production_probe_override === "prod2.example.com" &&
-          r2.json.badge.mutating_probes === "ran");
+          r2.json.badge.mutating_probes === "ran" &&
+          r2.json.badge.quote_probes === "ran");
         // ...but does not leak to a different domain on the same registry.
         const prod3 = track(await fakeBusiness("prod3.example.com",
           { mutate: (d) => { d.environment = "production"; } }));
@@ -536,6 +623,80 @@ async function seedTests() {
       catch { threw = true; }
       check("wildcard operator override host fails closed at startup", threw);
     }
+
+    console.log("SSRF guard: mock DNS private/mixed/rebinding, pinned public fetch (R2)");
+    {
+      const PUBLIC = "93.184.216.34";
+      const mockTransport = (domain, capture) => async (url, opts) => {
+        capture.push({ url: url.href, addresses: opts.addresses });
+        if (url.pathname === "/.well-known/merchant-agent-protocol.json") {
+          return { status: 200, headers: { "content-type": "application/json" },
+            body: JSON.stringify(signedDiscovery(domain)) };
+        }
+        return { status: 200, headers: { "content-type": "application/json" },
+          body: JSON.stringify({ capabilities: [
+            { capability_id: "appointment.reserve", action_type: "reserve", title: "Reserve" }] }) };
+      };
+      const ssrfRegistry = (domain, dnsLookup, capture) => startRegistry({
+        allowLocalBaseUrls: false, outboundDnsLookup: dnsLookup,
+        outboundTransport: mockTransport(domain, capture),
+      });
+      for (const [name, domain, answers] of [
+        ["private DNS answer", "ssrf-private.example.com", ["10.0.0.5"]],
+        ["mixed public+private answers", "ssrf-mixed.example.com", [PUBLIC, "192.168.0.9"]],
+        ["metadata DNS answer", "ssrf-metadata.example.com", ["169.254.169.254"]],
+      ]) {
+        const capture = [];
+        const reg = track(await ssrfRegistry(domain,
+          async () => answers.map((address) => ({ address })), capture));
+        const r = await call(reg.base, "POST", "/listings", { domain });
+        check(`${name}: submit refused 422 non_public_address, transport never called, not listed`,
+          r.status === 422 && r.json.error === "discovery_unreachable" &&
+          /non_public_address/.test(r.json.detail) && capture.length === 0 &&
+          (await call(reg.base, "GET", `/listings/${domain}`)).status === 404,
+          `${r.status} ${r.json.detail} transport=${capture.length}`);
+      }
+      {
+        // Public answer: discovery + capabilities fetched pinned to the
+        // validated address; listing earned via the (fake) validator.
+        const capture = [];
+        const domain = "ssrf-public.example.com";
+        const reg = track(await ssrfRegistry(domain,
+          async () => [{ address: PUBLIC }], capture));
+        const r = await call(reg.base, "POST", "/listings", { domain });
+        check("public DNS: pinned fetch lists business, transport saw only validated address",
+          r.status === 201 && r.json.capabilities.length === 1 &&
+          capture.length === 2 &&
+          capture.every((c) => c.addresses.length === 1 && c.addresses[0].address === PUBLIC),
+          `${r.status} transport=${capture.length}`);
+      }
+      {
+        // Rebinding between discovery and capabilities fetches: the
+        // second resolution turns private and must be refused; the
+        // capability index is dropped, never fetched from inward.
+        const capture = [];
+        const domain = "ssrf-rebind.example.com";
+        let n = 0;
+        const reg = track(await ssrfRegistry(domain,
+          async () => [{ address: n++ === 0 ? PUBLIC : "127.0.0.1" }], capture));
+        const r = await call(reg.base, "POST", "/listings", { domain });
+        check("rebinding on capabilities fetch: refused, index empty, only discovery connected",
+          r.status === 201 && r.json.capabilities.length === 0 && capture.length === 1,
+          `${r.status} caps=${r.json.capabilities?.length} transport=${capture.length}`);
+      }
+      {
+        const capture = [];
+        const reg = track(await ssrfRegistry("ssrf-port.example.com",
+          async () => [{ address: PUBLIC }], capture));
+        const portScan = await call(reg.base, "POST", "/listings",
+          { domain: "ssrf-port.example.com", base_url: "https://ssrf-port.example.com:2379" });
+        const withPath = await call(reg.base, "POST", "/listings",
+          { domain: "ssrf-port.example.com", base_url: "https://ssrf-port.example.com/admin" });
+        check("base_url non-443 port / path refused 400 before any fetch",
+          portScan.status === 400 && withPath.status === 400 && capture.length === 0,
+          `${portScan.status}/${withPath.status}`);
+      }
+    }
   } finally {
     for (const close of closers.reverse()) await close().catch(() => {});
   }
@@ -552,7 +713,7 @@ async function main() {
   });
   const bizBase = `http://127.0.0.1:${businessPort}`;
   for (let i = 0; i < 50; i++) {
-    try { if ((await fetch(`${bizBase}/.well-known/business-agent.json`)).ok) break; } catch { /* not up yet */ }
+    try { if ((await fetch(`${bizBase}/.well-known/merchant-agent-protocol.json`)).ok) break; } catch { /* not up yet */ }
     await new Promise((r) => setTimeout(r, 100));
   }
 
@@ -645,7 +806,7 @@ async function main() {
     const fake = createServer((req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
-        bap_version: "0.1",
+        merchant_agent_protocol_version: "0.1",
         business: { legal_name: "Fake Co", domain: "fake.example.com" },
         signing_keys: [], endpoints: {}, conformance_level: "L4",
       }));

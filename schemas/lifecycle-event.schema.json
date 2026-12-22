@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://businessagentprotocol.org/schemas/0.1/lifecycle-event.schema.json",
-  "title": "BAP Lifecycle Event",
+  "$id": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/lifecycle-event.schema.json",
+  "title": "Merchant Agent Protocol Lifecycle Event",
   "description": "Signed lifecycle event envelope (spec/EVENTS-AND-LIFECYCLE.md §2, normative). Every event is signed by a business key: signature is REQUIRED, never optional; receivers MUST verify before acting and MUST reject unsigned events. Events form a hash chain per subject (previous_event_hash/event_hash) so gaps/tampering are detectable, under a single global per-business sequence.",
   "type": "object",
   "additionalProperties": false,
@@ -82,7 +82,7 @@
           "description": "Namespaced id, e.g. restaurant.reserve_table."
         },
         "business": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/business_ref"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/business_ref"
         }
       },
       "required": [
@@ -93,7 +93,7 @@
     "previous_event_hash": {
       "anyOf": [
         {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
         },
         {
           "type": "null"
@@ -102,13 +102,13 @@
       "description": "event_hash of the previous event on the same subject, or null for the subject's first event. REQUIRED (nullable): a missing field is malformed, null asserts chain start."
     },
     "event_hash": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash",
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash",
       "description": "SHA-256 hash object over the canonical envelope with event_hash and signature removed."
     },
     "payload": {
       "type": "object",
       "additionalProperties": {
-        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+        "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/canonical_value"
       },
       "description": "Event-type-specific data (EVENTS-AND-LIFECYCLE.md §3). Canonical-safe values only (integers, never floats) because the envelope is signed/hashed."
     },
@@ -116,14 +116,14 @@
       "type": "string"
     },
     "protocol_version": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/protocol_version"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/protocol_version"
     },
     "signature": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature",
-      "description": "REQUIRED business signature {algorithm, key_id, value, signed_at} over the canonical envelope with signature removed. An unsigned event is not a BAP event and MUST be rejected, not passed through."
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/signature",
+      "description": "REQUIRED business signature {algorithm, key_id, value, signed_at} over the canonical envelope with signature removed. An unsigned event is not a Merchant Agent Protocol event and MUST be rejected, not passed through."
     },
     "extensions": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/extensions"
     }
   },
   "required": [

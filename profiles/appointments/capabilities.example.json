@@ -139,15 +139,15 @@
       "availability_percent": 99
     },
     "error_codes": [
-      "bap.validation.unknown_service",
-      "bap.validation.invalid_window",
-      "bap.capacity.no_availability"
+      "merchant-agent-protocol.validation.unknown_service",
+      "merchant-agent-protocol.validation.invalid_window",
+      "merchant-agent-protocol.capacity.no_availability"
     ],
     "vertical_profiles": [
       "appointments"
     ],
     "extensions": {
-      "org.businessagentprotocol.reference": {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": {
         "example_input": {
           "service_id": "haircut",
           "window_start": "2026-12-22T00:00:00-08:00",
@@ -268,26 +268,26 @@
       "availability_percent": 99
     },
     "error_codes": [
-      "bap.validation.unknown_capability",
-      "bap.validation.unknown_service",
-      "bap.validation.invalid_starts_at",
-      "bap.validation.invalid_party_size",
-      "bap.capacity.slot_unavailable",
-      "bap.consent.commitment_hash_mismatch",
-      "bap.payment.payment_authorization_invalid"
+      "merchant-agent-protocol.validation.unknown_capability",
+      "merchant-agent-protocol.validation.unknown_service",
+      "merchant-agent-protocol.validation.invalid_starts_at",
+      "merchant-agent-protocol.validation.invalid_party_size",
+      "merchant-agent-protocol.capacity.slot_unavailable",
+      "merchant-agent-protocol.consent.commitment_hash_mismatch",
+      "merchant-agent-protocol.payment.payment_authorization_invalid"
     ],
     "vertical_profiles": [
       "appointments"
     ],
     "extensions": {
-      "org.businessagentprotocol.reference": {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": {
         "example_input": {
           "service_id": "haircut",
           "starts_at": "2030-01-01T10:00:00Z",
           "party_size": 1
         }
       },
-      "org.businessagentprotocol.appointments": {
+      "io.github.jingyao1991.merchant-agent-protocol.appointments": {
         "profile_version": "0.1",
         "deposit": {
           "required": true,
@@ -414,24 +414,24 @@
       "availability_percent": 99
     },
     "error_codes": [
-      "bap.validation.unknown_receipt",
-      "bap.validation.invalid_starts_at",
-      "bap.capacity.slot_unavailable",
-      "bap.policy.reschedule_not_allowed",
-      "bap.consent.commitment_hash_mismatch",
-      "bap.payment.payment_authorization_invalid"
+      "merchant-agent-protocol.validation.unknown_receipt",
+      "merchant-agent-protocol.validation.invalid_starts_at",
+      "merchant-agent-protocol.capacity.slot_unavailable",
+      "merchant-agent-protocol.policy.reschedule_not_allowed",
+      "merchant-agent-protocol.consent.commitment_hash_mismatch",
+      "merchant-agent-protocol.payment.payment_authorization_invalid"
     ],
     "vertical_profiles": [
       "appointments"
     ],
     "extensions": {
-      "org.businessagentprotocol.reference": {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": {
         "example_input": {
           "receipt_id": "33333333-3333-4333-8333-333333333333",
           "new_starts_at": "2026-12-23T10:00:00-08:00"
         }
       },
-      "org.businessagentprotocol.appointments": {
+      "io.github.jingyao1991.merchant-agent-protocol.appointments": {
         "profile_version": "0.1",
         "atomic_swap": true,
         "releases_original_after_confirmation": true
@@ -560,22 +560,22 @@
       "availability_percent": 99
     },
     "error_codes": [
-      "bap.validation.unknown_receipt",
-      "bap.policy.already_cancelled",
-      "bap.policy.cancellation_not_allowed",
-      "bap.consent.commitment_hash_mismatch"
+      "merchant-agent-protocol.validation.unknown_receipt",
+      "merchant-agent-protocol.policy.already_cancelled",
+      "merchant-agent-protocol.policy.cancellation_not_allowed",
+      "merchant-agent-protocol.consent.commitment_hash_mismatch"
     ],
     "vertical_profiles": [
       "appointments"
     ],
     "extensions": {
-      "org.businessagentprotocol.reference": {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": {
         "example_input": {
           "receipt_id": "33333333-3333-4333-8333-333333333333",
           "reason_code": "schedule_change"
         }
       },
-      "org.businessagentprotocol.appointments": {
+      "io.github.jingyao1991.merchant-agent-protocol.appointments": {
         "profile_version": "0.1",
         "fee_never_exceeds_original_quote": true
       }
@@ -676,14 +676,14 @@
       "availability_percent": 99
     },
     "error_codes": [
-      "bap.validation.unknown_receipt",
-      "bap.policy.receipt_not_owned"
+      "merchant-agent-protocol.validation.unknown_receipt",
+      "merchant-agent-protocol.policy.receipt_not_owned"
     ],
     "vertical_profiles": [
       "appointments"
     ],
     "extensions": {
-      "org.businessagentprotocol.reference": {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": {
         "example_input": {
           "receipt_id": "33333333-3333-4333-8333-333333333333"
         }
@@ -834,14 +834,14 @@
       "availability_percent": 99
     },
     "error_codes": [
-      "bap.validation.unknown_location",
-      "bap.validation.unknown_provider"
+      "merchant-agent-protocol.validation.unknown_location",
+      "merchant-agent-protocol.validation.unknown_provider"
     ],
     "vertical_profiles": [
       "appointments"
     ],
     "extensions": {
-      "org.businessagentprotocol.appointments": {
+      "io.github.jingyao1991.merchant-agent-protocol.appointments": {
         "profile_version": "0.1",
         "catalog": true
       }
@@ -962,15 +962,15 @@
       "availability_percent": 99
     },
     "error_codes": [
-      "bap.validation.unknown_service",
-      "bap.validation.intake_incomplete",
-      "bap.policy.quote_refused"
+      "merchant-agent-protocol.validation.unknown_service",
+      "merchant-agent-protocol.validation.intake_incomplete",
+      "merchant-agent-protocol.policy.quote_refused"
     ],
     "vertical_profiles": [
       "appointments"
     ],
     "extensions": {
-      "org.businessagentprotocol.appointments": {
+      "io.github.jingyao1991.merchant-agent-protocol.appointments": {
         "profile_version": "0.1",
         "async_quote_allowed": true,
         "quote_must_state": [
@@ -1130,13 +1130,13 @@
       "availability_percent": 99
     },
     "error_codes": [
-      "bap.policy.handoff_unavailable"
+      "merchant-agent-protocol.policy.handoff_unavailable"
     ],
     "vertical_profiles": [
       "appointments"
     ],
     "extensions": {
-      "org.businessagentprotocol.appointments": {
+      "io.github.jingyao1991.merchant-agent-protocol.appointments": {
         "profile_version": "0.1",
         "handoff_disclosure_required": true
       }

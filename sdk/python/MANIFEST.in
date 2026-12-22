@@ -1,0 +1,4 @@
+include README.md LICENSE pyproject.toml
+recursive-include tests *.py
+global-exclude *.pyc
+prune src/merchant_agent_protocol/__pycache__

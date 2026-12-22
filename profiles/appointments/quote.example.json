@@ -71,7 +71,7 @@
   },
   "approval_requirement": "user_approval",
   "extensions": {
-    "org.businessagentprotocol.appointments": {
+    "io.github.jingyao1991.merchant-agent-protocol.appointments": {
       "profile_version": "0.1",
       "service": {
         "service_id": "haircut",
@@ -128,6 +128,6 @@
   },
   "commitment_hash": {
     "algorithm": "sha-256",
-    "value": "8eeadcebc02bfe54d5b8228f2dd146fa853cff4a8218eac06ee793802647a55e"
+    "value": "fb0b548e86cb4698d8511a3a500eaf16544b96123f0c7bd94981fd339c1b7d3f"
   }
 }

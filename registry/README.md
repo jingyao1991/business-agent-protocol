@@ -40,7 +40,15 @@ curl localhost:8790/reference         # seeded reference/demo entries (not listi
 curl 'localhost:8790/listings?status=reference&capability=product.order'
 ```
 
-Configuration (environment): `PORT`, `REGISTRY_DOMAIN`, `REGISTRY_KEY_ID`,
+Configuration (environment): `PORT`, `HOST` (bind address, default
+`127.0.0.1` loopback; `HOST=0.0.0.0` opts into network exposure),
+`REGISTRY_ENVIRONMENT` (`test|production`; default `production` when
+`NODE_ENV=production`, else `test` — production requires
+`REGISTRY_STATE_FILE` + a persistent badge key and refuses
+`REGISTRY_ALLOW_LOCAL`, failing startup naming whatever is missing),
+`REGISTRY_STATE_FILE` (JSON listings store, atomic rewrite `0600`;
+listings/badges survive restart; corrupt state fails startup),
+`REGISTRY_DOMAIN`, `REGISTRY_KEY_ID`,
 `REGISTRY_KEY_FILE` (persistent badge key, generated once `0600`; rotate
 with `tools/rotate_key.mjs` — `/registry.json` publishes retiring+active),
 `REGISTRY_PRIVATE_KEY_PEM` (KMS injection, overrides file),
@@ -66,7 +74,7 @@ directly; both go through the same fail-closed validation.
 | `GET /listings/:domain` | Full listing record, or `404` (with a `reference_entries` hint if the domain exists only as a seed) |
 | `GET /reference` | Seeded reference/demo entries + counts meta. Never verified listings |
 | `GET /reference/:id` | One seeded entry, or `404` |
-| `GET /badge/:domain.svg` | Dynamic badge: `BAP L4 verified` / `lapsed` / `suspended` / `reference only` (seeded domain, no badge issued) / `not listed` |
+| `GET /badge/:domain.svg` | Dynamic badge: `Merchant Agent Protocol L4 verified` / `lapsed` / `suspended` / `reference only` (seeded domain, no badge issued) / `not listed` |
 | `POST /reverify/:domain` | Re-run verification now; renews on pass, suspends on material failure; same rate limit + concurrency cap as submit (`429` changes no state) |
 | `GET /registry.json` | Registry domain, validator version, badge TTL, signing keys, `counts` (verified/lapsed/suspended/reference/known adopters), `seeding` and `submission` info |
 
@@ -133,10 +141,10 @@ Seeding is **not** a submission path: businesses must not be added to
 in-repo reference/demo implementations. A real business earns a listing
 the same way regardless of seeding:
 
-1. Implement BAP (the [Core Profile](../spec/CORE-PROFILE.md) is the
+1. Implement Merchant Agent Protocol (the [Core Profile](../spec/CORE-PROFILE.md) is the
    weekend-sized subset), or onboard to a hosted gateway, and serve a
    signed discovery document at
-   `https://<your-domain>/.well-known/business-agent.json` whose
+   `https://<your-domain>/.well-known/merchant-agent-protocol.json` whose
    `business.domain` is your domain.
 2. Self-test with the public validator:
    `node conformance/validate.mjs https://<your-domain> --require L1`
@@ -144,12 +152,14 @@ the same way regardless of seeding:
    it achieves, never your self-declared `conformance_level`).
    **Test mode:** transactable levels (L3/L4) are earned only against a
    sandbox endpoint whose signed discovery declares
-   `environment: "test"` — the validator refuses approve/execute/cancel/
-   dispute probes against production or undeclared endpoints (read-only
-   checks still run, capping the listing at L1), on submit and on every
-   re-verification. A test endpoint must create no real bookings/charges
-   and accept sandbox tokens (`tok_test_`/`tok_sandbox_`). Listings and
-   signed badges record `environment` and `mutating_probes`
+   `environment: "test"` — the validator refuses quote/approve/execute/
+   cancel/dispute probes against production or undeclared endpoints (a
+   quote may hold capacity/inventory, R4; only read-only
+   discovery/capabilities checks run, capping the listing at L1), on
+   submit and on every re-verification. A test endpoint must create no
+   real bookings/charges and accept sandbox tokens
+   (`tok_test_`/`tok_sandbox_`). Listings and signed badges record
+   `environment`, `mutating_probes`, and `quote_probes`
    (`"ran"`/`"refused"`) so a badge never implies transactability that
    was not exercised. The only override is operator configuration
    (`REGISTRY_ALLOW_PRODUCTION_PROBES=<exact-host>[,...]`, loudly
@@ -179,9 +189,11 @@ verified results.
 problem is the cautionary tale): listing requires domain control (signed
 discovery document whose `business.domain` matches the submitted domain),
 a live conforming endpoint, and periodic re-test. Submit and reverify
-share one verification budget (10 attempts/hour/IP/domain, at most 4
-verifications in flight registry-wide and 1 per domain; rate-limit state
-expires with its window). Request bodies are capped at 16 KiB, business
+share one verification budget (10 attempts/hour per IP+domain pair,
+30/hour per IP across all domains, and 30/hour per domain across all
+IPs — rotating domains or addresses does not multiply the allowance;
+at most 4 verifications in flight registry-wide and 1 per domain;
+rate-limit state expires with its window). Request bodies are capped at 16 KiB, business
 responses at 256 KiB, validator output at 1 MiB, and listing fields
 (names, profiles, action types, signing-key IDs, capability index,
 history) are count/length-bounded. Redirects are never followed — by the
@@ -190,7 +202,15 @@ bounce verification to another origin. `base_url` overrides must be
 `https://<domain>` — anything else would let a submitter list someone
 else's domain or point the registry at internal services (SSRF); the
 localhost exception exists only behind `REGISTRY_ALLOW_LOCAL=1` for
-development against the reference server.
+development against the reference server. **SSRF guard (R2):**
+discovery/capabilities fetches resolve DNS in the registry, refuse if
+any answer is non-public (private/loopback/link-local/metadata/mixed
+rebinding answers are never connected to), and pin the connection to
+the validated addresses with SNI/certificate verification against the
+submitted domain, re-validating per fetch (`identity/guarded-fetch.mjs`;
+the validator subprocess applies the same guard independently).
+`base_url` must be a bare `https://<domain>` origin on port 443. The
+loopback development mode still requires loopback-only DNS answers.
 
 **Badges expire; claims decay unless re-proven.** A badge is a signed
 statement `{registry, domain, level, profiles, validator_version,
@@ -219,7 +239,7 @@ labelled trust or conformance (TRUST-AND-IDENTITY §3).
 
 **Plural registries.** This is *a* registry, not *the* registry. Anyone
 can run one; personal agents choose which registries to trust, and must
-always support direct discovery (`/.well-known/business-agent.json`)
+always support direct discovery (`/.well-known/merchant-agent-protocol.json`)
 without any registry — no registry may be the only path to being
 transactable. Registry identity is a domain + signing key published at
 `/registry.json`, the same trust shape as a business, so badge statements
@@ -235,13 +255,16 @@ protocol surface. The registry says so in its own `/registry.json`.
 
 ## Honest limits (prototype)
 
-- **In-memory store.** Listings vanish on restart; there is no database,
-  no signed snapshot export, no transparency log. Production needs
-  durable storage plus the append-only claim log TRUST-AND-IDENTITY §7
-  recommends.
-- **Ephemeral registry key.** A fresh Ed25519 keypair per process unless
-  injected (`createRegistry({ keyPair })`). Production must persist and
-  rotate keys like a business does, publishing history.
+- **Listings store.** In-memory by default (test/dev); with
+  `REGISTRY_STATE_FILE` listings persist to a JSON file (atomic rewrite,
+  `0600`, corrupt state fails startup) and production refuses to start
+  without it. Still no database, signed snapshot export, or transparency
+  log — production at scale needs durable storage plus the append-only
+  claim log TRUST-AND-IDENTITY §7 recommends.
+- **Registry key.** Ephemeral per process unless `REGISTRY_KEY_FILE` /
+  `REGISTRY_PRIVATE_KEY_PEM` (or an injected keypair) is configured;
+  production refuses an ephemeral badge key. Rotation history is
+  published at `/registry.json` when a key file carries it.
 - **Validator runs against the live endpoint**, which books and cancels a
   real (test) transaction — businesses need the declared test mode /
   sandbox capability DISCOVERY-AND-VERIFICATION §7 requires. The registry

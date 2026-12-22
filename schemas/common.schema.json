@@ -1,15 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://businessagentprotocol.org/schemas/0.1/common.schema.json",
-  "title": "Business Agent Protocol — Common definitions",
-  "description": "Shared definitions referenced by all BAP 0.1 schemas. Not a standalone message.",
+  "$id": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json",
+  "title": "Merchant Agent Protocol — Common definitions",
+  "description": "Shared definitions referenced by all Merchant Agent Protocol 0.1 schemas. Not a standalone message.",
   "$defs": {
     "protocol_version": {
       "type": "string",
       "enum": [
         "0.1"
       ],
-      "description": "Protocol version of this signed instance, inside the signed body (cycle 4). Producers MUST emit it; receivers MUST refuse a value they do not support (bap.validation.unsupported_version), never guess semantics from an unversioned or differently-versioned commitment. In Draft 0.1 a missing value is tolerated on the wire for pre-cycle-4 peers and means 0.1; it becomes required in the next minor version (spec/MUST-IGNORE-AND-VERSIONING.md section 4.1)."
+      "description": "Protocol version of this signed instance, inside the signed body (cycle 4). Producers MUST emit it; receivers MUST refuse a value they do not support (merchant-agent-protocol.validation.unsupported_version), never guess semantics from an unversioned or differently-versioned commitment. In Draft 0.1 a missing value is tolerated on the wire for pre-cycle-4 peers and means 0.1; it becomes required in the next minor version (spec/MUST-IGNORE-AND-VERSIONING.md section 4.1)."
     },
     "money": {
       "type": "object",
@@ -206,10 +206,10 @@
           "description": "Integer quantity; fractional quantities are not canonicalizable in signed objects (CANONICALIZATION.md) and must be modelled as separate line items or integer minor units."
         },
         "unit_amount": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
         },
         "amount": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
         }
       },
       "required": [
@@ -222,7 +222,7 @@
       "type": "object",
       "description": "Namespaced extensions; keys MUST be reverse-domain names. Extension values are opaque and ignorable: they MUST NOT carry price, consent, identity, or safety semantics, and receivers MUST NOT act on unknown extensions. Extensions MUST NOT weaken core consent, identity, or receipt rules (MUST-IGNORE-AND-VERSIONING.md).",
       "additionalProperties": {
-        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+        "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/canonical_value"
       },
       "propertyNames": {
         "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$"
@@ -413,7 +413,7 @@
           "description": "Quote this authorization pays for; MUST equal the approval quote_id when present."
         },
         "business": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/business_ref",
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/business_ref",
           "description": "Payee; MUST equal approval.business / quote.business when present."
         },
         "payer": {
@@ -462,7 +462,7 @@
               "minLength": 1
             },
             "mandate_hash": {
-              "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+              "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
             }
           },
           "required": [
@@ -490,10 +490,10 @@
           "description": "Opaque provider token reference. MUST NOT be a card number or bank account number."
         },
         "amount_cap": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
         },
         "commitment_hash": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
         },
         "status": {
           "type": "string",
@@ -547,10 +547,10 @@
           "type": "string"
         },
         "commitment_hash": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
         },
         "amount": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
         },
         "rail_reference": {
           "type": "string"
@@ -569,7 +569,7 @@
           "format": "date-time"
         },
         "signature": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/signature"
         }
       },
       "required": [
@@ -601,13 +601,13 @@
         {
           "type": "array",
           "items": {
-            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+            "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/canonical_value"
           }
         },
         {
           "type": "object",
           "additionalProperties": {
-            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value"
+            "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/canonical_value"
           }
         }
       ]
@@ -813,7 +813,7 @@
               }
             },
             "max_amount": {
-              "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+              "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
             },
             "data_fields": {
               "type": "array",
@@ -953,10 +953,10 @@
           ]
         },
         "principal_signature": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/signature"
         },
         "mandate_hash": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
         }
       },
       "required": [
@@ -990,7 +990,7 @@
           "format": "date-time"
         },
         "terms_hash": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
         }
       },
       "required": [
@@ -1061,11 +1061,11 @@
           "format": "date-time"
         },
         "details": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/canonical_value",
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/canonical_value",
           "description": "Claim details (jurisdiction, licence type, hashed identifiers). Canonical-safe values only; licence numbers only as salted hashes unless public by law."
         },
         "issuer_signature": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature",
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/signature",
           "description": "Issuer signature over the canonical claim object with issuer_signature removed."
         }
       },

@@ -125,7 +125,7 @@
         },
         "data_required": {
           "items": {
-            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/data_field"
+            "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/data_field"
           },
           "type": "array"
         },
@@ -137,7 +137,7 @@
         },
         "error_codes": {
           "items": {
-            "pattern": "^bap\\.[a-z_]+\\.[a-z_]+$",
+            "pattern": "^merchant-agent-protocol\\.[a-z_]+\\.[a-z_]+$",
             "type": "string"
           },
           "type": "array",
@@ -182,7 +182,7 @@
               "type": "string"
             },
             "fixed_amount": {
-              "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money",
+              "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money",
               "description": "Exact fixed price; requires pricing.model \"fixed\". Part of the capability semantics hash."
             },
             "model": {
@@ -257,10 +257,10 @@
       "type": "object"
     }
   },
-  "$id": "https://businessagentprotocol.org/schemas/0.1/manifest.schema.json",
+  "$id": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/manifest.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": true,
-  "description": "One business capability model compiled into many protocol bindings (BAP discovery, PAP poppy.json, A2A agent card, MCP tool list, UCP profile stub). The manifest is authoring input, not a wire protocol and not a competing standard: each generated document is a profile/binding of an existing standard. MUST-IGNORE rule: consumers and compilers MUST ignore unknown fields at every level (top level, business, endpoints, capability, bindings) so newer manifests remain readable by older tooling; unknown fields never affect generated output. Known fields with wrong types are errors, not ignored. Unknown descriptive top-level fields are must-ignored; unknown fields inside capabilities/commitment/pricing are consent-bearing and the compiler MUST reject them rather than silently drop a consent condition.",
+  "description": "One business capability model compiled into many protocol bindings (Merchant Agent Protocol discovery, PAP poppy.json, A2A agent card, MCP tool list, UCP profile stub). The manifest is authoring input, not a wire protocol and not a competing standard: each generated document is a profile/binding of an existing standard. MUST-IGNORE rule: consumers and compilers MUST ignore unknown fields at every level (top level, business, endpoints, capability, bindings) so newer manifests remain readable by older tooling; unknown fields never affect generated output. Known fields with wrong types are errors, not ignored. Unknown descriptive top-level fields are must-ignored; unknown fields inside capabilities/commitment/pricing are consent-bearing and the compiler MUST reject them rather than silently drop a consent condition.",
   "properties": {
     "base_url": {
       "description": "Canonical https origin, no path. Defaults to https://<business.domain>. Endpoints are derived from it unless overridden.",
@@ -433,7 +433,7 @@
       "type": "object"
     },
     "capabilities": {
-      "description": "The single capability model. Each item is a BAP capability (schemas/capability.schema.json) minus the business ref, which the compiler injects. Unknown fields are ignored (must-ignore), so binding-specific hints belong under bindings, not here.",
+      "description": "The single capability model. Each item is a Merchant Agent Protocol capability (schemas/capability.schema.json) minus the business ref, which the compiler injects. Unknown fields are ignored (must-ignore), so binding-specific hints belong under bindings, not here.",
       "items": {
         "$ref": "#/$defs/manifest_capability"
       },
@@ -441,7 +441,7 @@
       "type": "array"
     },
     "conformance_level": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/conformance_level"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/conformance_level"
     },
     "environment": {
       "type": "string",
@@ -466,15 +466,15 @@
         "human_handoff_available"
       ],
       "type": "object",
-      "description": "Passed through to compiled BAP discovery (validator L1)."
+      "description": "Passed through to compiled Merchant Agent Protocol discovery (validator L1)."
     },
     "discovery_signature": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature",
-      "description": "Optional pre-computed signature over the generated BAP discovery document. Without it the compiler emits a clearly-marked unsigned placeholder that MUST be replaced by signing before publication."
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/signature",
+      "description": "Optional pre-computed signature over the generated Merchant Agent Protocol discovery document. Without it the compiler emits a clearly-marked unsigned placeholder that MUST be replaced by signing before publication."
     },
     "endpoints": {
       "additionalProperties": true,
-      "description": "Optional https URL overrides; omitted endpoints derive from base_url using BAP/PAP/A2A/MCP/UCP well-known conventions.",
+      "description": "Optional https URL overrides; omitted endpoints derive from base_url using Merchant Agent Protocol/PAP/A2A/MCP/UCP well-known conventions.",
       "properties": {
         "actions": {
           "format": "uri",
@@ -550,7 +550,7 @@
       "type": "object"
     },
     "extensions": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/extensions"
     },
     "extensions_supported": {
       "items": {
@@ -575,11 +575,11 @@
       },
       "type": "array",
       "uniqueItems": true,
-      "description": "Passed through to compiled BAP discovery; only extensions actually supported (discovery schema shape)."
+      "description": "Passed through to compiled Merchant Agent Protocol discovery; only extensions actually supported (discovery schema shape)."
     },
     "graceful_gaps": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/graceful_gaps",
-      "description": "Passed through to compiled BAP discovery (validator L1); declare unsupported actions with human alternatives."
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/graceful_gaps",
+      "description": "Passed through to compiled Merchant Agent Protocol discovery (validator L1); declare unsupported actions with human alternatives."
     },
     "human_fallback": {
       "additionalProperties": true,
@@ -652,11 +652,11 @@
     },
     "scopes_supported": {
       "items": {
-        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/scope"
+        "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/scope"
       },
       "type": "array",
       "uniqueItems": true,
-      "description": "Passed through to compiled BAP discovery (validator L1). If omitted, the compiler derives it from capability scopes."
+      "description": "Passed through to compiled Merchant Agent Protocol discovery (validator L1). If omitted, the compiler derives it from capability scopes."
     },
     "signing_keys": {
       "description": "Public keys only. Private keys never belong in a manifest.",
@@ -798,7 +798,7 @@
     },
     "verification_claims": {
       "items": {
-        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/verification_claim"
+        "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/verification_claim"
       },
       "type": "array"
     },
@@ -820,6 +820,6 @@
     "capabilities",
     "updated_at"
   ],
-  "title": "BAP Business Capability Manifest",
+  "title": "Merchant Agent Protocol Business Capability Manifest",
   "type": "object"
 }

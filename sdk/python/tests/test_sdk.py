@@ -4,7 +4,7 @@
 The lifecycle test starts the TypeScript reference server
 (reference/typescript/src/server.ts) as a subprocess on a free port
 and drives discover -> capabilities -> quote -> approve -> execute ->
-receipt -> status -> cancel through BapClient, asserting signature
+receipt -> status -> cancel through MerchantAgentProtocolClient, asserting signature
 and commitment_hash verification at each step.
 
 Run directly (no pytest or install needed):
@@ -32,9 +32,9 @@ SDK_ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = SDK_ROOT.parent.parent
 sys.path.insert(0, str(SDK_ROOT / "src"))
 
-from business_agent_protocol import (  # noqa: E402
-    BapClient,
-    BapVerificationError,
+from merchant_agent_protocol import (  # noqa: E402
+    MerchantAgentProtocolClient,
+    MerchantAgentProtocolVerificationError,
     DuplicateKeyError,
     parse_json_strict,
     Ed25519KeyPair,
@@ -53,7 +53,7 @@ from business_agent_protocol import (  # noqa: E402
     verify_document,
     verify_with_signing_key,
 )
-from business_agent_protocol.ed25519 import _pure_sign, _pure_verify  # noqa: E402
+from merchant_agent_protocol.ed25519 import _pure_sign, _pure_verify  # noqa: E402
 
 CHECKS = []
 
@@ -183,7 +183,7 @@ def test_strict_json():
             caught = err
         check(f"parse_json_strict rejects duplicates: {text}",
               caught is not None
-              and caught.code == "bap.validation.duplicate_keys")
+              and caught.code == "merchant-agent-protocol.validation.duplicate_keys")
     try:
         parse_json_strict('{"a":1,"a":}')
         malformed = None
@@ -249,7 +249,7 @@ def test_endpoint_containment():
     def discovery_with(capabilities, actions):
         return sign_document(
             {
-                "bap_version": "0.1",
+                "merchant_agent_protocol_version": "0.1",
                 "protocol_versions": ["0.1"],
                 "business": {"legal_name": "Containment Test LLC", "domain": "shop.example"},
                 "signing_keys": [biz_key.signing_key("biz-containment-1")],
@@ -265,7 +265,7 @@ def test_endpoint_containment():
         )
 
     def client_with(doc, base="https://shop.example"):
-        client = BapClient(base, headers={"Authorization": "Bearer secret-token"})
+        client = MerchantAgentProtocolClient(base, headers={"Authorization": "Bearer secret-token"})
         calls = []
 
         def fake_request(method, url, body=None):
@@ -280,29 +280,29 @@ def test_endpoint_containment():
     def raises_verification(fn):
         try:
             fn()
-        except BapVerificationError:
+        except MerchantAgentProtocolVerificationError:
             return True
         return False
 
     # Base URL policy: https for non-loopback, no embedded credentials.
     check("http non-loopback base_url is refused (https required)",
-          raises_verification(lambda: BapClient("http://shop.example")))
+          raises_verification(lambda: MerchantAgentProtocolClient("http://shop.example")))
     check("credentialed base_url is refused",
-          raises_verification(lambda: BapClient("https://user:pass@shop.example")))
+          raises_verification(lambda: MerchantAgentProtocolClient("https://user:pass@shop.example")))
     check("http loopback base_url is accepted for development",
-          BapClient("http://127.0.0.1:8787").base_url == "http://127.0.0.1:8787")
+          MerchantAgentProtocolClient("http://127.0.0.1:8787").base_url == "http://127.0.0.1:8787")
 
     # Cross-origin / downgrade discovery endpoints: refused at discover(),
     # and only the discovery URL on the base origin was ever requested.
     for label, caps in [
-        ("cross-origin", "https://evil.example/bap/capabilities"),
-        ("subdomain", "https://api.shop.example/bap/capabilities"),
-        ("other-port", "https://shop.example:8443/bap/capabilities"),
-        ("http downgrade", "http://shop.example/bap/capabilities"),
-        ("credentialed", "https://user:pass@shop.example/bap/capabilities"),
+        ("cross-origin", "https://evil.example/merchant-agent-protocol/capabilities"),
+        ("subdomain", "https://api.shop.example/merchant-agent-protocol/capabilities"),
+        ("other-port", "https://shop.example:8443/merchant-agent-protocol/capabilities"),
+        ("http downgrade", "http://shop.example/merchant-agent-protocol/capabilities"),
+        ("credentialed", "https://user:pass@shop.example/merchant-agent-protocol/capabilities"),
     ]:
         client, calls = client_with(
-            discovery_with(caps, "https://shop.example/bap/actions")
+            discovery_with(caps, "https://shop.example/merchant-agent-protocol/actions")
         )
         check(f"{label} discovery endpoint is refused at discover()",
               raises_verification(client.discover))
@@ -311,7 +311,7 @@ def test_endpoint_containment():
 
     # Same-origin https endpoints (absolute + relative) work.
     client, calls = client_with(
-        discovery_with("/bap/capabilities", "https://shop.example/bap/actions")
+        discovery_with("/merchant-agent-protocol/capabilities", "https://shop.example/merchant-agent-protocol/actions")
     )
     caps = client.capabilities()
     check("same-origin/relative endpoints are accepted",
@@ -323,25 +323,25 @@ def test_endpoint_containment():
     # onto the loopback base (same host/port); the named host is never hit.
     client, calls = client_with(
         discovery_with(
-            "https://shop.example/bap/capabilities?x=1",
-            "https://evil.example/bap/actions",
+            "https://shop.example/merchant-agent-protocol/capabilities?x=1",
+            "https://evil.example/merchant-agent-protocol/actions",
         ),
         base="http://127.0.0.1:9999",
     )
     client.capabilities()
     check("loopback base rewrites canonical endpoint onto base origin",
-          calls[1] == "http://127.0.0.1:9999/bap/capabilities?x=1")
+          calls[1] == "http://127.0.0.1:9999/merchant-agent-protocol/capabilities?x=1")
     check("loopback rewrite never contacts the named public/evil host",
           all(u.startswith("http://127.0.0.1:9999/") for u in calls))
 
     # Transport guard: a direct cross-origin request (with an Authorization
     # header configured) is refused before any network I/O.
-    client = BapClient(
+    client = MerchantAgentProtocolClient(
         "https://shop.example", headers={"Authorization": "Bearer secret-token"}
     )
     check("cross-origin request is refused before sending auth",
           raises_verification(
-              lambda: client._request("GET", "https://evil.example/bap/actions")
+              lambda: client._request("GET", "https://evil.example/merchant-agent-protocol/actions")
           ))
 
     # Redirects are refused, not followed with auth to another origin.
@@ -373,7 +373,7 @@ def test_endpoint_containment():
     for server in (evil, redirector):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        client = BapClient(
+        client = MerchantAgentProtocolClient(
             f"http://127.0.0.1:{redirector.server_address[1]}",
             headers={"Authorization": "Bearer secret-token"},
         )
@@ -381,7 +381,7 @@ def test_endpoint_containment():
               raises_verification(
                   lambda: client._request(
                       "GET",
-                      f"http://127.0.0.1:{redirector.server_address[1]}/.well-known/business-agent.json",
+                      f"http://127.0.0.1:{redirector.server_address[1]}/.well-known/merchant-agent-protocol.json",
                   )
               ))
         check("redirect target never received the Authorization header",
@@ -490,7 +490,7 @@ def test_lifecycle_against_reference_server():
         else:
             raise AssertionError("reference server did not start")
 
-        client = BapClient(base)
+        client = MerchantAgentProtocolClient(base)
 
         discovery = client.discover()  # raises unless signature verifies
         check("discovery fetched and signature verified",
@@ -504,7 +504,7 @@ def test_lifecycle_against_reference_server():
 
         example = (
             capability.get("extensions", {})
-            .get("org.businessagentprotocol.reference", {})
+            .get("io.github.jingyao1991.merchant-agent-protocol.reference", {})
             .get("example_input", {})
         )
         starts_at = (
@@ -523,7 +523,7 @@ def test_lifecycle_against_reference_server():
                 commitment_hash={"algorithm": "sha-256", "value": "0" * 64},
             )
             check("approve refuses mismatched explicit commitment_hash", False)
-        except BapVerificationError:
+        except MerchantAgentProtocolVerificationError:
             check("approve refuses mismatched explicit commitment_hash", True)
 
         # Caps other than the canonical quote cap are refused locally.
@@ -544,7 +544,7 @@ def test_lifecycle_against_reference_server():
             try:
                 client.approve(quote, commitment_hash=quote["commitment_hash"], **kwargs)
                 check(f"approve refuses {label}", False)
-            except BapVerificationError:
+            except MerchantAgentProtocolVerificationError:
                 check(f"approve refuses {label}", True)
 
         # Explicit empty consent must not be widened to the required
@@ -566,7 +566,7 @@ def test_lifecycle_against_reference_server():
                 "authorization_id": f"auth_{uuid.uuid4()}",
                 "method": "card_wallet",
                 "provider": "python-sdk-test-wallet",
-                "token_reference": "tok_python_sdk_test_only",
+                "token_reference": "tok_test_python_sdk_only",
             },
         )
         check("approval recorded, bound to commitment hash, signature intact",
@@ -648,7 +648,7 @@ def main():
     _p = approval_preview(_q)
     check("approval_preview price/cap/hash", _p["price"] == "USD 45.00" and _p["commitment_hash"]["value"] == "a" * 64 and "USD 45.00" in _p["text"])
     check("simulated_payment_authorization clearly simulated",
-          simulated_payment_authorization()["token_reference"] == "tok_simulated_test_only")
+          simulated_payment_authorization()["token_reference"] == "tok_test_simulated_only")
     test_lifecycle_against_reference_server()
     passed = sum(1 for _name, ok in CHECKS if ok)
     print(f"\n{passed}/{len(CHECKS)} checks passed — Python SDK lifecycle green.")

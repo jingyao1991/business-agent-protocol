@@ -1,4 +1,4 @@
-// Business Agent Protocol reference helpers.
+// Merchant Agent Protocol reference helpers.
 // Zero dependencies: Node.js builtins only (node:crypto).
 // Runs directly on Node >= 22.6 via native type stripping (erasable types only).
 //
@@ -75,8 +75,8 @@ export interface SigningKey {
 
 /**
  * Canonical JSON (normative: spec/CANONICALIZATION.md).
- * The BAP canonical form is the RFC 8785 (JCS) canonical form restricted to
- * the subset BAP signed objects use: object keys sorted lexicographically by
+ * The Merchant Agent Protocol canonical form is the RFC 8785 (JCS) canonical form restricted to
+ * the subset Merchant Agent Protocol signed objects use: object keys sorted lexicographically by
  * UTF-16 code unit recursively, arrays in order, no whitespace, JSON string
  * escaping, integers only (no non-integer numbers in signed/hashed objects),
  * UTF-8 encoding. On that subset these rules produce byte-identical output
@@ -112,10 +112,10 @@ export function canonical(value: unknown): string {
 
 /**
  * Duplicate JSON object key in well-formed JSON text. Carries the
- * registered code bap.validation.duplicate_keys (400, not retryable).
+ * registered code merchant-agent-protocol.validation.duplicate_keys (400, not retryable).
  */
 export class DuplicateJsonKeyError extends SyntaxError {
-  readonly code = "bap.validation.duplicate_keys";
+  readonly code = "merchant-agent-protocol.validation.duplicate_keys";
   readonly key: string;
   constructor(key: string) {
     super(`duplicate JSON object key ${JSON.stringify(key)}; duplicate keys are rejected before canonicalization`);

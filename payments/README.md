@@ -2,7 +2,7 @@
 
 Zero-dependency simulation of the rail-side enforcement in
 [`spec/PAYMENTS-AND-LIABILITY.md`](../spec/PAYMENTS-AND-LIABILITY.md).
-BAP does not move money — this provider proves the binding rules a real
+Merchant Agent Protocol does not move money — this provider proves the binding rules a real
 provider/business pair must enforce before money moves:
 
 - **Authorize** — one authorization = one `commitment_hash`, `amount_cap`
@@ -22,12 +22,12 @@ provider/business pair must enforce before money moves:
   chargeback bundle (discovery hash, signed quote/approval/receipt,
   payment authorization + signed payment records, lifecycle events)
   only after verifying the hash chain and cap; a broken chain throws
-  `bap.dispute.evidence_incomplete` with a per-check report.
+  `merchant-agent-protocol.dispute.evidence_incomplete` with a per-check report.
 
 Payment records are Ed25519-signed over the canonical form; verify with
 `verifyRecord(record, provider.key.public_key)`.
 
-Errors use the wire taxonomy `bap.payment.<code>` (§9 lists the suffixes):
+Errors use the wire taxonomy `merchant-agent-protocol.payment.<code>` (§9 lists the suffixes):
 `binding_mismatch`, `authorization_reused`, `cap_exceeded`,
 `authorization_expired`, `rail_declined`, `refund_denied`.
 

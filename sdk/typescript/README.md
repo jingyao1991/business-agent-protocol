@@ -1,6 +1,6 @@
-# @business-agent-protocol/sdk
+# @merchant-agent-protocol/sdk
 
-Zero-dependency TypeScript SDK for the **Business Agent Protocol** (Draft 0.1):
+Zero-dependency TypeScript SDK for the **Merchant Agent Protocol** (Draft 0.1):
 discover a business, read its typed capabilities, get a signed binding quote,
 approve the exact commitment, execute idempotently, and verify the signed
 receipt. Every business signature and the quote's `commitment_hash` are
@@ -9,25 +9,25 @@ verified locally before anything is presented for approval or acted on.
 Node ≥ 18, zero runtime dependencies — `node:crypto` and global `fetch`
 only. The package ships a compiled `dist/` (ESM JavaScript + `.d.ts`);
 TypeScript is a build-time devDependency only. Not yet published to npm
-(see [docs/PUBLISHING.md](https://github.com/jingyao1991/business-agent-protocol/blob/main/docs/PUBLISHING.md)); from this repo:
+(see [docs/PUBLISHING.md](https://github.com/jingyao1991/merchant-agent-protocol/blob/main/docs/PUBLISHING.md)); from this repo:
 
 ```bash
 cd sdk/typescript && npm install && npm run build   # emits dist/
 ```
 
-Until it is published, the `@business-agent-protocol/sdk` import in the
+Until it is published, the `@merchant-agent-protocol/sdk` import in the
 quickstart below resolves only in a project that has installed a locally
 packed tarball (`npm pack` in `sdk/typescript/`, then
-`npm install /path/to/business-agent-protocol-sdk-0.1.0.tgz` in your
+`npm install /path/to/merchant-agent-protocol-sdk-0.1.0.tgz` in your
 project) — a bare repo checkout does not put the package on your
 `node_modules` path.
 
 ## Quickstart
 
 ```ts
-import { BapClient } from "@business-agent-protocol/sdk";
+import { MerchantAgentProtocolClient } from "@merchant-agent-protocol/sdk";
 
-const client = new BapClient({ baseUrl: "https://bistro.example.com" });
+const client = new MerchantAgentProtocolClient({ baseUrl: "https://bistro.example.com" });
 
 // 1. Discover (signature verified against the published signing key)
 const discovery = await client.discover();
@@ -89,10 +89,10 @@ only — Draft 0.1 has no live rails).
 
 ## API
 
-### `BapClient`
+### `MerchantAgentProtocolClient`
 
 ```ts
-new BapClient({
+new MerchantAgentProtocolClient({
   baseUrl,        // business base URL (required)
   agentKey,       // KeyPair for signing approvals; ephemeral if omitted
   bearerToken,    // optional pass-through (e.g. PAP/OAuth session token)
@@ -104,9 +104,9 @@ new BapClient({
 
 | Method | What it does |
 |---|---|
-| `discover(force?)` | Fetch + verify the signed `/.well-known/business-agent.json` (cached). |
+| `discover(force?)` | Fetch + verify the signed `/.well-known/merchant-agent-protocol.json` (cached). |
 | `capabilities()` | Typed capability list from the discovery endpoints. |
-| `quote(capabilityId, parameters)` | Binding quote; signature, `commitment_hash`, and expiry verified. Throws `BapVerificationError` on any mismatch. |
+| `quote(capabilityId, parameters)` | Binding quote; signature, `commitment_hash`, and expiry verified. Throws `MerchantAgentProtocolVerificationError` on any mismatch. |
 | `approve({ quote, commitmentHash, approver, … })` | Signs a single-use approval bound to the exact hash, business, and canonical cap (`quote.payment.amount_cap`); fills payment binding fields. Refuses locally on any mismatch. |
 | `execute({ quoteId, approvalId, idempotencyKey?, expectedCommitmentHash? })` | Idempotent execution; receipt signature (and hash, if given) verified. |
 | `receipt(receiptId)` | Fetch a signed receipt, verifying its signature. |
@@ -115,9 +115,9 @@ new BapClient({
 | `dispute(receiptId, idempotencyKey?, approver?, reason?, description?)` | Signed-ownership-proof dispute; returns the dispute/evidence response. |
 | `verifyQuote(quote)` | Re-verify a quote you already hold (e.g. before rendering approval). |
 
-Business errors throw `BapError` carrying the schema-shaped error object
+Business errors throw `MerchantAgentProtocolError` carrying the schema-shaped error object
 (`code`, `category`, `retryable`, HTTP `status`, raw `body`). Local
-verification failures throw `BapVerificationError` — never present or act on
+verification failures throw `MerchantAgentProtocolVerificationError` — never present or act on
 a document that raises one.
 
 ### Crypto helpers
@@ -132,7 +132,7 @@ import {
   signingKey,     // discovery signing_keys entry for a key pair
   sign,           // sign a document (Ed25519/ES256/RS256), returns copy with signature
   verify,         // verify a signed document against a base64url public key
-} from "@business-agent-protocol/sdk";
+} from "@merchant-agent-protocol/sdk";
 ```
 
 `signDocument` / `verifyDocument` / `canonical` are aliases;
@@ -147,7 +147,7 @@ SubjectPublicKeyInfo for ES256/RS256, per
 Core object types mirror the normative JSON Schemas in `schemas/`:
 `Discovery`, `Capability`, `Quote`, `Approval`, `Receipt`, `LifecycleEvent`,
 `Status`, `Money`, `Hash`, `Signature`, `SigningKey`, `Approver`,
-`PaymentAuthorization`, `BapErrorObject`, and friends. They are compile-time
+`PaymentAuthorization`, `MerchantAgentProtocolErrorObject`, and friends. They are compile-time
 types; the SDK verifies signatures/hashes at runtime but does not perform
 full JSON-Schema validation (see `tools/validate_live.py` and the
 `conformance/` validator for that).
@@ -159,14 +159,14 @@ full JSON-Schema validation (see `tools/validate_live.py` and the
   auto-approve path; your approval surface must render the signed quote's
   terms (see `spec/APPROVAL-UX.md`) and pass back the hash it showed.
 - **Agent key.** Approvals are signed with `agentKey` and the public key is
-  carried in the `org.businessagentprotocol.reference` extension so the
+  carried in the `io.github.jingyao1991.merchant-agent-protocol.reference` extension so the
   business can verify. Production platforms should supply a stable key
   published in their own discovery document. The default ephemeral key is
   for development and tests.
 - **Endpoint-origin containment.** `baseUrl` must use https unless it is
   a loopback development base. Discovery endpoints must be https and
   same-origin with `baseUrl` — cross-origin, subdomain, other-port, and
-  http-downgrade endpoints throw `BapVerificationError` at `discover()`
+  http-downgrade endpoints throw `MerchantAgentProtocolVerificationError` at `discover()`
   even when validly signed. Against a loopback base, canonical endpoint
   pathnames are rewritten onto the base origin (same host/port) and the
   named public host is never contacted. The bearer token / custom auth
@@ -192,7 +192,7 @@ npm run test:dist   # build + plain-Node smoke test of dist/ (Node ≥ 18)
 ```
 
 Spawns the reference server on a random port and drives the full lifecycle
-through `BapClient` (18 checks), including the normative canonicalization
+through `MerchantAgentProtocolClient` (18 checks), including the normative canonicalization
 test vector, wrong-hash approval refusal, and tampered-quote rejection.
 
 ## License

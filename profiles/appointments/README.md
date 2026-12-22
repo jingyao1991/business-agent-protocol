@@ -1,4 +1,4 @@
-# Appointments Profile — Business Agent Protocol (Draft 0.1)
+# Appointments Profile — Merchant Agent Protocol (Draft 0.1)
 
 Status: Draft for discussion. 2026-12-20. Profile version `0.1`;
 capability version `0.1.0`.
@@ -84,7 +84,7 @@ Parameters: `service_id` and `starts_at` (required), optional `slot_id`,
   duration SHOULD be 300 seconds; it MUST NOT exceed 900 seconds
   (scarce-inventory squatting is an abuse vector, CORE §11).
 - If the slot is taken between search and quote, the business MUST
-  return `bap.capacity.slot_unavailable` — never silently substitute a
+  return `merchant-agent-protocol.capacity.slot_unavailable` — never silently substitute a
   different time, provider, or service.
 - Execution returns a signed receipt whose outcome carries
   `booking_reference`, `service_id`, `starts_at` (and SHOULD carry
@@ -146,7 +146,7 @@ Parameters: `receipt_id` (required), optional `booking_reference`.
   requester owns the booking (grant/session or per-receipt capability
   token); a receipt id alone is not a bearer credential for other
   users' bookings. Unknown or not-owned receipts return
-  `bap.validation.unknown_receipt` / `bap.policy.receipt_not_owned`
+  `merchant-agent-protocol.validation.unknown_receipt` / `merchant-agent-protocol.policy.receipt_not_owned`
   without leaking which bookings exist.
 - Status MUST reflect reality promptly: a business-side cancellation or
   delay that only appears in status polling, with no lifecycle event
@@ -172,7 +172,7 @@ alone (repair, consultation, events). Parameters: `service_id`
 `party_size`, declared `intake` fields only (§5). The business returns
 `quote_issued`, `pending_review` (with `respond_by`; the signed quote
 arrives via lifecycle event / status poll), or `refused` with reason and
-alternatives. An issued quote is a normal binding BAP quote stating
+alternatives. An issued quote is a normal binding Merchant Agent Protocol quote stating
 total price, deposit, free-cancel deadline, late-cancel/no-show fees,
 and `amount_cap` (§4); nothing is booked or charged until the user
 approves its exact `commitment_hash`. Intake data MUST NOT be used to
@@ -234,12 +234,12 @@ the machine-readable extension below:
   captured at all.
 
 Machine-readable form lives in the namespaced extension
-`extensions["org.businessagentprotocol.appointments"]` (the quote schema
+`extensions["io.github.jingyao1991.merchant-agent-protocol.appointments"]` (the quote schema
 is closed; extensions MUST NOT weaken core rules). The worked example:
 
 ```json
 "extensions": {
-  "org.businessagentprotocol.appointments": {
+  "io.github.jingyao1991.merchant-agent-protocol.appointments": {
     "profile_version": "0.1",
     "service": {"service_id": "haircut", "name": "Haircut",
                 "duration_minutes": 45, "provider_id": "provider_ada",
@@ -341,7 +341,7 @@ x.y.z, verified <date>".
   data; reserve quotes are binding, hold the slot, and state deposit /
   late-cancel / no-show terms exactly (prose + extension, no conflict);
   a second quote for a held slot fails with
-  `bap.capacity.slot_unavailable`.
+  `merchant-agent-protocol.capacity.slot_unavailable`.
 - **L3 + appointments**: reserve executes idempotently against the
   approved hash; deposit capture ≤ declared deposit and total capture
   ≤ `amount_cap` in every validator scenario; receipt carries booking
@@ -366,7 +366,7 @@ of this profile today:
 |---|---|
 | `appointment.reserve` | Implemented as `CAPABILITY_ID = "appointment.reserve"`, `action_type: "reserve"`, `vertical_profiles: ["appointments"]` |
 | Services | `haircut` $45.00 / 45 min, `consultation` $90.00 / 60 min; price × `party_size` (1–4) |
-| Quote + hold | Signed binding quote, 5-minute TTL (`hold_duration_seconds: 300`), slot held via booked-slot set; conflicts return `bap.capacity.slot_unavailable` |
+| Quote + hold | Signed binding quote, 5-minute TTL (`hold_duration_seconds: 300`), slot held via booked-slot set; conflicts return `merchant-agent-protocol.capacity.slot_unavailable` |
 | Cancellation terms | "Free cancellation until 2 hours before start; then 50% fee" — the same policy the examples here fix to exact amounts |
 | Data required | `user.pseudonymous_id` only (90-day retention) — this profile's minimum |
 | Cancel / status / dispute | Idempotent cancel issuing a signed cancellation receipt; status by receipt id with signed lifecycle events; dispute evidence bundle |

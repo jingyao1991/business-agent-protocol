@@ -1,13 +1,13 @@
-# BAP Schemas (0.1)
+# Merchant Agent Protocol Schemas (0.1)
 
-JSON Schema draft 2020-12 documents for the Business Agent Protocol core
+JSON Schema draft 2020-12 documents for the Merchant Agent Protocol core
 objects. Canonical `$id`s live under
-`https://businessagentprotocol.org/schemas/0.1/`; cross-references use those
+`https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/`; cross-references use those
 URIs and resolve locally in the validator (no network needed).
 
 | Schema | Object |
 |---|---|
-| `discovery.schema.json` | `/.well-known/business-agent.json` — identity, signing keys, endpoints, policies, conformance level (signed) |
+| `discovery.schema.json` | `/.well-known/merchant-agent-protocol.json` — identity, signing keys, endpoints, policies, conformance level (signed) |
 | `capability.schema.json` | A typed action with input/output schemas, pricing, commitment and approval semantics |
 | `quote.schema.json` | Signed binding commitment: exact price, terms, expiry, cancellation, data required |
 | `grant.schema.json` | Scoped, expiring, revocable standing consent: scopes, capabilities, data fields, spending cap, purpose (signed; revocation cascades) |

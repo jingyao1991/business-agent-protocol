@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://businessagentprotocol.org/schemas/0.1/error.schema.json",
-  "title": "BAP Error",
-  "description": "Standard error taxonomy: validation, consent, payment, capacity, policy, transient, business-fault, agent-fault, dispute (added loop 13; see spec/ERROR-REGISTRY.md). Every bap.<category>.<name> code must be registered in spec/error-registry.json (normative doc: spec/ERROR-REGISTRY.md); unregistered bap.* codes are non-conformant.",
+  "$id": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/error.schema.json",
+  "title": "Merchant Agent Protocol Error",
+  "description": "Standard error taxonomy: validation, consent, payment, capacity, policy, transient, business-fault, agent-fault, dispute (added loop 13; see spec/ERROR-REGISTRY.md). Every merchant-agent-protocol.<category>.<name> code must be registered in spec/error-registry.json (normative doc: spec/ERROR-REGISTRY.md); unregistered merchant-agent-protocol.* codes are non-conformant.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "code": {
       "type": "string",
-      "pattern": "^bap\\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault|dispute)\\.[a-z_]+$"
+      "pattern": "^merchant-agent-protocol\\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault|dispute)\\.[a-z_]+$"
     },
     "category": {
       "type": "string",
@@ -80,7 +80,7 @@
       "pattern": "^https://"
     },
     "extensions": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/extensions"
     }
   },
   "required": [

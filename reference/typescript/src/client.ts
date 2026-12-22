@@ -1,4 +1,4 @@
-// Reference Business Agent Protocol personal-agent client.
+// Reference Merchant Agent Protocol personal-agent client.
 // Runs the full lifecycle end-to-end: discover -> capabilities -> quote ->
 // approve (user approval bound to commitment hash) -> execute (idempotent)
 // -> receipt, verifying every business signature along the way.
@@ -32,8 +32,8 @@ function assert(cond: boolean, message: string): void {
 }
 
 async function main(): Promise<void> {
-  console.log(`1. Discover ${base}/.well-known/business-agent.json`);
-  const discovery = await call("GET", "/.well-known/business-agent.json");
+  console.log(`1. Discover ${base}/.well-known/merchant-agent-protocol.json`);
+  const discovery = await call("GET", "/.well-known/merchant-agent-protocol.json");
   const business = discovery.business as Record<string, unknown>;
   // Verify against the whole published signing_keys set: the signer is
   // selected by signature.key_id, its algorithm must match, and any of
@@ -56,7 +56,7 @@ async function main(): Promise<void> {
   );
 
   console.log("3. Request a binding quote");
-  const ext = ((capability.extensions ?? {}) as Record<string, unknown>)["org.businessagentprotocol.reference"] as
+  const ext = ((capability.extensions ?? {}) as Record<string, unknown>)["io.github.jingyao1991.merchant-agent-protocol.reference"] as
     | Record<string, unknown>
     | undefined;
   const parameters = { ...((ext?.example_input ?? {}) as Record<string, unknown>) };
@@ -101,13 +101,13 @@ async function main(): Promise<void> {
         valid_until: quote.expires_at,
         method: "card_wallet",
         provider: "reference-test-wallet",
-        token_reference: "tok_reference_test_only",
+        token_reference: "tok_test_reference_only",
         amount_cap: cap,
         commitment_hash: quote.commitment_hash,
         status: "authorized",
       },
       extensions: {
-        "org.businessagentprotocol.reference": { agent_signing_key: signingKey(agentKey) },
+        "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: signingKey(agentKey) },
       },
     },
     agentKey,

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Business Agent Protocol — verified registry prototype.
+// Merchant Agent Protocol — verified registry prototype.
 // Zero dependencies: Node.js builtins only.
 //
 // A registry listing is earned, never declared: submitting a domain makes
@@ -22,6 +22,15 @@
 //
 // Environment:
 //   PORT                        listen port (default 8790)
+//   HOST                        bind address (default 127.0.0.1 loopback;
+//                               HOST=0.0.0.0 opts into network exposure)
+//   REGISTRY_ENVIRONMENT        test|production (default: NODE_ENV=
+//                               production ? production : test). Production
+//                               requires REGISTRY_STATE_FILE + persistent
+//                               badge key and refuses REGISTRY_ALLOW_LOCAL.
+//   REGISTRY_STATE_FILE         JSON listings store (atomic rewrite, 0600);
+//                               listings survive restart. Required in
+//                               production (cycle-17 R8).
 //   REGISTRY_DOMAIN             this registry's domain (default registry.example.com)
 //   REGISTRY_KEY_ID             badge-signing key id (default registry-2026-1)
 //   REGISTRY_KEY_FILE           persistent badge key file, generated once 0600
@@ -41,8 +50,19 @@
 //                               via the API. Each use is loudly logged.
 //                               Default: none.
 //
-// Storage is an in-memory Map by design: this is a prototype of the
-// verification semantics, not production persistence. See README.md.
+// SSRF guard (security-review R2): discovery/capabilities fetches go
+// through identity/guarded-fetch.mjs — DNS resolved by the registry,
+// every answer must be globally routable, connection pinned to the
+// validated addresses (SNI/cert against the submitted domain, no
+// pooling, redirects refused, byte/time caps). The validator subprocess
+// applies the same guard independently. The only relaxation is the
+// REGISTRY_ALLOW_LOCAL loopback mode above, which still requires
+// loopback-only DNS answers.
+//
+// Storage: in-memory by default (test/dev); REGISTRY_STATE_FILE persists
+// listings to a JSON file (atomic rewrite) and is required in production.
+// This remains a prototype of the verification semantics, not a
+// transparency log. See README.md.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -50,6 +70,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, w
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { verifyDocument } from "../identity/verify.mjs";
+import { guardedFetch, isLoopbackHost } from "../identity/guarded-fetch.mjs";
 import { isDuplicateJsonKeyError, parseJsonStrict } from "../identity/strict-json.mjs";
 
 const VALIDATOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "conformance", "validate.mjs");
@@ -66,7 +87,9 @@ const LEVELS = ["L1", "L2", "L3", "L4"];
 export const MAX_REQUEST_BYTES = 16 * 1024;
 export const MAX_RESPONSE_BYTES = 256 * 1024;
 export const MAX_VALIDATOR_OUTPUT_BYTES = 1024 * 1024;
-export const VERIFICATION_RATE_LIMIT = 10; // attempts/hour/IP/domain (submit + reverify share the bucket)
+export const VERIFICATION_RATE_LIMIT = 10; // attempts/hour/IP+domain pair (submit + reverify share the bucket)
+export const VERIFICATION_RATE_LIMIT_PER_IP = 30; // attempts/hour/IP across ALL domains (anti-Sybil rotation)
+export const VERIFICATION_RATE_LIMIT_PER_DOMAIN = 30; // attempts/hour/domain across ALL IPs
 export const MAX_CONCURRENT_VERIFICATIONS = 4; // validator subprocesses are the scarce resource
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 const MAX_RATE_LIMIT_KEYS = 10_000; // distinct IP:domain buckets retained within a window
@@ -214,12 +237,22 @@ export function createRegistry(options = {}) {
     return host;
   }));
   const validatorTimeoutMs = options.validatorTimeoutMs ?? 60_000;
+  // Programmatic test injection only (never env/API/submitter): mock DNS
+  // / transport for the SSRF guard, so private/rebinding answers can be
+  // tested without real DNS. An injected transport must connect only to
+  // the validated addresses it is handed (guarded-fetch contract).
+  const outboundDnsLookup = options.outboundDnsLookup;
+  const outboundTransport = options.outboundTransport;
   const validatorPath = options.validatorPath ?? VALIDATOR_PATH;
   const positiveInt = (v, fallback) => (Number.isSafeInteger(v) && v > 0 ? v : fallback);
   const maxRequestBytes = positiveInt(options.maxRequestBytes, MAX_REQUEST_BYTES);
   const maxResponseBytes = positiveInt(options.maxResponseBytes, MAX_RESPONSE_BYTES);
   const maxValidatorOutputBytes = positiveInt(options.maxValidatorOutputBytes, MAX_VALIDATOR_OUTPUT_BYTES);
   const verificationRateLimit = positiveInt(options.verificationRateLimit, VERIFICATION_RATE_LIMIT);
+  const verificationRateLimitPerIp = positiveInt(
+    options.verificationRateLimitPerIp, VERIFICATION_RATE_LIMIT_PER_IP);
+  const verificationRateLimitPerDomain = positiveInt(
+    options.verificationRateLimitPerDomain, VERIFICATION_RATE_LIMIT_PER_DOMAIN);
   const maxConcurrentVerifications = positiveInt(options.maxConcurrentVerifications, MAX_CONCURRENT_VERIFICATIONS);
   const keySet = options.keySet ?? (options.keyPair
     ? { keys: [keyFromPrivate(keyId, options.keyPair.privateKey)], active: null, source: "injected" }
@@ -227,15 +260,82 @@ export function createRegistry(options = {}) {
   if (!keySet.active) keySet.active = keySet.keys.find((k) => k.status === "active");
   const privateKey = keySet.active.privateKey;
   const registryPublicKey = keySet.active.public_key;
+  // Cycle-17 R6/R8/R10 posture: environment is explicit, production
+  // requires persistent badge key + persistent listings state and refuses
+  // the loopback base_url relaxation. (Bind host is main()'s HOST, default
+  // loopback; createRegistry callers own their listen() call.)
+  const environment = options.environment ?? "test";
+  if (environment !== "test" && environment !== "production") {
+    throw new Error(`registry environment must be "test" or "production", got ${JSON.stringify(environment)}`);
+  }
+  const stateFile = options.stateFile ? resolve(options.stateFile) : null;
+  if (environment === "production") {
+    const missing = [];
+    if (!stateFile) missing.push("REGISTRY_STATE_FILE (persistent listings state)");
+    if (keySet.source === "ephemeral") missing.push(
+      "REGISTRY_KEY_FILE or REGISTRY_PRIVATE_KEY_PEM (persistent badge-signing key; ephemeral keys are dev-only)");
+    if (allowLocalBaseUrls) missing.push("REGISTRY_ALLOW_LOCAL unset (loopback base_url overrides are dev-only)");
+    if (missing.length) {
+      throw new Error(`registry environment=production requires: ${missing.join("; ")}`);
+    }
+  }
 
-  /** domain -> listing record (in-memory; see README for production notes) */
+  /** domain -> listing record. Loaded from REGISTRY_STATE_FILE when set
+   *  (fail-closed on corrupt/oversized state); every mutation rewrites
+   *  the file atomically BEFORE applying in memory, so a failed persist
+   *  changes nothing. Without a state file this is in-memory only and
+   *  production refuses to start (above). */
   const listings = new Map();
+  if (stateFile && existsSync(stateFile)) {
+    if (statSync(stateFile).size > 16 * 1024 * 1024) {
+      throw new Error(`REGISTRY_STATE_FILE ${stateFile}: exceeds 16 MiB cap; refusing to start`);
+    }
+    let parsed;
+    try { parsed = JSON.parse(readFileSync(stateFile, "utf8")); }
+    catch (err) { throw new Error(`REGISTRY_STATE_FILE ${stateFile}: corrupt JSON (${err.message}); refusing to start with partial state`); }
+    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.listings) ||
+        parsed.listings.length > 10_000) {
+      throw new Error(`REGISTRY_STATE_FILE ${stateFile}: expected {version:1, listings:[...]} (max 10000); refusing to start`);
+    }
+    for (const listing of parsed.listings) {
+      if (!listing || typeof listing.domain !== "string" ||
+          !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(listing.domain) ||
+          listings.has(listing.domain) || !Array.isArray(listing.history)) {
+        throw new Error(`REGISTRY_STATE_FILE ${stateFile}: malformed or duplicate listing entry; refusing to start`);
+      }
+      listings.set(listing.domain, listing);
+    }
+  }
+  function persistListings(next) {
+    if (!stateFile) return;
+    mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 });
+    const tmp = `${stateFile}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify({ version: 1, listings: [...next.values()] }, null, 2) + "\n",
+      { mode: 0o600 });
+    renameSync(tmp, stateFile);
+    chmodSync(stateFile, 0o600);
+  }
+  /** Persist-then-apply one listing mutation. Returns an error result
+   *  (500, nothing changed) or null on success. */
+  function commitListing(domain, listing) {
+    const next = new Map(listings);
+    next.set(domain, listing);
+    try { persistListings(next); }
+    catch (err) {
+      return { httpStatus: 500, body: { error: "registry_state_persist_failed",
+        detail: clip(`could not persist listing state; no change was applied (${err.message})`), domain } };
+    }
+    listings.set(domain, listing);
+    return null;
+  }
   /** `${ip}:${domain}` -> [attempt timestamps] anti-spam rate limit.
    *  Submit and reverify share one bucket: both spawn the validator, so
    *  alternating endpoints must not double the allowance. Entries expire
    *  with the window (lazy sweep on each attempt + periodic sweeper), so
    *  distinct IP/domain pairs cannot grow this map without bound. */
-  const verificationAttempts = new Map();
+  const verificationAttempts = new Map(); // `${ip}:${domain}` pair bucket
+  const verificationAttemptsByIp = new Map(); // ip across all domains (Sybil rotation)
+  const verificationAttemptsByDomain = new Map(); // domain across all IPs
   let inFlightVerifications = 0;
   const inFlightDomains = new Set(); // one verification per domain at a time (no listing races)
 
@@ -277,27 +377,40 @@ export function createRegistry(options = {}) {
 
   function pruneRateLimitState() {
     const cutoff = now() - RATE_LIMIT_WINDOW_MS;
-    for (const [key, stamps] of verificationAttempts) {
-      const recent = stamps.filter((t) => t > cutoff);
-      if (recent.length) verificationAttempts.set(key, recent);
-      else verificationAttempts.delete(key); // expired state is dropped, not kept forever
+    for (const map of [verificationAttempts, verificationAttemptsByIp, verificationAttemptsByDomain]) {
+      for (const [key, stamps] of map) {
+        const recent = stamps.filter((t) => t > cutoff);
+        if (recent.length) map.set(key, recent);
+        else map.delete(key); // expired state is dropped, not kept forever
+      }
     }
   }
   // Periodic sweep so state also expires while the registry is idle.
   const rateLimitSweeper = setInterval(pruneRateLimitState, 60_000);
   rateLimitSweeper.unref?.();
 
-  /** True (and records nothing) when this IP+domain is over the hourly
-   *  verification budget; otherwise records the attempt. Rejected attempts
-   *  do not extend their own window. */
+  /** True (and records nothing) when any verification budget is exceeded:
+   *  per-(IP+domain) pair, per-IP across all domains (rotating domains
+   *  from one address is Sybil-cheap otherwise), and per-domain across
+   *  all IPs (rotating addresses against one victim domain). Otherwise
+   *  records the attempt in all three buckets atomically (synchronous).
+   *  Rejected attempts do not extend their own window. */
   function rateLimited(ip, domain) {
     pruneRateLimitState();
-    const key = `${ip}:${domain}`;
-    const recent = verificationAttempts.get(key) ?? [];
-    if (recent.length >= verificationRateLimit) return true;
-    if (!verificationAttempts.has(key) && verificationAttempts.size >= MAX_RATE_LIMIT_KEYS) return true;
-    recent.push(now());
-    verificationAttempts.set(key, recent);
+    const buckets = [
+      [verificationAttempts, `${ip}:${domain}`, verificationRateLimit],
+      [verificationAttemptsByIp, String(ip), verificationRateLimitPerIp],
+      [verificationAttemptsByDomain, domain, verificationRateLimitPerDomain],
+    ];
+    for (const [map, key, limit] of buckets) {
+      if ((map.get(key) ?? []).length >= limit) return true;
+      if (!map.has(key) && map.size >= MAX_RATE_LIMIT_KEYS) return true;
+    }
+    for (const [map, key] of buckets) {
+      const recent = map.get(key) ?? [];
+      recent.push(now());
+      map.set(key, recent);
+    }
     return false;
   }
 
@@ -333,65 +446,61 @@ export function createRegistry(options = {}) {
     let url;
     try { url = new URL(baseUrl); } catch { return { error: "base_url is not a valid URL" }; }
     if (url.username || url.password) return { error: "base_url must not contain credentials" };
+    if (url.hash || url.search || (url.pathname && url.pathname !== "/")) {
+      return { error: "base_url must be a bare origin (no path, query, or fragment)" };
+    }
     const isLocal = ["127.0.0.1", "localhost", "::1"].includes(url.hostname);
     if (isLocal && allowLocalBaseUrls) return { base: url.origin };
-    // Production rule: the endpoint must be the domain itself, over HTTPS.
-    // Anything else would let a submitter get someone else's domain listed
-    // (or point the registry at internal services — SSRF).
-    if (url.protocol !== "https:" || url.hostname !== domain) {
-      return { error: "base_url must be https://<domain> (local overrides are disabled on this registry)" };
+    // Production rule: the endpoint must be the domain itself, over HTTPS
+    // on port 443. Anything else would let a submitter get someone else's
+    // domain listed, or point the registry at internal services / scan
+    // ports on the resolved address (SSRF, R2 — DNS answers are also
+    // guard-checked and pinned at fetch time).
+    if (url.protocol !== "https:" || url.hostname !== domain || (url.port && url.port !== "443")) {
+      return { error: "base_url must be https://<domain> on port 443 (local overrides are disabled on this registry)" };
     }
     return { base: url.origin };
   }
 
   /**
-   * Fetch JSON from the business origin with redirects refused and the
-   * body byte-capped. A 3xx is a failure, never a hop: following it would
-   * let a submitted domain bounce the registry to an internal service or
-   * another tenant's origin (SSRF), defeating resolveBase's origin pin.
-   * Throws on an over-cap body; returns {status, ok, json, redirect}.
+   * Fetch JSON from the business origin under the SSRF guard
+   * (identity/guarded-fetch.mjs, R2): DNS answers must all be globally
+   * routable and the connection is pinned to the validated addresses
+   * with SNI/cert verification against the submitted domain, so a
+   * domain resolving inward (or rebinding between fetches) is refused
+   * before connecting — never a check-then-fetch race. Redirects are
+   * failures, never hops; bodies are byte-capped. The loopback mode is
+   * used only for REGISTRY_ALLOW_LOCAL base URLs and still requires
+   * loopback-only DNS answers. Throws (guard code in the message) on
+   * policy refusal / over-cap body; returns {status, ok, json, redirect}.
    */
-  async function fetchJson(url) {
-    const res = await fetch(url, {
+  async function fetchJson(url, base) {
+    // Defence in depth: fetches are constructed on the pinned base
+    // origin; anything else is refused before DNS/connect.
+    if (new URL(url).origin !== new URL(base).origin) {
+      throw new Error(`origin_mismatch: refusing to fetch ${new URL(url).origin} for base ${new URL(base).origin}`);
+    }
+    const local = allowLocalBaseUrls && isLoopbackHost(new URL(base).hostname);
+    const res = await guardedFetch(url, {
+      mode: local ? "loopback" : "public",
+      label: "business endpoint",
       headers: { accept: "application/json" },
-      redirect: "manual",
-      signal: AbortSignal.timeout(15_000),
+      timeoutMs: 15_000,
+      maxBytes: maxResponseBytes,
+      userAgent: "merchant-agent-protocol-registry/0.1",
+      dnsLookup: outboundDnsLookup,
+      transport: outboundTransport,
+    }).catch((err) => {
+      // Surface the stable guard code in the detail a submitter sees
+      // (e.g. "non_public_address: ... resolves to ...; refusing").
+      throw new Error(err?.code ? `${err.code}: ${err.message}` : err.message);
     });
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
-      return { status: res.status, ok: false, json: null, redirect: true };
-    }
-    // Defence in depth: even if a fetch implementation followed a hop,
-    // only the pinned origin's answer counts.
-    if (res.url && new URL(res.url).origin !== new URL(url).origin) {
-      await res.body?.cancel().catch(() => {});
-      throw new Error(`response came from a different origin than ${new URL(url).origin}; refusing`);
-    }
-    const declared = Number(res.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > maxResponseBytes) {
-      await res.body?.cancel().catch(() => {});
-      throw new Error(`response exceeded ${maxResponseBytes} bytes`);
-    }
-    const chunks = [];
-    let total = 0;
-    if (res.body) {
-      const reader = res.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.length;
-        if (total > maxResponseBytes) {
-          await reader.cancel().catch(() => {});
-          throw new Error(`response exceeded ${maxResponseBytes} bytes`);
-        }
-        chunks.push(value);
-      }
-    }
+    if (res.redirect) return { status: res.status, ok: false, json: null, redirect: true };
     let json = null;
     // Strict: a discovery document with duplicate keys is not a
     // document this registry will verify or list (KNOWN-ISSUES #9);
     // it fails exactly like a non-JSON body.
-    try { json = parseJsonStrict(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON or duplicate keys */ }
+    try { json = parseJsonStrict(res.body.toString("utf8")); } catch { /* non-JSON or duplicate keys */ }
     return { status: res.status, ok: res.ok, json, redirect: false };
   }
 
@@ -409,7 +518,7 @@ export function createRegistry(options = {}) {
       const override = domain && allowProductionProbeHosts.has(domain) ? domain : null;
       if (override) {
         console.error(`[registry] WARNING: REGISTRY_ALLOW_PRODUCTION_PROBES override for ${override}: ` +
-          `validator will run MUTATING approve/execute/cancel/dispute probes against https://${override}`);
+          `validator will run MUTATING quote/approve/execute/cancel/dispute probes against https://${override}`);
       }
       const child = spawn(process.execPath,
         [validatorPath, base, "--require", "L1", "--json",
@@ -692,9 +801,9 @@ export function createRegistry(options = {}) {
   const SUBMISSION_INFO = {
     submit: "POST /listings {domain}",
     requirements: [
-      "serve a signed discovery document at https://<domain>/.well-known/business-agent.json whose business.domain matches the submitted domain",
+      "serve a signed discovery document at https://<domain>/.well-known/merchant-agent-protocol.json whose business.domain matches the submitted domain",
       "pass the public conformance validator (conformance/validate.mjs) against the live endpoint; the listing level is what the validator achieves, never self-declared",
-      "declare environment:\"test\" in signed discovery for a sandbox endpoint to earn transactable levels: approve/execute/cancel/dispute probes are refused against production or undeclared endpoints (read-only checks still run, capping the level at L1); a test endpoint must create no real bookings/charges and accept sandbox tokens",
+      "declare environment:\"test\" in signed discovery for a sandbox endpoint to earn transactable levels: quote/approve/execute/cancel/dispute probes are refused against production or undeclared endpoints — a quote may hold capacity/inventory — so only read-only discovery/capabilities checks run, capping the level at L1; a test endpoint must create no real bookings/charges and accept sandbox tokens",
       "re-prove before the badge expires (POST /reverify/:domain); lapsed/suspended listings leave verified search",
     ],
     seeding_is_not_a_submission_path: "seed.json lists only the protocol authors' in-repo reference/demo implementations. Businesses must not be added there; a listing is earned via POST /listings or not at all.",
@@ -707,12 +816,12 @@ export function createRegistry(options = {}) {
   async function verifyBusiness(domain, base) {
     // 1. Discovery document: domain control + signature (trust layer L1).
     let disc;
-    try { disc = await fetchJson(`${base}/.well-known/business-agent.json`); }
+    try { disc = await fetchJson(`${base}/.well-known/merchant-agent-protocol.json`, base); }
     catch (err) { return { error: "discovery_unreachable", detail: clip(err.message) }; }
     const d = disc.json;
     if (!disc.ok || !d || typeof d !== "object" || Array.isArray(d)) {
       return { error: "discovery_unreachable",
-        detail: `GET /.well-known/business-agent.json -> ${disc.status}${disc.redirect ? " (redirects are not followed; serve the document from the submitted origin)" : ""}` };
+        detail: `GET /.well-known/merchant-agent-protocol.json -> ${disc.status}${disc.redirect ? " (redirects are not followed; serve the document from the submitted origin)" : ""}` };
     }
     if (d.business?.domain !== domain) {
       return { error: "identity.domain_mismatch", detail: clip(`document domain ${d.business?.domain ?? "(missing)"} != ${domain}`) };
@@ -757,14 +866,14 @@ export function createRegistry(options = {}) {
     try {
       const capsPath = new URL(d.endpoints?.capabilities ?? "").pathname.replace(/\/$/, "");
       if (capsPath && capsPath.length <= 512) {
-        const capsRes = await fetchJson(base + capsPath);
+        const capsRes = await fetchJson(base + capsPath, base);
         capabilities = boundedCapabilities(capsRes.json?.capabilities);
       }
     } catch { /* search index only; verification above is what counts */ }
 
     const verifiedAt = now();
     const badge = signDoc({
-      type: "bap.conformance_badge",
+      type: "merchant-agent-protocol.conformance_badge",
       registry: registryDomain,
       domain,
       level: report.achieved,
@@ -773,6 +882,9 @@ export function createRegistry(options = {}) {
       // the signed badge says so instead of implying transactability.
       environment,
       mutating_probes: report.mutating_probes === "ran" ? "ran" : "refused",
+      // Quote probes are gated with the mutating set (R4); the badge
+      // says whether quotability was actually exercised.
+      quote_probes: report.quote_probes === "ran" ? "ran" : "refused",
       profiles: fields.profiles,
       validator_version: VALIDATOR_VERSION,
       verified_at: iso(verifiedAt),
@@ -788,7 +900,7 @@ export function createRegistry(options = {}) {
           display_name: fields.displayName,
         },
         base_url: base,
-        discovery_url: `${base}/.well-known/business-agent.json`,
+        discovery_url: `${base}/.well-known/merchant-agent-protocol.json`,
         discovery_hash: { algorithm: "sha-256", value: sha256Hex(d) },
         signing_key_ids: fields.signingKeyIds,
         claimed_level: fields.claimedLevel, // self-declared; never trusted
@@ -803,6 +915,7 @@ export function createRegistry(options = {}) {
           total: report.total,
           skipped: Number.isSafeInteger(report.skipped) && report.skipped >= 0 ? report.skipped : 0,
           mutating_probes: report.mutating_probes === "ran" ? "ran" : "refused",
+          quote_probes: report.quote_probes === "ran" ? "ran" : "refused",
           // Only ever the operator-configured exact host, echoed from the
           // report; bounded to the submitted domain or null.
           production_probe_override: report.production_probe_override === domain ? domain : null,
@@ -837,7 +950,8 @@ export function createRegistry(options = {}) {
           { event: existing ? "reverified" : "listed", at: result.listing.verified_at, level: result.listing.level },
         ].slice(-MAX_HISTORY_ENTRIES),
       };
-      listings.set(domain, listing);
+      const commitError = commitListing(domain, listing);
+      if (commitError) return commitError;
       return { httpStatus: existing ? 200 : 201, body: publicListing(listing) };
     } finally { gate.release(); }
   }
@@ -856,10 +970,13 @@ export function createRegistry(options = {}) {
       if (result.error) {
         // Material failure on re-test: suspend immediately, badge withdrawn,
         // public incident note in history (DISCOVERY-AND-VERIFICATION §8).
-        existing.suspended = { at: iso(now()), reason: result.error, detail: clip(result.detail) };
-        existing.history = [...existing.history,
-          { event: "suspended", at: iso(now()), reason: result.error }].slice(-MAX_HISTORY_ENTRIES);
-        return { httpStatus: 200, body: publicListing(existing) };
+        const suspendedListing = { ...existing,
+          suspended: { at: iso(now()), reason: result.error, detail: clip(result.detail) },
+          history: [...existing.history,
+            { event: "suspended", at: iso(now()), reason: result.error }].slice(-MAX_HISTORY_ENTRIES) };
+        const commitError = commitListing(domain, suspendedListing);
+        if (commitError) return commitError;
+        return { httpStatus: 200, body: publicListing(suspendedListing) };
       }
       const listing = {
         ...result.listing,
@@ -867,7 +984,8 @@ export function createRegistry(options = {}) {
         history: [...existing.history,
           { event: "reverified", at: result.listing.verified_at, level: result.listing.level }].slice(-MAX_HISTORY_ENTRIES),
       };
-      listings.set(domain, listing);
+      const commitError = commitListing(domain, listing);
+      if (commitError) return commitError;
       return { httpStatus: 200, body: publicListing(listing) };
     } finally { gate.release(); }
   }
@@ -878,7 +996,7 @@ export function createRegistry(options = {}) {
     // listing for the same domain takes precedence — it was verified.
     const isReference = !listing && seedsForDomain(domain).length > 0;
     const status = listing ? statusOf(listing) : isReference ? "reference" : "unlisted";
-    const label = "BAP";
+    const label = "Merchant Agent Protocol";
     const value = !listing ? (isReference ? "reference only" : "not listed")
       : status === "verified" ? `${listing.level} verified`
       : status; // lapsed | suspended
@@ -887,7 +1005,7 @@ export function createRegistry(options = {}) {
     const esc = (s) => String(s).replace(/[<>&"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]));
     const w = 46 + value.length * 7;
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="20" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
-      `<title>${esc(listing?.domain ?? domain ?? "")} — BAP ${esc(value)}${listing ? `, expires ${esc(listing.expires_at)}` : ""}` +
+      `<title>${esc(listing?.domain ?? domain ?? "")} — Merchant Agent Protocol ${esc(value)}${listing ? `, expires ${esc(listing.expires_at)}` : ""}` +
       `${isReference ? ". Seeded reference/demo entry: not a verified listing, no badge issued" : ""}. ` +
       `A badge image proves nothing; check the live registry record.</title>` +
       `<rect width="46" height="20" fill="#24292f"/><rect x="46" width="${w - 46}" height="20" fill="${color}"/>` +
@@ -920,7 +1038,7 @@ export function createRegistry(options = {}) {
       // JSON keeps the existing null -> caller-error behaviour.
       if (isDuplicateJsonKeyError(err)) {
         throw Object.assign(
-          new Error(`request body contains duplicate JSON object key ${JSON.stringify(err.key)} (bap.validation.duplicate_keys)`),
+          new Error(`request body contains duplicate JSON object key ${JSON.stringify(err.key)} (merchant-agent-protocol.validation.duplicate_keys)`),
           { httpStatus: 400, errorCode: "duplicate_keys" });
       }
       return null;
@@ -937,7 +1055,7 @@ export function createRegistry(options = {}) {
       if (req.method === "GET" && (path === "/" || path === "/registry.json")) {
         return send(res, 200, {
           registry: registryDomain,
-          description: "Verified-only Business Agent Protocol registry (prototype). Listings are earned by passing the public conformance validator; badges expire and must be re-proven. Seeded reference entries (GET /reference) are the authors' fictional demo implementations — not verified listings, not adopters, no badges. Conformance proves protocol behaviour, not business quality.",
+          description: "Verified-only Merchant Agent Protocol registry (prototype). Listings are earned by passing the public conformance validator; badges expire and must be re-proven. Seeded reference entries (GET /reference) are the authors' fictional demo implementations — not verified listings, not adopters, no badges. Conformance proves protocol behaviour, not business quality.",
           counts: registryCounts(),
           seeding: seedMeta(),
           submission: SUBMISSION_INFO,
@@ -948,8 +1066,16 @@ export function createRegistry(options = {}) {
             max_response_bytes: maxResponseBytes,
             max_validator_output_bytes: maxValidatorOutputBytes,
             verification_rate_limit_per_hour_per_ip_domain: verificationRateLimit,
+            verification_rate_limit_per_hour_per_ip: verificationRateLimitPerIp,
+            verification_rate_limit_per_hour_per_domain: verificationRateLimitPerDomain,
+            environment,
+            state_persistence: stateFile ? "file" : "in-memory (test/dev only)",
+            key_source: keySet.source ?? "injected",
             max_concurrent_verifications: maxConcurrentVerifications,
             redirects_followed: false,
+            ssrf_guard: allowLocalBaseUrls
+              ? "public DNS + validated-IP pinning (loopback base_url overrides enabled by operator)"
+              : "public DNS + validated-IP pinning; private/rebinding answers refused",
           },
           signing_keys: publicSigningKeys(keySet.keys),
           endpoints: {
@@ -1068,6 +1194,9 @@ export function createRegistry(options = {}) {
     // Introspection for tests/ops: proves rate-limit state expires and
     // verification concurrency is capped, without exposing the maps.
     rateLimitStateSize: () => verificationAttempts.size,
+    rateLimitBucketSizes: () => ({ pair: verificationAttempts.size,
+      ip: verificationAttemptsByIp.size, domain: verificationAttemptsByDomain.size }),
+    environment, stateFile,
     inFlightVerifications: () => inFlightVerifications };
 }
 
@@ -1076,18 +1205,24 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const registry = createRegistry({
     registryDomain: process.env.REGISTRY_DOMAIN ?? "registry.example.com",
     keyId: process.env.REGISTRY_KEY_ID ?? "registry-2026-1",
-    keyFile: process.env.REGISTRY_KEY_FILE ?? process.env.BAP_KEY_FILE,
-    privateKeyPem: process.env.REGISTRY_PRIVATE_KEY_PEM ?? process.env.BAP_PRIVATE_KEY_PEM,
+    keyFile: process.env.REGISTRY_KEY_FILE ?? process.env.MERCHANT_AGENT_PROTOCOL_KEY_FILE,
+    privateKeyPem: process.env.REGISTRY_PRIVATE_KEY_PEM ?? process.env.MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM,
     ttlMs: process.env.REGISTRY_TTL_MS ? Number(process.env.REGISTRY_TTL_MS) : DEFAULT_TTL_MS,
     allowLocalBaseUrls: process.env.REGISTRY_ALLOW_LOCAL === "1",
     allowProductionProbeHosts: (process.env.REGISTRY_ALLOW_PRODUCTION_PROBES ?? "")
       .split(",").map((h) => h.trim()).filter(Boolean),
     seedFile: process.env.REGISTRY_SEED_FILE, // unset = bundled seed.json; "none" disables
+    environment: process.env.REGISTRY_ENVIRONMENT ??
+      process.env.MERCHANT_AGENT_PROTOCOL_ENVIRONMENT ??
+      (process.env.NODE_ENV === "production" ? "production" : "test"),
+    stateFile: process.env.REGISTRY_STATE_FILE,
   });
   const { server, registryDomain } = registry;
   const port = Number(process.env.PORT ?? 8790);
-  server.listen(port, () => {
-    console.log(`BAP verified registry (${registryDomain}) listening on http://127.0.0.1:${server.address().port}`);
+  const host = process.env.HOST?.trim() || "127.0.0.1";
+  const displayHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  server.listen(port, host, () => {
+    console.log(`Merchant Agent Protocol verified registry (${registryDomain}) listening on http://${displayHost}:${server.address().port}`);
     console.log(`Submit: POST /listings {"domain":"business.example.com"}  Search: GET /listings?capability=...`);
     const counts = registry.counts();
     console.log(`Seeded reference entries: ${counts.reference_entries} (reference/demo only — not verified listings, no badges); known adopters: ${counts.known_adopters ?? "not stated (seeding off)"}${counts.known_adopters_as_of ? ` as of ${counts.known_adopters_as_of}` : ""}`);

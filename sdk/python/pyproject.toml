@@ -3,17 +3,17 @@ requires = ["setuptools>=77"]  # PEP 639 license expression support
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "business-agent-protocol"
-# Version is single-sourced from business_agent_protocol.__version__
+name = "merchant-agent-protocol"
+# Version is single-sourced from merchant_agent_protocol.__version__
 # (see [tool.setuptools.dynamic] below); bump it there only, in lockstep
 # with sdk/typescript/package.json (docs/PUBLISHING.md).
 dynamic = ["version"]
-description = "Python SDK for the Business Agent Protocol: stdlib-only personal-agent client, canonicalization, commitment hashing, and Ed25519 signing/verification"
+description = "Python SDK for the Merchant Agent Protocol: stdlib-only personal-agent client, canonicalization, commitment hashing, and Ed25519 signing/verification"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.9"
-keywords = ["business-agent-protocol", "agents", "protocol", "ed25519"]
+keywords = ["merchant-agent-protocol", "agents", "protocol", "ed25519"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -35,15 +35,15 @@ dependencies = []
 crypto = ["cryptography>=42"]
 
 [project.urls]
-Homepage = "https://github.com/jingyao1991/business-agent-protocol"
-Repository = "https://github.com/jingyao1991/business-agent-protocol"
-Issues = "https://github.com/jingyao1991/business-agent-protocol/issues"
+Homepage = "https://github.com/jingyao1991/merchant-agent-protocol"
+Repository = "https://github.com/jingyao1991/merchant-agent-protocol"
+Issues = "https://github.com/jingyao1991/merchant-agent-protocol/issues"
 
 [tool.setuptools.dynamic]
-version = { attr = "business_agent_protocol.__version__" }
+version = { attr = "merchant_agent_protocol.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-business_agent_protocol = ["py.typed"]
+merchant_agent_protocol = ["py.typed"]

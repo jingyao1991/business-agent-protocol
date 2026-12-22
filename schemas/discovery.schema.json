@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://businessagentprotocol.org/schemas/0.1/discovery.schema.json",
-  "title": "BAP Discovery Document (business-agent.json)",
-  "description": "Published by a business at https://<domain>/.well-known/business-agent.json. Signed by a key listed in signing_keys.",
+  "$id": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/discovery.schema.json",
+  "title": "Merchant Agent Protocol Discovery Document (merchant-agent-protocol.json)",
+  "description": "Published by a business at https://<domain>/.well-known/merchant-agent-protocol.json. Signed by a key listed in signing_keys.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "bap_version": {
+    "merchant_agent_protocol_version": {
       "type": "string",
       "enum": [
         "0.1"
@@ -284,7 +284,7 @@
             "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
           },
           "capability_hash": {
-            "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash"
+            "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash"
           }
         },
         "required": [
@@ -313,7 +313,7 @@
       "uniqueItems": true
     },
     "conformance_level": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/conformance_level"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/conformance_level"
     },
     "policies": {
       "type": "object",
@@ -360,7 +360,7 @@
         },
         "authenticated_reads": {
           "type": "boolean",
-          "description": "True when receipt/status reads require a signed read request (BAP-Read-* headers) from the approval agent key; receipt_id alone is not a capability (TRUST-AND-IDENTITY.md \u00a74.5)."
+          "description": "True when receipt/status reads require a signed read request (Merchant-Agent-Protocol-Read-* headers) from the approval agent key; receipt_id alone is not a capability (TRUST-AND-IDENTITY.md \u00a74.5)."
         },
         "signer_authority_required": {
           "type": "boolean",
@@ -374,7 +374,7 @@
     "verification_claims": {
       "type": "array",
       "items": {
-        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/verification_claim"
+        "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/verification_claim"
       }
     },
     "human_fallback": {
@@ -403,15 +403,15 @@
       "format": "date-time"
     },
     "signature": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/signature"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/signature"
     },
     "extensions": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/extensions"
     },
     "scopes_supported": {
       "type": "array",
       "items": {
-        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/scope"
+        "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/scope"
       },
       "uniqueItems": true
     },
@@ -441,7 +441,7 @@
       "uniqueItems": true
     },
     "graceful_gaps": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/graceful_gaps"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/graceful_gaps"
     },
     "conversation_policy": {
       "type": "object",
@@ -454,7 +454,7 @@
           "type": "boolean"
         },
         "participant": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/participant"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/participant"
         }
       },
       "required": [
@@ -464,7 +464,7 @@
     }
   },
   "required": [
-    "bap_version",
+    "merchant_agent_protocol_version",
     "protocol_versions",
     "business",
     "signing_keys",

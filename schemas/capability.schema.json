@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://businessagentprotocol.org/schemas/0.1/capability.schema.json",
-  "title": "BAP Capability",
+  "$id": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/capability.schema.json",
+  "title": "Merchant Agent Protocol Capability",
   "description": "A typed action a business advertises to personal agents, with input/output schemas, pricing, commitment and approval semantics.",
   "type": "object",
   "additionalProperties": false,
@@ -28,7 +28,7 @@
       "type": "string"
     },
     "business": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/business_ref"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/business_ref"
     },
     "input_schema": {
       "type": "object",
@@ -57,7 +57,7 @@
           "pattern": "^[A-Z]{3}$"
         },
         "fixed_amount": {
-          "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/money"
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
         },
         "notes": {
           "type": "string"
@@ -101,7 +101,7 @@
     "data_required": {
       "type": "array",
       "items": {
-        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/data_field"
+        "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/data_field"
       }
     },
     "idempotency": {
@@ -155,7 +155,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^bap\\.[a-z_]+\\.[a-z_]+$"
+        "pattern": "^merchant-agent-protocol\\.[a-z_]+\\.[a-z_]+$"
       },
       "uniqueItems": true
     },
@@ -174,16 +174,16 @@
       "format": "date"
     },
     "capability_hash": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/hash",
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/hash",
       "description": "SHA-256 of the canonical capability semantic projection (capability_id, version, action_type, business, input/output schemas, pricing, commitment, approval_requirement, data_required, idempotency, scopes, vertical_profiles, error_codes, deprecation). Descriptive/volatile fields (title, description, tags, examples, rate_limits, sla, extensions) are excluded. Must equal signed discovery capabilities[] and any quote capability_hash for this capability; mismatch = semantics changed, refuse to transact."
     },
     "extensions": {
-      "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/extensions"
+      "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/extensions"
     },
     "scopes": {
       "type": "array",
       "items": {
-        "$ref": "https://businessagentprotocol.org/schemas/0.1/common.schema.json#/$defs/scope"
+        "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/scope"
       }
     }
   },

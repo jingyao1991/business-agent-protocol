@@ -1,11 +1,11 @@
-# Business Agent Protocol — Python SDK
+# Merchant Agent Protocol — Python SDK
 
-Stdlib-only Python client for the [Business Agent Protocol](https://github.com/jingyao1991/business-agent-protocol/blob/main/README.md)
+Stdlib-only Python client for the [Merchant Agent Protocol](https://github.com/jingyao1991/merchant-agent-protocol/blob/main/README.md)
 (Draft 0.1): discover a business, list its typed capabilities, get a
 signed binding quote, record a user approval bound to the quote's
 `commitment_hash`, execute idempotently, and verify the signed receipt.
 Every business signature and the commitment hash are verified before an
-object is trusted ([spec/CANONICALIZATION.md](https://github.com/jingyao1991/business-agent-protocol/blob/main/spec/CANONICALIZATION.md)).
+object is trusted ([spec/CANONICALIZATION.md](https://github.com/jingyao1991/merchant-agent-protocol/blob/main/spec/CANONICALIZATION.md)).
 
 No runtime dependencies. Python ≥ 3.9.
 
@@ -37,9 +37,9 @@ PORT=8787 node reference/typescript/src/server.ts &
 ```
 
 ```python
-from business_agent_protocol import BapClient
+from merchant_agent_protocol import MerchantAgentProtocolClient
 
-client = BapClient("http://127.0.0.1:8787")  # ephemeral agent key, pseudonymous user
+client = MerchantAgentProtocolClient("http://127.0.0.1:8787")  # ephemeral agent key, pseudonymous user
 
 discovery = client.discover()          # signature verified against signing_keys
 capabilities = client.capabilities()   # typed actions with input/output schemas
@@ -76,12 +76,12 @@ cancellation = client.cancel(receipt["receipt_id"])
 ```
 
 For a real business, pass its origin instead:
-`BapClient("https://bistro.example")` — discovery is fetched from
-`/.well-known/business-agent.json` and endpoints are taken from the
+`MerchantAgentProtocolClient("https://bistro.example")` — discovery is fetched from
+`/.well-known/merchant-agent-protocol.json` and endpoints are taken from the
 verified discovery document under endpoint-origin containment:
 `base_url` must use https unless it is a loopback development base,
 and discovery endpoints must be https and same-origin with it
-(cross-origin/downgrade endpoints raise `BapVerificationError` even
+(cross-origin/downgrade endpoints raise `MerchantAgentProtocolVerificationError` even
 when validly signed). Against a loopback base, canonical endpoint
 pathnames are rewritten onto the base origin (same host/port) and the
 named public host is never contacted. Auth headers are sent only to
@@ -92,7 +92,7 @@ and `simulated_payment_authorization()` (demo/test only).
 
 ## API
 
-`BapClient(base_url, *, keypair=None, agent_key_id=..., pseudonymous_id=None,
+`MerchantAgentProtocolClient(base_url, *, keypair=None, agent_key_id=..., pseudonymous_id=None,
 platform=..., timeout=10.0, headers=None)`
 
 | Method | What it does |
@@ -107,15 +107,15 @@ platform=..., timeout=10.0, headers=None)`
 | `cancel(receipt_id, idempotency_key=None, approver=None, *, reason=None)` | Signed-ownership-proof cancellation (approver stored from `approve()` when available); verifies signed cancellation receipt |
 | `dispute(receipt_id, idempotency_key=None, approver=None, *, reason=None, description=None)` | Signed-ownership-proof dispute; returns dispute/evidence response |
 
-Errors: business error objects raise `BapError` (with `.status`,
-`.code` like `bap.consent.commitment_hash_mismatch`, `.category`,
-`.body`); signature/hash mismatches raise `BapVerificationError`
+Errors: business error objects raise `MerchantAgentProtocolError` (with `.status`,
+`.code` like `merchant-agent-protocol.consent.commitment_hash_mismatch`, `.category`,
+`.body`); signature/hash mismatches raise `MerchantAgentProtocolVerificationError`
 before anything is signed or trusted.
 
 Primitives, for building businesses or validators:
 
 ```python
-from business_agent_protocol import (
+from merchant_agent_protocol import (
     canonicalize, canonical_json,   # JCS-compatible canonical form (bytes/str)
     commitment_hash, hashes_equal,  # quote commitment binding
     Ed25519KeyPair, generate_keypair,
@@ -142,6 +142,6 @@ python3 sdk/python/tests/test_sdk.py   # 24/24 checks
 Draft 0.1, tracking the protocol draft; expect breaking changes.
 Guest flow only (pass `headers={"Authorization": "Bearer ..."}` to ride
 an existing session, e.g. a PAP session — see
-[adapters/pap](https://github.com/jingyao1991/business-agent-protocol/blob/main/adapters/pap/README.md)). The SDK verifies
+[adapters/pap](https://github.com/jingyao1991/merchant-agent-protocol/blob/main/adapters/pap/README.md)). The SDK verifies
 signatures and hashes; full JSON-Schema validation of received objects
 is available in `tools/validate_live.py`.

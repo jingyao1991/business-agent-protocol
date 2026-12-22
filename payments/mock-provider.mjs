@@ -1,7 +1,7 @@
 // Mock payment provider — reference enforcement of
 // spec/PAYMENTS-AND-LIABILITY.md §§1-2, 5. Zero dependencies.
 //
-// BAP does not move money; this provider simulates the rail-side checks a
+// Merchant Agent Protocol does not move money; this provider simulates the rail-side checks a
 // real provider/business pair MUST enforce: amount_cap bound to one
 // commitment_hash, single-use authorization, idempotent capture, refund
 // state machine with partial refunds, and chargeback evidence bundles
@@ -13,7 +13,7 @@ import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:
 export class PaymentError extends Error {
   constructor(code, message, retryable = false, category = "payment") {
     super(message);
-    this.code = `bap.${category}.${code}`; // wire taxonomy; spec/error-registry.json
+    this.code = `merchant-agent-protocol.${category}.${code}`; // wire taxonomy; spec/error-registry.json
     this.category = category;
     this.retryable = retryable;
   }
@@ -251,11 +251,11 @@ export function buildEvidenceBundle({ dispute_id = randomUUID(), reason = "charg
   }
   const bundle = {
     dispute_id, status: "opened", opened_at: new Date().toISOString(), opened_by, reason,
-    description: description ?? "Chargeback evidence bundle generated from signed BAP documents.",
+    description: description ?? "Chargeback evidence bundle generated from signed Merchant Agent Protocol documents.",
     receipt_id: receipt.receipt_id, claim_amount: claim_amount ?? receipt.amount_charged,
     requested_resolution,
     evidence: {
-      discovery: { bap_version: discovery?.bap_version ?? "0.1",
+      discovery: { merchant_agent_protocol_version: discovery?.merchant_agent_protocol_version ?? "0.1",
         document_hash: { algorithm: "sha-256", value: sha256Hex(discovery ?? {}) },
         captured_at: new Date().toISOString(),
         ...(discovery?.document_url ? { document_url: discovery.document_url } : {}) },
@@ -263,9 +263,9 @@ export function buildEvidenceBundle({ dispute_id = randomUUID(), reason = "charg
       payment_records, lifecycle_events,
       payment_references: payment_records.map((r) => r.rail_reference).filter(Boolean),
     },
-    extensions: { "org.businessagentprotocol.payments": { chain_verification: { valid, checks } } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.payments": { chain_verification: { valid, checks } } },
   };
-  bundle.extensions["org.businessagentprotocol.payments"].bundle_hash =
+  bundle.extensions["io.github.jingyao1991.merchant-agent-protocol.payments"].bundle_hash =
     { algorithm: "sha-256", value: sha256Hex(bundle) };
   return bundle;
 }
