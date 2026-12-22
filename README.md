@@ -224,7 +224,7 @@ conformance levels so "we support Merchant Agent Protocol" is a testable claim, 
 └─────────────────────────────────────────────────────────────────┘
                               │
 ┌─────────────────────────────▼───────────────────────────────────┐
-│  BUSINESS AGENT PROTOCOL  (this repo)                           │
+│  MERCHANT AGENT PROTOCOL  (this repo)                           │
 │  discovery · typed capabilities · quote → approve → execute     │
 │  → signed receipt · modify/cancel/dispute · conformance         │
 └──────┬──────────────────┬──────────────────┬────────────────────┘
@@ -422,7 +422,7 @@ right now.
 | [docs/MANIFEST.md](docs/MANIFEST.md) | Capability manifest: describe a business once, compile Merchant Agent Protocol/PAP/A2A/MCP discovery documents |
 | [gateway/](gateway/) | Hosted-gateway prototype: multi-tenant pass-through so small brands onboard once instead of implementing Merchant Agent Protocol |
 | [adapters/](adapters/) | PAP/Poppy live guest surface (79/79 local checks, loop 11; no HTTPS/live validator/sign-in/real PAP host yet), A2A bridge (58/58; official SDK client interop 2026-12-20) and MCP bridges (stdio 35/35, streamable HTTP 57/57; no real MCP host run yet) |
-| [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges, 4 labelled reference seed entries, zero adopters (85/85 checks) |
+| [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges, 4 labelled reference seed entries, zero adopters (113/113 checks) |
 | [examples/](examples/) | Example discovery documents and action flows |
 | [research/](research/) | PAP deep dive, market landscape, adoption strategy |
 | [ROADMAP.md](ROADMAP.md) | Thesis, wedge, build sequence, risks |
@@ -490,7 +490,11 @@ nobody's moat:
   held against us later.
 - **Verified, not listed:** the registry prototype only lists businesses
   that pass live conformance probing; badges are signed, expire after
-  90 days, and lapse or suspend on failed re-verification. No
+  90 days, and lapse or suspend on failed re-verification. Probing a
+  production/undeclared endpoint is read-only (discovery/capabilities;
+  quote probes are gated because a quote may hold capacity), so such a
+  listing caps at L1 — transactable levels are earned only against a
+  signed `environment:"test"` sandbox endpoint. No
   pay-to-list, no pay-to-rank, no logo walls of non-implementers.
 
 ## How to contribute

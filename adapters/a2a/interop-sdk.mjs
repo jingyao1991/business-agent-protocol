@@ -84,12 +84,12 @@ const msg = (taskId, parts) => ({
   metadata: undefined,
 });
 const artifactBap = (task, name) =>
-  task?.artifacts?.find((a) => a.name === name)?.parts?.find((p) => p.content?.$case === "data")?.content?.value?.bap;
+  task?.artifacts?.find((a) => a.name === name)?.parts?.find((p) => p.content?.$case === "data")?.content?.value?.merchant_agent_protocol;
 const quoteMsg = () =>
   msg("", [
     textPart("Order a speckled mug"),
     dataPart({
-      bap: {
+      merchant_agent_protocol: {
         action: "quote",
         capability_id: "product.order",
         parameters: { items: [{ sku: "speckled-mug", quantity: 1 }], shipping_region: "CA" },
@@ -99,7 +99,7 @@ const quoteMsg = () =>
 const approveMsg = (taskId, quote, overrides = {}) =>
   msg(taskId, [
     dataPart({
-      bap: {
+      merchant_agent_protocol: {
         action: "approve",
         user_confirmed: true,
         commitment_hash: quote.commitment_hash,
@@ -110,7 +110,7 @@ const approveMsg = (taskId, quote, overrides = {}) =>
           authorization_id: `auth_${randomUUID()}`,
           method: "card_wallet",
           provider: "reference-test-wallet",
-          token_reference: "tok_reference_test_only",
+          token_reference: "tok_test_reference_only",
           amount_cap: quote.price,
           commitment_hash: quote.commitment_hash,
           status: "authorized",
@@ -145,7 +145,7 @@ let adapter;
 try {
   await waitForHealth(sellerBase);
   adapter = spawn(process.execPath, [ADAPTER], {
-    env: { ...process.env, PORT: String(adapterPort), BAP_BASE_URL: sellerBase },
+    env: { ...process.env, PORT: String(adapterPort), MERCHANT_AGENT_PROTOCOL_BASE_URL: sellerBase },
     stdio: "ignore",
   });
   await waitForHealth(adapterBase);

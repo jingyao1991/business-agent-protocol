@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// End-to-end test for the BAP -> A2A adapter.
+// End-to-end test for the Merchant Agent Protocol -> A2A adapter.
 //
-// Starts BOTH BAP businesses in this repo (independent seller + reference
+// Starts BOTH Merchant Agent Protocol businesses in this repo (independent seller + reference
 // studio) and an adapter instance per business, then drives each adapter
 // over HTTP JSON-RPC exactly as an A2A client would:
 //
-//   GET  /.well-known/agent-card.json   (card generated from BAP discovery)
+//   GET  /.well-known/agent-card.json   (card generated from Merchant Agent Protocol discovery)
 //   SendMessage / message/send          quote -> input-required + quote artifact
 //   approval refusals                   (no user_confirmed / wrong hash)
 //   SendMessage (follow-up, taskId)     approve+execute -> completed + receipt artifact
@@ -55,9 +55,9 @@ async function waitForHealth(base, deadlineMs = 15000) {
 
 function start(command, args, env, label) {
   const child = spawn(command, args, {
-    // Hermetic security env: loopback bind, no adapter/BAP auth unless a
+    // Hermetic security env: loopback bind, no adapter/Merchant Agent Protocol auth unless a
     // flow opts in explicitly (never inherit the operator's shell env).
-    env: { ...process.env, HOST: "127.0.0.1", A2A_AUTH_TOKEN: "", BAP_BEARER_TOKEN: "", ...env },
+    env: { ...process.env, HOST: "127.0.0.1", A2A_AUTH_TOKEN: "", MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "", ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.capturedStderr = "";
@@ -92,11 +92,11 @@ function artifactData(task, name) {
 
 function approvalPayload(quote, overrides = {}) {
   return {
-    bap: {
+    merchant_agent_protocol: {
       action: "approve",
       user_confirmed: true,
       commitment_hash: quote.commitment_hash,
-      approver: { type: "user", pseudonymous_id: "user_a2a_test", platform: "bap-a2a-adapter-test" },
+      approver: { type: "user", pseudonymous_id: "user_a2a_test", platform: "merchant-agent-protocol-a2a-adapter-test" },
       scope: {
         max_amount: quote.price,
         data_fields_consented: ["user.pseudonymous_id"],
@@ -107,7 +107,7 @@ function approvalPayload(quote, overrides = {}) {
         authorization_id: `auth_${randomUUID()}`,
         method: "card_wallet",
         provider: "reference-test-wallet",
-        token_reference: "tok_reference_test_only",
+        token_reference: "tok_test_reference_only",
         amount_cap: quote.price,
         commitment_hash: quote.commitment_hash,
         status: "authorized",
@@ -127,19 +127,19 @@ async function sellerFlow() {
   let adapter;
   try {
     await waitForHealth(sellerBase);
-    adapter = start(process.execPath, [ADAPTER], { PORT: String(adapterPort), BAP_BASE_URL: sellerBase }, "a2a-seller");
+    adapter = start(process.execPath, [ADAPTER], { PORT: String(adapterPort), MERCHANT_AGENT_PROTOCOL_BASE_URL: sellerBase }, "a2a-seller");
     await waitForHealth(adapterBase);
     const v1 = { "a2a-version": "1.0" };
 
     console.log("agent card");
     const card = await (await fetch(`${adapterBase}/.well-known/agent-card.json`)).json();
-    assert(card.name?.includes("Maren & Oak"), `card generated from BAP discovery (${card.name})`);
+    assert(card.name?.includes("Maren & Oak"), `card generated from Merchant Agent Protocol discovery (${card.name})`);
     assert(
       card.supportedInterfaces?.some((i) => i.protocolBinding === "JSONRPC" && i.protocolVersion === "1.0" && i.url.endsWith("/a2a")),
       "card declares JSONRPC 1.0 supportedInterface",
     );
     const skillIds = (card.skills ?? []).map((s) => s.id);
-    assert(skillIds.includes("product.order") && skillIds.includes("product.search"), `skills generated from BAP capabilities (${skillIds.join(", ")})`);
+    assert(skillIds.includes("product.order") && skillIds.includes("product.search"), `skills generated from Merchant Agent Protocol capabilities (${skillIds.join(", ")})`);
     assert(card.capabilities?.streaming === false && card.capabilities?.pushNotifications === false, "card honestly declares no streaming/push");
 
     console.log("SendMessage search -> completed + artifact");
@@ -150,14 +150,14 @@ async function sellerFlow() {
         message: {
           messageId: randomUUID(),
           role: "ROLE_USER",
-          parts: [{ text: "Find me a mug" }, { data: { bap: { action: "search", parameters: { query: "mug", in_stock_only: true } } }, mediaType: "application/json" }],
+          parts: [{ text: "Find me a mug" }, { data: { merchant_agent_protocol: { action: "search", parameters: { query: "mug", in_stock_only: true } } }, mediaType: "application/json" }],
         },
       },
       v1,
     );
     assert(!search.error, "search SendMessage succeeds");
     assert(search.result.task.status.state === "TASK_STATE_COMPLETED", "search task completes immediately");
-    assert(artifactData(search.result.task, "search-results")?.bap?.result?.result_count >= 1, "search results returned as artifact");
+    assert(artifactData(search.result.task, "search-results")?.merchant_agent_protocol?.result?.result_count >= 1, "search results returned as artifact");
 
     console.log("SendMessage quote -> input-required + signed quote artifact");
     const quoted = await rpc(
@@ -170,7 +170,7 @@ async function sellerFlow() {
           parts: [
             {
               data: {
-                bap: {
+                merchant_agent_protocol: {
                   action: "quote",
                   capability_id: "product.order",
                   parameters: { items: [{ sku: "speckled-mug", quantity: 1 }], shipping_region: "CA", shipping_method: "standard", payment_plan: "full" },
@@ -186,7 +186,7 @@ async function sellerFlow() {
     assert(!quoted.error, "quote SendMessage succeeds");
     const task = quoted.result.task;
     assert(task.status.state === "TASK_STATE_INPUT_REQUIRED", "quoted task pauses in TASK_STATE_INPUT_REQUIRED (approval boundary)");
-    const quote = artifactData(task, "quote")?.bap?.quote;
+    const quote = artifactData(task, "quote")?.merchant_agent_protocol?.quote;
     assert(Boolean(quote?.quote_id && quote?.signature?.value), "signed quote attached as artifact");
     assert(quote.price.amount_minor === 5462 && quote.price.currency === "USD", `quote fixes exact total incl. shipping+tax (${quote.price.amount_minor})`);
     assert(/^[0-9a-f]{64}$/.test(quote.commitment_hash.value), "quote carries commitment_hash to approve against");
@@ -239,7 +239,7 @@ async function sellerFlow() {
     );
     assert(!done.error, "approve SendMessage succeeds");
     assert(done.result.task.status.state === "TASK_STATE_COMPLETED", "task completes after approve+execute");
-    const receipt = artifactData(done.result.task, "receipt")?.bap?.receipt;
+    const receipt = artifactData(done.result.task, "receipt")?.merchant_agent_protocol?.receipt;
     assert(Boolean(receipt?.receipt_id && receipt?.signature?.value), "signed receipt attached as artifact");
     assert(receipt.commitment_hash.value === quote.commitment_hash.value, "receipt binds to the approved commitment_hash");
     assert(receipt.amount_charged.amount_minor === quote.price.amount_minor, "charged amount equals quoted price (cap honored)");
@@ -267,7 +267,7 @@ async function sellerFlow() {
     assert(Boolean(refused.error), "cancel of executed order without user_confirmed is refused");
     const canceled = await rpc(adapterBase, "CancelTask", { id: task.id, metadata: { user_confirmed: true } }, v1);
     assert(canceled.result.status.state === "TASK_STATE_CANCELED", "confirmed cancel moves task to TASK_STATE_CANCELED (bare Task result)");
-    assert(Boolean(artifactData(canceled.result, "cancellation-receipt")?.bap?.receipt?.signature?.value), "signed cancellation receipt attached as artifact");
+    assert(Boolean(artifactData(canceled.result, "cancellation-receipt")?.merchant_agent_protocol?.receipt?.signature?.value), "signed cancellation receipt attached as artifact");
 
     console.log("unknown method / task errors");
     const badMethod = await rpc(adapterBase, "SendStreamingMessage", { message: { messageId: randomUUID(), role: "ROLE_USER", parts: [{ text: "hi" }] } }, v1);
@@ -290,7 +290,7 @@ async function referenceFlow() {
   let adapter;
   try {
     await waitForHealth(refBase);
-    adapter = start(process.execPath, [ADAPTER], { PORT: String(adapterPort), BAP_BASE_URL: refBase }, "a2a-reference");
+    adapter = start(process.execPath, [ADAPTER], { PORT: String(adapterPort), MERCHANT_AGENT_PROTOCOL_BASE_URL: refBase }, "a2a-reference");
     await waitForHealth(adapterBase);
 
     const card = await (await fetch(`${adapterBase}/.well-known/agent.json`)).json();
@@ -307,7 +307,7 @@ async function referenceFlow() {
           { kind: "text", text: "Book a haircut" },
           {
             kind: "data",
-            data: { bap: { action: "quote", capability_id: "appointment.reserve", parameters: { service_id: "haircut", starts_at: startsAt, party_size: 1 } } },
+            data: { merchant_agent_protocol: { action: "quote", capability_id: "appointment.reserve", parameters: { service_id: "haircut", starts_at: startsAt, party_size: 1 } } },
           },
         ],
       },
@@ -315,7 +315,7 @@ async function referenceFlow() {
     assert(!quoted.error, "message/send quote succeeds (0.3)");
     const task = quoted.result;
     assert(task.kind === "task" && task.status.state === "input-required", "0.3 task shape: kind=task, state=input-required");
-    const quote = artifactData(task, "quote")?.bap?.quote;
+    const quote = artifactData(task, "quote")?.merchant_agent_protocol?.quote;
     assert(quote?.price?.amount_minor === 4500, `reference quote fixes exact price (${quote?.price?.amount_minor})`);
 
     const done = await rpc(adapterBase, "message/send", {
@@ -329,7 +329,7 @@ async function referenceFlow() {
       },
     });
     assert(done.result.status.state === "completed", "0.3 approve+execute completes the task");
-    const receipt = artifactData(done.result, "receipt")?.bap?.receipt;
+    const receipt = artifactData(done.result, "receipt")?.merchant_agent_protocol?.receipt;
     assert(Boolean(receipt?.receipt_id && receipt?.outcome?.details?.booking_reference), `receipt artifact carries booking reference (${receipt?.outcome?.details?.booking_reference})`);
 
     const polled = await rpc(adapterBase, "tasks/get", { id: task.id });
@@ -348,7 +348,7 @@ async function referenceFlow() {
         parts: [
           {
             kind: "data",
-            data: { bap: { action: "quote", capability_id: "appointment.reserve", parameters: { service_id: "haircut", starts_at: startsAt2, party_size: 1 } } },
+            data: { merchant_agent_protocol: { action: "quote", capability_id: "appointment.reserve", parameters: { service_id: "haircut", starts_at: startsAt2, party_size: 1 } } },
           },
         ],
       },
@@ -362,10 +362,10 @@ async function referenceFlow() {
 }
 
 // --- Security: bind/auth, endpoint containment, ListTasks scope/cap -------
-// Stub BAP business whose signed discovery points its endpoints at a
+// Stub Merchant Agent Protocol business whose signed discovery points its endpoints at a
 // second ("evil") origin. With a loopback base the adapter must rewrite
 // endpoint paths onto the base origin and never contact the evil origin
-// (or send it the BAP bearer token); redirects must not be followed.
+// (or send it the Merchant Agent Protocol bearer token); redirects must not be followed.
 function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
@@ -393,17 +393,17 @@ async function securityFlow() {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ ok: true }));
     }
-    if (url.pathname === "/.well-known/business-agent.json") {
+    if (url.pathname === "/.well-known/merchant-agent-protocol.json") {
       if (stubMode === "redirect") {
-        res.writeHead(302, { location: `${evilOrigin}/.well-known/business-agent.json` });
+        res.writeHead(302, { location: `${evilOrigin}/.well-known/merchant-agent-protocol.json` });
         return res.end();
       }
       const doc = {
-        bap_version: "0.1",
+        merchant_agent_protocol_version: "0.1",
         protocol_versions: ["0.1"],
         business: { legal_name: "Containment Test LLC", display_name: "Containment Test", domain: "shop.example" },
         signing_keys: [{ key_id: "biz-1", algorithm: "Ed25519", public_key: publicKeyB64Url, status: "active" }],
-        endpoints: { capabilities: `${evilOrigin}/bap/capabilities`, actions: `${evilOrigin}/bap/actions` },
+        endpoints: { capabilities: `${evilOrigin}/merchant-agent-protocol/capabilities`, actions: `${evilOrigin}/merchant-agent-protocol/actions` },
         supported_action_types: ["order"],
         conformance_level: "L4",
         policies: {},
@@ -417,7 +417,7 @@ async function securityFlow() {
         signature: { algorithm: "Ed25519", key_id: "biz-1", value, signed_at: "2026-06-01T00:00:00.000Z" },
       }));
     }
-    if (url.pathname === "/bap/capabilities") {
+    if (url.pathname === "/merchant-agent-protocol/capabilities") {
       stubCapabilityAuth.push(req.headers.authorization ?? null);
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({
@@ -444,13 +444,13 @@ async function securityFlow() {
     // Authenticated adapter, default (empty HOST -> loopback) bind.
     const auth = { authorization: "Bearer a2a-secret" };
     const a1 = spawnAdapter(
-      { HOST: "", BAP_BASE_URL: stubBase, BAP_BEARER_TOKEN: "bap-secret", A2A_AUTH_TOKEN: "a2a-secret" },
+      { HOST: "", MERCHANT_AGENT_PROTOCOL_BASE_URL: stubBase, MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "merchant-agent-protocol-secret", A2A_AUTH_TOKEN: "a2a-secret" },
       "a2a-security",
     );
     await waitForHealth(a1.base);
     assert(a1.child.capturedStderr.includes(`127.0.0.1:${a1.port}`), "adapter binds 127.0.0.1 by default (HOST opt-in only)");
     const health = await (await fetch(`${a1.base}/health`)).json();
-    assert(health.ok === true && !("bap_base_url" in health), "/health is unauthenticated liveness only (no business details)");
+    assert(health.ok === true && !("merchant_agent_protocol_base_url" in health), "/health is unauthenticated liveness only (no business details)");
     assert((await fetch(`${a1.base}/.well-known/agent-card.json`)).status === 401, "agent card requires bearer token when A2A_AUTH_TOKEN is set");
     assert((await fetch(`${a1.base}/.well-known/agent-card.json`, { headers: { authorization: "Bearer wrong" } })).status === 401,
       "agent card rejects a wrong bearer token");
@@ -462,8 +462,8 @@ async function securityFlow() {
     assert((await rpcRaw(a1.base, "ListTasks", {}, { authorization: "Bearer wrong" })).status === 401, "JSON-RPC rejects a wrong bearer token");
     assert(!(await rpc(a1.base, "ListTasks", {}, auth)).error, "JSON-RPC accepts the correct bearer token");
     assert(evilHits.length === 0, "cross-origin discovery endpoints are never contacted (loopback rewrite to base origin)");
-    assert(stubCapabilityAuth.length >= 1 && stubCapabilityAuth.every((h) => h === "Bearer bap-secret"),
-      "BAP bearer token is sent only to the configured base origin");
+    assert(stubCapabilityAuth.length >= 1 && stubCapabilityAuth.every((h) => h === "Bearer merchant-agent-protocol-secret"),
+      "Merchant Agent Protocol bearer token is sent only to the configured base origin");
 
     console.log("ListTasks scoped + paginated cap");
     for (let i = 0; i < 105; i++) {
@@ -487,7 +487,7 @@ async function securityFlow() {
     a1.child.kill("SIGTERM");
 
     // Non-loopback bind without a token warns loudly.
-    const a2 = spawnAdapter({ HOST: "0.0.0.0", BAP_BASE_URL: stubBase }, "a2a-warn");
+    const a2 = spawnAdapter({ HOST: "0.0.0.0", MERCHANT_AGENT_PROTOCOL_BASE_URL: stubBase }, "a2a-warn");
     await waitForHealth(a2.base);
     for (let i = 0; i < 20 && !a2.child.capturedStderr.includes("WARNING"); i++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -496,17 +496,17 @@ async function securityFlow() {
       "non-loopback HOST without A2A_AUTH_TOKEN warns at startup");
     a2.child.kill("SIGTERM");
 
-    // http non-loopback BAP base is refused before any fetch.
-    const a3 = spawnAdapter({ BAP_BASE_URL: "http://shop.example" }, "a2a-https");
+    // http non-loopback Merchant Agent Protocol base is refused before any fetch.
+    const a3 = spawnAdapter({ MERCHANT_AGENT_PROTOCOL_BASE_URL: "http://shop.example" }, "a2a-https");
     await waitForHealth(a3.base);
     const httpsRes = await fetch(`${a3.base}/.well-known/agent-card.json`);
     const httpsBody = await httpsRes.json();
-    assert(httpsRes.status === 502 && /https/.test(httpsBody.error ?? ""), "http non-loopback BAP_BASE_URL is refused (https required)");
+    assert(httpsRes.status === 502 && /https/.test(httpsBody.error ?? ""), "http non-loopback MERCHANT_AGENT_PROTOCOL_BASE_URL is refused (https required)");
     a3.child.kill("SIGTERM");
 
     // Redirects from the business are refused, never followed cross-origin.
     stubMode = "redirect";
-    const a4 = spawnAdapter({ BAP_BASE_URL: stubBase, BAP_BEARER_TOKEN: "bap-secret" }, "a2a-redirect");
+    const a4 = spawnAdapter({ MERCHANT_AGENT_PROTOCOL_BASE_URL: stubBase, MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "merchant-agent-protocol-secret" }, "a2a-redirect");
     await waitForHealth(a4.base);
     const redirectRes = await fetch(`${a4.base}/.well-known/agent-card.json`);
     assert(redirectRes.status === 502 && evilHits.length === 0,
@@ -525,7 +525,7 @@ async function main() {
   await sellerFlow();
   await referenceFlow();
   await securityFlow();
-  console.log(`\nAll ${checks} checks passed — A2A adapter bridges the BAP lifecycle end-to-end (seller + reference, 1.0 + 0.3 dialects).`);
+  console.log(`\nAll ${checks} checks passed — A2A adapter bridges the Merchant Agent Protocol lifecycle end-to-end (seller + reference, 1.0 + 0.3 dialects).`);
 }
 
 main().catch((err) => {
