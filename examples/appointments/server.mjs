@@ -122,6 +122,12 @@ const FREE_CANCEL_MS = 2 * 3600_000; // free cancel/reschedule until 2h before s
 const NO_SHOW_GRACE_MINUTES = 15;
 const EVENT_RETENTION_DAYS = 30;
 const MAX_LIVE_QUOTES_PER_IP = Math.max(1, Number(process.env.MERCHANT_AGENT_PROTOCOL_MAX_LIVE_QUOTES_PER_IP ?? 64) || 64);
+// Cycle-18: global live-hold cap (was per-IP only, so distributed IPs could
+// hold the whole slot calendar) + bounded retained-quote state (was
+// unbounded maps swept in O(n) per quote: quadratic flood DoS).
+const MAX_LIVE_QUOTES = Math.max(1, Number(process.env.MERCHANT_AGENT_PROTOCOL_MAX_LIVE_QUOTES ?? 512) || 512);
+const MAX_RETAINED_QUOTES = Math.max(1, Number(process.env.MERCHANT_AGENT_PROTOCOL_STATE_MAX_QUOTES ?? 10_000) || 10_000);
+const QUOTE_RETENTION_MS = Math.max(0, Number(process.env.MERCHANT_AGENT_PROTOCOL_QUOTE_RETENTION_MS ?? 3600_000) || 0);
 
 // ---------------------------------------------------------------- catalog
 // One source of truth for the human page and the agent capabilities.
@@ -195,7 +201,14 @@ function commitmentHash(quote) {
   const { signature: _s, commitment_hash: _h, ...rest } = quote;
   return sha256Hash(rest);
 }
-const hashesEqual = (a, b) => Boolean(a && b && a.algorithm === "sha-256" && b.algorithm === "sha-256" && a.value === b.value);
+// Closed hash objects (cycle 18): exactly {algorithm, value}; extras
+// are unknown critical terms, never ignored.
+const hashesEqual = (a, b) => {
+  const closed = (h) => h && typeof h === "object" && !Array.isArray(h) &&
+    Object.keys(h).length === 2 && "algorithm" in h && "value" in h;
+  return Boolean(closed(a) && closed(b) && a.algorithm === "sha-256" &&
+    b.algorithm === "sha-256" && typeof a.value === "string" && a.value === b.value);
+};
 const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const money = (amount_minor) => ({ amount_minor, currency: "USD" });
 const usd = (minor) => `$${(minor / 100).toFixed(2)}`;
@@ -425,8 +438,21 @@ function commitEvents(booking, events) {
   eventsByBooking.set(booking.booking_reference, prior);
   eventSequence += events.length;
 }
-/** Emit quote.expired exactly once for lapsed, unexecuted quotes. */
+/** Emit quote.expired exactly once for lapsed, unexecuted quotes, and
+ *  evict lapsed unexecuted quotes past the retention grace (cycle-18:
+ *  retained state is bounded; executed quotes/receipts are never evicted
+ *  here, and the retained-quote cap in issueQuote refuses new work at
+ *  capacity instead). */
 function sweepExpiredQuotes(now = Date.now()) {
+  for (const [quoteId, record] of quotes) {
+    if (!record.executed && Date.parse(record.doc.expires_at) + QUOTE_RETENTION_MS <= now) {
+      quotes.delete(quoteId);
+      eventsByQuote.delete(quoteId);
+      for (const [key, entry] of quoteIdempotency) {
+        if (entry.quote_id === quoteId) quoteIdempotency.delete(key);
+      }
+    }
+  }
   for (const record of quotes.values()) {
     if (record.executed || record.expiredEventEmitted) continue;
     if (Date.parse(record.doc.expires_at) > now) continue;
@@ -500,7 +526,8 @@ function negotiateExtensions(req, res) {
 }
 const NO_STORE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 function send(res, status, body, contentType = "application/json", headers = {}) {
-  res.writeHead(status, { "content-type": contentType, ...headers });
+  res.writeHead(status, { "content-type": contentType,
+    "cache-control": "no-store", "referrer-policy": "no-referrer", ...headers });
   res.end(contentType === "application/json" ? JSON.stringify(body, null, 2) : body);
 }
 /** Schema-shaped error (schemas/error.schema.json), sent unwrapped. */
@@ -637,6 +664,147 @@ function agentRateLimited(req, res, agentPublicKey) {
   if (byIp) { rateLimited(res, byIp, "signed_write_per_ip", RATE_LIMITS.signed_ip); return true; }
   return false;
 }
+// --- Cycle-18 abuse tiers (KNOWN-ISSUES #14) -------------------------------
+// A quote is a hold on scarce inventory/slots, and quote requests were
+// unsigned: the only brakes were per-IP buckets/caps, so a distributed
+// flooder (many IPs, each under its cap) could exhaust the global hold
+// budget / slot calendar and deny legitimate agents, at zero identity
+// cost. Now two declared tiers (discovery policies.abuse_policy):
+//   unsigned  - still accepted (discovery/first contact stays open), but
+//               a smaller per-IP live-hold cap, a shorter hold TTL, and
+//               a global sub-budget (default 80% of live holds) so an
+//               unsigned flood can never consume the whole budget;
+//   signed    - proof-of-possession quote request: agent_signing_key +
+//               quote_request {nonce, requested_at, audience, signature}
+//               over canonical {capability_id, parameters, nonce,
+//               requested_at, audience}. Full TTL, per-agent live-hold
+//               cap, access to the reserved global headroom. A claimed
+//               signed tier that does not verify is REJECTED, never
+//               silently downgraded (downgrade would mask replay/bugs).
+//               Nonces are single-use per agent key (bounded map, recorded
+//               only after the signature verifies, so unsigned junk
+//               cannot fill it); audience binds the request to this
+//               business, so a captured request cannot be replayed at
+//               another business to burn that agent's hold budget.
+// Contention adaptation: when live holds and distinct source IPs both
+// pass declared thresholds (flood posture, not one busy agent), the
+// unsigned per-IP cap and TTL halve (floors apply); signed terms are
+// unchanged. Legitimate agents sign (SDKs do by default) and are
+// unaffected; Sybil keys are still bounded per-IP across all keys and
+// by the unsigned sub-budget until they actually transact.
+const MAX_LIVE_UNSIGNED_QUOTES_PER_IP = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_UNSIGNED_QUOTES_PER_IP", 8, 1));
+const MAX_LIVE_SIGNED_QUOTES_PER_AGENT = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_SIGNED_QUOTES_PER_AGENT", 16, 1));
+const UNSIGNED_QUOTE_TTL_MS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_UNSIGNED_QUOTE_TTL_MS", 300_000, 1));
+const UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT = Math.min(100, Math.max(1,
+  envInt("MERCHANT_AGENT_PROTOCOL_UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT", 80, 1)));
+const QUOTE_CONTENTION_LIVE_HOLDS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_QUOTE_CONTENTION_LIVE_HOLDS", 64, 1));
+const QUOTE_CONTENTION_SOURCE_IPS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_QUOTE_CONTENTION_SOURCE_IPS", 16, 1));
+const QUOTE_REQUEST_MAX_SKEW_MS = 5 * 60_000;
+const quoteOwnerAgent = new Map(); // quote_id -> sha256(agent public_key), signed tier only
+const quoteRequestNonces = new Map(); // `${agentKeyHash}|${nonce}` -> expiry ms
+const abusePolicyDeclaration = () => ({
+  signed_quote_requests: "optional",
+  unsigned_live_holds_per_ip: Math.min(MAX_LIVE_QUOTES_PER_IP, MAX_LIVE_UNSIGNED_QUOTES_PER_IP),
+  signed_live_holds_per_agent: MAX_LIVE_SIGNED_QUOTES_PER_AGENT,
+  unsigned_hold_ttl_seconds: Math.round(Math.min(QUOTE_TTL_MS, UNSIGNED_QUOTE_TTL_MS) / 1000),
+  signed_hold_ttl_seconds: Math.round(QUOTE_TTL_MS / 1000),
+  unsigned_global_hold_percent: UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT,
+  contention_adaptive: true,
+});
+/** Resolve the abuse tier of a quote request. Returns {tier, agentKeyHash}
+ *  or {error:{status,category,code,message}}. Unsigned = neither field
+ *  present; a partial/invalid signed claim is an error, not a downgrade. */
+function quoteRequestTier(body, capabilityId, parameters, audience) {
+  const hasKey = body.agent_signing_key !== undefined;
+  const hasRequest = body.quote_request !== undefined;
+  if (!hasKey && !hasRequest) return { tier: "unsigned", agentKeyHash: null };
+  const invalid = (message) => ({ error: { status: 403, category: "validation",
+    code: "invalid_quote_request_signature", message } });
+  const key = body.agent_signing_key;
+  const request = body.quote_request;
+  const closedKeys = (obj, allowed) => isPlainObject(obj) &&
+    Object.keys(obj).every((k) => allowed.includes(k));
+  if (!hasKey || !hasRequest || !isPlainObject(key) || !isPlainObject(request) ||
+      !closedKeys(key, ["key_id", "algorithm", "public_key", "status"]) ||
+      !closedKeys(request, ["nonce", "requested_at", "audience", "signature"]) ||
+      !closedKeys(request.signature, ["algorithm", "key_id", "value", "signed_at"]) ||
+      typeof key.key_id !== "string" || !key.key_id ||
+      !SIGNING_ALGORITHMS.includes(key.algorithm) ||
+      typeof key.public_key !== "string" || !key.public_key ||
+      (key.status !== undefined && key.status !== "active") ||
+      typeof request.nonce !== "string" || !/^[!-~]{16,128}$/.test(request.nonce) ||
+      typeof request.requested_at !== "string" ||
+      request.audience !== audience ||
+      !isPlainObject(request.signature) ||
+      request.signature.key_id !== key.key_id ||
+      request.signature.algorithm !== key.algorithm ||
+      typeof request.signature.value !== "string") {
+    return invalid("Signed quote request requires agent_signing_key {key_id, algorithm, public_key} and quote_request {nonce, requested_at, audience, signature} naming this business as audience; unsigned requests omit both fields.");
+  }
+  const requestedMs = Date.parse(request.requested_at);
+  if (!Number.isFinite(requestedMs) || Math.abs(Date.now() - requestedMs) > QUOTE_REQUEST_MAX_SKEW_MS) {
+    return invalid("quote_request.requested_at must be within 5 minutes of server time.");
+  }
+  const signedObject = { capability_id: capabilityId, parameters,
+    nonce: request.nonce, requested_at: request.requested_at,
+    audience: request.audience, signature: request.signature };
+  if (!verifyDoc(signedObject, key.public_key, key.algorithm)) {
+    return invalid("quote_request signature does not verify against agent_signing_key over {capability_id, parameters, nonce, requested_at, audience}.");
+  }
+  const agentKeyHash = createHash("sha256").update(key.public_key).digest("hex");
+  const nonceKey = `${audience}|${agentKeyHash}|${request.nonce}`;
+  const now = Date.now();
+  for (const [k, expiry] of quoteRequestNonces) {
+    if (expiry <= now) quoteRequestNonces.delete(k);
+  }
+  if (quoteRequestNonces.has(nonceKey)) {
+    return { error: { status: 409, category: "consent", code: "nonce_replay",
+      message: "quote_request nonce was already used by this agent key; signed quote requests are single-use." } };
+  }
+  if (quoteRequestNonces.size >= RATE_MAX_BUCKETS) {
+    return { error: { status: 429, category: "capacity", code: "state_capacity_exceeded",
+      message: "Signed quote-request nonce state is at capacity; retry later or send an unsigned request." } };
+  }
+  quoteRequestNonces.set(nonceKey, requestedMs + QUOTE_REQUEST_MAX_SKEW_MS);
+  return { tier: "signed", agentKeyHash };
+}
+/** Hold admission under the abuse tiers. Counts are live (unexpired,
+ *  unexecuted) holds; quotes with no recorded owner (replayed state)
+ *  count as unsigned. Returns {denial:{resource,limit}|null, ttlMs,
+ *  contention}. */
+function abuseHoldTerms({ tier, liveQuotes, liveUnsignedQuotes, liveQuotesForIp,
+    liveUnsignedForIp, liveForAgent, distinctSourceIps, globalCap }) {
+  const contention = liveQuotes >= QUOTE_CONTENTION_LIVE_HOLDS &&
+    distinctSourceIps >= QUOTE_CONTENTION_SOURCE_IPS;
+  if (tier === "unsigned") {
+    let perIpCap = Math.min(MAX_LIVE_QUOTES_PER_IP, MAX_LIVE_UNSIGNED_QUOTES_PER_IP);
+    if (contention) perIpCap = Math.max(1, Math.floor(perIpCap / 2));
+    if (liveUnsignedForIp >= perIpCap) {
+      return { denial: { resource: "live_unsigned_quotes_per_ip", limit: perIpCap }, ttlMs: 0, contention };
+    }
+    const unsignedGlobalCap = Math.max(1, Math.floor(globalCap * UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT / 100));
+    if (liveUnsignedQuotes >= unsignedGlobalCap) {
+      return { denial: { resource: "live_unsigned_quotes", limit: unsignedGlobalCap }, ttlMs: 0, contention };
+    }
+    let ttlMs = Math.min(QUOTE_TTL_MS, UNSIGNED_QUOTE_TTL_MS);
+    if (contention) ttlMs = Math.max(1, Math.floor(ttlMs / 2));
+    if (liveQuotes >= globalCap) {
+      return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention };
+    }
+    return { denial: null, ttlMs, contention };
+  }
+  if (liveForAgent >= MAX_LIVE_SIGNED_QUOTES_PER_AGENT) {
+    return { denial: { resource: "live_signed_quotes_per_agent", limit: MAX_LIVE_SIGNED_QUOTES_PER_AGENT }, ttlMs: 0, contention };
+  }
+  if (liveQuotesForIp >= MAX_LIVE_QUOTES_PER_IP) {
+    return { denial: { resource: "live_quotes_per_ip", limit: MAX_LIVE_QUOTES_PER_IP }, ttlMs: 0, contention };
+  }
+  if (liveQuotes >= globalCap) {
+    return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention };
+  }
+  return { denial: null, ttlMs: QUOTE_TTL_MS, contention };
+}
+
 class RequestError extends Error {
   constructor(status, category, code, message) {
     super(message);
@@ -1091,6 +1259,7 @@ function discoveryDoc() {
       retention_days: 90,
       event_retention_days: EVENT_RETENTION_DAYS,
       rate_limits: { requests_per_minute: RATE_LIMITS.quote.limit, burst: RATE_LIMITS.quote.burst },
+      abuse_policy: abusePolicyDeclaration(),
     },
     verification_claims: [{ claim: "domain_control", issuer: DOMAIN }],
     human_fallback: { url: `${ORIGIN}/support`, support_email: `hello@${DOMAIN}` },
@@ -1299,17 +1468,44 @@ function appointmentsExtension({ service, providerId, startsMs, partySize, payme
 function issueQuote(res, req, { capabilityId, parameters, priceMinor, lineItems, terms,
   payment, dataRequired, extension, meta }) {
   sweepExpiredQuotes();
-  const ip = req.socket.remoteAddress ?? "unknown";
-  let liveForIp = 0;
+  // clientIp, not the raw socket: behind a trusted proxy the socket is the
+  // proxy, so raw-socket ownership aggregated every client's holds into
+  // one per-IP cap (and disagreed with the rate-limit bucket key).
+  const ip = clientIp(req);
+  const tier = req.quoteTier ?? { tier: "unsigned", agentKeyHash: null };
+  let liveQuotes = 0, liveUnsignedQuotes = 0, liveQuotesForIp = 0, liveUnsignedForIp = 0, liveForAgent = 0;
+  const sourceIps = new Set();
   for (const record of quotes.values()) {
-    if (!record.executed && record.ownerIp === ip && Date.parse(record.doc.expires_at) > Date.now()) liveForIp++;
+    if (record.executed || Date.parse(record.doc.expires_at) <= Date.now()) continue;
+    liveQuotes++;
+    if (record.ownerIp) sourceIps.add(record.ownerIp);
+    if (!record.ownerAgentHash) liveUnsignedQuotes++;
+    if (record.ownerIp === ip) {
+      liveQuotesForIp++;
+      if (!record.ownerAgentHash) liveUnsignedForIp++;
+    }
+    if (tier.agentKeyHash && record.ownerAgentHash === tier.agentKeyHash) liveForAgent++;
   }
-  if (liveForIp >= MAX_LIVE_QUOTES_PER_IP) {
+  const holdTerms = abuseHoldTerms({ tier: tier.tier, liveQuotes, liveUnsignedQuotes,
+    liveQuotesForIp, liveUnsignedForIp, liveForAgent,
+    distinctSourceIps: sourceIps.size, globalCap: MAX_LIVE_QUOTES });
+  if (holdTerms.denial) {
     return fail(res, 429, "capacity", "state_capacity_exceeded",
-      `Too many live quote holds from this client (limit ${MAX_LIVE_QUOTES_PER_IP}); let holds lapse or execute them.`);
+      `Too many live quote holds (${holdTerms.denial.resource}, limit ${holdTerms.denial.limit}); let holds lapse or execute them.` +
+      (tier.tier === "unsigned"
+        ? " Unsigned quote requests have a smaller hold budget; sign the quote request (agent_signing_key + quote_request, see discovery policies.abuse_policy) for the signed tier."
+        : ""),
+      undefined,
+      { resource: holdTerms.denial.resource, limit: holdTerms.denial.limit,
+        tier: tier.tier, contention: holdTerms.contention });
+  }
+  if (quotes.size >= MAX_RETAINED_QUOTES) {
+    return fail(res, 429, "capacity", "state_capacity_exceeded",
+      `Retained quote state is at capacity (limit ${MAX_RETAINED_QUOTES}); retry later.`,
+      undefined, { resource: "quotes", limit: MAX_RETAINED_QUOTES });
   }
   const now = Date.now();
-  const expiresAt = new Date(now + QUOTE_TTL_MS).toISOString();
+  const expiresAt = new Date(now + holdTerms.ttlMs).toISOString();
   const quote = {
     protocol_version: PROTOCOL_VERSION,
     quote_id: randomUUID(),
@@ -1332,7 +1528,7 @@ function issueQuote(res, req, { capabilityId, parameters, priceMinor, lineItems,
   };
   quote.commitment_hash = commitmentHash(quote);
   const signed = signDoc(quote);
-  quotes.set(signed.quote_id, { doc: signed, meta, executed: false, expiredEventEmitted: false, ownerIp: ip });
+  quotes.set(signed.quote_id, { doc: signed, meta, executed: false, expiredEventEmitted: false, ownerIp: ip, ownerAgentHash: tier.agentKeyHash });
   return signed;
 }
 
@@ -1810,6 +2006,9 @@ function handleQuoteBody(req, res, body) {
       }
     }
   }
+  const tier = quoteRequestTier(body, body.capability_id, params, DOMAIN);
+  if (tier.error) return fail(res, tier.error.status, tier.error.category, tier.error.code, tier.error.message);
+  req.quoteTier = tier;
   let signed = null;
   if (body.capability_id === "appointment.reserve") signed = quoteReserve(res, req, params);
   else if (body.capability_id === "appointment.reschedule") signed = quoteReschedule(res, req, params);
@@ -2615,7 +2814,12 @@ function handleInvokeBody(res, body) {
     const issue = parametersIssue(params, ["receipt_id", "booking_reference"]);
     if (issue) return failProblem(res, issue);
     const found = findBookingByReceipt(params.receipt_id, params.booking_reference);
-    if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
+    // Cycle-18: existence is checked through the ownership proof, so an
+    // unauthenticated probe cannot distinguish existent from
+    // nonexistent receipt_ids (dummy owner never matches).
+    const bookingForProof = found?.booking ?? { owner: {
+      pseudonymous_id: "\0none", platform: "\0none",
+      agent_algorithm: "Ed25519", agent_public_key: "\0none" } };
     // Authenticated read: signed ownership proof at the top level of the
     // invoke body (action "status"), same approver/agent key as booking.
     const proof = {
@@ -2624,7 +2828,7 @@ function handleInvokeBody(res, body) {
       extensions: body.extensions, signature: body.signature,
       ...(body.protocol_version ? { protocol_version: body.protocol_version } : {}),
     };
-    const ownership = receiptOwnershipIssue(proof, found.booking, "status");
+    const ownership = receiptOwnershipIssue(proof, bookingForProof, "status");
     if (ownership.issue) return failProblem(res, ownership.issue);
     recordNonce(ownership, "status", params.receipt_id);
     const view = bookingStatusView(found.booking, params.receipt_id);
@@ -2651,13 +2855,14 @@ function handleInvokeBody(res, body) {
     let booking = null;
     if (params.receipt_id !== undefined) {
       const found = findBookingByReceipt(params.receipt_id, params.booking_reference);
-      if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
-      booking = found.booking;
-      if (params.pseudonymous_id !== undefined &&
-          params.pseudonymous_id !== booking.owner.pseudonymous_id) {
-        return fail(res, 403, "policy", "receipt_not_owned",
-          "That booking belongs to a different pseudonymous_id.");
+      // Cycle-18: unknown receipt and wrong pseudonymous_id are the same
+      // 404, and booking_reference is only echoed back when the caller
+      // named the owning pseudonymous_id (existence oracle, #13).
+      if (!found || (params.pseudonymous_id !== undefined &&
+          params.pseudonymous_id !== found.booking.owner.pseudonymous_id)) {
+        return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
       }
+      if (params.pseudonymous_id !== undefined) booking = found.booking;
     }
     const now = Date.now();
     return send(res, 201, {
@@ -2862,8 +3067,9 @@ const server = createServer((req, res) => {
       return fail(res, 404, "validation", "unknown_route", `No route for ${route}`);
     } catch (err) {
       if (err instanceof RequestError) return fail(res, err.status, err.category, err.code, err.message);
+      console.error(`[internal_error] ${err instanceof Error ? err.message : err}`);
       return fail(res, 500, "business_fault", "internal_error",
-        err instanceof Error ? err.message : "internal error");
+        "Internal error; quote the correlation_id when reporting this.");
     }
   })();
 });
