@@ -508,13 +508,29 @@ const slotIdFor = (serviceId, providerId, startsMs) => `slot_${serviceId}_${prov
 const SUPPORTED_EXTENSIONS = ["io.github.jingyao1991.merchant-agent-protocol.reference", "io.github.jingyao1991.merchant-agent-protocol.appointments"];
 function negotiateExtensions(req, res) {
   res.setHeader("merchant-agent-protocol-protocol-version", PROTOCOL_VERSION);
+  // Cycle 18 (KNOWN-ISSUES #11): the request version header is read,
+  // never silently downgraded. A present unsupported value refuses
+  // before any route/state handling; absent means 0.1 in Draft 0.1.
+  const versionHeader = req.headers["merchant-agent-protocol-protocol-version"];
+  if (versionHeader !== undefined && String(versionHeader).trim() !== PROTOCOL_VERSION) {
+    fail(res, 400, "validation", "unsupported_version",
+      `Unsupported Merchant-Agent-Protocol-Protocol-Version; this business speaks ${PROTOCOL_VERSION}.`);
+    return false;
+  }
   const raw = req.headers["merchant-agent-protocol-extensions"];
   if (!raw) return true;
   const accepted = [];
   for (const part of String(raw).split(",")) {
     const [id, ...params] = part.trim().split(";").map((x) => x.trim());
     if (!id) continue;
-    if (SUPPORTED_EXTENSIONS.includes(id)) { accepted.push(id); continue; }
+    // Extension version params are checked (cycle 18): a known id at
+    // an unsupported ;v= is treated as unknown — refused when
+    // ;required, ignored (not accepted) otherwise.
+    const versionParam = params.find((x) => x.startsWith("v="));
+    if (SUPPORTED_EXTENSIONS.includes(id) &&
+        (versionParam === undefined || versionParam === "v=1")) {
+      accepted.push(id); continue;
+    }
     if (params.includes("required")) {
       fail(res, 400, "validation", "unsupported_extension",
         `Required extension ${id} is not supported. Supported: ${SUPPORTED_EXTENSIONS.join(", ")}`);
@@ -1621,6 +1637,8 @@ function issueBookingQuote(res, req, { capabilityId, service, params, startsMs, 
       methods: ["card_wallet", "card"],
       amount_cap: money(priceMinor), // worst case: the whole deal, never more
       timing: paymentPlan === "full" ? "on_execute" : "deposit_then_balance",
+      amount_due_on_execute: extension.deposit.amount,
+      balance_due_on_fulfillment: extension.balance_due.amount,
     },
     dataRequired: [DATA_PSEUDONYMOUS, DATA_EMAIL_OPTIONAL],
     extension,
@@ -2032,11 +2050,12 @@ const APPROVAL_FIELDS = new Set([
   "approval_id", "quote_id", "capability_id", "business", "commitment_hash", "approver",
   "approved_at", "expires_at", "single_use", "nonce", "scope",
   "approval_method", "payment_authorization", "signature", "extensions", "protocol_version",
+  "grant_id", "signer", "mandate",
 ]);
 const PAYMENT_FIELDS = new Set([
   "authorization_id", "quote_id", "business", "payer", "purpose", "valid_until",
   "mandate_ref", "method", "provider", "token_reference", "amount_cap",
-  "commitment_hash", "status",
+  "commitment_hash", "status", "grant_id",
 ]);
 const EXTENSION_KEY_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
 const isMoney = (v) => isPlainObject(v) && Object.keys(v).length === 2 &&
@@ -2091,13 +2110,41 @@ function businessRefIssue(value, expectedDomain, where, mismatch) {
  * burns the quote, its nonce, or its payment authorization.
  */
 function validateApproval(body, quote, meta) {
+  // Cycle 18: version first, so a 0.2 peer learns unsupported_version
+  // (the negotiation signal), not unknown_critical_field for its new
+  // fields. Signature object is closed: it is excluded from the signed
+  // canonical form, so extras would be unsigned mutable terms.
+  const versionIssue = protocolVersionIssue(body);
+  if (versionIssue) return versionIssue;
   for (const field of Object.keys(body)) {
     if (!APPROVAL_FIELDS.has(field)) return unknownCritical("approval", field);
   }
-  const versionIssue = protocolVersionIssue(body);
-  if (versionIssue) return versionIssue;
+  const signatureIssue = closedKeysIssue(body.signature,
+    ["algorithm", "key_id", "value", "signed_at"], "signature");
+  if (signatureIssue) return signatureIssue;
+  // Closed hash/money (cycle 18): extras are unknown critical terms,
+  // not hash/cap mismatches.
+  const hashIssue = closedKeysIssue(body.commitment_hash,
+    ["algorithm", "value"], "commitment_hash") ||
+    closedKeysIssue(body.scope?.max_amount, ["amount_minor", "currency"], "scope.max_amount") ||
+    closedKeysIssue(body.payment_authorization?.amount_cap,
+      ["amount_minor", "currency"], "payment_authorization.amount_cap") ||
+    closedKeysIssue(body.payment_authorization?.commitment_hash,
+      ["algorithm", "value"], "payment_authorization.commitment_hash");
+  if (hashIssue) return hashIssue;
   const extIssue = extensionsIssue(body.extensions);
   if (extIssue) return extIssue;
+  // Appointments profile: grant/mandate/delegate approvals are known
+  // core fields this profile does not support — say so with the consent
+  // code, not unknown_critical_field (cycle 18 verdict matrix).
+  if (body.grant_id !== undefined || body.mandate !== undefined ||
+      body.approval_method === "delegated_mandate" ||
+      body.approver?.type === "delegate" ||
+      body.payment_authorization?.grant_id !== undefined ||
+      body.payment_authorization?.mandate_ref !== undefined) {
+    return problem(403, "consent", "delegated_approval_not_supported",
+      "Grant/mandate/delegate approval is not supported by the appointments profile; explicit user approval required.");
+  }
   const canonicalIssue = canonicalSafeIssue(body);
   if (canonicalIssue) return canonicalIssue;
   if (typeof body.approval_id !== "string" || !UUID_RE.test(body.approval_id)) {
@@ -2574,6 +2621,12 @@ async function handleExecute(req, res) {
   const body = await readJson(req);
   const versionIssue = protocolVersionIssue(body);
   if (versionIssue) return failProblem(res, versionIssue);
+  for (const field of Object.keys(body)) {
+    if (!["quote_id", "approval_id", "idempotency_key", "protocol_version"].includes(field)) {
+      return fail(res, 400, "validation", "unknown_critical_field",
+        `Unknown critical field: execute.${field}; execute unknowns are refused, not ignored.`);
+    }
+  }
   const idempotencyKey = typeof body.idempotency_key === "string" ? body.idempotency_key : "";
   if (!idempotencyKey) {
     return fail(res, 400, "validation", "missing_idempotency_key", "idempotency_key is required.");

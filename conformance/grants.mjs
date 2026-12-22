@@ -172,6 +172,10 @@ function spawnServer(label, script, env) {
       // (cycle-4 SSRF guard refuses loopback callbacks by default).
       MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS: "1",
       MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_TIMEOUT_MS: "2000",
+      // Raw unsigned harness holds many live quotes from one IP; the
+      // cycle-18 unsigned tier cap (default 8) is exercised in
+      // cycle18-abuse.mjs, signed quote requests are the SDK path.
+      MERCHANT_AGENT_PROTOCOL_MAX_LIVE_UNSIGNED_QUOTES_PER_IP: "64",
       ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],

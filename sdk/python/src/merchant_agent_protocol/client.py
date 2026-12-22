@@ -215,7 +215,8 @@ _QUOTE_FIELDS = {
     "approval_requirement", "signature", "extensions", "protocol_version",
     "capability_version", "capability_hash",
 }
-_PAYMENT_FIELDS = {"required", "methods", "amount_cap", "timing"}
+_PAYMENT_FIELDS = {"required", "methods", "amount_cap", "timing",
+                   "amount_due_on_execute", "balance_due_on_fulfillment"}
 _MONEY_FIELDS = {"amount_minor", "currency"}
 
 
@@ -263,6 +264,18 @@ def quote_terms_violation(quote: Any) -> Optional[str]:
             f"quote payment amount_cap {cap['amount_minor']} is below the "
             f"price {price['amount_minor']} {price['currency']}"
         )
+    due_total = 0
+    for field in ("amount_due_on_execute", "balance_due_on_fulfillment"):
+        leg = payment.get(field)
+        if leg is None:
+            continue
+        if not _is_money(leg) or set(leg) - _MONEY_FIELDS:
+            return f"quote.payment.{field} is not valid closed money"
+        if leg["currency"] != cap["currency"]:
+            return f"quote.payment.{field} currency does not match the cap currency"
+        due_total += leg["amount_minor"]
+    if due_total > cap["amount_minor"]:
+        return "quote payment charge split exceeds the amount_cap"
     if quote.get("approval_requirement") not in ("none", "user_approval", "strong_approval"):
         return f"quote approval_requirement {quote.get('approval_requirement')!r} is not recognized"
     if quote["approval_requirement"] == "none" and (

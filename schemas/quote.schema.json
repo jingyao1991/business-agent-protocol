@@ -144,6 +144,14 @@
             "on_fulfillment",
             "deposit_then_balance"
           ]
+        },
+        "amount_due_on_execute": {
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money",
+          "description": "Structured amount captured on execute (cycle 18). Price/timing semantics MUST live here in core, never only in an ignorable extension; amount_due_on_execute + balance_due_on_fulfillment MUST NOT exceed amount_cap."
+        },
+        "balance_due_on_fulfillment": {
+          "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money",
+          "description": "Structured balance due on fulfillment (cycle 18); see amount_due_on_execute."
         }
       },
       "required": [

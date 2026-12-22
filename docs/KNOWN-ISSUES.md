@@ -32,9 +32,9 @@ C = live money / real users, D = 1.0.
 | # | Issue | Impact / evidence | Gate |
 |---|---|---|---|
 | 10 | **Live bindings partially proven, no real host.** Loop 11 (2026-12-20): Poppy live guest surface serves poppy.json/conversations/tasks, upstream offline validator 8/0/0/6 on live-generated doc, 79/79 local checks; no HTTPS deployment, live validator, sign-in, or real PAP agent. MCP streamable-HTTP server 57/57 protocol tests + stdio 35/35; official SDK client unavailable offline, no real-host/OAuth run. A2A: SDK interop, not conformance suite. UCP: stub. | Claim only the dated, scoped evidence; never "certified". | B |
-| 11 | **Version negotiation unexercised.** `protocol_version` is emitted and unsupported values refused, but no 0.1↔0.2 skew drill has run; `protocol_version` becomes required in the next minor. Unknown-field-in-signed-object behavior must never become "ignore and approve unrendered terms". | First breaking change will discover the gaps unless drilled deliberately. | B |
-| 13 | **Privacy is a design intention, not a verified property.** Pseudonymous IDs, declared `data_required`, purpose/retention exist; correlation analysis, retention enforcement, existence-oracle and log-leakage tests, and GDPR/CCPA role assignment (legal) are incomplete. | Do not claim privacy properties beyond data minimization by design. | C |
-| 14 | **Abuse economics asserted, not flooded.** Rate limits/state caps exist in prototypes; quote/hold flooding, Sybil agents, approval-fatigue, and per-IP limits behind proxies lack an abuse suite. | A business could be forced to disable Merchant Agent Protocol by cheap request spam. | C |
+| 11 | **Version negotiation drilled same-author, unexercised by a real 0.2.** Cycle 18 (2026-12-22) ran the simulated 0.1↔0.2 skew drill (`conformance/cycle18-version.mjs`, 105/105): version header read (never silent downgrade), version-first refusal, closed signature/hash/money/nested approval matrix incl. kit, commitment-class execute envelope, core charge-split fields. `protocol_version` still becomes required in the next minor; no real second version or independent peer exists to prove the drill's assumptions. | First real breaking change can still discover gaps the simulation did not model. | B |
+| 13 | **Privacy is a design intention, not a verified property.** Cycle 18 added existence-oracle/log-leakage tests and fixes (support endpoint no longer discloses order status; authenticated receipt/status reads mask existence; grant/subscription management tokens mask unknown IDs; generic 500s; `no-store`/`no-referrer` defaults). Correlation analysis, retention enforcement, bearer-UUID receipt reads when authenticated reads are off, appointments receipt-capability paths, and GDPR/CCPA role assignment (legal) remain incomplete. | Do not claim privacy properties beyond data minimization by design + the dated cycle-18 checks. | C |
+| 14 | **Abuse economics flooded same-author, unproven live.** Cycle 18 (`conformance/cycle18-abuse.mjs`, 84/84): signed quote requests with unsigned/signed hold tiers, unsigned global sub-budget reserving signed headroom, contention-adaptive unsigned cap/TTL, declared `abuse_policy`, kit approval-fatigue gate, registry single-writer lock + trusted-proxy buckets. A distributed attacker can still consume the unsigned sub-budget and mint Sybil keys into signed headroom; deposit/payment-hold economics and live-traffic evidence do not exist. | A business could still be forced to disable Merchant Agent Protocol by cheap request spam at real scale. | C |
 
 ## P2 — follow first design partners
 
@@ -104,6 +104,21 @@ C = live money / real users, D = 1.0.
   deployment/real-domain evidence, upstream DNS spoofing out of scope
   (TLS cert vs domain remains the identity check), quote flooding by
   arbitrary agents remains issue #14. Gates unchanged.
+
+- **2026-12-22 — Cycle 18: abuse suite + registry residuals + version
+  skew drill + privacy oracles** (issues #11/#13/#14 narrowed, not
+  closed): signed quote requests + hold tiers + contention adaptation
+  on reference/seller/gateway/appointments, SDKs sign quote requests by
+  default, kit approval gate + closed approval matrix, registry
+  single-writer state lock + trusted-proxy XFF buckets, version header
+  read/version-first/closed signature-hash-money/execute envelope,
+  support/authenticated-read/grant-subscription existence masking,
+  generic 500s, error registry 199 codes
+  (`merchant-agent-protocol.validation.invalid_quote_request_signature`).
+  Evidence: cycle18-abuse 84/84, cycle18-version 105/105, full local
+  CI-step sweep in `docs/reviews/cycle-18.md`. Gates unchanged: zero
+  adopters, zero unaffiliated implementations, payments simulated,
+  SDKs unpublished, nobody contacted.
 
 ## What "resolved" means here
 

@@ -2465,9 +2465,13 @@ async function handleCreateEventSubscription(t, req, res) {
   const body = await readJson(req);
   const subscriptionVersionIssue = protocolVersionIssue(body);
   if (subscriptionVersionIssue) return fail(res, subscriptionVersionIssue.status, subscriptionVersionIssue.category, subscriptionVersionIssue.code, subscriptionVersionIssue.message);
+  const subExtIssue = extensionsIssue(body.extensions);
+  if (subExtIssue) return fail(res, subExtIssue.status, subExtIssue.category, subExtIssue.code, subExtIssue.message);
+  const subSigIssue = closedKeysIssue(body.signature, ["algorithm", "key_id", "value", "signed_at"], "signature");
+  if (subSigIssue) return fail(res, subSigIssue.status, subSigIssue.category, subSigIssue.code, subSigIssue.message);
   for (const field of Object.keys(body)) {
     if (!SUBSCRIPTION_FIELDS.has(field)) {
-      return fail(res, 400, "validation", "unknown_field",
+      return fail(res, 400, "validation", "unknown_critical_field",
         `Unknown subscription field: ${field}`);
     }
   }
@@ -2517,7 +2521,7 @@ async function handleCreateEventSubscription(t, req, res) {
     if (isPlainObject(subscriber)) {
       for (const field of Object.keys(subscriber)) {
         if (!["pseudonymous_id", "platform"].includes(field)) {
-          return fail(res, 400, "validation", "unknown_field",
+          return fail(res, 400, "validation", "unknown_critical_field",
             `Unknown subscriber field: ${field}`);
         }
       }
@@ -2550,7 +2554,7 @@ async function handleCreateEventSubscription(t, req, res) {
       if (isPlainObject(filter)) {
         for (const field of Object.keys(filter)) {
           if (field !== "receipt_ids") {
-            return fail(res, 400, "validation", "unknown_field",
+            return fail(res, 400, "validation", "unknown_critical_field",
               `Unknown subject_filter field: ${field}`);
           }
         }
@@ -3453,14 +3457,20 @@ function validateGrantForApproval(t, body, quote, excludeApprovalId = null) {
 
 async function handleCreateGrant(t, req, res) {
   const body = await readJson(req);
+  const grantVersionFirst = protocolVersionIssue(body);
+  if (grantVersionFirst) return fail(res, grantVersionFirst.status, grantVersionFirst.category, grantVersionFirst.code, grantVersionFirst.message);
   for (const field of Object.keys(body)) {
     if (!GRANT_FIELDS.has(field)) {
-      return fail(res, 400, "validation", "unknown_field",
+      return fail(res, 400, "validation", "unknown_critical_field",
         `Unknown grant field: ${field}`);
     }
   }
   const grantVersionIssue = protocolVersionIssue(body);
   if (grantVersionIssue) return fail(res, grantVersionIssue.status, grantVersionIssue.category, grantVersionIssue.code, grantVersionIssue.message);
+  const grantExtIssue = extensionsIssue(body.extensions);
+  if (grantExtIssue) return fail(res, grantExtIssue.status, grantExtIssue.category, grantExtIssue.code, grantExtIssue.message);
+  const grantSigIssue = closedKeysIssue(body.signature, ["algorithm", "key_id", "value", "signed_at"], "signature");
+  if (grantSigIssue) return fail(res, grantSigIssue.status, grantSigIssue.category, grantSigIssue.code, grantSigIssue.message);
   const grantCanonicalIssue = canonicalSafeIssue(body);
   if (grantCanonicalIssue) return fail(res, grantCanonicalIssue.status, grantCanonicalIssue.category, grantCanonicalIssue.code, grantCanonicalIssue.message);
   // Signed like event-subscription registration: the agent signing key
@@ -3492,7 +3502,7 @@ async function handleCreateGrant(t, req, res) {
   if (isPlainObject(grantor)) {
     for (const field of Object.keys(grantor)) {
       if (!["pseudonymous_id", "platform"].includes(field)) {
-        return fail(res, 400, "validation", "unknown_field",
+        return fail(res, 400, "validation", "unknown_critical_field",
           `Unknown grantor field: ${field}`);
       }
     }
@@ -5073,6 +5083,14 @@ function validateApproval(t, body, quote) {
   const signatureIssue = closedKeysIssue(body.signature,
     ["algorithm", "key_id", "value", "signed_at"], "signature");
   if (signatureIssue) return signatureIssue;
+  const hashIssue = closedKeysIssue(body.commitment_hash,
+    ["algorithm", "value"], "commitment_hash") ||
+    closedKeysIssue(body.scope?.max_amount, ["amount_minor", "currency"], "scope.max_amount") ||
+    closedKeysIssue(body.payment_authorization?.amount_cap,
+      ["amount_minor", "currency"], "payment_authorization.amount_cap") ||
+    closedKeysIssue(body.payment_authorization?.commitment_hash,
+      ["algorithm", "value"], "payment_authorization.commitment_hash");
+  if (hashIssue) return hashIssue;
   const extIssue = extensionsIssue(body.extensions);
   if (extIssue) return extIssue;
   const canonicalIssue = canonicalSafeIssue(body);
@@ -6172,6 +6190,8 @@ function publicProduct(t, p) {
 
 async function handleSearch(t, req, res) {
   const body = await readJson(req);
+  const versionIssue = protocolVersionIssue(body);
+  if (versionIssue) return fail(res, versionIssue.status, versionIssue.category, versionIssue.code, versionIssue.message);
   if (body.capability_id && body.capability_id !== "product.search") {
     return fail(res, 400, "validation", "unknown_capability", `Unknown capability for search: ${String(body.capability_id)}`);
   }
@@ -6357,6 +6377,8 @@ async function handleQuote(t, req, res) {
       methods: ["card_wallet", "card"],
       amount_cap: money(total, t.currency),
       timing: paymentPlan === "deposit" ? "deposit_then_balance" : "on_execute",
+      amount_due_on_execute: money(depositDue, t.currency),
+      balance_due_on_fulfillment: money(total - depositDue, t.currency),
     },
     approval_requirement: "user_approval",
     extensions: {
@@ -6546,7 +6568,15 @@ async function handleExecute(t, req, res) {
   // (receipt/order/idempotency/events/order counter/inventory/webhook
   // entry) is durably appended below.
   const ext = quote.extensions["io.github.jingyao1991.merchant-agent-protocol.gateway"];
-  const charged = ext.amount_due_on_execute;
+  // Charge from core structured terms (cycle 18); the extension copy
+  // is descriptive. Legacy persisted quotes without the core field
+  // fall back to the extension value they were issued with.
+  const charged = quote.payment.amount_due_on_execute ?? ext.amount_due_on_execute;
+  if (!isMoney(charged) || charged.currency !== cap.currency ||
+      charged.amount_minor > cap.amount_minor) {
+    return fail(res, 403, "consent", "cap_mismatch",
+      "Quote payment.amount_due_on_execute must be money within the amount_cap.");
+  }
   const receiptId = randomUUID();
   const prefix = t.name.replace(/[^A-Za-z]/g, "").slice(0, 2).toUpperCase() || "GW";
   const orderCounter = t.orderCounter + 1;
@@ -6786,6 +6816,8 @@ async function handleDispute(t, req, res) {
 
 async function handleSupport(t, req, res) {
   const body = await readJson(req);
+  const versionIssue = protocolVersionIssue(body);
+  if (versionIssue) return fail(res, versionIssue.status, versionIssue.category, versionIssue.code, versionIssue.message);
   const message = typeof body.message === "string" ? body.message.trim() : "";
   if (message.length > 4000) return fail(res, 400, "validation", "invalid_message", "message must be at most 4000 characters.");
   if (!message) return fail(res, 400, "validation", "invalid_message", "message is required.");

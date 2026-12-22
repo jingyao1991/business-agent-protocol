@@ -450,7 +450,7 @@ async function main() {
   {
     const skewCase = async (name, mutate, expectOk) => {
       const q = (await direct.quote([{ sku: "oak-trivet", quantity: 1 }])).json;
-      const approval = direct.buildApproval(q, mutate);
+      const approval = direct.buildApproval(q, (a) => mutate(a, q));
       const r = await direct.approve(approval);
       if (expectOk) {
         check(name, r.ok, `${r.status} ${r.json?.code ?? ""}`);
@@ -470,9 +470,9 @@ async function main() {
     await skewCase("clock skew: approved_at +10min (outside tolerance) rejected",
       (a) => { a.approved_at = new Date(Date.now() + 10 * 60_000).toISOString(); }, false);
     await skewCase("clock skew: approved_at 4min before quote issuance (slow approver clock) accepted",
-      (a) => { a.approved_at = new Date(Date.parse(a.expires_at) - 15 * 60_000 - 4 * 60_000).toISOString(); }, true);
+      (a, q) => { a.approved_at = new Date(Date.parse(q.issued_at) - 4 * 60_000).toISOString(); }, true);
     await skewCase("clock skew: approved_at 10min before quote issuance (backdated) rejected",
-      (a) => { a.approved_at = new Date(Date.parse(a.expires_at) - 15 * 60_000 - 10 * 60_000).toISOString(); }, false);
+      (a, q) => { a.approved_at = new Date(Date.parse(q.issued_at) - 10 * 60_000).toISOString(); }, false);
     await skewCase("clock skew: already-expired approval rejected",
       (a) => { a.expires_at = new Date(Date.now() - 1000).toISOString(); }, false);
     await skewCase("clock skew: approval expiring 1s after quote expiry rejected",

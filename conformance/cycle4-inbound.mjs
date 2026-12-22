@@ -274,7 +274,7 @@ async function exerciseRateLimits(cfg) {
   check(`${label}: live-quote hold cap per IP refuses farming`,
     q1.ok && q2.ok && q3.status === 429 &&
     q3.json?.code === "merchant-agent-protocol.capacity.state_capacity_exceeded" &&
-    q3.json?.details?.resource === "live_quotes_per_ip",
+    q3.json?.details?.resource === "live_unsigned_quotes_per_ip",
     q3.json?.code ?? "");
   const approval = buildApproval(agent, approver, q1.json, cfg.capabilityId);
   await api.call("POST", "/merchant-agent-protocol/actions/approve", approval);
@@ -422,7 +422,9 @@ async function exerciseJsonlCap(cfg) {
   const { label } = cfg;
   const stateFile = join(tmp, `${label}-cap.jsonl`);
   const api = await startInstance(cfg,
-    { MERCHANT_AGENT_PROTOCOL_STATE_MAX_BYTES: "16384" }, { stateFile });
+    { MERCHANT_AGENT_PROTOCOL_STATE_MAX_BYTES: "16384",
+      MERCHANT_AGENT_PROTOCOL_MAX_LIVE_UNSIGNED_QUOTES_PER_IP: "64",
+      MERCHANT_AGENT_PROTOCOL_MAX_LIVE_QUOTES_PER_IP: "64" }, { stateFile });
   let capped = null;
   for (let i = 0; i < 40 && !capped; i++) {
     const q = await api.quote();

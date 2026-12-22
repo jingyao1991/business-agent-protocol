@@ -2647,6 +2647,15 @@ function validateApproval(body: Record<string, unknown>, quote: Doc): ApprovalPr
   const signatureIssue = closedKeysIssue(body.signature,
     ["algorithm", "key_id", "value", "signed_at"], "signature");
   if (signatureIssue) return signatureIssue;
+  const hashIssue = closedKeysIssue(body.commitment_hash,
+    ["algorithm", "value"], "commitment_hash") ||
+    closedKeysIssue((body.scope as Record<string, unknown> | undefined)?.max_amount,
+      ["amount_minor", "currency"], "scope.max_amount") ||
+    closedKeysIssue((body.payment_authorization as Record<string, unknown> | undefined)?.amount_cap,
+      ["amount_minor", "currency"], "payment_authorization.amount_cap") ||
+    closedKeysIssue((body.payment_authorization as Record<string, unknown> | undefined)?.commitment_hash,
+      ["algorithm", "value"], "payment_authorization.commitment_hash");
+  if (hashIssue) return hashIssue;
   const extIssue = extensionsIssue(body.extensions);
   if (extIssue) return extIssue;
   const canonicalIssue = canonicalSafeIssue(body);

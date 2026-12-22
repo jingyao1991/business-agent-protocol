@@ -47,7 +47,15 @@ Configuration (environment): `PORT`, `HOST` (bind address, default
 `REGISTRY_STATE_FILE` + a persistent badge key and refuses
 `REGISTRY_ALLOW_LOCAL`, failing startup naming whatever is missing),
 `REGISTRY_STATE_FILE` (JSON listings store, atomic rewrite `0600`;
-listings/badges survive restart; corrupt state fails startup),
+listings/badges survive restart; corrupt state fails startup; cycle 18:
+single-writer exclusive lock file `<state>.lock` — a second process on
+the same state file fails closed at startup, a dead owner's lock is
+reclaimed, a live owner's lock is never stolen, and writes re-check
+lock ownership),
+`REGISTRY_TRUSTED_PROXIES` (comma-separated exact IPs/CIDRs; cycle 18:
+only when the socket peer is a configured trusted proxy is
+`X-Forwarded-For` honored for per-IP submit/reverify buckets, and only
+its last entry; default none — XFF ignored, socket IP is the bucket),
 `REGISTRY_DOMAIN`, `REGISTRY_KEY_ID`,
 `REGISTRY_KEY_FILE` (persistent badge key, generated once `0600`; rotate
 with `tools/rotate_key.mjs` — `/registry.json` publishes retiring+active),
@@ -257,8 +265,10 @@ protocol surface. The registry says so in its own `/registry.json`.
 
 - **Listings store.** In-memory by default (test/dev); with
   `REGISTRY_STATE_FILE` listings persist to a JSON file (atomic rewrite,
-  `0600`, corrupt state fails startup) and production refuses to start
-  without it. Still no database, signed snapshot export, or transparency
+  `0600`, corrupt state fails startup, single-writer lock file) and
+  production refuses to start without it. Multi-process scale-out still
+  needs a real database; the lock makes the single-process limit
+  fail-closed instead of last-writer-wins. Still no database, signed snapshot export, or transparency
   log — production at scale needs durable storage plus the append-only
   claim log TRUST-AND-IDENTITY §7 recommends.
 - **Registry key.** Ephemeral per process unless `REGISTRY_KEY_FILE` /
