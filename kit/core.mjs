@@ -125,7 +125,11 @@ export function verifyEd25519(obj, pubB64) {
 export const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 // Money equality is exact: same minor units AND same currency. A cap
 // that is merely "not exceeded" is a mismatch (cap equality rule).
-export const moneyEq = (a, b) => isObj(a) && isObj(b) && a.amount_minor === b.amount_minor && a.currency === b.currency;
+// Closed money (cycle 18): exactly {amount_minor, currency}; a fee
+// field riding inside money is an unknown critical term.
+export const moneyEq = (a, b) => isObj(a) && isObj(b) &&
+  Object.keys(a).length === 2 && Object.keys(b).length === 2 &&
+  a.amount_minor === b.amount_minor && a.currency === b.currency;
 // First non-canonical leaf (unsafe/non-integer number, lone-surrogate
 // string) as a dotted path, or null. Preserved from both servers,
 // including its gap: object *keys* are not scanned here, so a
@@ -201,19 +205,97 @@ export function originRejected(req) {
 
 // ---------- rate limiting ----------
 // Fixed-window per-key limiter, defaulting to both servers' declared
-// 600/minute. Deliberately crude, preserved as-is: the whole map is
-// cleared once it exceeds maxEntries (so a flood of distinct keys
-// resets everyone's count), and windows are wall-clock aligned, so a
-// burst straddling a boundary can pass up to 2x the limit. It is a
-// backstop, not a quota system; put a real limiter in front for
-// production. `now` is injectable for tests.
+// 600/minute. Windows are wall-clock aligned, so a burst straddling a
+// boundary can pass up to 2x the limit; it is a backstop, not a quota
+// system — put a real limiter in front for production. `now` is
+// injectable for tests. Cycle-18: the map no longer clears wholesale at
+// capacity (a flood of distinct keys used to reset everyone's count,
+// including the flooder's own bucket); expired windows evict, and a NEW
+// key at capacity fails closed (limited) rather than allocating or
+// resetting existing buckets.
 export function createRateLimiter({ limit = 600, windowMs = 60000, maxEntries = 10000, now = Date.now } = {}) {
-  const rl = new Map();
+  const rl = new Map(); // key -> {window, count}
   return function rateLimited(ip) {
-    const w = Math.floor(now() / windowMs), k = ip + ":" + w;
-    const n = (rl.get(k) || 0) + 1; rl.set(k, n);
-    if (rl.size > maxEntries) rl.clear();
-    return n > limit;
+    const w = Math.floor(now() / windowMs);
+    const entry = rl.get(ip);
+    if (entry && entry.window === w) {
+      entry.count += 1;
+      return entry.count > limit;
+    }
+    if (!entry && rl.size >= maxEntries) {
+      for (const [k, v] of rl) if (v.window !== w) rl.delete(k);
+      if (rl.size >= maxEntries) return true; // fail closed for new keys
+    }
+    rl.set(ip, { window: w, count: 1 });
+    return 1 > limit;
+  };
+}
+
+// ---------- approval-fatigue gate (PA side, cycle-18 #14) ----------
+// Approval prompts are a consent surface: a business (or a compromised
+// agent loop) that generates endless near-identical quotes can fatigue
+// the user into approving. This gate is the reference PA-side brake
+// (APPROVAL-UX §4): per-business and global prompt budgets per hour,
+// identical-commitment dedupe, and a decline cooldown for the same
+// business+capability+amount. It never approves anything; check()
+// returning {allowed:false} means do not prompt now (batch/defer), and
+// the reason is for the PA's own log/UI, not for the business.
+export function createApprovalGate({
+  maxPromptsPerBusinessPerHour = 6,
+  maxPromptsPerHour = 20,
+  declineCooldownMs = 24 * 3600_000,
+  maxEntries = 10000,
+  now = Date.now,
+} = {}) {
+  const prompts = []; // {at, businessDomain}
+  const presented = new Map(); // commitmentHash -> {at, decision|null}
+  const declines = new Map(); // `${domain}|${capabilityId}|${amountMinor}|${currency}` -> at
+  const prune = (t) => {
+    while (prompts.length && prompts[0].at <= t - 3600_000) prompts.shift();
+    for (const [k, v] of presented) if (v.at <= t - Math.max(declineCooldownMs, 3600_000)) presented.delete(k);
+    for (const [k, at] of declines) if (at <= t - declineCooldownMs) declines.delete(k);
+  };
+  const declineKey = ({ businessDomain, capabilityId, amountMinor, currency }) =>
+    `${businessDomain}|${capabilityId}|${amountMinor ?? ""}|${currency ?? ""}`;
+  return {
+    /** May the PA prompt for this quote now? Records the presentation
+     *  when allowed (so a second identical quote dedupes). */
+    check(quote) {
+      const t = now();
+      prune(t);
+      const { businessDomain, commitmentHash } = quote;
+      const prior = presented.get(commitmentHash);
+      if (prior && prior.decision === "declined") {
+        return { allowed: false, reason: "identical_commitment_declined" };
+      }
+      if (prior && prior.decision === null) {
+        return { allowed: false, reason: "identical_commitment_already_presented" };
+      }
+      const declinedAt = declines.get(declineKey(quote));
+      if (declinedAt !== undefined && t - declinedAt < declineCooldownMs) {
+        return { allowed: false, reason: "decline_cooldown" };
+      }
+      if (prompts.filter((p) => p.businessDomain === businessDomain).length >=
+          maxPromptsPerBusinessPerHour) {
+        return { allowed: false, reason: "business_prompt_budget" };
+      }
+      if (prompts.length >= maxPromptsPerHour) {
+        return { allowed: false, reason: "global_prompt_budget" };
+      }
+      if (presented.size >= maxEntries) {
+        return { allowed: false, reason: "gate_state_capacity" };
+      }
+      prompts.push({ at: t, businessDomain });
+      presented.set(commitmentHash, { at: t, decision: null });
+      return { allowed: true, reason: null };
+    },
+    /** Record the user's decision for a presented commitment. */
+    recordDecision(quote, decision) {
+      const t = now();
+      prune(t);
+      presented.set(quote.commitmentHash, { at: t, decision });
+      if (decision === "declined") declines.set(declineKey(quote), t);
+    },
   };
 }
 
@@ -254,13 +336,54 @@ export function verifyApproval(a, q, state, opts = {}) {
   requireApprovalState(state);
   const { approvals, seenNonces, usedAuthIds } = state;
   const now = nowMsOf(opts);
-  for (const k of Object.keys(a)) if (!APPROVAL_KEYS.has(k))
-    return fail(400, "merchant-agent-protocol.validation.unknown_critical_field", `Unknown field ${k} in approval`);
-  if (isObj(a.extensions)) for (const k of Object.keys(a.extensions))
-    if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k))
-      return fail(400, "merchant-agent-protocol.validation.unknown_critical_field", `Non-namespaced extension key ${k}`);
+  // Cycle 18 (KNOWN-ISSUES #11): version first (negotiation signal),
+  // then the full closed-keys matrix — nested consent/payment/identity
+  // objects are refused on unknown fields, never ignore-and-approve
+  // unrendered terms. Mirrors the reference/seller/gateway matrix.
   if (a.protocol_version !== undefined && a.protocol_version !== "0.1")
     return fail(400, "merchant-agent-protocol.validation.unsupported_version", "Unsupported protocol_version");
+  for (const k of Object.keys(a)) if (!APPROVAL_KEYS.has(k))
+    return fail(400, "merchant-agent-protocol.validation.unknown_critical_field", `Unknown field ${k} in approval`);
+  const closed = (value, allowed, where) => {
+    if (!isObj(value)) return null;
+    for (const k of Object.keys(value)) if (!allowed.includes(k))
+      return fail(400, "merchant-agent-protocol.validation.unknown_critical_field",
+        `Unknown critical field: ${where}.${k}; consent/payment/identity-bearing unknowns are refused, not ignored.`);
+    return null;
+  };
+  // Signature is excluded from the signed canonical form: extras would
+  // be unsigned, post-signing-mutable terms. Closed everywhere.
+  let issue = closed(a.signature, ["algorithm", "key_id", "value", "signed_at"], "signature") ||
+    closed(a.commitment_hash, ["algorithm", "value"], "commitment_hash") ||
+    closed(a.business, ["domain", "legal_name"], "business") ||
+    closed(a.scope, ["max_amount", "data_fields_consented", "purpose"], "scope") ||
+    closed(a.scope?.max_amount, ["amount_minor", "currency"], "scope.max_amount") ||
+    closed(a.signer, ["authority", "platform_domain", "client_id", "key_id", "algorithm", "public_key"], "signer");
+  if (issue) return issue;
+  if (a.payment_authorization !== undefined) {
+    const pa = a.payment_authorization;
+    issue = closed(pa, ["authorization_id", "quote_id", "business", "payer", "purpose",
+      "valid_until", "mandate_ref", "method", "provider", "token_reference",
+      "amount_cap", "commitment_hash", "status", "grant_id"], "payment_authorization") ||
+      closed(pa?.business, ["domain", "legal_name"], "payment_authorization.business") ||
+      closed(pa?.payer, ["type", "pseudonymous_id", "platform"], "payment_authorization.payer") ||
+      closed(pa?.amount_cap, ["amount_minor", "currency"], "payment_authorization.amount_cap") ||
+      closed(pa?.commitment_hash, ["algorithm", "value"], "payment_authorization.commitment_hash") ||
+      closed(pa?.mandate_ref, ["mandate_id", "mandate_hash"], "payment_authorization.mandate_ref") ||
+      closed(pa?.mandate_ref?.mandate_hash, ["algorithm", "value"], "payment_authorization.mandate_ref.mandate_hash");
+    if (issue) return issue;
+  }
+  if (a.extensions !== undefined && !isObj(a.extensions))
+    return fail(400, "merchant-agent-protocol.validation.unknown_critical_field", "extensions must be an object");
+  if (isObj(a.extensions)) {
+    for (const k of Object.keys(a.extensions))
+      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k))
+        return fail(400, "merchant-agent-protocol.validation.unknown_critical_field", `Non-namespaced extension key ${k}`);
+    const reference = a.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"];
+    issue = closed(reference, ["agent_signing_key"], "extensions.reference") ||
+      closed(reference?.agent_signing_key, ["key_id", "algorithm", "public_key", "status"], "agent_signing_key");
+    if (issue) return issue;
+  }
   if (a.grant_id !== undefined || a.mandate !== undefined || a.approval_method === "delegated_mandate" || a.approver?.type === "delegate")
     return fail(403, "merchant-agent-protocol.consent.delegated_approval_not_supported", "Grant/mandate/delegate approval is extension-tier; explicit user approval required");
   if (!q) return fail(404, "merchant-agent-protocol.validation.unknown_quote", "Unknown quote_id");
