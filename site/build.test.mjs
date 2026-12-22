@@ -28,8 +28,8 @@ check("unconverted docs, code, and directories become GitHub URLs", () => {
   const { text, broken } = rewriteLlmsTxt(
     "- [Grants](spec/GRANTS-AND-REVOCATION.md)\n- [schemas/](schemas/)\n- [Manifest](docs/MANIFEST.md)\n");
   assert.deepEqual(broken, []);
-  assert.match(text, /github\.com\/jingyao1991\/business-agent-protocol\/blob\/main\/spec\/GRANTS-AND-REVOCATION\.md/);
-  assert.match(text, /github\.com\/jingyao1991\/business-agent-protocol\/tree\/main\/schemas\//);
+  assert.match(text, /github\.com\/jingyao1991\/merchant-agent-protocol\/blob\/main\/spec\/GRANTS-AND-REVOCATION\.md/);
+  assert.match(text, /github\.com\/jingyao1991\/merchant-agent-protocol\/tree\/main\/schemas\//);
   assert.match(text, /blob\/main\/docs\/MANIFEST\.md/);
 });
 

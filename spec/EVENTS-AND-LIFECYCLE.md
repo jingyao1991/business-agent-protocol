@@ -1,4 +1,4 @@
-# Business Agent Protocol — Events and Lifecycle (Draft 0.1)
+# Merchant Agent Protocol — Events and Lifecycle (Draft 0.1)
 
 Status: Draft for discussion. 2026-12-19.
 Normative companion to [CORE.md](CORE.md) §7 (Action lifecycle) and §5
@@ -83,7 +83,7 @@ Rules:
   subscription challenge). The hash chain is per subject: a quote
   subject and the receipt subject later created from that quote are
   different subjects with different chains. Events about nothing in
-  particular are not BAP events; use the conversation channel (CORE §8).
+  particular are not Merchant Agent Protocol events; use the conversation channel (CORE §8).
   `subject.business.domain` MUST match the business the subject belongs
   to.
 - `sequence`: **global per-business** (per-tenant on a hosted gateway)
@@ -107,7 +107,7 @@ Rules:
   object `{algorithm, key_id, value, signed_at}` over the canonical
   JSON of the envelope with `signature` removed, using a key published
   in the discovery document (`signature.key_id` identifies the key;
-  there is no `kid` field). An unsigned event is not a BAP event:
+  there is no `kid` field). An unsigned event is not a Merchant Agent Protocol event:
   receivers MUST reject it and MUST NOT change state or pass it through
   unverified (§6.1). Optional fields: `correlation_id`, `extensions`.
 
@@ -192,9 +192,9 @@ subscription from having transacted.
 ### 4.1 Registering
 
 ```
-POST /bap/events/subscriptions
+POST /merchant-agent-protocol/events/subscriptions
 {
-  "endpoint": "https://agent.example/bap/events",
+  "endpoint": "https://agent.example/merchant-agent-protocol/events",
   "event_types": ["receipt.*", "payment.*"],   // or ["*"]
   "subject_filter": { "receipt_ids": ["r_01J9…"] },  // optional; omit = all subjects for this grant
   "secret_ref": "…",                            // see §6.2
@@ -237,8 +237,8 @@ POST /bap/events/subscriptions
 
 ### 4.2 Managing
 
-`GET /bap/events/subscriptions` lists the grant's subscriptions;
-`DELETE /bap/events/subscriptions/{id}` removes one. Businesses MUST NOT
+`GET /merchant-agent-protocol/events/subscriptions` lists the grant's subscriptions;
+`DELETE /merchant-agent-protocol/events/subscriptions/{id}` removes one. Businesses MUST NOT
 require the conversation channel or a human UI for either.
 
 > Implementation note (Draft 0.1): registration, signed challenge,
@@ -269,8 +269,8 @@ require the conversation channel or a human UI for either.
 ## 5. Delivery
 
 - Transport: HTTPS POST of the envelope JSON, `Content-Type:
-  application/json`, headers `BAP-Event-Id`, `BAP-Event-Type`,
-  `BAP-Subscription-Id`, and `BAP-Signature` carrying the envelope
+  application/json`, headers `Merchant-Agent-Protocol-Event-Id`, `Merchant-Agent-Protocol-Event-Type`,
+  `Merchant-Agent-Protocol-Subscription-Id`, and `Merchant-Agent-Protocol-Signature` carrying the envelope
   `signature.value` for cheap pre-filtering; the envelope signature
   object is authoritative.
 - Success: any 2xx within 10 seconds. Response body is ignored except for
@@ -330,7 +330,7 @@ require the conversation channel or a human UI for either.
 
 Signature verification is the authentication. Additionally, a subscription
 MAY carry a shared secret (PA-generated, delivered over the authenticated
-connection at registration) sent as `BAP-Subscription-Secret` header, so
+connection at registration) sent as `Merchant-Agent-Protocol-Subscription-Secret` header, so
 the PA can cheaply reject junk before signature verification. The secret
 never substitutes for the signature.
 
@@ -383,7 +383,7 @@ applied event's `event_hash` and `sequence`.
 ## 8. Replay
 
 ```
-GET /bap/events?subject=receipt:r_01J9…&after_sequence=6&limit=100
+GET /merchant-agent-protocol/events?subject=receipt:r_01J9…&after_sequence=6&limit=100
 → 200 { "events": [ …envelopes in sequence order… ], "next_cursor": "…" }
 ```
 
@@ -402,7 +402,7 @@ subject and is required for cross-subject `since` replay.
 
 - Returns retained events (§5: ≥30 days / dispute window) for subjects the
   grant owns. Cursor pagination; `after_sequence` is exclusive.
-- Also supported: `GET /bap/events?since=<RFC3339>` across the grant's
+- Also supported: `GET /merchant-agent-protocol/events?since=<RFC3339>` across the grant's
   subjects, for PA catch-up after downtime. Businesses MAY cap the window
   (RECOMMENDED ≥30 days) and MUST document the cap in the discovery doc
   (`policies.event_retention_days`).
@@ -438,16 +438,16 @@ subject and is required for cross-subject `since` replay.
   consecutive sequence numbers.
 
 > Implementation note (Draft 0.1): replay is implemented in the reference
-> server, independent seller, and hosted gateway (`GET /bap/events`,
+> server, independent seller, and hosted gateway (`GET /merchant-agent-protocol/events`,
 > per-brand on the gateway), proven by `conformance/event-replay.mjs` —
 > subject + `since` queries, cursor pagination, gap/retention reporting,
 > auth/scope fail-closed, and byte-identical envelopes across a
-> SIGKILL restart from `BAP_STATE_FILE`. Quote/subscription/business
+> SIGKILL restart from `MERCHANT_AGENT_PROTOCOL_STATE_FILE`. Quote/subscription/business
 > subject replay and the §3 emitted types are proven by
 > `conformance/cycle5-events.mjs`, including exactly-once
 > `quote.expired` across restarts (a quote that lapses while the
 > server is down is emitted once by the startup sweep, never twice). Prototype auth: optional
-> `BAP_EVENTS_TOKEN` bearer + `events.read` scope header; without it,
+> `MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN` bearer + `events.read` scope header; without it,
 > subject replay uses the receipt-ID capability model of status polling
 > and cross-subject replay is refused. Production binds replay to the
 > grant/OAuth session (§6.4).
@@ -455,7 +455,7 @@ subject and is required for cross-subject `since` replay.
 ## 9. Status polling (the floor)
 
 ```
-GET /bap/receipts/{receipt_id}
+GET /merchant-agent-protocol/receipts/{receipt_id}
 → 200 { "receipt": { …current signed state… }, "last_sequence": 7,
         "status": "confirmed", "lifecycle_events": [ …signed envelopes… ],
         "updated_at": "…" }

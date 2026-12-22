@@ -1,17 +1,19 @@
 // SDK end-to-end test against the reference business server.
 //   node test/sdk.test.ts        (or: npm test)
 // Spawns reference/typescript/src/server.ts on a random local port, drives
-// the full lifecycle through BapClient, and checks negative cases
+// the full lifecycle through MerchantAgentProtocolClient, and checks negative cases
 // (tampered quote, wrong-hash approval). Zero dependencies.
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
-  BapClient,
+  MerchantAgentProtocolClient,
   approvalPreview,
   formatMoney,
   simulatedPaymentAuthorization,
-  BapVerificationError,
+  MerchantAgentProtocolVerificationError,
+  DuplicateJsonKeyError,
+  parseJsonStrict,
   canonicalize,
   commitmentHash,
   generateKeyPair,
@@ -66,7 +68,7 @@ function unitChecks(): void {
   const preview = approvalPreview(previewQuote);
   assert(preview.price === "USD 45.00" && preview.maxCharge === "USD 45.00", "approvalPreview price/cap");
   assert(preview.text.includes("Commitment hash: " + "a".repeat(64)), "approvalPreview text carries hash");
-  assert(simulatedPaymentAuthorization().token_reference === "tok_simulated_test_only", "simulatedPaymentAuthorization is clearly simulated");
+  assert(simulatedPaymentAuthorization().token_reference === "tok_test_simulated_only", "simulatedPaymentAuthorization is clearly simulated");
   // Normative test vector (spec/CANONICALIZATION.md §1/§3).
   const fragment = {
     quote_id: "11111111-1111-4111-8111-111111111111",
@@ -107,6 +109,27 @@ function unitChecks(): void {
   }
   const noneDoc = { hello: "world", signature: { algorithm: "none", key_id: "k", value: "", signed_at: "" } };
   assert(!verify(noneDoc as never, key.public_key), "algorithm none rejected");
+  // Strict JSON parsing (KNOWN-ISSUES #9): duplicates reject at any
+  // depth, decoded-key comparison, malformed stays a plain SyntaxError.
+  assert(
+    JSON.stringify(parseJsonStrict('{"a":[{"b":1},{"b":2}],"c":"{\\"a\\":1}"}')) ===
+      '{"a":[{"b":1},{"b":2}],"c":"{\\"a\\":1}"}',
+    "parseJsonStrict parses duplicate-free JSON (sibling keys, key-like strings)",
+  );
+  for (const text of ['{"a":1,"a":2}', '{"a":{"b":1,"b":2}}', '[{"x":1,"x":2}]', '{"a":1,"\\u0061":2}']) {
+    let caught: unknown = null;
+    try { parseJsonStrict(text); } catch (err) { caught = err; }
+    assert(
+      caught instanceof DuplicateJsonKeyError && caught.code === "merchant-agent-protocol.validation.duplicate_keys",
+      `parseJsonStrict rejects duplicates: ${text}`,
+    );
+  }
+  let malformed: unknown = null;
+  try { parseJsonStrict('{"a":1,"a":}'); } catch (err) { malformed = err; }
+  assert(
+    malformed instanceof SyntaxError && !(malformed instanceof DuplicateJsonKeyError),
+    "parseJsonStrict keeps malformed JSON a plain SyntaxError (malformed wins)",
+  );
 
   // Cycle-2 quote terms: canonical cap, silent commitment, unknown fields.
   const quoteLike = (over: Record<string, unknown>): Quote =>
@@ -217,7 +240,7 @@ async function endpointContainmentChecks(): Promise<void> {
   const discoveryWith = (capabilities: string, actions: string) =>
     sign(
       {
-        bap_version: "0.1",
+        merchant_agent_protocol_version: "0.1",
         protocol_versions: ["0.1"],
         business: { legal_name: "Containment Test LLC", domain: "shop.example" },
         signing_keys: [signingKey(bizKey)],
@@ -248,7 +271,7 @@ async function endpointContainmentChecks(): Promise<void> {
       fn();
       return false;
     } catch (err) {
-      return err instanceof BapVerificationError;
+      return err instanceof MerchantAgentProtocolVerificationError;
     }
   };
   const rejectsVerification = async (fn: () => Promise<unknown>): Promise<boolean> => {
@@ -256,32 +279,32 @@ async function endpointContainmentChecks(): Promise<void> {
       await fn();
       return false;
     } catch (err) {
-      return err instanceof BapVerificationError;
+      return err instanceof MerchantAgentProtocolVerificationError;
     }
   };
 
   // Base URL policy: https for non-loopback, no embedded credentials.
-  assert(throwsVerification(() => new BapClient({ baseUrl: "http://shop.example" })),
+  assert(throwsVerification(() => new MerchantAgentProtocolClient({ baseUrl: "http://shop.example" })),
     "http non-loopback baseUrl is refused (https required)");
-  assert(throwsVerification(() => new BapClient({ baseUrl: "https://user:pass@shop.example" })),
+  assert(throwsVerification(() => new MerchantAgentProtocolClient({ baseUrl: "https://user:pass@shop.example" })),
     "credentialed baseUrl is refused");
-  assert(!throwsVerification(() => new BapClient({ baseUrl: "http://127.0.0.1:8787" })),
+  assert(!throwsVerification(() => new MerchantAgentProtocolClient({ baseUrl: "http://127.0.0.1:8787" })),
     "http loopback baseUrl is accepted for development");
 
   // Cross-origin discovery endpoint: refused at discover(), the evil
   // origin is never fetched, and the bearer token only went to the base.
   for (const [label, caps] of [
-    ["cross-origin", "https://evil.example/bap/capabilities"],
-    ["subdomain", "https://api.shop.example/bap/capabilities"],
-    ["other-port", "https://shop.example:8443/bap/capabilities"],
-    ["http downgrade", "http://shop.example/bap/capabilities"],
-    ["credentialed", "https://user:pass@shop.example/bap/capabilities"],
+    ["cross-origin", "https://evil.example/merchant-agent-protocol/capabilities"],
+    ["subdomain", "https://api.shop.example/merchant-agent-protocol/capabilities"],
+    ["other-port", "https://shop.example:8443/merchant-agent-protocol/capabilities"],
+    ["http downgrade", "http://shop.example/merchant-agent-protocol/capabilities"],
+    ["credentialed", "https://user:pass@shop.example/merchant-agent-protocol/capabilities"],
   ] as const) {
     const calls: Call[] = [];
-    const client = new BapClient({
+    const client = new MerchantAgentProtocolClient({
       baseUrl: "https://shop.example",
       bearerToken: "secret-token",
-      fetch: fakeFetch(discoveryWith(caps, "https://shop.example/bap/actions"), calls),
+      fetch: fakeFetch(discoveryWith(caps, "https://shop.example/merchant-agent-protocol/actions"), calls),
     });
     assert(await rejectsVerification(() => client.discover()),
       `${label} discovery endpoint is refused at discover()`);
@@ -294,10 +317,10 @@ async function endpointContainmentChecks(): Promise<void> {
   // Same-origin https endpoints (absolute + relative) work.
   {
     const calls: Call[] = [];
-    const client = new BapClient({
+    const client = new MerchantAgentProtocolClient({
       baseUrl: "https://shop.example",
       bearerToken: "secret-token",
-      fetch: fakeFetch(discoveryWith("/bap/capabilities", "https://shop.example/bap/actions"), calls),
+      fetch: fakeFetch(discoveryWith("/merchant-agent-protocol/capabilities", "https://shop.example/merchant-agent-protocol/actions"), calls),
     });
     const caps = await client.capabilities();
     assert(caps[0]?.capability_id === "product.order", "same-origin/relative endpoints are accepted");
@@ -309,16 +332,16 @@ async function endpointContainmentChecks(): Promise<void> {
   // onto the loopback base (same host/port); the named host is never hit.
   {
     const calls: Call[] = [];
-    const client = new BapClient({
+    const client = new MerchantAgentProtocolClient({
       baseUrl: "http://127.0.0.1:9999",
       bearerToken: "secret-token",
       fetch: fakeFetch(
-        discoveryWith("https://shop.example/bap/capabilities?x=1", "https://evil.example/bap/actions"),
+        discoveryWith("https://shop.example/merchant-agent-protocol/capabilities?x=1", "https://evil.example/merchant-agent-protocol/actions"),
         calls,
       ),
     });
     await client.capabilities();
-    assert(calls[1]?.url === "http://127.0.0.1:9999/bap/capabilities?x=1",
+    assert(calls[1]?.url === "http://127.0.0.1:9999/merchant-agent-protocol/capabilities?x=1",
       `loopback base rewrites canonical endpoint onto base origin (${calls[1]?.url})`);
     assert(calls.every((c) => c.url.startsWith("http://127.0.0.1:9999/")),
       "loopback rewrite never contacts the named public/evil host");
@@ -326,8 +349,8 @@ async function endpointContainmentChecks(): Promise<void> {
 }
 
 async function lifecycle(base: string): Promise<void> {
-  console.log("Lifecycle: BapClient against the reference server");
-  const client = new BapClient({ baseUrl: base });
+  console.log("Lifecycle: MerchantAgentProtocolClient against the reference server");
+  const client = new MerchantAgentProtocolClient({ baseUrl: base });
 
   const discovery = await client.discover();
   assert(discovery.business.domain.length > 0, `discover: verified discovery for ${discovery.business.legal_name}`);
@@ -354,7 +377,7 @@ async function lifecycle(base: string): Promise<void> {
       approver: { type: "user", pseudonymous_id: "user_sdk_test", platform: "sdk-test" },
     });
   } catch (err) {
-    refused = err instanceof BapVerificationError;
+    refused = err instanceof MerchantAgentProtocolVerificationError;
   }
   assert(refused, "approve: wrong commitment hash is refused locally (no auto-approve)");
 
@@ -364,7 +387,7 @@ async function lifecycle(base: string): Promise<void> {
   try {
     await client.verifyQuote(tampered);
   } catch (err) {
-    tamperRefused = err instanceof BapVerificationError;
+    tamperRefused = err instanceof MerchantAgentProtocolVerificationError;
   }
   assert(tamperRefused, "verifyQuote: tampered price fails signature/hash verification");
 
@@ -378,7 +401,7 @@ async function lifecycle(base: string): Promise<void> {
   try {
     await client.approve({ quote, commitmentHash: quote.commitment_hash, approver, maxAmount: overCap });
   } catch (err) {
-    scopeCapRefused = err instanceof BapVerificationError;
+    scopeCapRefused = err instanceof MerchantAgentProtocolVerificationError;
   }
   assert(scopeCapRefused, "approve: maxAmount above quote payment amount_cap is refused");
   let paymentCapRefused = false;
@@ -387,11 +410,11 @@ async function lifecycle(base: string): Promise<void> {
       quote, commitmentHash: quote.commitment_hash, approver,
       paymentAuthorization: {
         authorization_id: `auth_${Date.now()}`, method: "card_wallet",
-        token_reference: "tok_sdk_test_only", amount_cap: overCap, status: "authorized",
+        token_reference: "tok_test_sdk_only", amount_cap: overCap, status: "authorized",
       },
     });
   } catch (err) {
-    paymentCapRefused = err instanceof BapVerificationError;
+    paymentCapRefused = err instanceof MerchantAgentProtocolVerificationError;
   }
   assert(paymentCapRefused, "approve: payment amount_cap above quote cap is refused");
 
@@ -404,7 +427,7 @@ async function lifecycle(base: string): Promise<void> {
       authorization_id: `auth_${Date.now()}`,
       method: "card_wallet",
       provider: "sdk-test-wallet",
-      token_reference: "tok_sdk_test_only",
+      token_reference: "tok_test_sdk_only",
       amount_cap: quote.payment.amount_cap,
       status: "authorized",
     },
@@ -479,7 +502,7 @@ async function main(): Promise<void> {
   } finally {
     server.kill();
   }
-  console.log(`\nAll ${passed} checks passed — SDK drives the BAP lifecycle end-to-end.`);
+  console.log(`\nAll ${passed} checks passed — SDK drives the Merchant Agent Protocol lifecycle end-to-end.`);
 }
 
 main().catch((err: unknown) => {

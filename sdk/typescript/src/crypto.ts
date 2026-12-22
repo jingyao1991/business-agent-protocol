@@ -1,11 +1,11 @@
-// Canonicalization, hashing, and signing (Ed25519/ES256/RS256) for BAP Draft 0.1.
+// Canonicalization, hashing, and signing (Ed25519/ES256/RS256) for Merchant Agent Protocol Draft 0.1.
 // Normative rules: spec/CANONICALIZATION.md. Zero dependencies (node:crypto).
 import { constants, createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import type { Hash, Signature, SigningAlgorithm, SigningKey } from "./types.ts";
 
 /**
- * Canonical JSON: the RFC 8785 (JCS) form restricted to the subset BAP
+ * Canonical JSON: the RFC 8785 (JCS) form restricted to the subset Merchant Agent Protocol
  * signed objects use — object keys sorted lexicographically by UTF-16 code
  * unit recursively, arrays in order, no whitespace, integers only in
  * signed/hashed objects. Byte-identical to RFC 8785 on that subset.

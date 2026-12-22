@@ -1,4 +1,4 @@
-# BAP docs site
+# Merchant Agent Protocol docs site
 
 Zero-dependency static site generated from the repository's Markdown
 (README, `spec/*.md`, the appointments profile, implementation kit, adapter /

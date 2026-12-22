@@ -2,7 +2,7 @@
 
 Status: normative note for Draft 0.1, 2026-12-19 (§2.1 algorithms and §6 vectors added 2026-12-20). This document is the
 **single definition** of the exact byte strings that are hashed and signed
-in BAP. Other documents (e.g. [TRUST-AND-IDENTITY.md](TRUST-AND-IDENTITY.md)
+in Merchant Agent Protocol. Other documents (e.g. [TRUST-AND-IDENTITY.md](TRUST-AND-IDENTITY.md)
 §1.2) reference this definition rather than restating it. An implementation
 that canonicalizes differently will not interoperate: signature and
 `commitment_hash` verification will fail. The reference implementation
@@ -27,8 +27,8 @@ canonicalized, hashed, and signed.
 
 ## 1. Canonical JSON — a JCS-compatible subset
 
-The BAP canonical form is the **RFC 8785 (JSON Canonicalization Scheme,
-JCS) canonical form restricted to the subset of JSON that BAP signed and
+The Merchant Agent Protocol canonical form is the **RFC 8785 (JSON Canonicalization Scheme,
+JCS) canonical form restricted to the subset of JSON that Merchant Agent Protocol signed and
 hashed objects use**. On that subset, the rules below produce
 byte-identical output to RFC 8785, so a conforming RFC 8785 implementation
 and a conforming implementation of this section agree. The subset
@@ -253,7 +253,7 @@ can therefore never be uncanonicalizable: float parameters (e.g. a
 `ratio: 0.25` or fractional quantity) are invalid at the schema layer,
 and servers MUST additionally reject non-safe-integer numbers anywhere
 in a signed request body (approval, grant issuance, quote parameters)
-with `bap.validation.non_canonical_number` — a validation error naming
+with `merchant-agent-protocol.validation.non_canonical_number` — a validation error naming
 the field, never a misleading signature failure or a 500. Encode
 fractions as integer minor units / basis points or as strings.
 
@@ -271,7 +271,7 @@ fractions as integer minor units / basis points or as strings.
   parser. One case requires duplicate-key rejection at parse time
   (any depth, decoded-key comparison; producers MUST NOT emit
   duplicates and receivers MUST reject them with
-  `bap.validation.duplicate_keys` before canonicalization).
+  `merchant-agent-protocol.validation.duplicate_keys` before canonicalization).
 - `conformance/vectors/signatures.json` — 17 verification cases:
   valid Ed25519/ES256/RS256 plus tampered, padded-base64url,
   algorithm-mismatch, `none`, DER-form ES256, P-384-as-ES256,

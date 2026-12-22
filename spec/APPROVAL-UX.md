@@ -1,9 +1,9 @@
-# Business Agent Protocol — Approval UX (Draft 0.1)
+# Merchant Agent Protocol — Approval UX (Draft 0.1)
 
 Status: Draft for discussion. 2026-12-19. Normative companion to
 [CORE.md](CORE.md) §7 step 3. Keywords MUST/SHOULD/MAY per RFC 2119/8174.
 
-Approval is where BAP's security model meets a human. Cryptographically,
+Approval is where Merchant Agent Protocol's security model meets a human. Cryptographically,
 the user approves a `commitment_hash`. Experientially, the user approves
 *what the surface showed them*. This document binds those two together:
 if the surface misrepresents the commitment, the approval is defective
@@ -112,7 +112,7 @@ creates and platform-signs the approval object:
   identical commitment as if new (re-quoting with changed terms is a new
   presentation, labelled with what changed).
 - **Timeout ≠ approval.** No response, app closed, notification ignored:
-  the quote expires unapproved. There is no implicit consent path in BAP.
+  the quote expires unapproved. There is no implicit consent path in Merchant Agent Protocol.
 - **Changed terms = new approval.** Any change to price, time, fees,
   data required, or cancellation terms after approval requires a new
   quote and a new approval, even if the change favours the user.
@@ -147,7 +147,7 @@ defect.
 
 Conformance: approval-surface requirements are tested by attestation +
 spot audit (TRUST-AND-IDENTITY §4.3), not by the business-side suite.
-Platforms claiming BAP conformance MUST publish their surface
+Platforms claiming Merchant Agent Protocol conformance MUST publish their surface
 attestation; businesses MAY set policy floors on it in advance.
 
 ## 5. Mandates: standing approval within limits
@@ -183,8 +183,8 @@ Rules:
   `delegated_mandate` (the schema enum; earlier "mandate"/"delegated"
   spellings in this document are descriptive). A `delegated_mandate`
   approval without a mandate object, or a delegate approver without a
-  delegation mandate, MUST be refused (`bap.consent.mandate_required`);
-  tampered scope/hash/signature is `bap.consent.mandate_invalid`.
+  delegation mandate, MUST be refused (`merchant-agent-protocol.consent.mandate_required`);
+  tampered scope/hash/signature is `merchant-agent-protocol.consent.mandate_invalid`.
 - A mandate approval (`approval_method: "delegated_mandate"`) is valid only if
   every scope dimension covers the commitment: capability, business/tier,
   amount cap, period budget remaining, data fields, conditions. Any
@@ -202,7 +202,7 @@ Rules:
   platform-declared small threshold, regulated capabilities requiring
   explicit consent by profile/law, or commitments with recurrence unless
   recurrence is explicitly in scope.
-- AP2 mandates (payment) and BAP mandates (deal) compose: both scopes
+- AP2 mandates (payment) and Merchant Agent Protocol mandates (deal) compose: both scopes
   must cover the commitment; neither substitutes for the other
   (PAYMENTS-AND-LIABILITY §3).
 

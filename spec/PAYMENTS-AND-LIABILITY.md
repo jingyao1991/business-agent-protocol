@@ -1,4 +1,4 @@
-# Business Agent Protocol — Payments and Liability (Draft 0.1)
+# Merchant Agent Protocol — Payments and Liability (Draft 0.1)
 
 Status: Draft for discussion. 2026-12-19. Normative companion to
 [CORE.md](CORE.md) §§7, 9, 10. Keywords MUST/SHOULD/MAY per RFC 2119/8174.
@@ -9,7 +9,7 @@ Status: Draft for discussion. 2026-12-19. Normative companion to
 > any jurisdiction, and several sections are explicitly marked
 > **LEGAL REVIEW TODO** before 1.0.
 
-Core principle: **BAP does not move money. BAP binds money movement to an
+Core principle: **Merchant Agent Protocol does not move money. Merchant Agent Protocol binds money movement to an
 approved commitment.** Approval (user agreed to this deal) and payment
 authorization (this instrument may be charged up to this cap for this deal)
 are separate objects, bound to the same `commitment_hash`, so neither can
@@ -42,7 +42,7 @@ be silently widened without the other.
 Rules:
 
 - Raw payment credentials (PAN, bank account numbers, wallet secrets)
-  MUST NOT appear in any BAP message. Only provider-issued token
+  MUST NOT appear in any Merchant Agent Protocol message. Only provider-issued token
   references. A business receiving raw credentials MUST reject and SHOULD
   report the sending platform as non-conforming.
 - **Cap equality (cycle 2).** There is exactly one worst-case number in
@@ -120,7 +120,7 @@ in the charge.
    otherwise all-or-nothing.
 5. Idempotency: execute carries `idempotency_key`; a replayed execute
    MUST return the original receipt and MUST NOT double-charge. Payment
-   provider idempotency keys SHOULD be derived from the BAP
+   provider idempotency keys SHOULD be derived from the Merchant Agent Protocol
    `idempotency_key` so retries are safe end to end.
 
 ## 3. Mandates and AP2 reuse
@@ -137,14 +137,14 @@ spending) is a **mandate**, distinct from per-deal approval:
             "max_per_period": {"amount": "200.00", "period": "P1M"},
             "currency": "USD"},
   "valid_from": "…", "valid_until": "…",
-  "revocation": {"endpoint": "https://…/bap/mandates/01J…/revoke"},
+  "revocation": {"endpoint": "https://…/merchant-agent-protocol/mandates/01J…/revoke"},
   "signature": {"…": "PA platform key, user-authenticated at grant time"}
 }
 ```
 
-- Where an AP2 (Agent Payments Protocol) mandate exists, BAP SHOULD carry
+- Where an AP2 (Agent Payments Protocol) mandate exists, Merchant Agent Protocol SHOULD carry
   it by reference (`mandate_ref`, §1.1) rather than re-defining mandate
-  semantics: AP2 proves *payment* authorisation; BAP's approval proves
+  semantics: AP2 proves *payment* authorisation; Merchant Agent Protocol's approval proves
   *deal* authorisation. Implementations MUST verify both when both are
   present, and MUST NOT treat an AP2 mandate alone as approval of a
   specific commitment unless the mandate scope explicitly covers that
@@ -159,7 +159,7 @@ spending) is a **mandate**, distinct from per-deal approval:
 
 ## 4. Rails
 
-BAP is rail-agnostic; capabilities declare accepted rails, quotes state
+Merchant Agent Protocol is rail-agnostic; capabilities declare accepted rails, quotes state
 the rail-specific terms. Minimum semantics per rail:
 
 | Rail | Hold | Capture timing | Refund path | Notes |
@@ -179,7 +179,7 @@ the rail-specific terms. Minimum semantics per rail:
 - Currency conversion, if any, MUST be in the commitment (rate source +
   margin), never applied silently at capture.
 - **LEGAL REVIEW TODO:** money-transmission / e-money licensing if any
-  BAP component (registry, escrow coordinator) ever touches funds;
+  Merchant Agent Protocol component (registry, escrow coordinator) ever touches funds;
   design intent is that it never does. PSD2/SCA, Reg E/Z, and card-network
   agent-transaction rules mapping per rail and jurisdiction.
 
@@ -211,7 +211,7 @@ requested ──► approved ──► submitted ──► settled
 
 ### 5.2 Chargebacks and disputes
 
-BAP's goal is to make chargebacks rare and, when they happen, decidable
+Merchant Agent Protocol's goal is to make chargebacks rare and, when they happen, decidable
 from evidence rather than assertion. The **dispute evidence bundle**
 (CORE §10) is:
 
@@ -219,7 +219,7 @@ from evidence rather than assertion. The **dispute evidence bundle**
 {
   "dispute_id": "01J…",
   "receipt_id": "r_01J…",
-  "discovery_document": {"document_hash": {"algorithm": "sha-256", "value": "…"}, "bap_version": "0.1",
+  "discovery_document": {"document_hash": {"algorithm": "sha-256", "value": "…"}, "merchant_agent_protocol_version": "0.1",
                          "archived_at": "…"},
   "quote": {"…": "full signed quote incl. commitment"},
   "approval": {"…": "full signed approval; method + mandate ref if any"},
@@ -267,7 +267,7 @@ it. All rows **LEGAL REVIEW TODO** before 1.0.
 | Registry attested falsely (licence/conformance) | Liable for its own conduct | — | — | — | Registry's published methodology + claim; registry liability per its terms — **LEGAL REVIEW TODO** |
 | Force majeure / impossibility | Refund unperformed portion | — | No fee for unperformed service | — | Lifecycle events, notices |
 
-Defaults that MUST NOT be contracted away in BAP terms presented to
+Defaults that MUST NOT be contracted away in Merchant Agent Protocol terms presented to
 consumers: refund for unexecuted commitments, cap binding (§2.2),
 approval-hash binding, and evidence-bundle availability. Whether even
 these survive local law is a review item, not an assumption.
@@ -284,7 +284,7 @@ these survive local law is a review item, not an assumption.
   (earliest suspected time) SHOULD be published; liability for the window
   follows §6 "forged approval" row.
 - Payment-provider incidents (token vault breach etc.) follow rail rules;
-  BAP messages never contain raw credentials, so a BAP-layer breach
+  Merchant Agent Protocol messages never contain raw credentials, so a Merchant-Agent-Protocol-layer breach
   SHOULD NOT yield chargeable instruments — a design property conformance
   tests MUST check (no PAN-shaped strings in any message).
 
@@ -298,7 +298,7 @@ these survive local law is a review item, not an assumption.
   facilitator tax rules are vertical-profile territory.
   **LEGAL REVIEW TODO:** sales-tax/VAT treatment for agent-mediated sales.
 - Regulated verticals (health, finance, legal, alcohol, age-restricted)
-  add identity/licence requirements via profiles; core BAP MUST NOT be
+  add identity/licence requirements via profiles; core Merchant Agent Protocol MUST NOT be
   used to route around them.
 - Data protection (GDPR/CCPA etc.): pseudonymous IDs and data minimisation
   help but do not by themselves establish compliance; retention defaults
@@ -340,9 +340,9 @@ these survive local law is a review item, not an assumption.
 §5: cap bound to one `commitment_hash`, single-use authorization,
 idempotent capture, refund state machine with partial refunds, and
 evidence-bundle assembly that verifies the hash chain before emitting
-(a broken chain is `bap.dispute.evidence_incomplete` with a per-check
+(a broken chain is `merchant-agent-protocol.dispute.evidence_incomplete` with a per-check
 report). Proven by `conformance/payment-hardening.mjs` in CI. Wire
-error codes are `bap.payment.<code>` / `bap.dispute.<code>`; §9 lists
+error codes are `merchant-agent-protocol.payment.<code>` / `merchant-agent-protocol.dispute.<code>`; §9 lists
 the suffixes. Amounts on the wire are integer minor units
 (`common.schema.json` `money`), superseding the decimal-string
 illustration in §1. Mandates/AP2 (§3) and real rails remain

@@ -1,8 +1,8 @@
-// @business-agent-protocol/sdk — Business Agent Protocol Draft 0.1 client SDK.
+// @merchant-agent-protocol/sdk — Merchant Agent Protocol Draft 0.1 client SDK.
 // Zero runtime dependencies. Published as compiled dist/ for Node >= 18;
 // in-repo source also runs directly on Node >= 22.6 (type stripping).
 export {
-  BapClient,
+  MerchantAgentProtocolClient,
   approvalPreview,
   formatMoney,
   isKeyUsableForDocument,
@@ -15,7 +15,7 @@ export {
 export type {
   ApprovalPreview,
   ApproveOptions,
-  BapClientOptions,
+  MerchantAgentProtocolClientOptions,
   ExecuteOptions,
   PaymentAuthorizationInput,
   SignedDocumentKind,
@@ -38,14 +38,14 @@ export {
   verifyWithSigningKey,
 } from "./crypto.ts";
 export type { KeyPair, SigningAlgorithm } from "./crypto.ts";
-export { BapError, BapVerificationError } from "./errors.ts";
+export { MerchantAgentProtocolError, MerchantAgentProtocolVerificationError } from "./errors.ts";
 export { DuplicateJsonKeyError, parseJsonStrict } from "./strict-json.ts";
 export type {
   ActionType,
   Approval,
   ApprovalRequirement,
   Approver,
-  BapErrorObject,
+  MerchantAgentProtocolErrorObject,
   BusinessRef,
   Capability,
   ConformanceLevel,

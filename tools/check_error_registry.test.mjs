@@ -18,24 +18,24 @@ const registry = JSON.parse(readFileSync(resolve(root, "spec/error-registry.json
 const codesIn = (text, path = "x.mjs") => scanText(text, path).map((o) => `${o.kind}:${o.code}`);
 
 // --- extraction forms ---
-check("literal code", codesIn(`err(res, 404, 'bap.validation.unknown_quote', 'x')`)
-  .includes("literal:bap.validation.unknown_quote"));
+check("literal code", codesIn(`err(res, 404, 'merchant-agent-protocol.validation.unknown_quote', 'x')`)
+  .includes("literal:merchant-agent-protocol.validation.unknown_quote"));
 check("helper fail() concatenation", codesIn(`fail(res, 409, "capacity", "slot_unavailable", "x")`)
-  .includes("helper:bap.capacity.slot_unavailable"));
+  .includes("helper:merchant-agent-protocol.capacity.slot_unavailable"));
 check("helper problem() multiline", codesIn(`return problem(403, "consent",\n  "cap_mismatch", "x")`)
-  .includes("helper:bap.consent.cap_mismatch"));
+  .includes("helper:merchant-agent-protocol.consent.cap_mismatch"));
 check("helper RequestError variable status", codesIn(`problem(expiredStatus, "consent", "grant_expired", "x")`)
-  .includes("helper:bap.consent.grant_expired"));
+  .includes("helper:merchant-agent-protocol.consent.grant_expired"));
 check("tuple form", codesIn(`return [401, "consent", "event_replay_unauthorized", "x"]`)
-  .includes("tuple:bap.consent.event_replay_unauthorized"));
+  .includes("tuple:merchant-agent-protocol.consent.event_replay_unauthorized"));
 check("PaymentError suffix", codesIn(`throw new PaymentError("binding_mismatch", "x")`)
-  .includes("payment-error:bap.payment.binding_mismatch"));
+  .includes("payment-error:merchant-agent-protocol.payment.binding_mismatch"));
 check("spec shorthand", codesIn("see `payment.hold_expired` table", "spec/X.md")
-  .includes("spec-shorthand:bap.payment.hold_expired"));
+  .includes("spec-shorthand:merchant-agent-protocol.payment.hold_expired"));
 check("shorthand not scanned outside spec/", codesIn("see `payment.hold_expired`", "docs/X.md").length === 0);
 check("non-error shorthand ignored", codesIn("`payment.amount_cap` `payment.captured`", "spec/X.md").length === 0);
 check("wildcards/placeholders ignored",
-  codesIn("`bap.validation.*` `bap.<category>.<name>` tools/bap.mjs data.bap.receipt").length === 0);
+  codesIn("`merchant-agent-protocol.validation.*` `merchant-agent-protocol.<category>.<name>` tools/merchant-agent-protocol.mjs data.merchant_agent_protocol.receipt").length === 0);
 
 // --- occurrence checking ---
 const occ = (code) => {
@@ -43,18 +43,18 @@ const occ = (code) => {
   return [{ code, category, name, kind: "literal", file: "fixture.mjs", line: 1 }];
 };
 check("registered code passes",
-  checkOccurrences(occ("bap.validation.unknown_quote"), registry).errors.length === 0);
+  checkOccurrences(occ("merchant-agent-protocol.validation.unknown_quote"), registry).errors.length === 0);
 check("unregistered code fails",
-  checkOccurrences(occ("bap.validation.totally_made_up"), registry).errors
+  checkOccurrences(occ("merchant-agent-protocol.validation.totally_made_up"), registry).errors
     .some((e) => e.includes("unregistered")));
 check("category mismatch fails distinctly",
-  checkOccurrences(occ("bap.policy.unknown_quote"), registry).errors
+  checkOccurrences(occ("merchant-agent-protocol.policy.unknown_quote"), registry).errors
     .some((e) => e.includes("category mismatch")));
 check("unknown category fails",
-  checkOccurrences(occ("bap.frobnicate.made_up"), registry).errors
+  checkOccurrences(occ("merchant-agent-protocol.frobnicate.made_up"), registry).errors
     .some((e) => e.includes("not in schemas/error.schema.json")));
 check("false positive ignored",
-  checkOccurrences(occ("bap.test.mjs"), registry).errors.length === 0);
+  checkOccurrences(occ("merchant-agent-protocol.test.mjs"), registry).errors.length === 0);
 const legacy = checkOccurrences(occ("approval.expired"), registry);
 check("legacy code warns, does not fail", legacy.errors.length === 0 &&
   legacy.warnings.some((w) => w.includes("legacy non-conforming")));

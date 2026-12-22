@@ -24,8 +24,8 @@ Key words MUST, MUST NOT, SHOULD, MAY are RFC 2119.
   interaction, carried in the `extensions` object or as an additional
   capability, defined by a profile, a platform, or a single business.
 - **Fork**: any implementation or specification that changes core semantics
-  while presenting itself as BAP. Forking the code/spec is a right
-  (Apache-2.0, see GOVERNANCE.md); claiming BAP conformance for a fork is not.
+  while presenting itself as Merchant Agent Protocol. Forking the code/spec is a right
+  (Apache-2.0, see GOVERNANCE.md); claiming Merchant Agent Protocol conformance for a fork is not.
 
 ## 2. The invariant core
 
@@ -47,7 +47,7 @@ core proposal to make (§8).
    ([CANONICALIZATION.md](CANONICALIZATION.md)), integers only in signed
    objects, one commitment-hash definition. Profiles MUST NOT introduce
    alternate signing, hashing, or money representations.
-5. **Error taxonomy** — `bap.<category>.<name>` over the core categories.
+5. **Error taxonomy** — `merchant-agent-protocol.<category>.<name>` over the core categories.
    Profiles MAY add names within core categories (§4); they MUST NOT add
    categories or return unstructured errors.
 6. **Data minimization** — every data field declared with purpose and
@@ -96,13 +96,13 @@ safety behavior mandatory-to-skip, or require a proprietary client.
   singular-domain nouns, registered via the additive proposal process
   (GOVERNANCE.md) to prevent collisions.
 - **Extension keys** in `extensions` objects: reverse-domain names owned by
-  the definer, e.g. `org.businessagentprotocol.reference`,
+  the definer, e.g. `io.github.jingyao1991.merchant-agent-protocol.reference`,
   `com.example.loyalty`. Unnamespaced or another party's namespace keys are
   non-conformant.
 - **Extension capability IDs**: `<reverse-domain>.<action>` or a registered
   profile ID; never a bare core-style name.
-- **Error names**: `bap.<core-category>.<profile-or-extension>_<name>`,
-  e.g. `bap.capacity.appointment_slot_taken`. Category set is closed.
+- **Error names**: `merchant-agent-protocol.<core-category>.<profile-or-extension>_<name>`,
+  e.g. `merchant-agent-protocol.capacity.appointment_slot_taken`. Category set is closed.
 - **Event types**: core types unprefixed; profile types
   `<profile>.<event>`, extension types reverse-domain prefixed.
 - Receivers MUST ignore unknown extension keys/event types they don't
@@ -116,7 +116,7 @@ safety behavior mandatory-to-skip, or require a proprietary client.
 ## 5. Conformance claims
 
 - A claim is always **core level + profile(s) + versions**, e.g.
-  "BAP 0.1 L3 + appointments 0.1". There is no profile-only conformance:
+  "Merchant Agent Protocol 0.1 L3 + appointments 0.1". There is no profile-only conformance:
   claiming a profile without its core level is non-conformant marketing.
 - Profile conformance requires passing the core validator at the claimed
   level *and* the profile's additional checks. Profile checks MUST NOT
@@ -180,11 +180,11 @@ path:
    definitions are removed, not left to drift.
 
 Until promotion completes, the feature remains profile-scoped and MUST NOT
-be described as core BAP behavior.
+be described as core Merchant Agent Protocol behavior.
 
 ## 9. What counts as a fork / non-conformant
 
-Non-conformant, and must not claim BAP levels, profiles, or badges:
+Non-conformant, and must not claim Merchant Agent Protocol levels, profiles, or badges:
 
 - Weakening any §2 invariant (unsigned quotes, reusable approvals,
   approval not bound to commitment hash, raw credentials, unstructured
@@ -212,6 +212,6 @@ the line is honesty of claims. A fork that wants back in follows §8.
 no-show/late-cancel terms inside the signed quote, data fields minimized to
 what booking requires. It adds domain semantics only — identity, approval,
 receipt, errors, canonicalization, and lifecycle are core's, unchanged.
-A salon platform implementing it claims "BAP 0.1 L3 + appointments 0.1"
+A salon platform implementing it claims "Merchant Agent Protocol 0.1 L3 + appointments 0.1"
 only after passing core L3 and the profile checks, and lists in the
 registry under exactly that claim.

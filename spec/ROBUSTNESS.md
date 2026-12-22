@@ -1,12 +1,12 @@
-# Business Agent Protocol — Robustness Assessment (Draft 0.1)
+# Merchant Agent Protocol — Robustness Assessment (Draft 0.1)
 
 Status: honest self-assessment, 2026-12-20. This document inventories
-where BAP is premature, rates maturity per area, and defines the gates
+where Merchant Agent Protocol is premature, rates maturity per area, and defines the gates
 that must pass before design partners, live money, a broad public
 announcement, and 1.0. The companion execution plan is
 [../docs/HARDENING-PLAN.md](../docs/HARDENING-PLAN.md).
 
-**Bottom line:** BAP 0.1 is a well-specified, reference-implemented
+**Bottom line:** Merchant Agent Protocol 0.1 is a well-specified, reference-implemented
 *draft* with a strong happy path and unusually good signature/hash
 discipline for its age. It is **not yet a robust protocol**. No
 independent implementation exists, no real payment rail has moved
@@ -32,7 +32,7 @@ Every area below is rated on the same scale. Ratings are about
 | M3 | Adversarially tested: negative/fault-injection tests, at least one independent implementation or reviewer has tried to break it |
 | M4 | Production-proven: real users, real money, real incidents handled; operational history exists |
 
-Nothing in BAP is M4. Almost nothing is M3. That is normal for a
+Nothing in Merchant Agent Protocol is M4. Almost nothing is M3. That is normal for a
 protocol this young; pretending otherwise is not.
 
 ## 2. Premature-areas inventory
@@ -61,7 +61,7 @@ What is premature:
   lone-surrogate rejection, passing in the TS SDK, reference
   implementation, and Python SDK (`conformance/canonical-vectors.mjs`).
   Duplicate keys are rejected at parse time (cycle 16:
-  any depth, decoded-key comparison, `bap.validation.duplicate_keys`;
+  any depth, decoded-key comparison, `merchant-agent-protocol.validation.duplicate_keys`;
   strict parsers in Node/Python/TS + vector flipped to reject).
 - **Schema does not enforce the subset.** JSON Schema `type: integer`
   accepts `1.0` in some validators and arbitrary-precision integers
@@ -97,7 +97,7 @@ What is premature:
 
 - ~~**Every implementation uses ephemeral per-process keys.**~~
   Partially resolved 2026-12-20: persistent key files
-  (`BAP_KEY_FILE` and equivalents) plus a rotation/revocation drill
+  (`MERCHANT_AGENT_PROTOCOL_KEY_FILE` and equivalents) plus a rotation/revocation drill
   (`conformance/key-lifecycle.mjs`, 27/27: restart keeps the key,
   rotation publishes retiring+active, revocation removes private
   material and post-`revoked_at` signatures fail for live docs;
@@ -199,8 +199,8 @@ What is premature:
 - ~~**In-memory stores forget idempotency keys on restart.**~~
   Resolved when persistence is enabled 2026-12-20:
   `conformance/persistence-test.mjs` (63/63) SIGKILLs reference,
-  seller, and gateway tenant mid-flow; with `BAP_STATE_FILE` +
-  `BAP_KEY_FILE` the idempotent replay returns the same receipt.
+  seller, and gateway tenant mid-flow; with `MERCHANT_AGENT_PROTOCOL_STATE_FILE` +
+  `MERCHANT_AGENT_PROTOCOL_KEY_FILE` the idempotent replay returns the same receipt.
   Remaining: persistence is opt-in; the in-memory default still
   loses keys on restart (asserted as an integrity boundary, not
   survival), and retention/collision semantics beyond the drill are
@@ -287,9 +287,9 @@ What is premature:
 
 ### 2.9 Version negotiation — M1, P1
 
-Discovery declares `bap_version` + `protocol_versions[]`; spec says
+Discovery declares `merchant_agent_protocol_version` + `protocol_versions[]`; spec says
 PA picks highest mutual version. Reality: validator hard-requires
-`bap_version === "0.1"`, SDK types literal `"0.1"`, no negotiation
+`merchant_agent_protocol_version === "0.1"`, SDK types literal `"0.1"`, no negotiation
 code path exists, no behavior defined for: unknown major, unknown
 fields in signed objects (ignore vs reject — critical, since
 ignoring a field inside a signed quote means approving terms you
@@ -300,7 +300,7 @@ is run deliberately before 1.0.
 
 ### 2.10 Error taxonomy completeness — M2, P1
 
-Nine categories, `bap.<category>.<name>` codes, schema-enforced
+Nine categories, `merchant-agent-protocol.<category>.<name>` codes, schema-enforced
 shape. ~~No central registry file~~ Resolved 2026-12-20:
 `spec/error-registry.json` (198 active codes) + normative
 [ERROR-REGISTRY.md](ERROR-REGISTRY.md) (registration/deprecation,
@@ -422,8 +422,8 @@ we can't support.
       SIGKILL + torn-append restart for reference/seller/gateway,
       idempotent replay returns the same receipt;
       `conformance/key-lifecycle.mjs` 27/27 — key persistence,
-      rotation, revocation. Caveat: opt-in via `BAP_STATE_FILE` /
-      `BAP_KEY_FILE`; defaults remain in-memory/ephemeral.)*
+      rotation, revocation. Caveat: opt-in via `MERCHANT_AGENT_PROTOCOL_STATE_FILE` /
+      `MERCHANT_AGENT_PROTOCOL_KEY_FILE`; defaults remain in-memory/ephemeral.)*
 - [ ] Agent-key field in schema; approval verification binds platform
       identity; kit key-custody guidance (never commit keys).
       *(Partial 2026-12-20: custody guidance done —
@@ -494,7 +494,7 @@ we can't support.
 
 ## 5. What "robust" will look like
 
-BAP is robust when a hostile or merely careless counterparty cannot
+Merchant Agent Protocol is robust when a hostile or merely careless counterparty cannot
 make an honest implementation lose money, expand consent, leak
 identity, or claim conformance it hasn't earned — and when the
 failure of any single component (business, agent, registry, payment

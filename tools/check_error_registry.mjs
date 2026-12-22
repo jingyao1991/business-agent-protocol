@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 // Error-registry checker (spec/ERROR-REGISTRY.md, spec/error-registry.json).
 //
-// Scans repo code + spec for BAP error codes in every form they are
+// Scans repo code + spec for Merchant Agent Protocol error codes in every form they are
 // actually written in this repo, and fails on anything unregistered or
 // category-mismatched:
 //
-//   1. Literal codes:            "bap.validation.unknown_quote"
+//   1. Literal codes:            "merchant-agent-protocol.validation.unknown_quote"
 //   2. Concatenated construction: fail(res, 409, "capacity", "slot_unavailable", ...)
 //      problem(403, "consent", "cap_mismatch", ...)
 //      new RequestError(413, "validation", "body_too_large", ...)
 //      [401, "consent", "event_replay_unauthorized", ...]   (tuple form)
-//      (the servers build the wire code as `bap.${category}.${code}`)
+//      (the servers build the wire code as `merchant-agent-protocol.${category}.${code}`)
 //   3. Payment provider suffixes: new PaymentError("binding_mismatch", ...)
-//      (payments/mock-provider.mjs prefixes bap.payment.)
+//      (payments/mock-provider.mjs prefixes merchant-agent-protocol.payment.)
 //   4. Spec shorthand:            `payment.hold_expired` in spec/*.md tables
 //      (category.code, backticked; only schema categories)
 //
@@ -20,7 +20,7 @@
 // non-conforming codes are read from the registry itself
 // (false_positives_excluded / legacy_nonconforming): false positives are
 // ignored, legacy codes warn but do not fail. Everything else that looks
-// like bap.<category>.<name> must be registered under exactly that
+// like merchant-agent-protocol.<category>.<name> must be registered under exactly that
 // category; a name registered under a different category is reported as
 // a category mismatch, not a plain unknown.
 //
@@ -67,11 +67,11 @@ export function scanText(text, relPath) {
   const found = []; // {code, category, name, kind, line}
   const lineOf = (idx) => text.slice(0, idx).split("\n").length;
   const push = (category, name, kind, idx) =>
-    found.push({ code: `bap.${category}.${name}`, category, name, kind, line: lineOf(idx) });
+    found.push({ code: `merchant-agent-protocol.${category}.${name}`, category, name, kind, line: lineOf(idx) });
 
-  // 1. Literal bap.<category>.<name> (any category: unknown categories
+  // 1. Literal merchant-agent-protocol.<category>.<name> (any category: unknown categories
   //    must surface, not be silently skipped).
-  for (const m of text.matchAll(/bap\.([a-z_]+)\.([a-z_]+)/g)) {
+  for (const m of text.matchAll(/merchant-agent-protocol\.([a-z_]+)\.([a-z_]+)/g)) {
     push(m[1], m[2], "literal", m.index);
   }
   // 2. Helper construction: fail/problem/RequestError[(res,)] status, "cat", "name"
@@ -84,7 +84,7 @@ export function scanText(text, relPath) {
     /\[\s*\d{3}\s*,\s*["'](validation|consent|payment|capacity|policy|transient|business_fault|agent_fault|dispute)["']\s*,\s*["']([a-z_]+)["']/g)) {
     push(m[1], m[2], "tuple", m.index);
   }
-  // 3. PaymentError("suffix", msg, retryable, category?) -> bap.<category|payment>.<suffix>
+  // 3. PaymentError("suffix", msg, retryable, category?) -> merchant-agent-protocol.<category|payment>.<suffix>
   for (const m of text.matchAll(/new PaymentError\(\s*["']([a-z_]+)["']([^)]*)\)/g)) {
     const cat = m[2].match(/,\s*["'](validation|consent|payment|capacity|policy|transient|business_fault|agent_fault|dispute)["']\s*$/);
     push(cat ? cat[1] : "payment", m[1], "payment-error", m.index);
@@ -116,8 +116,8 @@ export function validateRegistry(registry, schemaCategories) {
     const at = e.code ?? "<missing code>";
     if (seen.has(e.code)) errors.push(`${at}: duplicate registry entry`);
     seen.add(e.code);
-    const m = /^bap\.([a-z_]+)\.([a-z_]+)$/.exec(e.code ?? "");
-    if (!m) { errors.push(`${at}: does not match bap.<category>.<name>`); continue; }
+    const m = /^merchant-agent-protocol\.([a-z_]+)\.([a-z_]+)$/.exec(e.code ?? "");
+    if (!m) { errors.push(`${at}: does not match merchant-agent-protocol.<category>.<name>`); continue; }
     if (!cats.includes(m[1])) errors.push(`${at}: category ${m[1]} not in schema enum`);
     if (e.category !== m[1]) errors.push(`${at}: category field ${e.category} != code category ${m[1]}`);
     if (e.name !== m[2]) errors.push(`${at}: name field ${e.name} != code name ${m[2]}`);

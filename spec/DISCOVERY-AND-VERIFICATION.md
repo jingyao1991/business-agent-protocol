@@ -1,4 +1,4 @@
-# Business Agent Protocol — Discovery and Verification (Draft 0.1)
+# Merchant Agent Protocol — Discovery and Verification (Draft 0.1)
 
 Status: Draft for discussion. 2026-12-19.
 Normative companion to [CORE.md](CORE.md) §3 (Discovery), §4 (Identity and
@@ -6,8 +6,8 @@ trust), §12 (Versioning and conformance). Keywords MUST / MUST NOT / SHOULD
 / SHOULD NOT / MAY are per RFC 2119 / RFC 8174.
 
 A protocol nobody finds, or whose claims nobody can check, is a PDF. This
-document specifies (A) how agents and developers discover BAP businesses
-and the protocol itself, and (B) how "supports BAP" becomes a testable,
+document specifies (A) how agents and developers discover Merchant Agent Protocol businesses
+and the protocol itself, and (B) how "supports Merchant Agent Protocol" becomes a testable,
 expiring, adversarially-checked claim instead of a logo.
 
 ---
@@ -16,10 +16,10 @@ expiring, adversarially-checked claim instead of a logo.
 
 ## 1. Machine discoverability: the well-known document
 
-Every BAP business publishes:
+Every Merchant Agent Protocol business publishes:
 
 ```
-GET https://<domain>/.well-known/business-agent.json
+GET https://<domain>/.well-known/merchant-agent-protocol.json
 ```
 
 - Served over HTTPS, `Content-Type: application/json`, no authentication,
@@ -57,12 +57,12 @@ GET https://<domain>/.well-known/business-agent.json
 Well-known documents only help an agent that already knows the domain.
 Discovery of *which* business can do X is federated:
 
-- **ARD / AI Catalog registration:** BAP businesses (or their platforms)
+- **ARD / AI Catalog registration:** Merchant Agent Protocol businesses (or their platforms)
   register catalog entries pointing at the well-known document, with
-  capability/profile tags. BAP defines the entry fields (domain, profiles,
+  capability/profile tags. Merchant Agent Protocol defines the entry fields (domain, profiles,
   conformance level + badge reference §6, service area, languages) so any
-  catalog can index them; BAP does not require a single central catalog.
-- **Verified registry (§5):** the BAP registry is one such catalog with
+  catalog can index them; Merchant Agent Protocol does not require a single central catalog.
+- **Verified registry (§5):** the Merchant Agent Protocol registry is one such catalog with
   teeth — listings only for businesses currently passing conformance
   re-verification. Other catalogs MAY list unverified entries but MUST
   distinguish verified status and its expiry.
@@ -77,16 +77,16 @@ Discovery of *which* business can do X is federated:
 
 ## 3. Adapter discoverability: meeting agents where they are
 
-Most agents will first meet BAP through protocols they already speak.
+Most agents will first meet Merchant Agent Protocol through protocols they already speak.
 Adapters are first-class, specified, and conformance-tested — not
 afterthoughts:
 
 | Surface | Adapter | Rule |
 |---------|---------|------|
-| **PAP / Poppy** | BAP capabilities exposed inside a PAP session; PAP operations approval maps to BAP approval only if it binds the commitment hash | Session ≠ consent: a PAP session MUST NOT be treated as approval of any commitment |
-| **MCP** | Each BAP capability exposed as an MCP tool with the capability's JSON Schema; quote/execute/receipt as structured tool results | Tool call success ≠ transaction success; receipt semantics preserved end-to-end |
-| **UCP / ACP** | Retail checkout stays UCP/ACP; BAP references the checkout receipt for lifecycle (modify/return/dispute) where the merchant supports both | No double-charge paths: one system of record per transaction, declared in receipt |
-| **OpenAPI** | OpenAPI 3.1 wire API generated from the capability manifest (`openapi.json`, advertised as discovery `endpoints.openapi`): core lifecycle + capability operations, schema refs, error taxonomy, approval semantics in `x-bap` | Generated, never hand-maintained in parallel; advertising the endpoint commits the business to serving the document (no dead URLs); a capability operation returns a quote, never a silent execution |
+| **PAP / Poppy** | Merchant Agent Protocol capabilities exposed inside a PAP session; PAP operations approval maps to Merchant Agent Protocol approval only if it binds the commitment hash | Session ≠ consent: a PAP session MUST NOT be treated as approval of any commitment |
+| **MCP** | Each Merchant Agent Protocol capability exposed as an MCP tool with the capability's JSON Schema; quote/execute/receipt as structured tool results | Tool call success ≠ transaction success; receipt semantics preserved end-to-end |
+| **UCP / ACP** | Retail checkout stays UCP/ACP; Merchant Agent Protocol references the checkout receipt for lifecycle (modify/return/dispute) where the merchant supports both | No double-charge paths: one system of record per transaction, declared in receipt |
+| **OpenAPI** | OpenAPI 3.1 wire API generated from the capability manifest (`openapi.json`, advertised as discovery `endpoints.openapi`): core lifecycle + capability operations, schema refs, error taxonomy, approval semantics in `x-merchant-agent-protocol` | Generated, never hand-maintained in parallel; advertising the endpoint commits the business to serving the document (no dead URLs); a capability operation returns a quote, never a silent execution |
 | **WebMCP / in-page** | Page-declared tools MAY bootstrap discovery (point at well-known doc) | In-page declaration is a hint, never trust anchor; verify via well-known |
 | **AP2 mandates** | Payment authorization reuses AP2 mandate format bound to commitment hash + share | Reuse, don't reinvent, payment consent |
 
@@ -102,11 +102,11 @@ Protocols win when implementing is easier than not implementing:
 
 - **Docs as data:** every spec page published as Markdown + HTML, with
   `llms.txt` (compact protocol map for agents) and per-page raw-Markdown
-  URLs, so coding agents can read and implement BAP directly. Schemas are
+  URLs, so coding agents can read and implement Merchant Agent Protocol directly. Schemas are
   versioned, `$id`-addressable, and served from a stable URL.
 - **Implementation skill:** a maintained agent-executable kit (survey →
   design → implement → validate → report, in the style of PAP's company
-  kit) so a business can point its coding agent at BAP and get a
+  kit) so a business can point its coding agent at Merchant Agent Protocol and get a
   conforming endpoint. The kit is tested against the reference
   implementation in CI; a kit that produces non-conforming code is a bug
   in the kit.
@@ -114,7 +114,7 @@ Protocols win when implementing is easier than not implementing:
   generated types from schemas, published to npm/PyPI with semver matching
   protocol version. Zero-dependency reference implementation remains the
   ground truth SDKs are tested against.
-- **Quickstarts per wedge:** "Add BAP to your reservation system in an
+- **Quickstarts per wedge:** "Add Merchant Agent Protocol to your reservation system in an
   afternoon" — copy-paste, runnable, ending in a validator pass. Time-to-
   first-quote is a tracked metric; if it regresses, that's a release
   blocker for docs.
@@ -156,7 +156,7 @@ still T0, and reputation MUST NOT be presented as attestation.
   automatically, and the tier is recomputed from remaining evidence.
 - PAs set policy by tier × action risk (e.g. T0 fine for a restaurant
   reservation, T3 required before a PA will route a healthcare booking).
-  BAP standardizes the claims and their verification, not each PA's risk
+  Merchant Agent Protocol standardizes the claims and their verification, not each PA's risk
   appetite.
 - Agent-side symmetry: businesses verify PA platform identity and may set
   conduct policies (CORE §11); reputation signals flow both directions,
@@ -212,12 +212,12 @@ pass is not a conformance claim and MUST NOT be marketed as one.
 Profile conformance (e.g. `restaurant-reservations`) layers on top: core
 level + profile schema/policy checks. A claim is always "L3 +
 restaurant-reservations profile v0.1, validator x.y.z, verified <date>" —
-never a bare "BAP certified."
+never a bare "Merchant Agent Protocol certified."
 
 ## 7. The validator
 
 - **Public, open-source, runnable by anyone** against any endpoint:
-  `bap-validate https://business.example --level L3 --profile …` →
+  `merchant-agent-protocol-validate https://business.example --level L3 --profile …` →
   machine-readable report (JSON) + human summary, per-check pass/fail with
   evidence (requests/responses, redacted) and spec references.
 - **Behavioural, not just schema:** the validator transacts (in a
@@ -243,6 +243,34 @@ never a bare "BAP certified."
     → not applied.
   - *Data minimization:* business requests undeclared fields → flagged;
     PA harness releases only declared fields and flow still completes.
+- **Probes are mutating, quotes included (R4 decision, 2026-12-22):** a
+  quote may hold capacity/inventory until expiry, so validator quote
+  probes (including the error-taxonomy quote) are gated exactly like
+  approve/execute/cancel/dispute: they run only against loopback
+  endpoints, endpoints whose *signed* discovery declares
+  `environment:"test"` over HTTPS, or an exact host the operator named
+  as an override. Against production/undeclared endpoints only
+  read-only discovery/capabilities checks run, refused checks are
+  reported skipped, and the achieved level is capped below L2 (a
+  production listing earns at most L1). The alternative — spec'ing
+  quotes as no-hold-before-approval — was rejected: holds at quote time
+  are existing, declared commitment semantics (TRUST-AND-IDENTITY
+  §6.4), and a validator must not assume a business does not hold.
+  Reports/badges record `quote_probes` alongside `mutating_probes`.
+- **SSRF guard for submitter-chosen domains (R2):** a registry or
+  validator fetching a domain someone else submitted MUST resolve DNS
+  itself, refuse the fetch if *any* A/AAAA answer is non-public
+  (private/loopback/link-local/CGNAT/documentation/transition-embedded
+  — a mixed answer is a rebinding attempt), and pin the connection to
+  the validated addresses with TLS SNI/certificate verification
+  against the submitted hostname, re-validating on every request.
+  HTTPS on port 443 only, no embedded credentials, redirects never
+  followed, byte/time caps. A resolve-then-fetch check without pinning
+  is false assurance (TOCTOU) and does not satisfy this. Relaxations
+  (loopback development, operator-named staging/LAN targets) must be
+  explicit operator opt-ins, loudly logged and recorded in the report
+  (`ssrf_guard` mode); a registry must never apply them to
+  submitter-chosen domains.
 - **Deterministic + versioned:** validator version pinned in every report
   and badge; test suite changes are spec changes (proposal process),
   never silent bar-moving. Businesses can run the exact validator the

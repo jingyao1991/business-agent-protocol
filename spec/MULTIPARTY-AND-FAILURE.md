@@ -1,4 +1,4 @@
-# Business Agent Protocol — Multi-Party Actions and Failure Semantics (Draft 0.1)
+# Merchant Agent Protocol — Multi-Party Actions and Failure Semantics (Draft 0.1)
 
 Status: Draft for discussion. 2026-12-19.
 Normative companion to [CORE.md](CORE.md) §7 (Action lifecycle), §9
@@ -59,7 +59,7 @@ Threshold missed by deadline ──► Expire/abort per §4, all holds released
   name for social actions like dinners; nothing for e.g. split purchases).
 - Invitation delivery is out-of-band by design (the organizer's PA sends it
   through whatever channel connects the humans; the business MAY also send
-  if it holds a consented channel). BAP standardizes the invitation
+  if it holds a consented channel). Merchant Agent Protocol standardizes the invitation
   *payload*, not the social graph.
 
 ## 3. Approvals and split payment
@@ -165,7 +165,7 @@ indistinguishable way:
    charged twice and double-booked.)
 2. Resolution, in order: (a) retry execute with the **same idempotency
    key** — safe by §6, returns original result if it executed; (b) query
-   `GET /bap/actions/{quote_id}` / receipt status (EVENTS-AND-LIFECYCLE
+   `GET /merchant-agent-protocol/actions/{quote_id}` / receipt status (EVENTS-AND-LIFECYCLE
    §9) which MUST report one of `not_executed`, `executing`, `executed`
    (+ receipt), `failed` (+ error), `compensated` (§8); (c) await
    `receipt.issued` event if subscribed.
@@ -211,7 +211,7 @@ under `partial_fulfil`) can partially succeed. Rules:
   bound is `business_fault` in the error taxonomy and dispute evidence
   (quote + approval + partial receipt + missing compensation) is
   sufficient on its face (CORE §10).
-- Rollback of the *user-visible* commitment vs. internal steps: BAP does
+- Rollback of the *user-visible* commitment vs. internal steps: Merchant Agent Protocol does
   not standardize business-internal transactions/sagas. It standardizes
   the observable contract: final state is one of executed-as-quoted,
   partially-executed-as-declared, or compensated-to-zero — never
@@ -276,5 +276,5 @@ valid), `payment_declined`, `payment_unknown`, `execution_unknown`
   compensation per leg. Revisit with design partners.
 - Participant identity portability across PAs (invitee uses a different
   agent platform): invitation payload is platform-neutral; discovery of
-  invitee's PA is a social-layer problem BAP does not solve.
+  invitee's PA is a social-layer problem Merchant Agent Protocol does not solve.
 - Legal treatment of delegated approval across jurisdictions.

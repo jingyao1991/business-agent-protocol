@@ -1,5 +1,5 @@
 {
-  "registry": "bap-error-registry",
+  "registry": "merchant-agent-protocol-error-registry",
   "registry_version": 1,
   "version": "0.1",
   "protocol_version": "0.1",
@@ -18,11 +18,11 @@
     "agent_fault",
     "dispute"
   ],
-  "retryable_rule": "retryable is the registered default (true only for transient and capacity categories, plus bap.policy.rate_limited, as observed), or 'variable' where it depends on the rail/response (bap.payment.rail_declined, bap.transient.unknown). retryable_default mirrors the boolean default for emitters. The wire retryable field and Retry-After/retry_after_seconds always win over this default.",
-  "http_status_rule": "http_status is the observed status: a number when exactly one status was observed in repo code/spec, an array when several were observed, and null when none was observed or the status is inherently variable (bap.transient.unknown). http_status_default is the normative default new emitters SHOULD use; http_status_observed lists every observed status (empty = default assigned by this registry, not observed).",
+  "retryable_rule": "retryable is the registered default (true only for transient and capacity categories, plus merchant-agent-protocol.policy.rate_limited, as observed), or 'variable' where it depends on the rail/response (merchant-agent-protocol.payment.rail_declined, merchant-agent-protocol.transient.unknown). retryable_default mirrors the boolean default for emitters. The wire retryable field and Retry-After/retry_after_seconds always win over this default.",
+  "http_status_rule": "http_status is the observed status: a number when exactly one status was observed in repo code/spec, an array when several were observed, and null when none was observed or the status is inherently variable (merchant-agent-protocol.transient.unknown). http_status_default is the normative default new emitters SHOULD use; http_status_observed lists every observed status (empty = default assigned by this registry, not observed).",
   "codes": [
     {
-      "code": "bap.business_fault.brand_suspended",
+      "code": "merchant-agent-protocol.business_fault.brand_suspended",
       "category": "business_fault",
       "name": "brand_suspended",
       "http_status": 410,
@@ -42,7 +42,7 @@
       ]
     },
     {
-      "code": "bap.business_fault.internal_error",
+      "code": "merchant-agent-protocol.business_fault.internal_error",
       "category": "business_fault",
       "name": "internal_error",
       "http_status": 500,
@@ -62,10 +62,10 @@
         "gateway/server.mjs",
         "reference/typescript/src/server.ts"
       ],
-      "notes": "Observed retryable=false via the category rule in fail(); semantically ambiguous vs bap.transient.internal_error \u2014 see ERROR-REGISTRY.md ambiguities."
+      "notes": "Observed retryable=false via the category rule in fail(); semantically ambiguous vs merchant-agent-protocol.transient.internal_error \u2014 see ERROR-REGISTRY.md ambiguities."
     },
     {
-      "code": "bap.business_fault.persistence_failed",
+      "code": "merchant-agent-protocol.business_fault.persistence_failed",
       "category": "business_fault",
       "name": "persistence_failed",
       "http_status": 500,
@@ -84,7 +84,7 @@
       ]
     },
     {
-      "code": "bap.capacity.appointment_slot_taken",
+      "code": "merchant-agent-protocol.capacity.appointment_slot_taken",
       "category": "capacity",
       "name": "appointment_slot_taken",
       "http_status": null,
@@ -99,10 +99,10 @@
       "sources": [
         "spec/PROFILES-AND-EXTENSIONS.md"
       ],
-      "notes": "Example-only: illustrates profile-prefixed naming in PROFILES-AND-EXTENSIONS \u00a74; no emitter found. Appointments server emits bap.capacity.slot_unavailable."
+      "notes": "Example-only: illustrates profile-prefixed naming in PROFILES-AND-EXTENSIONS \u00a74; no emitter found. Appointments server emits merchant-agent-protocol.capacity.slot_unavailable."
     },
     {
-      "code": "bap.capacity.domain_challenge_attempts_exhausted",
+      "code": "merchant-agent-protocol.capacity.domain_challenge_attempts_exhausted",
       "category": "capacity",
       "name": "domain_challenge_attempts_exhausted",
       "http_status": 429,
@@ -122,7 +122,7 @@
       ]
     },
     {
-      "code": "bap.capacity.insufficient_inventory",
+      "code": "merchant-agent-protocol.capacity.insufficient_inventory",
       "category": "capacity",
       "name": "insufficient_inventory",
       "http_status": 409,
@@ -144,10 +144,10 @@
         "examples/manifest/maren-and-oak.manifest.json",
         "gateway/server.mjs"
       ],
-      "notes": "Near-alias of bap.capacity.insufficient_stock."
+      "notes": "Near-alias of merchant-agent-protocol.capacity.insufficient_stock."
     },
     {
-      "code": "bap.capacity.insufficient_stock",
+      "code": "merchant-agent-protocol.capacity.insufficient_stock",
       "category": "capacity",
       "name": "insufficient_stock",
       "http_status": 409,
@@ -164,10 +164,10 @@
       "sources": [
         "examples/core-independent/server.mjs"
       ],
-      "notes": "Near-alias of bap.capacity.insufficient_inventory (core-independent vs seller)."
+      "notes": "Near-alias of merchant-agent-protocol.capacity.insufficient_inventory (core-independent vs seller)."
     },
     {
-      "code": "bap.capacity.no_availability",
+      "code": "merchant-agent-protocol.capacity.no_availability",
       "category": "capacity",
       "name": "no_availability",
       "http_status": null,
@@ -186,7 +186,7 @@
       "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.capacity.no_capacity",
+      "code": "merchant-agent-protocol.capacity.no_capacity",
       "category": "capacity",
       "name": "no_capacity",
       "http_status": null,
@@ -204,7 +204,7 @@
       "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.capacity.no_tables",
+      "code": "merchant-agent-protocol.capacity.no_tables",
       "category": "capacity",
       "name": "no_tables",
       "http_status": 409,
@@ -224,7 +224,7 @@
       ]
     },
     {
-      "code": "bap.capacity.slot_unavailable",
+      "code": "merchant-agent-protocol.capacity.slot_unavailable",
       "category": "capacity",
       "name": "slot_unavailable",
       "http_status": 409,
@@ -249,7 +249,7 @@
       ]
     },
     {
-      "code": "bap.capacity.state_capacity_exceeded",
+      "code": "merchant-agent-protocol.capacity.state_capacity_exceeded",
       "category": "capacity",
       "name": "state_capacity_exceeded",
       "http_status": 429,
@@ -274,7 +274,7 @@
       ]
     },
     {
-      "code": "bap.consent.admin_unauthorized",
+      "code": "merchant-agent-protocol.consent.admin_unauthorized",
       "category": "consent",
       "name": "admin_unauthorized",
       "http_status": 401,
@@ -293,7 +293,7 @@
       ]
     },
     {
-      "code": "bap.consent.approval_already_recorded",
+      "code": "merchant-agent-protocol.consent.approval_already_recorded",
       "category": "consent",
       "name": "approval_already_recorded",
       "http_status": 409,
@@ -319,7 +319,7 @@
       ]
     },
     {
-      "code": "bap.consent.approval_already_used",
+      "code": "merchant-agent-protocol.consent.approval_already_used",
       "category": "consent",
       "name": "approval_already_used",
       "http_status": 409,
@@ -339,10 +339,10 @@
         "gateway/server.mjs",
         "reference/typescript/src/server.ts"
       ],
-      "notes": "Near-alias cluster: see bap.consent.approval_replay."
+      "notes": "Near-alias cluster: see merchant-agent-protocol.consent.approval_replay."
     },
     {
-      "code": "bap.consent.approval_expired",
+      "code": "merchant-agent-protocol.consent.approval_expired",
       "category": "consent",
       "name": "approval_expired",
       "http_status": [
@@ -371,7 +371,7 @@
       ]
     },
     {
-      "code": "bap.consent.approval_invalidated",
+      "code": "merchant-agent-protocol.consent.approval_invalidated",
       "category": "consent",
       "name": "approval_invalidated",
       "http_status": 403,
@@ -395,7 +395,7 @@
       ]
     },
     {
-      "code": "bap.consent.approval_mismatch",
+      "code": "merchant-agent-protocol.consent.approval_mismatch",
       "category": "consent",
       "name": "approval_mismatch",
       "http_status": 403,
@@ -417,7 +417,7 @@
       ]
     },
     {
-      "code": "bap.consent.approval_outlives_quote",
+      "code": "merchant-agent-protocol.consent.approval_outlives_quote",
       "category": "consent",
       "name": "approval_outlives_quote",
       "http_status": 400,
@@ -439,7 +439,7 @@
       ]
     },
     {
-      "code": "bap.consent.approval_replay",
+      "code": "merchant-agent-protocol.consent.approval_replay",
       "category": "consent",
       "name": "approval_replay",
       "http_status": [
@@ -467,10 +467,10 @@
         "reference/typescript/src/server.ts",
         "spec/CORE-PROFILE.md"
       ],
-      "notes": "Near-alias cluster with bap.consent.approval_already_used / approval_already_recorded / nonce_replay."
+      "notes": "Near-alias cluster with merchant-agent-protocol.consent.approval_already_used / approval_already_recorded / nonce_replay."
     },
     {
-      "code": "bap.consent.authenticated_read_invalid",
+      "code": "merchant-agent-protocol.consent.authenticated_read_invalid",
       "category": "consent",
       "name": "authenticated_read_invalid",
       "http_status": 403,
@@ -493,7 +493,7 @@
       ]
     },
     {
-      "code": "bap.consent.authenticated_read_required",
+      "code": "merchant-agent-protocol.consent.authenticated_read_required",
       "category": "consent",
       "name": "authenticated_read_required",
       "http_status": 401,
@@ -504,7 +504,7 @@
       "http_status_variable": false,
       "retryable": false,
       "retryable_default": false,
-      "meaning": "This business requires authenticated receipt/status reads: sign the read request with the approval agent key (BAP-Read-* headers).",
+      "meaning": "This business requires authenticated receipt/status reads: sign the read request with the approval agent key (Merchant-Agent-Protocol-Read-* headers).",
       "introduced": "0.1",
       "status": "active",
       "sources": [
@@ -517,7 +517,7 @@
       ]
     },
     {
-      "code": "bap.consent.business_mismatch",
+      "code": "merchant-agent-protocol.consent.business_mismatch",
       "category": "consent",
       "name": "business_mismatch",
       "http_status": 403,
@@ -540,7 +540,7 @@
       ]
     },
     {
-      "code": "bap.consent.cap_mismatch",
+      "code": "merchant-agent-protocol.consent.cap_mismatch",
       "category": "consent",
       "name": "cap_mismatch",
       "http_status": 403,
@@ -564,10 +564,10 @@
         "reference/typescript/src/server.ts",
         "spec/CORE-PROFILE.md"
       ],
-      "notes": "Same name also under payment (bap.payment.cap_mismatch); consent = approval/quote cap, payment = authorization cap."
+      "notes": "Same name also under payment (merchant-agent-protocol.payment.cap_mismatch); consent = approval/quote cap, payment = authorization cap."
     },
     {
-      "code": "bap.consent.commitment_hash_mismatch",
+      "code": "merchant-agent-protocol.consent.commitment_hash_mismatch",
       "category": "consent",
       "name": "commitment_hash_mismatch",
       "http_status": 403,
@@ -602,7 +602,7 @@
       ]
     },
     {
-      "code": "bap.consent.delegated_approval_not_supported",
+      "code": "merchant-agent-protocol.consent.delegated_approval_not_supported",
       "category": "consent",
       "name": "delegated_approval_not_supported",
       "http_status": 403,
@@ -625,7 +625,7 @@
       ]
     },
     {
-      "code": "bap.consent.domain_challenge_domain_mismatch",
+      "code": "merchant-agent-protocol.consent.domain_challenge_domain_mismatch",
       "category": "consent",
       "name": "domain_challenge_domain_mismatch",
       "http_status": 403,
@@ -645,7 +645,7 @@
       ]
     },
     {
-      "code": "bap.consent.domain_control_not_proven",
+      "code": "merchant-agent-protocol.consent.domain_control_not_proven",
       "category": "consent",
       "name": "domain_control_not_proven",
       "http_status": 403,
@@ -663,10 +663,10 @@
         "gateway/domain-control.test.mjs",
         "gateway/server.mjs"
       ],
-      "notes": "Same name also under validation (bap.validation.domain_control_not_proven, gateway, 422 vs 403)."
+      "notes": "Same name also under validation (merchant-agent-protocol.validation.domain_control_not_proven, gateway, 422 vs 403)."
     },
     {
-      "code": "bap.consent.domain_control_required",
+      "code": "merchant-agent-protocol.consent.domain_control_required",
       "category": "consent",
       "name": "domain_control_required",
       "http_status": 403,
@@ -686,7 +686,7 @@
       ]
     },
     {
-      "code": "bap.consent.domain_control_unverified",
+      "code": "merchant-agent-protocol.consent.domain_control_unverified",
       "category": "consent",
       "name": "domain_control_unverified",
       "http_status": 403,
@@ -706,7 +706,7 @@
       ]
     },
     {
-      "code": "bap.consent.event_replay_scope_required",
+      "code": "merchant-agent-protocol.consent.event_replay_scope_required",
       "category": "consent",
       "name": "event_replay_scope_required",
       "http_status": 403,
@@ -728,7 +728,7 @@
       ]
     },
     {
-      "code": "bap.consent.event_replay_unauthorized",
+      "code": "merchant-agent-protocol.consent.event_replay_unauthorized",
       "category": "consent",
       "name": "event_replay_unauthorized",
       "http_status": 401,
@@ -750,7 +750,7 @@
       ]
     },
     {
-      "code": "bap.consent.grant_agent_key_mismatch",
+      "code": "merchant-agent-protocol.consent.grant_agent_key_mismatch",
       "category": "consent",
       "name": "grant_agent_key_mismatch",
       "http_status": 403,
@@ -771,7 +771,7 @@
       ]
     },
     {
-      "code": "bap.consent.grant_consent_invalid",
+      "code": "merchant-agent-protocol.consent.grant_consent_invalid",
       "category": "consent",
       "name": "grant_consent_invalid",
       "http_status": 403,
@@ -795,7 +795,7 @@
       ]
     },
     {
-      "code": "bap.consent.grant_expired",
+      "code": "merchant-agent-protocol.consent.grant_expired",
       "category": "consent",
       "name": "grant_expired",
       "http_status": 410,
@@ -818,7 +818,7 @@
       ]
     },
     {
-      "code": "bap.consent.grant_grantor_mismatch",
+      "code": "merchant-agent-protocol.consent.grant_grantor_mismatch",
       "category": "consent",
       "name": "grant_grantor_mismatch",
       "http_status": 403,
@@ -839,7 +839,7 @@
       ]
     },
     {
-      "code": "bap.consent.grant_mismatch",
+      "code": "merchant-agent-protocol.consent.grant_mismatch",
       "category": "consent",
       "name": "grant_mismatch",
       "http_status": 403,
@@ -860,7 +860,7 @@
       ]
     },
     {
-      "code": "bap.consent.grant_not_found",
+      "code": "merchant-agent-protocol.consent.grant_not_found",
       "category": "consent",
       "name": "grant_not_found",
       "http_status": 404,
@@ -880,10 +880,10 @@
         "reference/typescript/src/server.ts",
         "spec/GRANTS-AND-REVOCATION.md"
       ],
-      "notes": "Near-alias of bap.validation.unknown_grant."
+      "notes": "Near-alias of merchant-agent-protocol.validation.unknown_grant."
     },
     {
-      "code": "bap.consent.grant_replay",
+      "code": "merchant-agent-protocol.consent.grant_replay",
       "category": "consent",
       "name": "grant_replay",
       "http_status": 409,
@@ -905,7 +905,7 @@
       ]
     },
     {
-      "code": "bap.consent.grant_revoked",
+      "code": "merchant-agent-protocol.consent.grant_revoked",
       "category": "consent",
       "name": "grant_revoked",
       "http_status": 403,
@@ -928,7 +928,7 @@
       ]
     },
     {
-      "code": "bap.consent.grant_spending_cap_exceeded",
+      "code": "merchant-agent-protocol.consent.grant_spending_cap_exceeded",
       "category": "consent",
       "name": "grant_spending_cap_exceeded",
       "http_status": 403,
@@ -951,7 +951,7 @@
       ]
     },
     {
-      "code": "bap.consent.invalid_approval",
+      "code": "merchant-agent-protocol.consent.invalid_approval",
       "category": "consent",
       "name": "invalid_approval",
       "http_status": 400,
@@ -972,10 +972,10 @@
         "reference/typescript/src/server.ts",
         "spec/CORE-PROFILE.md"
       ],
-      "notes": "Same name also registered under validation (bap.validation.invalid_approval) \u2014 ambiguous."
+      "notes": "Same name also registered under validation (merchant-agent-protocol.validation.invalid_approval) \u2014 ambiguous."
     },
     {
-      "code": "bap.consent.invalid_approval_signature",
+      "code": "merchant-agent-protocol.consent.invalid_approval_signature",
       "category": "consent",
       "name": "invalid_approval_signature",
       "http_status": 403,
@@ -997,7 +997,7 @@
       ]
     },
     {
-      "code": "bap.consent.invalid_approval_time",
+      "code": "merchant-agent-protocol.consent.invalid_approval_time",
       "category": "consent",
       "name": "invalid_approval_time",
       "http_status": 400,
@@ -1019,7 +1019,7 @@
       ]
     },
     {
-      "code": "bap.consent.invalid_approver",
+      "code": "merchant-agent-protocol.consent.invalid_approver",
       "category": "consent",
       "name": "invalid_approver",
       "http_status": 403,
@@ -1036,10 +1036,10 @@
       "sources": [
         "examples/core-independent/server.mjs"
       ],
-      "notes": "Same name also under validation (bap.validation.invalid_approver)."
+      "notes": "Same name also under validation (merchant-agent-protocol.validation.invalid_approver)."
     },
     {
-      "code": "bap.consent.invalid_grant_signature",
+      "code": "merchant-agent-protocol.consent.invalid_grant_signature",
       "category": "consent",
       "name": "invalid_grant_signature",
       "http_status": [
@@ -1064,7 +1064,7 @@
       ]
     },
     {
-      "code": "bap.consent.invalid_signature",
+      "code": "merchant-agent-protocol.consent.invalid_signature",
       "category": "consent",
       "name": "invalid_signature",
       "http_status": 403,
@@ -1088,7 +1088,7 @@
       ]
     },
     {
-      "code": "bap.consent.invalid_subscription_signature",
+      "code": "merchant-agent-protocol.consent.invalid_subscription_signature",
       "category": "consent",
       "name": "invalid_subscription_signature",
       "http_status": [
@@ -1114,7 +1114,7 @@
       ]
     },
     {
-      "code": "bap.consent.mandate_invalid",
+      "code": "merchant-agent-protocol.consent.mandate_invalid",
       "category": "consent",
       "name": "mandate_invalid",
       "http_status": 403,
@@ -1138,7 +1138,7 @@
       ]
     },
     {
-      "code": "bap.consent.mandate_required",
+      "code": "merchant-agent-protocol.consent.mandate_required",
       "category": "consent",
       "name": "mandate_required",
       "http_status": 403,
@@ -1162,7 +1162,7 @@
       ]
     },
     {
-      "code": "bap.consent.mandate_scope_exceeded",
+      "code": "merchant-agent-protocol.consent.mandate_scope_exceeded",
       "category": "consent",
       "name": "mandate_scope_exceeded",
       "http_status": 403,
@@ -1184,7 +1184,7 @@
       ]
     },
     {
-      "code": "bap.consent.missing_agent_key",
+      "code": "merchant-agent-protocol.consent.missing_agent_key",
       "category": "consent",
       "name": "missing_agent_key",
       "http_status": 400,
@@ -1203,7 +1203,7 @@
       ]
     },
     {
-      "code": "bap.consent.nonce_replay",
+      "code": "merchant-agent-protocol.consent.nonce_replay",
       "category": "consent",
       "name": "nonce_replay",
       "http_status": 409,
@@ -1225,7 +1225,7 @@
       ]
     },
     {
-      "code": "bap.consent.quote_expired",
+      "code": "merchant-agent-protocol.consent.quote_expired",
       "category": "consent",
       "name": "quote_expired",
       "http_status": 410,
@@ -1252,7 +1252,7 @@
       ]
     },
     {
-      "code": "bap.consent.receipt_ownership_invalid",
+      "code": "merchant-agent-protocol.consent.receipt_ownership_invalid",
       "category": "consent",
       "name": "receipt_ownership_invalid",
       "http_status": 403,
@@ -1273,7 +1273,7 @@
       ]
     },
     {
-      "code": "bap.consent.receipt_ownership_required",
+      "code": "merchant-agent-protocol.consent.receipt_ownership_required",
       "category": "consent",
       "name": "receipt_ownership_required",
       "http_status": 403,
@@ -1296,7 +1296,7 @@
       ]
     },
     {
-      "code": "bap.consent.required_data_not_consented",
+      "code": "merchant-agent-protocol.consent.required_data_not_consented",
       "category": "consent",
       "name": "required_data_not_consented",
       "http_status": 403,
@@ -1321,7 +1321,7 @@
       ]
     },
     {
-      "code": "bap.consent.signer_authority_invalid",
+      "code": "merchant-agent-protocol.consent.signer_authority_invalid",
       "category": "consent",
       "name": "signer_authority_invalid",
       "http_status": 403,
@@ -1345,7 +1345,7 @@
       ]
     },
     {
-      "code": "bap.consent.signer_authority_required",
+      "code": "merchant-agent-protocol.consent.signer_authority_required",
       "category": "consent",
       "name": "signer_authority_required",
       "http_status": 403,
@@ -1369,7 +1369,7 @@
       ]
     },
     {
-      "code": "bap.consent.signer_authority_unverifiable",
+      "code": "merchant-agent-protocol.consent.signer_authority_unverifiable",
       "category": "consent",
       "name": "signer_authority_unverifiable",
       "http_status": 403,
@@ -1396,7 +1396,7 @@
       ]
     },
     {
-      "code": "bap.consent.silent_commitment_forbidden",
+      "code": "merchant-agent-protocol.consent.silent_commitment_forbidden",
       "category": "consent",
       "name": "silent_commitment_forbidden",
       "http_status": 403,
@@ -1418,7 +1418,7 @@
       ]
     },
     {
-      "code": "bap.consent.strong_approval_required",
+      "code": "merchant-agent-protocol.consent.strong_approval_required",
       "category": "consent",
       "name": "strong_approval_required",
       "http_status": 403,
@@ -1442,7 +1442,7 @@
       ]
     },
     {
-      "code": "bap.consent.subscription_replay",
+      "code": "merchant-agent-protocol.consent.subscription_replay",
       "category": "consent",
       "name": "subscription_replay",
       "http_status": 409,
@@ -1463,7 +1463,7 @@
       ]
     },
     {
-      "code": "bap.dispute.evidence_incomplete",
+      "code": "merchant-agent-protocol.dispute.evidence_incomplete",
       "category": "dispute",
       "name": "evidence_incomplete",
       "http_status": null,
@@ -1483,7 +1483,7 @@
       "notes": "Category dispute added to error schema loop 13 to conform this pre-existing wire code; http_status is assigned default, not observed."
     },
     {
-      "code": "bap.payment.authorization_expired",
+      "code": "merchant-agent-protocol.payment.authorization_expired",
       "category": "payment",
       "name": "authorization_expired",
       "http_status": [
@@ -1510,7 +1510,7 @@
       ]
     },
     {
-      "code": "bap.payment.authorization_reused",
+      "code": "merchant-agent-protocol.payment.authorization_reused",
       "category": "payment",
       "name": "authorization_reused",
       "http_status": [
@@ -1538,7 +1538,7 @@
       ]
     },
     {
-      "code": "bap.payment.binding_mismatch",
+      "code": "merchant-agent-protocol.payment.binding_mismatch",
       "category": "payment",
       "name": "binding_mismatch",
       "http_status": 403,
@@ -1561,7 +1561,7 @@
       ]
     },
     {
-      "code": "bap.payment.cap_exceeded",
+      "code": "merchant-agent-protocol.payment.cap_exceeded",
       "category": "payment",
       "name": "cap_exceeded",
       "http_status": null,
@@ -1579,7 +1579,7 @@
       ]
     },
     {
-      "code": "bap.payment.cap_mismatch",
+      "code": "merchant-agent-protocol.payment.cap_mismatch",
       "category": "payment",
       "name": "cap_mismatch",
       "http_status": [
@@ -1606,10 +1606,10 @@
         "reference/typescript/src/server.ts",
         "spec/CORE-PROFILE.md"
       ],
-      "notes": "Same name also under consent (bap.consent.cap_mismatch)."
+      "notes": "Same name also under consent (merchant-agent-protocol.consent.cap_mismatch)."
     },
     {
-      "code": "bap.payment.hold_expired",
+      "code": "merchant-agent-protocol.payment.hold_expired",
       "category": "payment",
       "name": "hold_expired",
       "http_status": null,
@@ -1627,7 +1627,7 @@
       "notes": "Defined only in category.code shorthand in the source spec table; no emitter found. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.payment.payment_authorization_invalid",
+      "code": "merchant-agent-protocol.payment.payment_authorization_invalid",
       "category": "payment",
       "name": "payment_authorization_invalid",
       "http_status": [
@@ -1658,7 +1658,7 @@
       ]
     },
     {
-      "code": "bap.payment.payment_authorization_required",
+      "code": "merchant-agent-protocol.payment.payment_authorization_required",
       "category": "payment",
       "name": "payment_authorization_required",
       "http_status": 402,
@@ -1677,7 +1677,7 @@
       ]
     },
     {
-      "code": "bap.payment.payment_authorization_voided",
+      "code": "merchant-agent-protocol.payment.payment_authorization_voided",
       "category": "payment",
       "name": "payment_authorization_voided",
       "http_status": 402,
@@ -1701,7 +1701,7 @@
       ]
     },
     {
-      "code": "bap.payment.rail_declined",
+      "code": "merchant-agent-protocol.payment.rail_declined",
       "category": "payment",
       "name": "rail_declined",
       "http_status": null,
@@ -1719,7 +1719,7 @@
       ]
     },
     {
-      "code": "bap.payment.refund_denied",
+      "code": "merchant-agent-protocol.payment.refund_denied",
       "category": "payment",
       "name": "refund_denied",
       "http_status": null,
@@ -1737,7 +1737,7 @@
       ]
     },
     {
-      "code": "bap.policy.already_cancelled",
+      "code": "merchant-agent-protocol.policy.already_cancelled",
       "category": "policy",
       "name": "already_cancelled",
       "http_status": null,
@@ -1756,7 +1756,7 @@
       "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.policy.booking_not_active",
+      "code": "merchant-agent-protocol.policy.booking_not_active",
       "category": "policy",
       "name": "booking_not_active",
       "http_status": 409,
@@ -1775,7 +1775,7 @@
       ]
     },
     {
-      "code": "bap.policy.cancellation_not_allowed",
+      "code": "merchant-agent-protocol.policy.cancellation_not_allowed",
       "category": "policy",
       "name": "cancellation_not_allowed",
       "http_status": null,
@@ -1794,7 +1794,7 @@
       "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.policy.cross_origin_forbidden",
+      "code": "merchant-agent-protocol.policy.cross_origin_forbidden",
       "category": "policy",
       "name": "cross_origin_forbidden",
       "http_status": 403,
@@ -1814,10 +1814,10 @@
         "examples/core-independent-python/test_server.py",
         "spec/CORE-PROFILE.md"
       ],
-      "notes": "Alias cluster: core-independent servers emit this; reference/seller/appointments/gateway emit bap.policy.cross_origin_request; core-independent also emits bap.policy.origin_rejected."
+      "notes": "Alias cluster: core-independent servers emit this; reference/seller/appointments/gateway emit merchant-agent-protocol.policy.cross_origin_request; core-independent also emits merchant-agent-protocol.policy.origin_rejected."
     },
     {
-      "code": "bap.policy.cross_origin_request",
+      "code": "merchant-agent-protocol.policy.cross_origin_request",
       "category": "policy",
       "name": "cross_origin_request",
       "http_status": 403,
@@ -1837,10 +1837,10 @@
         "gateway/server.mjs",
         "reference/typescript/src/server.ts"
       ],
-      "notes": "Alias cluster: see bap.policy.cross_origin_forbidden."
+      "notes": "Alias cluster: see merchant-agent-protocol.policy.cross_origin_forbidden."
     },
     {
-      "code": "bap.policy.data_overcollection",
+      "code": "merchant-agent-protocol.policy.data_overcollection",
       "category": "policy",
       "name": "data_overcollection",
       "http_status": 403,
@@ -1865,7 +1865,7 @@
       ]
     },
     {
-      "code": "bap.policy.grant_scope_exceeded",
+      "code": "merchant-agent-protocol.policy.grant_scope_exceeded",
       "category": "policy",
       "name": "grant_scope_exceeded",
       "http_status": 403,
@@ -1888,7 +1888,7 @@
       ]
     },
     {
-      "code": "bap.policy.handoff_unavailable",
+      "code": "merchant-agent-protocol.policy.handoff_unavailable",
       "category": "policy",
       "name": "handoff_unavailable",
       "http_status": null,
@@ -1906,7 +1906,7 @@
       "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.policy.identity_overreach",
+      "code": "merchant-agent-protocol.policy.identity_overreach",
       "category": "policy",
       "name": "identity_overreach",
       "http_status": null,
@@ -1924,7 +1924,7 @@
       "notes": "Defined only in category.code shorthand in the source spec table; no emitter found. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.policy.invalid_management_token",
+      "code": "merchant-agent-protocol.policy.invalid_management_token",
       "category": "policy",
       "name": "invalid_management_token",
       "http_status": 403,
@@ -1946,7 +1946,7 @@
       ]
     },
     {
-      "code": "bap.policy.origin_rejected",
+      "code": "merchant-agent-protocol.policy.origin_rejected",
       "category": "policy",
       "name": "origin_rejected",
       "http_status": 403,
@@ -1963,10 +1963,10 @@
       "sources": [
         "examples/core-independent/server.mjs"
       ],
-      "notes": "Alias cluster: see bap.policy.cross_origin_forbidden."
+      "notes": "Alias cluster: see merchant-agent-protocol.policy.cross_origin_forbidden."
     },
     {
-      "code": "bap.policy.proof_of_intent_required",
+      "code": "merchant-agent-protocol.policy.proof_of_intent_required",
       "category": "policy",
       "name": "proof_of_intent_required",
       "http_status": null,
@@ -1984,7 +1984,7 @@
       "notes": "Defined only in category.code shorthand in the source spec table; no emitter found. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.policy.quote_refused",
+      "code": "merchant-agent-protocol.policy.quote_refused",
       "category": "policy",
       "name": "quote_refused",
       "http_status": null,
@@ -2002,7 +2002,7 @@
       "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.policy.rate_limited",
+      "code": "merchant-agent-protocol.policy.rate_limited",
       "category": "policy",
       "name": "rate_limited",
       "http_status": 429,
@@ -2031,7 +2031,7 @@
       ]
     },
     {
-      "code": "bap.policy.receipt_not_owned",
+      "code": "merchant-agent-protocol.policy.receipt_not_owned",
       "category": "policy",
       "name": "receipt_not_owned",
       "http_status": 403,
@@ -2053,7 +2053,7 @@
       ]
     },
     {
-      "code": "bap.policy.reschedule_not_allowed",
+      "code": "merchant-agent-protocol.policy.reschedule_not_allowed",
       "category": "policy",
       "name": "reschedule_not_allowed",
       "http_status": null,
@@ -2072,7 +2072,7 @@
       "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.policy.subject_not_in_scope",
+      "code": "merchant-agent-protocol.policy.subject_not_in_scope",
       "category": "policy",
       "name": "subject_not_in_scope",
       "http_status": 403,
@@ -2094,7 +2094,7 @@
       ]
     },
     {
-      "code": "bap.policy.subscription_challenge_failed",
+      "code": "merchant-agent-protocol.policy.subscription_challenge_failed",
       "category": "policy",
       "name": "subscription_challenge_failed",
       "http_status": 422,
@@ -2118,7 +2118,7 @@
       ]
     },
     {
-      "code": "bap.policy.subscription_scope_exceeded",
+      "code": "merchant-agent-protocol.policy.subscription_scope_exceeded",
       "category": "policy",
       "name": "subscription_scope_exceeded",
       "http_status": 403,
@@ -2141,7 +2141,7 @@
       ]
     },
     {
-      "code": "bap.policy.terms_exceed_declared",
+      "code": "merchant-agent-protocol.policy.terms_exceed_declared",
       "category": "policy",
       "name": "terms_exceed_declared",
       "http_status": null,
@@ -2159,7 +2159,7 @@
       "notes": "Defined only in category.code shorthand in the source spec table; no emitter found. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.policy.unsupported_capability",
+      "code": "merchant-agent-protocol.policy.unsupported_capability",
       "category": "policy",
       "name": "unsupported_capability",
       "http_status": 501,
@@ -2178,7 +2178,7 @@
       ]
     },
     {
-      "code": "bap.transient.internal_error",
+      "code": "merchant-agent-protocol.transient.internal_error",
       "category": "transient",
       "name": "internal_error",
       "http_status": 503,
@@ -2198,7 +2198,7 @@
       ]
     },
     {
-      "code": "bap.transient.unknown",
+      "code": "merchant-agent-protocol.transient.unknown",
       "category": "transient",
       "name": "unknown",
       "http_status": null,
@@ -2216,7 +2216,7 @@
       "notes": "Client-side only (sdk/typescript/src/errors.ts fallback); http_status is the actual HTTP status, hence variable/null default."
     },
     {
-      "code": "bap.validation.body_too_large",
+      "code": "merchant-agent-protocol.validation.body_too_large",
       "category": "validation",
       "name": "body_too_large",
       "http_status": 413,
@@ -2236,10 +2236,10 @@
         "gateway/server.mjs",
         "reference/typescript/src/server.ts"
       ],
-      "notes": "Alias cluster: see bap.validation.request_too_large."
+      "notes": "Alias cluster: see merchant-agent-protocol.validation.request_too_large."
     },
     {
-      "code": "bap.validation.brand_already_onboarded",
+      "code": "merchant-agent-protocol.validation.brand_already_onboarded",
       "category": "validation",
       "name": "brand_already_onboarded",
       "http_status": 409,
@@ -2258,7 +2258,7 @@
       ]
     },
     {
-      "code": "bap.validation.cancellation_not_cancellable",
+      "code": "merchant-agent-protocol.validation.cancellation_not_cancellable",
       "category": "validation",
       "name": "cancellation_not_cancellable",
       "http_status": 409,
@@ -2277,7 +2277,7 @@
       ]
     },
     {
-      "code": "bap.validation.cursor_query_mismatch",
+      "code": "merchant-agent-protocol.validation.cursor_query_mismatch",
       "category": "validation",
       "name": "cursor_query_mismatch",
       "http_status": 400,
@@ -2299,7 +2299,7 @@
       ]
     },
     {
-      "code": "bap.validation.domain_already_verified",
+      "code": "merchant-agent-protocol.validation.domain_already_verified",
       "category": "validation",
       "name": "domain_already_verified",
       "http_status": 409,
@@ -2318,7 +2318,7 @@
       ]
     },
     {
-      "code": "bap.validation.domain_challenge_consumed",
+      "code": "merchant-agent-protocol.validation.domain_challenge_consumed",
       "category": "validation",
       "name": "domain_challenge_consumed",
       "http_status": 409,
@@ -2337,7 +2337,7 @@
       ]
     },
     {
-      "code": "bap.validation.domain_challenge_expired",
+      "code": "merchant-agent-protocol.validation.domain_challenge_expired",
       "category": "validation",
       "name": "domain_challenge_expired",
       "http_status": 410,
@@ -2356,7 +2356,7 @@
       ]
     },
     {
-      "code": "bap.validation.domain_control_not_proven",
+      "code": "merchant-agent-protocol.validation.domain_control_not_proven",
       "category": "validation",
       "name": "domain_control_not_proven",
       "http_status": 422,
@@ -2373,10 +2373,10 @@
       "sources": [
         "gateway/server.mjs"
       ],
-      "notes": "Same name also under consent (bap.consent.domain_control_not_proven)."
+      "notes": "Same name also under consent (merchant-agent-protocol.consent.domain_control_not_proven)."
     },
     {
-      "code": "bap.validation.duplicate_keys",
+      "code": "merchant-agent-protocol.validation.duplicate_keys",
       "category": "validation",
       "name": "duplicate_keys",
       "http_status": 400,
@@ -2406,15 +2406,15 @@
         "reference/typescript/src/protocol.ts",
         "reference/typescript/src/server.ts",
         "registry/server.mjs",
-        "sdk/python/src/business_agent_protocol/canonical.py",
-        "sdk/python/src/business_agent_protocol/client.py",
+        "sdk/python/src/merchant_agent_protocol/canonical.py",
+        "sdk/python/src/merchant_agent_protocol/client.py",
         "sdk/typescript/src/client.ts",
         "sdk/typescript/src/strict-json.ts"
       ],
-      "notes": "Registered for the duplicate-key rejection track (docs/KNOWN-ISSUES.md #9, docs/0.2-PROPOSAL.md). Foreign-protocol surfaces (MCP/A2A JSON-RPC -32700, Poppy invalid_request, registry duplicate_keys) keep their own error shape and name this code in the message; BAP surfaces emit it directly. schemas/error.schema.json needs no change: its code pattern already permits validation-category names."
+      "notes": "Registered for the duplicate-key rejection track (docs/KNOWN-ISSUES.md #9, docs/0.2-PROPOSAL.md). Foreign-protocol surfaces (MCP/A2A JSON-RPC -32700, Poppy invalid_request, registry duplicate_keys) keep their own error shape and name this code in the message; Merchant Agent Protocol surfaces emit it directly. schemas/error.schema.json needs no change: its code pattern already permits validation-category names."
     },
     {
-      "code": "bap.validation.idempotency_key_reuse",
+      "code": "merchant-agent-protocol.validation.idempotency_key_reuse",
       "category": "validation",
       "name": "idempotency_key_reuse",
       "http_status": 409,
@@ -2443,7 +2443,7 @@
       ]
     },
     {
-      "code": "bap.validation.intake_incomplete",
+      "code": "merchant-agent-protocol.validation.intake_incomplete",
       "category": "validation",
       "name": "intake_incomplete",
       "http_status": null,
@@ -2461,7 +2461,7 @@
       "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.validation.invalid_after_sequence",
+      "code": "merchant-agent-protocol.validation.invalid_after_sequence",
       "category": "validation",
       "name": "invalid_after_sequence",
       "http_status": 400,
@@ -2483,7 +2483,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_approval",
+      "code": "merchant-agent-protocol.validation.invalid_approval",
       "category": "validation",
       "name": "invalid_approval",
       "http_status": 400,
@@ -2501,10 +2501,10 @@
         "examples/core-independent-python/server.py",
         "examples/core-independent/server.mjs"
       ],
-      "notes": "Same name also registered under consent (bap.consent.invalid_approval); category distinguishes malformed-shape (validation) from consent-shape failures \u2014 ambiguous."
+      "notes": "Same name also registered under consent (merchant-agent-protocol.consent.invalid_approval); category distinguishes malformed-shape (validation) from consent-shape failures \u2014 ambiguous."
     },
     {
-      "code": "bap.validation.invalid_approval_id",
+      "code": "merchant-agent-protocol.validation.invalid_approval_id",
       "category": "validation",
       "name": "invalid_approval_id",
       "http_status": 400,
@@ -2526,7 +2526,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_approval_method",
+      "code": "merchant-agent-protocol.validation.invalid_approval_method",
       "category": "validation",
       "name": "invalid_approval_method",
       "http_status": 400,
@@ -2548,7 +2548,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_approver",
+      "code": "merchant-agent-protocol.validation.invalid_approver",
       "category": "validation",
       "name": "invalid_approver",
       "http_status": 400,
@@ -2568,10 +2568,10 @@
         "gateway/server.mjs",
         "reference/typescript/src/server.ts"
       ],
-      "notes": "Same name also under consent (bap.consent.invalid_approver, core-independent only)."
+      "notes": "Same name also under consent (merchant-agent-protocol.consent.invalid_approver, core-independent only)."
     },
     {
-      "code": "bap.validation.invalid_brand",
+      "code": "merchant-agent-protocol.validation.invalid_brand",
       "category": "validation",
       "name": "invalid_brand",
       "http_status": 400,
@@ -2590,7 +2590,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_capability_ids",
+      "code": "merchant-agent-protocol.validation.invalid_capability_ids",
       "category": "validation",
       "name": "invalid_capability_ids",
       "http_status": 400,
@@ -2611,7 +2611,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_challenge_method",
+      "code": "merchant-agent-protocol.validation.invalid_challenge_method",
       "category": "validation",
       "name": "invalid_challenge_method",
       "http_status": 400,
@@ -2630,7 +2630,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_content_type",
+      "code": "merchant-agent-protocol.validation.invalid_content_type",
       "category": "validation",
       "name": "invalid_content_type",
       "http_status": 400,
@@ -2647,10 +2647,10 @@
       "sources": [
         "examples/core-independent/server.mjs"
       ],
-      "notes": "Alias cluster: core-independent; others emit bap.validation.unsupported_content_type (415 vs 400)."
+      "notes": "Alias cluster: core-independent; others emit merchant-agent-protocol.validation.unsupported_content_type (415 vs 400)."
     },
     {
-      "code": "bap.validation.invalid_cursor",
+      "code": "merchant-agent-protocol.validation.invalid_cursor",
       "category": "validation",
       "name": "invalid_cursor",
       "http_status": 400,
@@ -2671,7 +2671,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_data_fields",
+      "code": "merchant-agent-protocol.validation.invalid_data_fields",
       "category": "validation",
       "name": "invalid_data_fields",
       "http_status": 400,
@@ -2692,7 +2692,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_description",
+      "code": "merchant-agent-protocol.validation.invalid_description",
       "category": "validation",
       "name": "invalid_description",
       "http_status": 400,
@@ -2711,7 +2711,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_domain",
+      "code": "merchant-agent-protocol.validation.invalid_domain",
       "category": "validation",
       "name": "invalid_domain",
       "http_status": 400,
@@ -2730,7 +2730,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_endpoint",
+      "code": "merchant-agent-protocol.validation.invalid_endpoint",
       "category": "validation",
       "name": "invalid_endpoint",
       "http_status": 400,
@@ -2754,7 +2754,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_event_types",
+      "code": "merchant-agent-protocol.validation.invalid_event_types",
       "category": "validation",
       "name": "invalid_event_types",
       "http_status": 400,
@@ -2775,7 +2775,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_expires_at",
+      "code": "merchant-agent-protocol.validation.invalid_expires_at",
       "category": "validation",
       "name": "invalid_expires_at",
       "http_status": 400,
@@ -2796,7 +2796,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_grant",
+      "code": "merchant-agent-protocol.validation.invalid_grant",
       "category": "validation",
       "name": "invalid_grant",
       "http_status": null,
@@ -2814,7 +2814,7 @@
       "notes": "Defined only in category.code shorthand in the source spec table; no emitter found. http_status is an assigned default, not observed."
     },
     {
-      "code": "bap.validation.invalid_grant_id",
+      "code": "merchant-agent-protocol.validation.invalid_grant_id",
       "category": "validation",
       "name": "invalid_grant_id",
       "http_status": 400,
@@ -2835,7 +2835,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_grantor",
+      "code": "merchant-agent-protocol.validation.invalid_grantor",
       "category": "validation",
       "name": "invalid_grantor",
       "http_status": 400,
@@ -2856,7 +2856,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_grantor_query",
+      "code": "merchant-agent-protocol.validation.invalid_grantor_query",
       "category": "validation",
       "name": "invalid_grantor_query",
       "http_status": 400,
@@ -2875,7 +2875,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_idempotency_key",
+      "code": "merchant-agent-protocol.validation.invalid_idempotency_key",
       "category": "validation",
       "name": "invalid_idempotency_key",
       "http_status": 400,
@@ -2897,7 +2897,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_intake",
+      "code": "merchant-agent-protocol.validation.invalid_intake",
       "category": "validation",
       "name": "invalid_intake",
       "http_status": 400,
@@ -2916,7 +2916,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_item",
+      "code": "merchant-agent-protocol.validation.invalid_item",
       "category": "validation",
       "name": "invalid_item",
       "http_status": 400,
@@ -2936,7 +2936,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_json",
+      "code": "merchant-agent-protocol.validation.invalid_json",
       "category": "validation",
       "name": "invalid_json",
       "http_status": 400,
@@ -2956,10 +2956,10 @@
         "gateway/server.mjs",
         "reference/typescript/src/server.ts"
       ],
-      "notes": "Alias cluster: see bap.validation.malformed_json."
+      "notes": "Alias cluster: see merchant-agent-protocol.validation.malformed_json."
     },
     {
-      "code": "bap.validation.invalid_limit",
+      "code": "merchant-agent-protocol.validation.invalid_limit",
       "category": "validation",
       "name": "invalid_limit",
       "http_status": 400,
@@ -2981,7 +2981,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_message",
+      "code": "merchant-agent-protocol.validation.invalid_message",
       "category": "validation",
       "name": "invalid_message",
       "http_status": 400,
@@ -3003,7 +3003,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_nonce",
+      "code": "merchant-agent-protocol.validation.invalid_nonce",
       "category": "validation",
       "name": "invalid_nonce",
       "http_status": 400,
@@ -3022,7 +3022,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_parameters",
+      "code": "merchant-agent-protocol.validation.invalid_parameters",
       "category": "validation",
       "name": "invalid_parameters",
       "http_status": 400,
@@ -3049,7 +3049,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_party_size",
+      "code": "merchant-agent-protocol.validation.invalid_party_size",
       "category": "validation",
       "name": "invalid_party_size",
       "http_status": 400,
@@ -3072,7 +3072,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_payment_plan",
+      "code": "merchant-agent-protocol.validation.invalid_payment_plan",
       "category": "validation",
       "name": "invalid_payment_plan",
       "http_status": 400,
@@ -3093,7 +3093,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_purpose",
+      "code": "merchant-agent-protocol.validation.invalid_purpose",
       "category": "validation",
       "name": "invalid_purpose",
       "http_status": 400,
@@ -3114,7 +3114,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_quantity",
+      "code": "merchant-agent-protocol.validation.invalid_quantity",
       "category": "validation",
       "name": "invalid_quantity",
       "http_status": 400,
@@ -3134,7 +3134,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_reason",
+      "code": "merchant-agent-protocol.validation.invalid_reason",
       "category": "validation",
       "name": "invalid_reason",
       "http_status": 400,
@@ -3155,7 +3155,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_reason_code",
+      "code": "merchant-agent-protocol.validation.invalid_reason_code",
       "category": "validation",
       "name": "invalid_reason_code",
       "http_status": 400,
@@ -3174,7 +3174,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_receipt_request",
+      "code": "merchant-agent-protocol.validation.invalid_receipt_request",
       "category": "validation",
       "name": "invalid_receipt_request",
       "http_status": 400,
@@ -3195,7 +3195,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_scope",
+      "code": "merchant-agent-protocol.validation.invalid_scope",
       "category": "validation",
       "name": "invalid_scope",
       "http_status": 400,
@@ -3217,7 +3217,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_scopes",
+      "code": "merchant-agent-protocol.validation.invalid_scopes",
       "category": "validation",
       "name": "invalid_scopes",
       "http_status": 400,
@@ -3238,7 +3238,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_shipping_method",
+      "code": "merchant-agent-protocol.validation.invalid_shipping_method",
       "category": "validation",
       "name": "invalid_shipping_method",
       "http_status": 400,
@@ -3258,7 +3258,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_shipping_region",
+      "code": "merchant-agent-protocol.validation.invalid_shipping_region",
       "category": "validation",
       "name": "invalid_shipping_region",
       "http_status": 400,
@@ -3278,7 +3278,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_since",
+      "code": "merchant-agent-protocol.validation.invalid_since",
       "category": "validation",
       "name": "invalid_since",
       "http_status": 400,
@@ -3299,7 +3299,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_spending_cap",
+      "code": "merchant-agent-protocol.validation.invalid_spending_cap",
       "category": "validation",
       "name": "invalid_spending_cap",
       "http_status": 400,
@@ -3320,7 +3320,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_starts_at",
+      "code": "merchant-agent-protocol.validation.invalid_starts_at",
       "category": "validation",
       "name": "invalid_starts_at",
       "http_status": 400,
@@ -3343,7 +3343,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_subject",
+      "code": "merchant-agent-protocol.validation.invalid_subject",
       "category": "validation",
       "name": "invalid_subject",
       "http_status": 400,
@@ -3365,7 +3365,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_subject_filter",
+      "code": "merchant-agent-protocol.validation.invalid_subject_filter",
       "category": "validation",
       "name": "invalid_subject_filter",
       "http_status": 400,
@@ -3386,7 +3386,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_subscriber",
+      "code": "merchant-agent-protocol.validation.invalid_subscriber",
       "category": "validation",
       "name": "invalid_subscriber",
       "http_status": 400,
@@ -3407,7 +3407,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_subscriber_query",
+      "code": "merchant-agent-protocol.validation.invalid_subscriber_query",
       "category": "validation",
       "name": "invalid_subscriber_query",
       "http_status": 400,
@@ -3426,7 +3426,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_subscription_secret",
+      "code": "merchant-agent-protocol.validation.invalid_subscription_secret",
       "category": "validation",
       "name": "invalid_subscription_secret",
       "http_status": 400,
@@ -3447,7 +3447,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_summary",
+      "code": "merchant-agent-protocol.validation.invalid_summary",
       "category": "validation",
       "name": "invalid_summary",
       "http_status": 400,
@@ -3466,7 +3466,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_webhook_url",
+      "code": "merchant-agent-protocol.validation.invalid_webhook_url",
       "category": "validation",
       "name": "invalid_webhook_url",
       "http_status": 400,
@@ -3488,7 +3488,7 @@
       ]
     },
     {
-      "code": "bap.validation.invalid_window",
+      "code": "merchant-agent-protocol.validation.invalid_window",
       "category": "validation",
       "name": "invalid_window",
       "http_status": 400,
@@ -3509,7 +3509,7 @@
       ]
     },
     {
-      "code": "bap.validation.key_id_required",
+      "code": "merchant-agent-protocol.validation.key_id_required",
       "category": "validation",
       "name": "key_id_required",
       "http_status": 400,
@@ -3528,7 +3528,7 @@
       ]
     },
     {
-      "code": "bap.validation.key_revocation_failed",
+      "code": "merchant-agent-protocol.validation.key_revocation_failed",
       "category": "validation",
       "name": "key_revocation_failed",
       "http_status": 409,
@@ -3547,7 +3547,7 @@
       ]
     },
     {
-      "code": "bap.validation.key_rotation_failed",
+      "code": "merchant-agent-protocol.validation.key_rotation_failed",
       "category": "validation",
       "name": "key_rotation_failed",
       "http_status": 409,
@@ -3566,7 +3566,7 @@
       ]
     },
     {
-      "code": "bap.validation.malformed_json",
+      "code": "merchant-agent-protocol.validation.malformed_json",
       "category": "validation",
       "name": "malformed_json",
       "http_status": 400,
@@ -3588,10 +3588,10 @@
         "examples/core-independent/server.mjs",
         "spec/CORE-PROFILE.md"
       ],
-      "notes": "Alias cluster: core-independent servers emit this; others emit bap.validation.invalid_json."
+      "notes": "Alias cluster: core-independent servers emit this; others emit merchant-agent-protocol.validation.invalid_json."
     },
     {
-      "code": "bap.validation.missing_grantor",
+      "code": "merchant-agent-protocol.validation.missing_grantor",
       "category": "validation",
       "name": "missing_grantor",
       "http_status": 400,
@@ -3611,7 +3611,7 @@
       ]
     },
     {
-      "code": "bap.validation.missing_idempotency_key",
+      "code": "merchant-agent-protocol.validation.missing_idempotency_key",
       "category": "validation",
       "name": "missing_idempotency_key",
       "http_status": 400,
@@ -3641,7 +3641,7 @@
       ]
     },
     {
-      "code": "bap.validation.missing_items",
+      "code": "merchant-agent-protocol.validation.missing_items",
       "category": "validation",
       "name": "missing_items",
       "http_status": 400,
@@ -3661,7 +3661,7 @@
       ]
     },
     {
-      "code": "bap.validation.missing_receipt_id",
+      "code": "merchant-agent-protocol.validation.missing_receipt_id",
       "category": "validation",
       "name": "missing_receipt_id",
       "http_status": 400,
@@ -3683,7 +3683,7 @@
       ]
     },
     {
-      "code": "bap.validation.missing_replay_query",
+      "code": "merchant-agent-protocol.validation.missing_replay_query",
       "category": "validation",
       "name": "missing_replay_query",
       "http_status": 400,
@@ -3704,7 +3704,7 @@
       ]
     },
     {
-      "code": "bap.validation.missing_subscriber",
+      "code": "merchant-agent-protocol.validation.missing_subscriber",
       "category": "validation",
       "name": "missing_subscriber",
       "http_status": 400,
@@ -3723,7 +3723,7 @@
       ]
     },
     {
-      "code": "bap.validation.non_canonical_number",
+      "code": "merchant-agent-protocol.validation.non_canonical_number",
       "category": "validation",
       "name": "non_canonical_number",
       "http_status": 400,
@@ -3752,7 +3752,7 @@
       ]
     },
     {
-      "code": "bap.validation.non_canonical_string",
+      "code": "merchant-agent-protocol.validation.non_canonical_string",
       "category": "validation",
       "name": "non_canonical_string",
       "http_status": 400,
@@ -3775,7 +3775,7 @@
       ]
     },
     {
-      "code": "bap.validation.not_bookable_online",
+      "code": "merchant-agent-protocol.validation.not_bookable_online",
       "category": "validation",
       "name": "not_bookable_online",
       "http_status": 400,
@@ -3795,7 +3795,7 @@
       ]
     },
     {
-      "code": "bap.validation.payload_too_large",
+      "code": "merchant-agent-protocol.validation.payload_too_large",
       "category": "validation",
       "name": "payload_too_large",
       "http_status": 413,
@@ -3812,10 +3812,10 @@
       "sources": [
         "examples/core-independent/server.mjs"
       ],
-      "notes": "Alias cluster: see bap.validation.request_too_large."
+      "notes": "Alias cluster: see merchant-agent-protocol.validation.request_too_large."
     },
     {
-      "code": "bap.validation.request_too_large",
+      "code": "merchant-agent-protocol.validation.request_too_large",
       "category": "validation",
       "name": "request_too_large",
       "http_status": 413,
@@ -3835,10 +3835,10 @@
         "examples/core-independent-python/test_server.py",
         "spec/CORE-PROFILE.md"
       ],
-      "notes": "Alias cluster: core-independent-python + CORE-PROFILE; others emit bap.validation.body_too_large; core-independent emits bap.validation.payload_too_large."
+      "notes": "Alias cluster: core-independent-python + CORE-PROFILE; others emit merchant-agent-protocol.validation.body_too_large; core-independent emits merchant-agent-protocol.validation.payload_too_large."
     },
     {
-      "code": "bap.validation.slot_mismatch",
+      "code": "merchant-agent-protocol.validation.slot_mismatch",
       "category": "validation",
       "name": "slot_mismatch",
       "http_status": 400,
@@ -3857,7 +3857,7 @@
       ]
     },
     {
-      "code": "bap.validation.spending_cap_required",
+      "code": "merchant-agent-protocol.validation.spending_cap_required",
       "category": "validation",
       "name": "spending_cap_required",
       "http_status": 400,
@@ -3877,7 +3877,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_approval",
+      "code": "merchant-agent-protocol.validation.unknown_approval",
       "category": "validation",
       "name": "unknown_approval",
       "http_status": 404,
@@ -3896,7 +3896,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_brand",
+      "code": "merchant-agent-protocol.validation.unknown_brand",
       "category": "validation",
       "name": "unknown_brand",
       "http_status": 404,
@@ -3916,7 +3916,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_capability",
+      "code": "merchant-agent-protocol.validation.unknown_capability",
       "category": "validation",
       "name": "unknown_capability",
       "http_status": [
@@ -3950,7 +3950,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_critical_field",
+      "code": "merchant-agent-protocol.validation.unknown_critical_field",
       "category": "validation",
       "name": "unknown_critical_field",
       "http_status": 400,
@@ -3979,7 +3979,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_domain_challenge",
+      "code": "merchant-agent-protocol.validation.unknown_domain_challenge",
       "category": "validation",
       "name": "unknown_domain_challenge",
       "http_status": 404,
@@ -3998,7 +3998,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_field",
+      "code": "merchant-agent-protocol.validation.unknown_field",
       "category": "validation",
       "name": "unknown_field",
       "http_status": 400,
@@ -4019,7 +4019,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_grant",
+      "code": "merchant-agent-protocol.validation.unknown_grant",
       "category": "validation",
       "name": "unknown_grant",
       "http_status": 404,
@@ -4037,10 +4037,10 @@
         "examples/independent-seller/server.mjs",
         "reference/typescript/src/server.ts"
       ],
-      "notes": "Near-alias of bap.consent.grant_not_found (both 404, different servers)."
+      "notes": "Near-alias of merchant-agent-protocol.consent.grant_not_found (both 404, different servers)."
     },
     {
-      "code": "bap.validation.unknown_intake_field",
+      "code": "merchant-agent-protocol.validation.unknown_intake_field",
       "category": "validation",
       "name": "unknown_intake_field",
       "http_status": 400,
@@ -4060,7 +4060,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_location",
+      "code": "merchant-agent-protocol.validation.unknown_location",
       "category": "validation",
       "name": "unknown_location",
       "http_status": 400,
@@ -4080,7 +4080,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_parameter",
+      "code": "merchant-agent-protocol.validation.unknown_parameter",
       "category": "validation",
       "name": "unknown_parameter",
       "http_status": 400,
@@ -4102,7 +4102,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_provider",
+      "code": "merchant-agent-protocol.validation.unknown_provider",
       "category": "validation",
       "name": "unknown_provider",
       "http_status": 400,
@@ -4122,7 +4122,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_quote",
+      "code": "merchant-agent-protocol.validation.unknown_quote",
       "category": "validation",
       "name": "unknown_quote",
       "http_status": 404,
@@ -4147,7 +4147,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_receipt",
+      "code": "merchant-agent-protocol.validation.unknown_receipt",
       "category": "validation",
       "name": "unknown_receipt",
       "http_status": 404,
@@ -4177,7 +4177,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_route",
+      "code": "merchant-agent-protocol.validation.unknown_route",
       "category": "validation",
       "name": "unknown_route",
       "http_status": 404,
@@ -4204,7 +4204,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_service",
+      "code": "merchant-agent-protocol.validation.unknown_service",
       "category": "validation",
       "name": "unknown_service",
       "http_status": 400,
@@ -4226,7 +4226,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_sku",
+      "code": "merchant-agent-protocol.validation.unknown_sku",
       "category": "validation",
       "name": "unknown_sku",
       "http_status": 400,
@@ -4248,7 +4248,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_subscription",
+      "code": "merchant-agent-protocol.validation.unknown_subscription",
       "category": "validation",
       "name": "unknown_subscription",
       "http_status": 404,
@@ -4269,7 +4269,7 @@
       ]
     },
     {
-      "code": "bap.validation.unknown_webhook_event",
+      "code": "merchant-agent-protocol.validation.unknown_webhook_event",
       "category": "validation",
       "name": "unknown_webhook_event",
       "http_status": 404,
@@ -4288,7 +4288,7 @@
       ]
     },
     {
-      "code": "bap.validation.unsupported_content_type",
+      "code": "merchant-agent-protocol.validation.unsupported_content_type",
       "category": "validation",
       "name": "unsupported_content_type",
       "http_status": 415,
@@ -4308,10 +4308,10 @@
         "gateway/server.mjs",
         "reference/typescript/src/server.ts"
       ],
-      "notes": "Alias cluster: see bap.validation.invalid_content_type."
+      "notes": "Alias cluster: see merchant-agent-protocol.validation.invalid_content_type."
     },
     {
-      "code": "bap.validation.unsupported_extension",
+      "code": "merchant-agent-protocol.validation.unsupported_extension",
       "category": "validation",
       "name": "unsupported_extension",
       "http_status": 400,
@@ -4340,7 +4340,7 @@
       ]
     },
     {
-      "code": "bap.validation.unsupported_version",
+      "code": "merchant-agent-protocol.validation.unsupported_version",
       "category": "validation",
       "name": "unsupported_version",
       "http_status": 400,
@@ -4370,7 +4370,7 @@
       ]
     },
     {
-      "code": "bap.validation.webhook_not_dead_lettered",
+      "code": "merchant-agent-protocol.validation.webhook_not_dead_lettered",
       "category": "validation",
       "name": "webhook_not_dead_lettered",
       "http_status": 409,
@@ -4398,7 +4398,7 @@
       "sources": [
         "spec/APPROVAL-UX.md"
       ],
-      "notes": "Not bap-prefixed and approval is not a schema category. Do not emit."
+      "notes": "Not merchant-agent-protocol-prefixed and approval is not a schema category. Do not emit."
     },
     {
       "code": "approval.reused",
@@ -4408,7 +4408,7 @@
       "sources": [
         "spec/APPROVAL-UX.md"
       ],
-      "notes": "Not bap-prefixed and approval is not a schema category. Do not emit."
+      "notes": "Not merchant-agent-protocol-prefixed and approval is not a schema category. Do not emit."
     },
     {
       "code": "approval.binding_mismatch",
@@ -4418,7 +4418,7 @@
       "sources": [
         "spec/APPROVAL-UX.md"
       ],
-      "notes": "Not bap-prefixed and approval is not a schema category. Do not emit."
+      "notes": "Not merchant-agent-protocol-prefixed and approval is not a schema category. Do not emit."
     },
     {
       "code": "approval.commitment_inconsistent",
@@ -4428,7 +4428,7 @@
       "sources": [
         "spec/APPROVAL-UX.md"
       ],
-      "notes": "Not bap-prefixed and approval is not a schema category. Do not emit."
+      "notes": "Not merchant-agent-protocol-prefixed and approval is not a schema category. Do not emit."
     },
     {
       "code": "approval.auth_strength_insufficient",
@@ -4438,7 +4438,7 @@
       "sources": [
         "spec/APPROVAL-UX.md"
       ],
-      "notes": "Not bap-prefixed and approval is not a schema category. Do not emit."
+      "notes": "Not merchant-agent-protocol-prefixed and approval is not a schema category. Do not emit."
     },
     {
       "code": "approval.mandate_scope_exceeded",
@@ -4448,7 +4448,7 @@
       "sources": [
         "spec/APPROVAL-UX.md"
       ],
-      "notes": "Not bap-prefixed and approval is not a schema category. Do not emit."
+      "notes": "Not merchant-agent-protocol-prefixed and approval is not a schema category. Do not emit."
     },
     {
       "code": "approval.delegation_invalid",
@@ -4458,7 +4458,7 @@
       "sources": [
         "spec/APPROVAL-UX.md"
       ],
-      "notes": "Not bap-prefixed and approval is not a schema category. Do not emit."
+      "notes": "Not merchant-agent-protocol-prefixed and approval is not a schema category. Do not emit."
     },
     {
       "code": "approval.declined",
@@ -4468,7 +4468,7 @@
       "sources": [
         "spec/APPROVAL-UX.md"
       ],
-      "notes": "Not bap-prefixed and approval is not a schema category. Do not emit."
+      "notes": "Not merchant-agent-protocol-prefixed and approval is not a schema category. Do not emit."
     },
     {
       "code": "identity.domain_mismatch",
@@ -4478,7 +4478,7 @@
       "sources": [
         "spec/TRUST-AND-IDENTITY.md"
       ],
-      "notes": "Not bap-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
+      "notes": "Not merchant-agent-protocol-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
     },
     {
       "code": "identity.key_revoked",
@@ -4488,7 +4488,7 @@
       "sources": [
         "spec/TRUST-AND-IDENTITY.md"
       ],
-      "notes": "Not bap-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
+      "notes": "Not merchant-agent-protocol-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
     },
     {
       "code": "identity.key_continuity_broken",
@@ -4498,7 +4498,7 @@
       "sources": [
         "spec/TRUST-AND-IDENTITY.md"
       ],
-      "notes": "Not bap-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
+      "notes": "Not merchant-agent-protocol-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
     },
     {
       "code": "identity.claim_invalid",
@@ -4508,7 +4508,7 @@
       "sources": [
         "spec/TRUST-AND-IDENTITY.md"
       ],
-      "notes": "Not bap-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
+      "notes": "Not merchant-agent-protocol-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
     },
     {
       "code": "identity.replay",
@@ -4518,28 +4518,28 @@
       "sources": [
         "spec/TRUST-AND-IDENTITY.md"
       ],
-      "notes": "Not bap-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
+      "notes": "Not merchant-agent-protocol-prefixed and identity is not a schema category. Mapping is owned by the identity track; do not emit as-is. (Registry server also returns bare identity.domain_mismatch in its own {error} shape.)"
     }
   ],
   "false_positives_excluded": [
     {
-      "code": "bap.test.mjs",
-      "reason": "Filename (tools/bap.test.mjs), not an error code."
+      "code": "merchant-agent-protocol.test.mjs",
+      "reason": "Filename (tools/merchant-agent-protocol.test.mjs), not an error code."
     },
     {
-      "code": "bap.result.result_count",
-      "reason": "Property path data.bap.result.result_count in adapters/pap/test.mjs, not an error code."
+      "code": "merchant-agent-protocol.result.result_count",
+      "reason": "Property path data.merchant_agent_protocol.result.result_count in adapters/pap/test.mjs, not an error code."
     },
     {
-      "code": "bap.conformance_badge",
+      "code": "merchant-agent-protocol.conformance_badge",
       "reason": "Badge type string, single segment, not an error code."
     },
     {
-      "code": "data.bap.*",
-      "reason": "MCP adapter payload namespace (data.bap.receipt / user_confirmed / summary / phase), not error codes."
+      "code": "data.merchant_agent_protocol.*",
+      "reason": "MCP adapter payload namespace (data.merchant_agent_protocol.receipt / user_confirmed / summary / phase), not error codes."
     },
     {
-      "code": "bap.dispute.route_url",
+      "code": "merchant-agent-protocol.dispute.route_url",
       "reason": "Field path dispute.route_url in CORE-PROFILE, not an error code (loop 13)."
     }
   ]

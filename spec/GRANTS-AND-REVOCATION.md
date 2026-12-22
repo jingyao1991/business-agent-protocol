@@ -52,11 +52,11 @@ Fields (normative shape in the schema):
 Discovery advertises `endpoints.grants`. The reference profile:
 
 ```
-POST   /bap/grants                 issue (signed request)
-GET    /bap/grants?grantor_id=&platform=   list (management token)
-GET    /bap/grants/:id/audit       audit log (management token)
-POST   /bap/grants/:id/revoke      revoke + cascade (management token)
-DELETE /bap/grants/:id             same as revoke
+POST   /merchant-agent-protocol/grants                 issue (signed request)
+GET    /merchant-agent-protocol/grants?grantor_id=&platform=   list (management token)
+GET    /merchant-agent-protocol/grants/:id/audit       audit log (management token)
+POST   /merchant-agent-protocol/grants/:id/revoke      revoke + cascade (management token)
+DELETE /merchant-agent-protocol/grants/:id             same as revoke
 ```
 
 - **Issue** is a signed request, like subscription registration: the
@@ -73,7 +73,7 @@ DELETE /bap/grants/:id             same as revoke
   ISO expiry). The agent signature proves key possession; the consent
   proof binds the user's agreement to those exact terms at that
   business. Missing/mismatched proof is refused
-  (`bap.consent.grant_consent_invalid`) before issuance, and the consent
+  (`merchant-agent-protocol.consent.grant_consent_invalid`) before issuance, and the consent
   (plus any `signer` authority, TRUST-AND-IDENTITY §4.4) is recorded on
   the signed grant document. Signer-authority policy
   (`policies.signer_authority_required`) applies to issuance as it does
@@ -169,7 +169,7 @@ that marks the grant `revoked`, the business MUST:
 4. **Emit signed events** — `business.grant_revoked` and
    `business.grant_cascade_completed` (payload carries the cascade
    summary), hash-chained per grant with global sequence numbers,
-   replayable via `GET /bap/events?subject=grant:<id>` under the
+   replayable via `GET /merchant-agent-protocol/events?subject=grant:<id>` under the
    grant management token or the events credential, and included in
    authorized `since=` catch-up. `business.grant_issued` is emitted
    at issuance the same way.
@@ -193,7 +193,7 @@ trusting a bare "done".
 
 ### 5.1 Revocation timelines (single normative table)
 
-Every revocation deadline in BAP is defined here and only here
+Every revocation deadline in Merchant Agent Protocol is defined here and only here
 (cycle 4). Other documents (TRUST-AND-IDENTITY, EVENTS-AND-LIFECYCLE,
 PAYMENTS-AND-LIABILITY, APPROVAL-UX, KEY-CUSTODY, GATEWAY) point at
 this table; where an older draft stated a different number — grant

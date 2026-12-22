@@ -23,8 +23,8 @@ conversations, task coverage, security considerations.
 - Business-side conformance levels and a runnable reference implementation
 - Reputation/abuse economics for scarce actions
 
-## BAP stance
-Do not fork or compete at the session layer. BAP = the business contract layer
+## Merchant Agent Protocol stance
+Do not fork or compete at the session layer. Merchant Agent Protocol = the business contract layer
 that can run over PAP sessions (or plain OAuth/MCP/OpenAPI): capabilities,
 quote -> approve -> execute -> receipt, payments, disputes, conformance.
 Interoperate first; differentiate on commitments and receipts.

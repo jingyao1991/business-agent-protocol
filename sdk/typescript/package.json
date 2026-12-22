@@ -1,7 +1,7 @@
 {
-  "name": "@business-agent-protocol/sdk",
+  "name": "@merchant-agent-protocol/sdk",
   "version": "0.1.0",
-  "description": "Zero-dependency TypeScript SDK for the Business Agent Protocol: discovery, typed capabilities, signed quotes, hash-bound approval, idempotent execution, signed receipts.",
+  "description": "Zero-dependency TypeScript SDK for the Merchant Agent Protocol: discovery, typed capabilities, signed quotes, hash-bound approval, idempotent execution, signed receipts.",
   "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
@@ -24,19 +24,19 @@
     "LICENSE"
   ],
   "keywords": [
-    "business-agent-protocol",
+    "merchant-agent-protocol",
     "personal-agent",
     "agent-protocol",
     "quote-approve-execute-receipt"
   ],
-  "homepage": "https://github.com/jingyao1991/business-agent-protocol/tree/main/sdk/typescript",
+  "homepage": "https://github.com/jingyao1991/merchant-agent-protocol/tree/main/sdk/typescript",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jingyao1991/business-agent-protocol.git",
+    "url": "git+https://github.com/jingyao1991/merchant-agent-protocol.git",
     "directory": "sdk/typescript"
   },
   "bugs": {
-    "url": "https://github.com/jingyao1991/business-agent-protocol/issues"
+    "url": "https://github.com/jingyao1991/merchant-agent-protocol/issues"
   },
   "publishConfig": {
     "access": "public"

@@ -1,14 +1,14 @@
-# BAP Core Profile — the minimal weekend-implementable subset (Draft 0.1)
+# Merchant Agent Protocol Core Profile — the minimal weekend-implementable subset (Draft 0.1)
 
 Status: Draft 0.1, normative subset definition. Companion to
 [CORE.md](CORE.md). Keywords MUST / MUST NOT / SHOULD / SHOULD NOT / MAY are
 per RFC 2119 / RFC 8174.
 
-BAP's full surface — grants, mandates, event subscriptions, multi-party
+Merchant Agent Protocol's full surface — grants, mandates, event subscriptions, multi-party
 actions, payment rails, disputes, registries, adapters — is the contract
 layer a business eventually wants. It is not what a first implementer should
 have to build before an agent can transact with them once, safely. This
-document names the smallest subset that still deserves to be called BAP:
+document names the smallest subset that still deserves to be called Merchant Agent Protocol:
 **discovery, capabilities, the quote → approve → execute → receipt
 lifecycle, canonicalization/signing, the error taxonomy, and must-ignore** —
 and puts everything else in an explicitly extension-tier table (§9) with a
@@ -65,11 +65,11 @@ shortcut around conformance.
 
 | # | Piece | Core Profile requirement | Normative source |
 |---|-------|--------------------------|------------------|
-| 1 | Discovery | Signed `/.well-known/business-agent.json` (§3) | CORE §3; DISCOVERY-AND-VERIFICATION §1 |
+| 1 | Discovery | Signed `/.well-known/merchant-agent-protocol.json` (§3) | CORE §3; DISCOVERY-AND-VERIFICATION §1 |
 | 2 | Capabilities | Typed capability list, hash-bound to discovery (§4) | CORE §6; MUST-IGNORE §4.2 |
 | 3 | Lifecycle | Quote → Approve → Execute → Receipt + receipt read (§5) | CORE §7 |
 | 4 | Canonicalization / signing | JCS subset, Ed25519, `commitment_hash`, capability hash (§6) | CANONICALIZATION |
-| 5 | Errors | Closed `bap.<category>.<name>` taxonomy, unwrapped (§7) | CORE §10; `../schemas/error.schema.json` |
+| 5 | Errors | Closed `merchant-agent-protocol.<category>.<name>` taxonomy, unwrapped (§7) | CORE §10; `../schemas/error.schema.json` |
 | 6 | Must-ignore / versioning | Ignore the ignorable, refuse the critical-unknown (§8) | MUST-IGNORE-AND-VERSIONING |
 | 7 | Safety floor | Idempotency, unknown-outcome resolution, payment binding, data minimization, rate limits (§5) | CORE §§5–7, 9, 11; MULTIPARTY-AND-FAILURE Part B |
 
@@ -77,7 +77,7 @@ Endpoints (paths under the advertised `endpoints.actions` base, following
 the reference layout; the advertised base URL is what agents use):
 
 ```
-GET  /.well-known/business-agent.json     signed discovery
+GET  /.well-known/merchant-agent-protocol.json     signed discovery
 GET  {endpoints.capabilities}             typed capabilities
 POST {endpoints.actions}/quote            → signed binding quote
 POST {endpoints.actions}/approve          → recorded approval (signature intact)
@@ -92,12 +92,12 @@ signature algorithm. Everything else in `spec/` is §9.
 
 ## 3. Discovery
 
-Publish `https://<domain>/.well-known/business-agent.json` over HTTPS,
+Publish `https://<domain>/.well-known/merchant-agent-protocol.json` over HTTPS,
 `Content-Type: application/json`, no authentication or cookies, cacheable
 with max-age ≤ 3600. The document MUST be schema-valid against
 `../schemas/discovery.schema.json`, signed by a key it lists, and
 `business.domain` MUST match the serving domain. Required content is the
-schema's required set — `bap_version: "0.1"`, `protocol_versions`,
+schema's required set — `merchant_agent_protocol_version: "0.1"`, `protocol_versions`,
 `business` (legal name + domain), `signing_keys`, `endpoints`,
 `supported_action_types`, `conformance_level` (claim rules: §10),
 `policies`, `human_fallback`, `updated_at`, `signature` — plus, for the
@@ -156,7 +156,7 @@ rotation signals, rate-limited.
 **Sandbox / localhost.** The HTTPS + domain-match rules govern production.
 A local sandbox cannot satisfy them literally, so: declare a clearly fake
 domain (e.g. `core-independent.example.com`), advertise
-`https://<that-domain>/bap/...` endpoints, and serve the same paths over
+`https://<that-domain>/merchant-agent-protocol/...` endpoints, and serve the same paths over
 `http://127.0.0.1:<port>`. Conformance tooling run against a loopback
 base URL rewrites advertised endpoint origins to the base URL, preserving
 paths — that rewriting is a sandbox affordance of the tooling, never a
@@ -227,7 +227,7 @@ Core Profile constraints on what may be offered:
   a quote whose total contradicts the declared fixed pricing without a
   line-item explanation is non-conformant.
 - A sandbox-safe example input (reference extension
-  `extensions["org.businessagentprotocol.reference"].example_input`) SHOULD
+  `extensions["io.github.jingyao1991.merchant-agent-protocol.reference"].example_input`) SHOULD
   be included so the conformance validator can quote/book against a sandbox
   without guessing parameters. It carries no price/consent/safety semantics
   and is ignorable by everyone else.
@@ -266,8 +266,8 @@ UUID `quote_id`, `capability_id`, `business`, `status: "quoted"`,
 - No user data beyond declared `data_required` may be demanded at quote
   stage, and quoting demands no identity: discovery, capabilities, and
   quote work for a guest agent with no account and no grant.
-- Capacity failure is `bap.capacity.*` (retryable as appropriate), invalid
-  input `bap.validation.*` with `field_errors` — never a 500, never an
+- Capacity failure is `merchant-agent-protocol.capacity.*` (retryable as appropriate), invalid
+  input `merchant-agent-protocol.validation.*` with `field_errors` — never a 500, never an
   unstructured body (§7).
 
 ### 5.2 Approve
@@ -296,7 +296,7 @@ verify, before recording anything:
 - schema shape and closed-object rules (§8); `protocol_version` supported;
 - `commitment_hash` equals a live, unexpired quote's hash, and
   `quote_id`/`capability_id`/`business` match that quote — mismatch is
-  `bap.consent.commitment_hash_mismatch` (or the specific consent code),
+  `merchant-agent-protocol.consent.commitment_hash_mismatch` (or the specific consent code),
   no state change, and a rejected approval never burns the quote;
 - `single_use: true`, `nonce` unseen, `approval_id` not previously
   recorded, `approved_at` fresh (within the ±5-minute live-message
@@ -315,7 +315,7 @@ verify, before recording anything:
 - the approval signature verifies over the canonical approval minus
   `signature`, against the agent signing key presented in the known
   reference extension
-  (`extensions["org.businessagentprotocol.reference"].agent_signing_key`),
+  (`extensions["io.github.jingyao1991.merchant-agent-protocol.reference"].agent_signing_key`),
   which is identity-bearing and validated closed (§8). Its exact shape —
   the one reference-extension structure a Core business must parse — is
   `{key_id, algorithm, public_key, status?}` and no other fields:
@@ -327,11 +327,11 @@ verify, before recording anything:
   32 bytes, ES256/RS256 DER SPKI), optional `status` `"active"` (any
   other value is refused). The reference extension object itself contains only
   `agent_signing_key` in an approval; extra fields anywhere in this
-  structure are `bap.validation.unknown_critical_field`. This proves key
+  structure are `merchant-agent-protocol.validation.unknown_critical_field`. This proves key
   possession, not platform identity (`signer.authority: "self_asserted"`
   floor); platform-bound signer authority is extension-tier, and a
   `signer` claim the business cannot resolve MUST fail closed
-  (`bap.consent.signer_authority_unverifiable`), never silently downgrade;
+  (`merchant-agent-protocol.consent.signer_authority_unverifiable`), never silently downgrade;
 - no `grant_id` / `mandate` is present — standing consent is
   extension-tier; a Core approval stands on the user's explicit
   confirmation alone, and an approval claiming grant/mandate backing the
@@ -339,7 +339,7 @@ verify, before recording anything:
 
 **One live approval per quote.** A second distinct approval for a quote
 that already has a live (unexpired, unconsumed) approval is refused
-(`bap.consent.approval_already_recorded`); re-approval is permitted only
+(`merchant-agent-protocol.consent.approval_already_recorded`); re-approval is permitted only
 after the prior approval has expired (and the quote is still live), or
 under a new quote. An approval consumed by execution can never approve
 again. Record the approval **with the approver's signature intact** (never
@@ -349,7 +349,7 @@ books nothing beyond the quote's declared hold.
 ### 5.3 Execute and receipt
 
 `POST {actions}/execute` with `{quote_id, approval_id, idempotency_key}`.
-Missing idempotency key is rejected (`bap.validation.*` taxonomy error).
+Missing idempotency key is rejected (`merchant-agent-protocol.validation.*` taxonomy error).
 The business MUST:
 
 1. Re-verify the recorded approval against the still-live quote (hash,
@@ -359,7 +359,7 @@ The business MUST:
 2. Write-ahead the idempotency record **before** side effects, scoped to
    (business, capability, key): same key + same payload → original result,
    no re-execution, for at least 24 hours (RECOMMENDED 7 days); same key +
-   different payload → `409 bap.validation.idempotency_key_reuse`, never
+   different payload → `409 merchant-agent-protocol.validation.idempotency_key_reuse`, never
    execute the second payload under a reused key. One key ⇒ at most one
    charge, one booking, one shipment, however many times it arrives,
    including concurrent duplicates (exactly one winner).
@@ -401,7 +401,7 @@ offline queueing, and standing instructions are extension-tier.
 
 ### 5.4 Payment binding floor (rails are extension-tier)
 
-BAP does not move money; it binds money movement to an approved commitment.
+Merchant Agent Protocol does not move money; it binds money movement to an approved commitment.
 The Core Profile includes the binding, not the rails:
 
 - If `payment.required` is true, the approval MUST embed a
@@ -412,7 +412,7 @@ The Core Profile includes the binding, not the rails:
   `method` among the quote's declared `methods`, `valid_until` ≤ approval
   and quote expiry, payer = approver and payee = quote business (explicit
   fields, when present, MUST match), single-use (reuse across quotes,
-  businesses, or purposes is `bap.payment.authorization_reused`), and
+  businesses, or purposes is `merchant-agent-protocol.payment.authorization_reused`), and
   `token_reference` an opaque provider token only. Raw credentials (PAN,
   bank account numbers, wallet secrets) MUST NOT appear in any message; a
   business receiving them rejects and treats the sender as non-conforming.
@@ -422,7 +422,7 @@ The Core Profile includes the binding, not the rails:
 - Actually redeeming that token — card/wallet/bank/escrow/invoice rails,
   holds, capture timing, refunds, chargebacks, AP2 mandates — is
   extension-tier (§9), normally the business's existing payment-provider
-  integration rather than new BAP code. A business with no token-redemption
+  integration rather than new Merchant Agent Protocol code. A business with no token-redemption
   path MUST NOT quote `payment.required: true` Core capabilities: it
   offers free/no-charge capabilities (still explicitly approved when
   binding or state-changing; `payment{required: false, methods: ["none"],
@@ -437,7 +437,7 @@ The Core Profile includes the binding, not the rails:
   sandbox capability / explicit test mode, never on a production
   capability, and production code MUST NOT accept arbitrary opaque tokens
   as payment — an authorization the business cannot redeem through its
-  provider is `bap.payment.payment_authorization_invalid`, not a sale.
+  provider is `merchant-agent-protocol.payment.payment_authorization_invalid`, not a sale.
 
 ### 5.5 Transport and abuse floor
 
@@ -445,13 +445,13 @@ HTTPS everywhere; mutating endpoints require `Content-Type:
 application/json` and reject cross-origin `Origin` (CSRF closure); request
 bodies are size-bounded and malformed/non-object JSON gets a taxonomy
 error, never a 500 or a stack trace. Declared rate limits are enforced as
-declared (`429` + `bap.policy.rate_limited` + `Retry-After`, no
+declared (`429` + `merchant-agent-protocol.policy.rate_limited` + `Retry-After`, no
 shadow-bans), request bodies over **256 KiB** are refused `413`
-(`bap.validation.request_too_large`) before parsing, rate limits are
+(`merchant-agent-protocol.validation.request_too_large`) before parsing, rate limits are
 keyed per source IP at minimum (per agent key additionally when
 presented) over the declared window, quote/hold abuse is bounded by the
 declared limits and short
-quote expiry, and responses carry `BAP-Protocol-Version` (§8). Reputation
+quote expiry, and responses carry `Merchant-Agent-Protocol-Protocol-Version` (§8). Reputation
 systems, proof-of-intent ladders, and deposit-based abuse economics beyond
 the quoted terms are extension-tier.
 
@@ -461,14 +461,14 @@ One canonical form, no alternatives ([CANONICALIZATION.md](CANONICALIZATION.md)
 is the single normative definition; this section is the implementer's
 checklist, not a restatement that can drift):
 
-- Canonical JSON = RFC 8785 (JCS) restricted to the BAP signed-object
+- Canonical JSON = RFC 8785 (JCS) restricted to the Merchant Agent Protocol signed-object
   subset: UTF-8; object keys sorted lexicographically **by UTF-16 code
   unit**, recursively; arrays in order; no whitespace; minimal string
   escaping (only `"`, `\`, U+0000–U+001F); **safe integers only**
   (±(2^53−1); money is integer `amount_minor`, fractions are minor units /
   basis points / strings); `-0` serializes as `0`; lone surrogates and
   non-integer numbers are rejected, never approximated — a non-canonical
-  number in a signed request body is `bap.validation.non_canonical_number`
+  number in a signed request body is `merchant-agent-protocol.validation.non_canonical_number`
   naming the field, not a signature failure or a 500.
 - Signing: remove the top-level `signature`, canonicalize the rest, sign
   the UTF-8 bytes with Ed25519 (REQUIRED to verify, RECOMMENDED to sign;
@@ -513,13 +513,13 @@ from this summary.
 ## 7. Errors
 
 Every error response is the unwrapped taxonomy object
-(`../schemas/error.schema.json`): `{code: "bap.<category>.<name>", category,
+(`../schemas/error.schema.json`): `{code: "merchant-agent-protocol.<category>.<name>", category,
 message, retryable, occurred_at}` plus optional `retry_after_seconds`,
 `http_status`, `field_errors`, `details`, `correlation_id`,
 `documentation_url`. The category set is closed — `validation`, `consent`,
 `payment`, `capacity`, `policy`, `transient`, `business_fault`,
 `agent_fault` — profiles/extensions may add names *within* categories
-(`bap.capacity.<profile>_<name>`), never categories, and never unstructured
+(`merchant-agent-protocol.capacity.<profile>_<name>`), never categories, and never unstructured
 errors, including on malformed-request paths. `code`'s category segment
 MUST equal `category`; `retryable` MUST be truthful (a retryable error
 retried as-is can succeed; a non-retryable one cannot); HTTP status is
@@ -532,34 +532,34 @@ implement the ones your capabilities can produce, return them consistently):
 
 | Situation | Code |
 |-----------|------|
-| Unknown capability / quote / receipt | `bap.validation.unknown_capability` / `unknown_quote` / `unknown_receipt` |
-| Invalid parameters (with `field_errors`) | `bap.validation.*` (capability-specific name) |
-| Non-canonical number / unknown critical field | `bap.validation.non_canonical_number` / `unknown_critical_field` |
-| Unsupported protocol version / required extension | `bap.validation.unsupported_version` / `unsupported_extension` |
-| Missing idempotency key | `bap.validation.missing_idempotency_key` |
-| Commitment-hash mismatch | `bap.consent.commitment_hash_mismatch` |
-| Quote / approval expired | `bap.consent.quote_expired` / `approval_expired` |
-| Approval replay / reuse / already recorded | `bap.consent.approval_replay` / `approval_already_recorded` |
-| Silent commitment (`approval_requirement: "none"` on a binding deal) | `bap.consent.silent_commitment_forbidden` |
-| Strong approval required but not presented | `bap.consent.strong_approval_required` |
-| Required data not consented / over-collection | `bap.consent.required_data_not_consented` / `bap.policy.data_overcollection` |
-| Payment cap / binding mismatch | `bap.consent.cap_mismatch` / `bap.payment.cap_mismatch` / `bap.payment.binding_mismatch` |
-| Authorization invalid / reused / expired | `bap.payment.payment_authorization_invalid` / `authorization_reused` / `authorization_expired` |
-| No capacity / slot taken | `bap.capacity.*` (capability-specific name) |
-| Rate limited | `bap.policy.rate_limited` (429, `Retry-After`) |
-| Transient / unknown outcome | `bap.transient.*` (retryable, same idempotency key) |
-| Invalid approval signature | `bap.consent.invalid_signature` (403) |
-| Delegate / mandate / grant approval not supported (Core) | `bap.consent.delegated_approval_not_supported` (403) |
-| Malformed / non-object JSON, wrong content-type | `bap.validation.malformed_json` (400) |
-| Body over 256 KiB | `bap.validation.request_too_large` (413) |
-| Cross-origin `Origin` on a mutating endpoint | `bap.policy.cross_origin_forbidden` (403) |
-| Unknown route | `bap.validation.unknown_route` (404) |
-| Invalid parameters (generic) | `bap.validation.invalid_parameters` (400, `field_errors`) |
-| Approval malformed / unknown approval | `bap.consent.invalid_approval` / `unknown_approval` (400/404) |
-| Stale `approved_at` (outside quote validity) | `bap.consent.approval_expired` (410) |
-| Missing agent signing key | `bap.consent.missing_agent_key` (400) |
-| Missing payment authorization (paid capability) | `bap.payment.payment_authorization_required` (402) |
-| Authorization `valid_until` overrun | `bap.payment.authorization_expired` (410) |
+| Unknown capability / quote / receipt | `merchant-agent-protocol.validation.unknown_capability` / `unknown_quote` / `unknown_receipt` |
+| Invalid parameters (with `field_errors`) | `merchant-agent-protocol.validation.*` (capability-specific name) |
+| Non-canonical number / unknown critical field | `merchant-agent-protocol.validation.non_canonical_number` / `unknown_critical_field` |
+| Unsupported protocol version / required extension | `merchant-agent-protocol.validation.unsupported_version` / `unsupported_extension` |
+| Missing idempotency key | `merchant-agent-protocol.validation.missing_idempotency_key` |
+| Commitment-hash mismatch | `merchant-agent-protocol.consent.commitment_hash_mismatch` |
+| Quote / approval expired | `merchant-agent-protocol.consent.quote_expired` / `approval_expired` |
+| Approval replay / reuse / already recorded | `merchant-agent-protocol.consent.approval_replay` / `approval_already_recorded` |
+| Silent commitment (`approval_requirement: "none"` on a binding deal) | `merchant-agent-protocol.consent.silent_commitment_forbidden` |
+| Strong approval required but not presented | `merchant-agent-protocol.consent.strong_approval_required` |
+| Required data not consented / over-collection | `merchant-agent-protocol.consent.required_data_not_consented` / `merchant-agent-protocol.policy.data_overcollection` |
+| Payment cap / binding mismatch | `merchant-agent-protocol.consent.cap_mismatch` / `merchant-agent-protocol.payment.cap_mismatch` / `merchant-agent-protocol.payment.binding_mismatch` |
+| Authorization invalid / reused / expired | `merchant-agent-protocol.payment.payment_authorization_invalid` / `authorization_reused` / `authorization_expired` |
+| No capacity / slot taken | `merchant-agent-protocol.capacity.*` (capability-specific name) |
+| Rate limited | `merchant-agent-protocol.policy.rate_limited` (429, `Retry-After`) |
+| Transient / unknown outcome | `merchant-agent-protocol.transient.*` (retryable, same idempotency key) |
+| Invalid approval signature | `merchant-agent-protocol.consent.invalid_signature` (403) |
+| Delegate / mandate / grant approval not supported (Core) | `merchant-agent-protocol.consent.delegated_approval_not_supported` (403) |
+| Malformed / non-object JSON, wrong content-type | `merchant-agent-protocol.validation.malformed_json` (400) |
+| Body over 256 KiB | `merchant-agent-protocol.validation.request_too_large` (413) |
+| Cross-origin `Origin` on a mutating endpoint | `merchant-agent-protocol.policy.cross_origin_forbidden` (403) |
+| Unknown route | `merchant-agent-protocol.validation.unknown_route` (404) |
+| Invalid parameters (generic) | `merchant-agent-protocol.validation.invalid_parameters` (400, `field_errors`) |
+| Approval malformed / unknown approval | `merchant-agent-protocol.consent.invalid_approval` / `unknown_approval` (400/404) |
+| Stale `approved_at` (outside quote validity) | `merchant-agent-protocol.consent.approval_expired` (410) |
+| Missing agent signing key | `merchant-agent-protocol.consent.missing_agent_key` (400) |
+| Missing payment authorization (paid capability) | `merchant-agent-protocol.payment.payment_authorization_required` (402) |
+| Authorization `valid_until` overrun | `merchant-agent-protocol.payment.authorization_expired` (410) |
 
 Pinned clarifications (cycle 12, second independent build): HTTP
 statuses in this table are normative for Core, not exemplary.
@@ -580,7 +580,7 @@ itself replay-safe.
 
 ## 8. Must-ignore and versioning
 
-BAP evolves additively within a version; a Core implementation must survive
+Merchant Agent Protocol evolves additively within a version; a Core implementation must survive
 newer peers without crashing or silently misreading material terms
 ([MUST-IGNORE-AND-VERSIONING.md](MUST-IGNORE-AND-VERSIONING.md)):
 
@@ -602,7 +602,7 @@ newer peers without crashing or silently misreading material terms
   commitment/cancellation semantics, required data fields), or
   identity-bearing. Concretely, in commitment objects (quote, approval,
   receipt, payment authorization) any unknown field outside `extensions`
-  is refused with `bap.validation.unknown_critical_field` and no state
+  is refused with `merchant-agent-protocol.validation.unknown_critical_field` and no state
   change. Producers put non-critical additions in `extensions` under
   reverse-domain keys and MUST NOT hide price, consent, identity, or
   safety semantics there; non-namespaced extension keys are refused; the
@@ -610,18 +610,18 @@ newer peers without crashing or silently misreading material terms
   validated closed. A receiver that refuses a critical-unknown is
   conforming, not brittle.
 - **Negotiation:** agents select the highest mutually supported
-  `protocol_versions` entry and send `BAP-Protocol-Version: 0.1`; servers
-  always echo it. No mutual version → `bap.validation.unsupported_version`
+  `protocol_versions` entry and send `Merchant-Agent-Protocol-Protocol-Version: 0.1`; servers
+  always echo it. No mutual version → `merchant-agent-protocol.validation.unsupported_version`
   plus human fallback, never guessed semantics. Signed instances carry
   `protocol_version`; an unsupported present value is refused (a missing
   value in Draft 0.1 means `0.1` for pre-cycle-4 peers). The
-  `BAP-Extensions` header grammar is a comma-separated list of
+  `Merchant-Agent-Protocol-Extensions` header grammar is a comma-separated list of
   `reverse-domain-id[;required]` entries (optional whitespace around
   commas; no version parameter in Draft 0.1 — extension versions are
   negotiated via discovery `extensions_supported`). Per-request
-  `BAP-Extensions` negotiation: unknown *optional* extensions are ignored;
+  `Merchant-Agent-Protocol-Extensions` negotiation: unknown *optional* extensions are ignored;
   unknown *required* (`;required`) extensions are refused with
-  `bap.validation.unsupported_extension`, listing what is supported —
+  `merchant-agent-protocol.validation.unsupported_extension`, listing what is supported —
   never silently downgraded. A capability that requires an extension
   declares it `required: true` in discovery and in the capability; agents
   not supporting it must not attempt the capability. For a Core-only
@@ -657,16 +657,16 @@ particular verticals, which is exactly the adoption trigger.
 | Account linking (OAuth-style), linked-account capabilities | CORE §5; TRUST-AND-IDENTITY §4 | Guest/pseudonymous only; account-only actions are graceful gaps | Past receipts, stored instruments, member pricing |
 | Platform-bound signer authority (CIMD / Web Bot Auth); authenticated receipt/status reads | TRUST-AND-IDENTITY §§4.4–4.5 | Self-asserted agent key floor; unresolvable authority claims fail closed | Higher-value capabilities; business policy floor |
 | Attestation claims beyond T0, registry listing/badges, reputation credentials, abuse-economics ladders | TRUST-AND-IDENTITY §§2–3, 5–6; DISCOVERY §§5, 8 | T0 domain-control identity; declared rate limits only | Regulated verticals, discovery via registry, scarce inventory |
-| Search/catalogue capabilities, negotiation, business-agent conversation | CORE §§6, 8 | Quote directly against declared capability; capacity errors carry alternatives via graceful gaps | Browsing/advice before committing |
+| Search/catalogue capabilities, negotiation, merchant-agent-protocol conversation | CORE §§6, 8 | Quote directly against declared capability; capacity errors carry alternatives via graceful gaps | Browsing/advice before committing |
 | Vertical profiles (appointments, restaurants, …) | PROFILES-AND-EXTENSIONS; `profiles/` | Namespaced capability IDs with core semantics only | Domain interoperability with profile-aware agents |
 | Adapters & distribution surfaces: PAP/Poppy, MCP, A2A, UCP/ACP, generated OpenAPI, manifest compiler, hosted gateway | DISCOVERY §3; `../adapters/`, `../docs/MANIFEST.md`, `../gateway/` | Native HTTPS/JSON lifecycle only; no `endpoints.openapi` unless served | Meeting agents on surfaces they already speak |
-| Key automation, provider delegation, multi-tenant hosting | TRUST-AND-IDENTITY §§1.3–1.4; `../docs/KEY-CUSTODY.md`, `../docs/GATEWAY.md` | Manual rotation/revocation procedure (§3); business's own domain and key | Operating BAP for many businesses |
+| Key automation, provider delegation, multi-tenant hosting | TRUST-AND-IDENTITY §§1.3–1.4; `../docs/KEY-CUSTODY.md`, `../docs/GATEWAY.md` | Manual rotation/revocation procedure (§3); business's own domain and key | Operating Merchant Agent Protocol for many businesses |
 
 Two rows deserve emphasis because they are the ones implementers most
 often try to smuggle into a "minimal" build. **Payments:** the binding
 floor (§5.4) is Core and non-negotiable; only the rails are deferred — a
 Core business that takes money takes it under the exact cap/hash the user
-approved, or it does not take money through BAP. **Lifecycle follow-up:**
+approved, or it does not take money through Merchant Agent Protocol. **Lifecycle follow-up:**
 deferring in-protocol cancel/dispute does not defer the *policy* — the
 cancellation/refund terms in the signed quote bind the business through
 whatever human route the receipt names.
@@ -691,17 +691,17 @@ profile, confers no level.
 
 **Claim rules.**
 
-1. A Core claim is phrased **"BAP Core Profile 0.1 (Draft 0.1)"** plus
+1. A Core claim is phrased **"Merchant Agent Protocol Core Profile 0.1 (Draft 0.1)"** plus
    role (business server / personal-agent client), the capabilities
    covered, and — if the validator was run — validator version, date, and
-   report. Example: *"BAP Core Profile 0.1, business server,
+   report. Example: *"Merchant Agent Protocol Core Profile 0.1, business server,
    `appointment.reserve`; conformance validator run 2026-12-20, report
-   <url>."* Never bare "BAP certified", "BAP compliant", or "supports BAP"
+   <url>."* Never bare "Merchant Agent Protocol certified", "Merchant Agent Protocol compliant", or "supports Merchant Agent Protocol"
    without the profile/level qualifier.
 2. **No L-claim without a current validator pass at that level**
    (`node conformance/validate.mjs <sandbox-url> --require L<n>`), exactly
    as for any implementation. A Core business that passes L3 may claim
-   "BAP 0.1 L3" — the Core Profile neither grants nor blocks that claim —
+   "Merchant Agent Protocol 0.1 L3" — the Core Profile neither grants nor blocks that claim —
    and one that has not passed may not claim any level, however complete
    its Core implementation feels. Self-declaration without a current pass
    is not a conformance claim and MUST NOT be marketed as one; badges and
@@ -720,7 +720,7 @@ profile, confers no level.
    `vertical_profiles`, not as a fake extension — because peers do not
    need it to interoperate (§1).
 4. **Vertical profiles still claim as core level + profile + versions**
-   ("BAP 0.1 L3 + appointments 0.1") per PROFILES-AND-EXTENSIONS §5, after
+   ("Merchant Agent Protocol 0.1 L3 + appointments 0.1") per PROFILES-AND-EXTENSIONS §5, after
    passing the core validator at that level *and* the profile checks.
    "Core Profile + appointments" describes an implementation; it is not a
    profile conformance claim and must not be presented as one.
@@ -738,7 +738,7 @@ profile, confers no level.
    endpoints/features not implemented; hiding price/consent/safety
    semantics in ignorable extension fields; claiming an L-level, profile,
    tier, or badge not actually passed/assessed. Forking the spec is a
-   right (Apache-2.0); claiming BAP conformance for a fork is not.
+   right (Apache-2.0); claiming Merchant Agent Protocol conformance for a fork is not.
 
 ## 11. Implementation checklist
 
@@ -762,7 +762,7 @@ level-by-level checklist is `../kit/checklist.md`; this is the Core subset.)
 
 **Discovery & capabilities**
 
-- [ ] `GET /.well-known/business-agent.json` on the business's own domain,
+- [ ] `GET /.well-known/merchant-agent-protocol.json` on the business's own domain,
       schema-valid, signed, domain matches; only implemented endpoints
       advertised
 - [ ] `capabilities[]` hash entries, `graceful_gaps`, `scopes_supported`,
@@ -781,7 +781,7 @@ level-by-level checklist is `../kit/checklist.md`; this is the Core subset.)
 - [ ] Approve: every §5.2 check enforced (hash, expiry, single-use, nonce,
       approver, method strength, cap equality, data consent subset,
       signature vs presented agent key, no grant/mandate); wrong-hash
-      approval rejected with `bap.consent.*`; signature recorded intact;
+      approval rejected with `merchant-agent-protocol.consent.*`; signature recorded intact;
       approval alone charges/books nothing beyond the declared hold
 - [ ] Execute: idempotency key required and written ahead; same
       key+payload → identical receipt; same key, different payload →

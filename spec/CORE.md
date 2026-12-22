@@ -1,4 +1,4 @@
-# Business Agent Protocol — Core Specification (Draft 0.1)
+# Merchant Agent Protocol — Core Specification (Draft 0.1)
 
 Status: Draft for discussion. 2026-12-19.
 
@@ -15,12 +15,12 @@ above them.
 - User: the human principal.
 - Personal Agent (PA): acts for the user (e.g. Muse).
 - Business: legal/commercial entity offering goods/services.
-- Business Agent (BA): optional software agent speaking for the business.
+- Merchant Agent Protocol (BA): optional software agent speaking for the business.
 - Payment Provider: moves money; may be embedded or external.
 - Verifier/Registry (optional): attests business identity/reputation.
 
 ## 3. Discovery
-Business publishes https://<domain>/.well-known/business-agent.json containing:
+Business publishes https://<domain>/.well-known/merchant-agent-protocol.json containing:
 - protocol versions supported
 - business identity (legal name, domain, signing keys, verification claims)
 - endpoints: connect, capabilities, actions, conversation, webhooks

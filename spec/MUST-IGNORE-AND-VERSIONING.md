@@ -4,7 +4,7 @@ Status: Draft 0.1 normative. Companion: [CORE.md](CORE.md),
 [PROFILES-AND-EXTENSIONS.md](PROFILES-AND-EXTENSIONS.md),
 [CANONICALIZATION.md](CANONICALIZATION.md), [../GOVERNANCE.md](../GOVERNANCE.md).
 
-BAP evolves additively within a major version. An older agent must be
+Merchant Agent Protocol evolves additively within a major version. An older agent must be
 able to transact safely with a newer business (and vice versa) without
 either side crashing on, or silently misreading, material it does not
 understand. This document is the rule that makes that true.
@@ -13,7 +13,7 @@ understand. This document is the rule that makes that true.
 
 Receivers MUST ignore, without error:
 
-- unknown object fields, at any nesting level, in any BAP message;
+- unknown object fields, at any nesting level, in any Merchant Agent Protocol message;
 - unknown values in extensible enumerations (action types, lifecycle
   event types, error codes within a known category, scope ids,
   capability ids) — treat the containing item as not actionable for
@@ -54,7 +54,7 @@ unknown fields outside `extensions` are covered by the signature and
 hash, so they cannot be tampered with — but a receiver that cannot
 tell whether an unknown field is price/consent/safety-bearing MUST
 refuse to approve/execute on it and say why
-(`bap.validation.unknown_critical_field`), rather than render an
+(`merchant-agent-protocol.validation.unknown_critical_field`), rather than render an
 approval for a deal it did not fully parse. Producers therefore MUST
 put non-critical additions in `extensions` (reverse-domain keys) and
 MUST NOT hide price, consent, or safety semantics in ignorable fields
@@ -86,17 +86,17 @@ Extensions are declared in discovery as `extensions_supported`:
 personal agent MAY send:
 
 ```
-BAP-Protocol-Version: 0.1
-BAP-Extensions: org.example.loyalty;v=1, org.example.strict-kyc;v=2;required
+Merchant-Agent-Protocol-Protocol-Version: 0.1
+Merchant-Agent-Protocol-Extensions: org.example.loyalty;v=1, org.example.strict-kyc;v=2;required
 ```
 
 - Unknown **optional** extensions: server ignores them, proceeds.
 - Unknown **required** extensions (`;required`): server MUST refuse
-  with `bap.validation.unsupported_extension` (400, not retryable)
+  with `merchant-agent-protocol.validation.unsupported_extension` (400, not retryable)
   and list what it supports. Never silently downgrade a required
   extension — that is the safety exception applied to negotiation.
 - Servers SHOULD echo accepted extensions in
-  `BAP-Extensions-Accepted` and always send `BAP-Protocol-Version`.
+  `Merchant-Agent-Protocol-Extensions-Accepted` and always send `Merchant-Agent-Protocol-Protocol-Version`.
 - A business that requires an extension for a capability MUST declare
   it `required: true` in discovery and in that capability; agents
   that do not support it must not attempt the capability.
@@ -111,10 +111,10 @@ break" in GOVERNANCE, "additive within a profile major" in PROFILES),
 this section replaces all three.
 
 - `protocol_versions` in discovery lists every version the business
-  speaks; `bap_version` is its preferred/default. Agents select the
+  speaks; `merchant_agent_protocol_version` is its preferred/default. Agents select the
   highest mutually supported version and send it as
-  `BAP-Protocol-Version`. No mutual version → refuse cleanly
-  (`bap.validation.unsupported_version`), offer human fallback.
+  `Merchant-Agent-Protocol-Protocol-Version`. No mutual version → refuse cleanly
+  (`merchant-agent-protocol.validation.unsupported_version`), offer human fallback.
 - **What counts as breaking** (same definition everywhere): removing or
   renaming a field/enum value/event type; tightening a required field
   or a validation rule; changing the semantics of an existing field,
@@ -157,7 +157,7 @@ be indistinguishable from corruption. Therefore:
   Signed requests (grant issuance, event subscription, cancel/dispute
   ownership) carry it likewise.
 - Producers MUST emit it. Receivers MUST refuse a present value they
-  do not support with `bap.validation.unsupported_version` and no
+  do not support with `merchant-agent-protocol.validation.unsupported_version` and no
   state change — never guess semantics. In Draft 0.1 a missing value
   is tolerated and means `0.1` (pre-cycle-4 peers); it becomes
   required in the next minor version, which is exactly the kind of

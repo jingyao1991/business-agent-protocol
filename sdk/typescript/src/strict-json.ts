@@ -1,22 +1,22 @@
-// Strict JSON parsing for BAP receivers: duplicate object keys are
+// Strict JSON parsing for Merchant Agent Protocol receivers: duplicate object keys are
 // rejected at any depth, before canonicalization or signature
 // verification (docs/KNOWN-ISSUES.md #9).
 //
 // Canonical form is defined on the parsed value, and JSON.parse keeps
 // the last duplicate: a business emitting duplicates could show this
 // client a different signed document than another receiver sees.
-// BapClient therefore parses every business response through
+// MerchantAgentProtocolClient therefore parses every business response through
 // parseJsonStrict and refuses duplicates as a verification failure.
 //
 // Malformed JSON throws the platform SyntaxError unchanged;
 // duplicates in well-formed JSON throw DuplicateJsonKeyError
-// (code "bap.validation.duplicate_keys", the registered 400 /
-// non-retryable validation code a BAP server surfaces for the same
+// (code "merchant-agent-protocol.validation.duplicate_keys", the registered 400 /
+// non-retryable validation code a Merchant Agent Protocol server surfaces for the same
 // condition). Key comparison is on the decoded key, so "a" and
 // "\u0061" collide. Zero dependencies.
 
 export class DuplicateJsonKeyError extends SyntaxError {
-  readonly code = "bap.validation.duplicate_keys";
+  readonly code = "merchant-agent-protocol.validation.duplicate_keys";
   readonly key: string;
   readonly path: string;
   constructor(key: string, path: string) {

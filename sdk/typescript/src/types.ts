@@ -1,4 +1,4 @@
-// Core Business Agent Protocol object types (Draft 0.1).
+// Core Merchant Agent Protocol object types (Draft 0.1).
 // Field names and shapes mirror the normative JSON Schemas in ../../schemas/.
 // These are compile-time types only; the SDK verifies signatures and hashes
 // at runtime but does not perform full JSON-Schema validation.
@@ -97,7 +97,7 @@ export type ActionType =
 export type ApprovalRequirement = "none" | "user_approval" | "strong_approval";
 
 export interface Discovery {
-  bap_version: "0.1";
+  merchant_agent_protocol_version: "0.1";
   protocol_versions: string[];
   /** Deployment environment (additive in 0.1). "test" = sandbox: no real
    * bookings/charges, sandbox tokens accepted, validator mutating probes
@@ -358,7 +358,7 @@ export interface ReceiptActionRequest {
   reason?: string;
   description?: string;
   extensions: {
-    "org.businessagentprotocol.reference": { agent_signing_key: SigningKey };
+    "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: SigningKey };
     [key: string]: unknown;
   };
   signature: Signature;
@@ -386,7 +386,7 @@ export interface LifecycleEvent {
   event_hash: Hash;
   payload: Record<string, unknown>;
   correlation_id?: string;
-  /** Required: an unsigned event is not a BAP event (EVENTS §2). */
+  /** Required: an unsigned event is not a Merchant Agent Protocol event (EVENTS §2). */
   signature: Signature;
   extensions?: Record<string, unknown>;
   [key: string]: unknown;
@@ -404,7 +404,7 @@ export type ErrorCategory =
   | "validation" | "consent" | "payment" | "capacity"
   | "policy" | "transient" | "business_fault" | "agent_fault";
 
-export interface BapErrorObject {
+export interface MerchantAgentProtocolErrorObject {
   code: string;
   category: ErrorCategory;
   message: string;

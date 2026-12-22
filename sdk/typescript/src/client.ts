@@ -1,11 +1,11 @@
-// BapClient: personal-agent side of the Business Agent Protocol.
+// MerchantAgentProtocolClient: personal-agent side of the Merchant Agent Protocol.
 // discover -> capabilities -> quote -> approve -> execute -> receipt,
 // verifying every business signature and the commitment hash locally.
 // Zero dependencies: Node builtins + global fetch.
 import { randomUUID } from "node:crypto";
 import { canonicalize, capabilityHash, commitmentHash, generateKeyPair, hashesEqual, sign, signingKey, verify, verifyWithSigningKey } from "./crypto.ts";
 import type { KeyPair } from "./crypto.ts";
-import { BapError, BapVerificationError } from "./errors.ts";
+import { MerchantAgentProtocolError, MerchantAgentProtocolVerificationError } from "./errors.ts";
 import { DuplicateJsonKeyError, parseJsonStrict } from "./strict-json.ts";
 import type {
   Approval,
@@ -291,13 +291,13 @@ export function simulatedPaymentAuthorization(): PaymentAuthorizationInput {
   return {
     authorization_id: `auth_sim_${randomUUID()}`,
     method: "card_wallet",
-    provider: "bap-simulated-wallet",
-    token_reference: "tok_simulated_test_only",
+    provider: "merchant-agent-protocol-simulated-wallet",
+    token_reference: "tok_test_simulated_only",
     status: "authorized",
   };
 }
 
-export interface BapClientOptions {
+export interface MerchantAgentProtocolClientOptions {
   /**
    * Business base URL, e.g. "https://bistro.example.com". Non-loopback
    * bases must use https (http is accepted only for loopback
@@ -420,7 +420,7 @@ function isLoopbackHost(hostname: string): boolean {
 /**
  * Validate the configured business base URL: http(s) only, no embedded
  * credentials, no query/fragment, and https unless the host is loopback
- * (local development). Throws BapVerificationError — a base the SDK
+ * (local development). Throws MerchantAgentProtocolVerificationError — a base the SDK
  * cannot safely talk to is a trust failure, not a transport error.
  */
 function validateBaseUrl(baseUrl: string): URL {
@@ -428,26 +428,26 @@ function validateBaseUrl(baseUrl: string): URL {
   try {
     base = new URL(baseUrl);
   } catch {
-    throw new BapVerificationError(`baseUrl is not a valid URL: ${baseUrl}`);
+    throw new MerchantAgentProtocolVerificationError(`baseUrl is not a valid URL: ${baseUrl}`);
   }
   if (base.protocol !== "http:" && base.protocol !== "https:") {
-    throw new BapVerificationError(`baseUrl must use http or https, not ${base.protocol}`);
+    throw new MerchantAgentProtocolVerificationError(`baseUrl must use http or https, not ${base.protocol}`);
   }
   if (base.username || base.password) {
-    throw new BapVerificationError("baseUrl must not contain credentials; use bearerToken/headers instead");
+    throw new MerchantAgentProtocolVerificationError("baseUrl must not contain credentials; use bearerToken/headers instead");
   }
   if (base.search || base.hash) {
-    throw new BapVerificationError("baseUrl must not contain a query string or fragment");
+    throw new MerchantAgentProtocolVerificationError("baseUrl must not contain a query string or fragment");
   }
   if (!isLoopbackHost(base.hostname) && base.protocol !== "https:") {
-    throw new BapVerificationError(
+    throw new MerchantAgentProtocolVerificationError(
       `baseUrl must use https for a non-loopback business (got ${base.origin}); http is only accepted for loopback development bases`,
     );
   }
   return base;
 }
 
-export class BapClient {
+export class MerchantAgentProtocolClient {
   readonly baseUrl: string;
   readonly agentKey: KeyPair;
   private readonly base: URL;
@@ -466,10 +466,10 @@ export class BapClient {
   // byte-identically on idempotent replay (same nonce/signature).
   private readonly receiptActionBodies = new Map<string, ReceiptActionRequest>();
 
-  constructor(options: BapClientOptions) {
+  constructor(options: MerchantAgentProtocolClientOptions) {
     this.base = validateBaseUrl(options.baseUrl);
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
-    this.agentKey = options.agentKey ?? generateKeyPair("bap-sdk-agent-1");
+    this.agentKey = options.agentKey ?? generateKeyPair("merchant-agent-protocol-sdk-agent-1");
     this.bearerToken = options.bearerToken;
     this.headers = options.headers ?? {};
     this.fetchFn = options.fetch ?? fetch;
@@ -479,13 +479,13 @@ export class BapClient {
   /** Fetch and verify the signed discovery document. Cached after first call. */
   async discover(force = false): Promise<Discovery> {
     if (this.discoveryDoc && !force) return this.discoveryDoc;
-    const doc = (await this.request("GET", `${this.baseUrl}/.well-known/business-agent.json`)) as Discovery;
+    const doc = (await this.request("GET", `${this.baseUrl}/.well-known/merchant-agent-protocol.json`)) as Discovery;
     const key = this.keyFor(doc, doc as unknown as Record<string, unknown>, "discovery");
     if (!verifyWithSigningKey(doc as unknown as Record<string, unknown>, key)) {
-      throw new BapVerificationError("discovery document signature does not verify");
+      throw new MerchantAgentProtocolVerificationError("discovery document signature does not verify");
     }
     if (!doc.endpoints?.capabilities || !doc.endpoints?.actions) {
-      throw new BapVerificationError("discovery document does not declare endpoints.capabilities and endpoints.actions");
+      throw new MerchantAgentProtocolVerificationError("discovery document does not declare endpoints.capabilities and endpoints.actions");
     }
     // Endpoint-origin containment, checked at discovery time: even a
     // validly signed discovery must not steer this client (or its bearer
@@ -508,11 +508,11 @@ export class BapClient {
     // approval/pricing/data semantics than the business signed for.
     for (const listed of discovery.capabilities ?? []) {
       const served = caps.find((c) => c.capability_id === listed.capability_id);
-      if (!served) throw new BapVerificationError(
+      if (!served) throw new MerchantAgentProtocolVerificationError(
         `discovery lists capability ${listed.capability_id} but the capabilities endpoint does not serve it`);
       if (served.version !== listed.version || !hashesEqual(served.capability_hash, listed.capability_hash) ||
           !hashesEqual(capabilityHash(served as unknown as Record<string, unknown>), listed.capability_hash))
-        throw new BapVerificationError(
+        throw new MerchantAgentProtocolVerificationError(
           `capability ${listed.capability_id} semantics hash does not match signed discovery; refusing to transact`);
     }
     return caps;
@@ -521,7 +521,7 @@ export class BapClient {
   /**
    * Request a binding quote. The returned quote's signature and
    * commitment_hash are verified locally before it is handed back;
-   * an expired or unverifiable quote throws BapVerificationError.
+   * an expired or unverifiable quote throws MerchantAgentProtocolVerificationError.
    */
   async quote(capabilityId: string, parameters: Record<string, unknown>): Promise<Quote> {
     const actions = await this.actionsBase();
@@ -543,7 +543,7 @@ export class BapClient {
     const { quote } = options;
     await this.verifyQuote(quote);
     if (!options.commitmentHash || !hashesEqual(options.commitmentHash, quote.commitment_hash)) {
-      throw new BapVerificationError(
+      throw new MerchantAgentProtocolVerificationError(
         "approve() requires the exact commitment_hash the user approved; it does not match the quote",
       );
     }
@@ -552,12 +552,12 @@ export class BapClient {
     // already refused a missing/below-price/currency-mismatched cap).
     const cap = quote.payment.amount_cap;
     if (options.expiresAt && options.expiresAt !== quote.expires_at) {
-      throw new BapVerificationError(
+      throw new MerchantAgentProtocolVerificationError(
         "expiresAt must equal the quote expires_at (payment valid_until is bound to it)",
       );
     }
     if (options.maxAmount && !moneyEqual(options.maxAmount, cap)) {
-      throw new BapVerificationError(
+      throw new MerchantAgentProtocolVerificationError(
         `maxAmount ${options.maxAmount.amount_minor} ${options.maxAmount.currency} must exactly equal ` +
         `the quote payment amount_cap ${cap.amount_minor} ${cap.currency}`,
       );
@@ -580,7 +580,7 @@ export class BapClient {
       ];
       for (const [field, given, expected] of bindingChecks) {
         if (given !== undefined && canonicalize(given) !== canonicalize(expected)) {
-          throw new BapVerificationError(
+          throw new MerchantAgentProtocolVerificationError(
             `payment authorization ${field} does not match the quote/approver binding; refusing to approve`,
           );
         }
@@ -626,7 +626,7 @@ export class BapClient {
           // Reference-profile extension: carries the agent platform key so
           // the business can verify the approval signature. Production
           // deployments resolve platform keys from platform discovery.
-          "org.businessagentprotocol.reference": { agent_signing_key: signingKey(this.agentKey) },
+          "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: signingKey(this.agentKey) },
         },
       },
       this.agentKey,
@@ -638,7 +638,7 @@ export class BapClient {
       !hashesEqual(recorded.commitment_hash, quote.commitment_hash) ||
       !verify(recorded as unknown as Record<string, unknown>, this.agentKey.public_key)
     ) {
-      throw new BapVerificationError("recorded approval does not match the approval that was sent");
+      throw new MerchantAgentProtocolVerificationError("recorded approval does not match the approval that was sent");
     }
     this.approverByApproval.set(approval.approval_id, options.approver);
     this.lastApprover = options.approver;
@@ -687,14 +687,14 @@ export class BapClient {
     const discovery = await this.discover();
     for (const event of status.lifecycle_events ?? []) {
       if (!event.signature) {
-        throw new BapVerificationError(
+        throw new MerchantAgentProtocolVerificationError(
           `lifecycle event ${event.event_type} is unsigned; event signature is required`,
         );
       }
       const doc = event as unknown as Record<string, unknown>;
       const key = this.keyFor(discovery, doc, "lifecycle");
       if (!verifyWithSigningKey(doc, key)) {
-        throw new BapVerificationError(
+        throw new MerchantAgentProtocolVerificationError(
           `lifecycle event ${event.event_type} signature does not verify`,
         );
       }
@@ -762,7 +762,7 @@ export class BapClient {
     if (cached) return cached;
     const resolved = approver ?? this.approverByReceipt.get(receiptId) ?? this.lastApprover;
     if (!resolved?.pseudonymous_id || !resolved?.platform) {
-      throw new BapVerificationError(
+      throw new MerchantAgentProtocolVerificationError(
         `${action} requires the approver who approved this receipt to sign the ownership proof; ` +
         "this client has none stored from approve(), so pass approver explicitly",
       );
@@ -782,7 +782,7 @@ export class BapClient {
         ...(reason ? { reason } : {}),
         ...(description ? { description } : {}),
         extensions: {
-          "org.businessagentprotocol.reference": { agent_signing_key: signingKey(this.agentKey) },
+          "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: signingKey(this.agentKey) },
         },
       },
       this.agentKey,
@@ -798,22 +798,22 @@ export class BapClient {
     const discovery = await this.discover();
     const key = this.keyFor(discovery, quote as unknown as Record<string, unknown>, "quote");
     if (!verifyWithSigningKey(quote as unknown as Record<string, unknown>, key)) {
-      throw new BapVerificationError("quote signature does not verify");
+      throw new MerchantAgentProtocolVerificationError("quote signature does not verify");
     }
     if (!hashesEqual(quote.commitment_hash, commitmentHash(quote as unknown as Record<string, unknown>))) {
-      throw new BapVerificationError("quote commitment_hash does not match the quote contents");
+      throw new MerchantAgentProtocolVerificationError("quote commitment_hash does not match the quote contents");
     }
     if (Date.parse(quote.expires_at) < Date.now()) {
-      throw new BapVerificationError(`quote ${quote.quote_id} expired at ${quote.expires_at}`);
+      throw new MerchantAgentProtocolVerificationError(`quote ${quote.quote_id} expired at ${quote.expires_at}`);
     }
     const violation = quoteTermsViolation(quote);
-    if (violation) throw new BapVerificationError(violation);
+    if (violation) throw new MerchantAgentProtocolVerificationError(violation);
     if (quote.protocol_version !== undefined && quote.protocol_version !== "0.1")
-      throw new BapVerificationError(`quote protocol_version ${quote.protocol_version} is not supported`);
+      throw new MerchantAgentProtocolVerificationError(`quote protocol_version ${quote.protocol_version} is not supported`);
     const listed = (discovery.capabilities ?? []).find((c) => c.capability_id === quote.capability_id);
     if (listed && (!hashesEqual(quote.capability_hash, listed.capability_hash) ||
         quote.capability_version !== listed.version))
-      throw new BapVerificationError(
+      throw new MerchantAgentProtocolVerificationError(
         "quote capability_hash/version does not match signed discovery; capability semantics changed since discovery");
   }
 
@@ -821,10 +821,10 @@ export class BapClient {
     const discovery = await this.discover();
     const key = this.keyFor(discovery, receipt as unknown as Record<string, unknown>, "receipt");
     if (!verifyWithSigningKey(receipt as unknown as Record<string, unknown>, key)) {
-      throw new BapVerificationError("receipt signature does not verify");
+      throw new MerchantAgentProtocolVerificationError("receipt signature does not verify");
     }
     if (expectedCommitmentHash && !hashesEqual(receipt.commitment_hash, expectedCommitmentHash)) {
-      throw new BapVerificationError("receipt commitment_hash does not match the approved quote");
+      throw new MerchantAgentProtocolVerificationError("receipt commitment_hash does not match the approved quote");
     }
   }
 
@@ -839,20 +839,20 @@ export class BapClient {
     const signature = doc.signature as { key_id?: string; signed_at?: string } | undefined;
     const matches = (discovery.signing_keys ?? []).filter((k) => k.key_id === signature?.key_id);
     if (matches.length === 0) {
-      throw new BapVerificationError(`signing key ${String(signature?.key_id)} is not published in discovery`);
+      throw new MerchantAgentProtocolVerificationError(`signing key ${String(signature?.key_id)} is not published in discovery`);
     }
     if (matches.length > 1) {
-      throw new BapVerificationError(`signing key ${String(signature?.key_id)} is published more than once in discovery`);
+      throw new MerchantAgentProtocolVerificationError(`signing key ${String(signature?.key_id)} is published more than once in discovery`);
     }
     const key = matches[0];
     const violation = keyPolicyViolation(key, signature?.signed_at, kind);
-    if (violation) throw new BapVerificationError(violation);
+    if (violation) throw new MerchantAgentProtocolVerificationError(violation);
     if (key.algorithm !== "Ed25519" && key.algorithm !== "ES256" && key.algorithm !== "RS256") {
-      throw new BapVerificationError(`unsupported signing algorithm ${String(key.algorithm)}`);
+      throw new MerchantAgentProtocolVerificationError(`unsupported signing algorithm ${String(key.algorithm)}`);
     }
     const sigAlgorithm = (doc.signature as { algorithm?: string } | undefined)?.algorithm;
     if (sigAlgorithm !== key.algorithm) {
-      throw new BapVerificationError(
+      throw new MerchantAgentProtocolVerificationError(
         `signature algorithm ${String(sigAlgorithm)} does not match published key algorithm ${key.algorithm}`);
     }
     return key;
@@ -873,7 +873,7 @@ export class BapClient {
    * - Non-loopback base: the endpoint must be https and same-origin with
    *   the base (scheme + host + port). Cross-origin, subdomain,
    *   other-port, http-downgrade, credentialed, and non-http(s)
-   *   endpoints throw BapVerificationError. Relative endpoints resolve
+   *   endpoints throw MerchantAgentProtocolVerificationError. Relative endpoints resolve
    *   against the base and are same-origin.
    * - Loopback dev exception: discovery documents carry canonical https
    *   endpoint URLs naming the public host even for a local business, so
@@ -884,19 +884,19 @@ export class BapClient {
   private resolveEndpoint(endpoint: string): string {
     const base = this.base;
     if (typeof endpoint !== "string" || endpoint.length === 0) {
-      throw new BapVerificationError("discovery endpoint is missing or not a string");
+      throw new MerchantAgentProtocolVerificationError("discovery endpoint is missing or not a string");
     }
     let url: URL;
     try {
       url = new URL(endpoint, `${this.baseUrl}/`);
     } catch {
-      throw new BapVerificationError(`discovery endpoint is not a valid URL: ${endpoint}`);
+      throw new MerchantAgentProtocolVerificationError(`discovery endpoint is not a valid URL: ${endpoint}`);
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") {
-      throw new BapVerificationError(`refusing discovery endpoint with non-http(s) scheme: ${endpoint}`);
+      throw new MerchantAgentProtocolVerificationError(`refusing discovery endpoint with non-http(s) scheme: ${endpoint}`);
     }
     if (url.username || url.password) {
-      throw new BapVerificationError(`refusing credentialed discovery endpoint: ${url.origin}`);
+      throw new MerchantAgentProtocolVerificationError(`refusing credentialed discovery endpoint: ${url.origin}`);
     }
     url.hash = "";
     if (url.origin === base.origin) return url.toString().replace(/\/$/, "");
@@ -904,9 +904,9 @@ export class BapClient {
       return `${this.baseUrl}${url.pathname.replace(/\/$/, "")}${url.search}`;
     }
     if (url.protocol !== "https:") {
-      throw new BapVerificationError(`refusing non-https discovery endpoint for a non-loopback business: ${endpoint}`);
+      throw new MerchantAgentProtocolVerificationError(`refusing non-https discovery endpoint for a non-loopback business: ${endpoint}`);
     }
-    throw new BapVerificationError(
+    throw new MerchantAgentProtocolVerificationError(
       `refusing cross-origin discovery endpoint ${url.origin}: endpoints must be same-origin with baseUrl (${base.origin})`,
     );
   }
@@ -917,8 +917,8 @@ export class BapClient {
     // are refused rather than followed to another origin.
     const target = new URL(url);
     if (target.origin !== this.base.origin) {
-      throw new BapVerificationError(
-        `refusing cross-origin BAP request to ${target.origin}; only ${this.base.origin} is allowed and auth is never sent cross-origin`,
+      throw new MerchantAgentProtocolVerificationError(
+        `refusing cross-origin Merchant Agent Protocol request to ${target.origin}; only ${this.base.origin} is allowed and auth is never sent cross-origin`,
       );
     }
     const res = await this.fetchFn(url, {
@@ -940,14 +940,14 @@ export class BapClient {
       json = parseJsonStrict(text) as Record<string, unknown>;
     } catch (err) {
       if (err instanceof DuplicateJsonKeyError) {
-        throw new BapVerificationError(
+        throw new MerchantAgentProtocolVerificationError(
           `business response from ${url} contains duplicate JSON keys ` +
-            `(bap.validation.duplicate_keys, key ${JSON.stringify(err.key)}); refusing the document`,
+            `(merchant-agent-protocol.validation.duplicate_keys, key ${JSON.stringify(err.key)}); refusing the document`,
         );
       }
-      throw new BapError(res.status, { message: `non-JSON response from ${url}: ${text.slice(0, 200)}` });
+      throw new MerchantAgentProtocolError(res.status, { message: `non-JSON response from ${url}: ${text.slice(0, 200)}` });
     }
-    if (!res.ok) throw new BapError(res.status, json);
+    if (!res.ok) throw new MerchantAgentProtocolError(res.status, json);
     return json;
   }
 }

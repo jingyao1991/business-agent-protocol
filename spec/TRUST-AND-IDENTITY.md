@@ -1,4 +1,4 @@
-# Business Agent Protocol — Trust and Identity (Draft 0.1)
+# Merchant Agent Protocol — Trust and Identity (Draft 0.1)
 
 Status: Draft for discussion. 2026-12-19. Normative companion to
 [CORE.md](CORE.md) §§3–4, 11. Keywords MUST, MUST NOT, SHOULD, SHOULD NOT,
@@ -8,7 +8,7 @@ This document defines how a personal agent (PA) decides *who it is talking
 to*, how a business decides *which agent and which pseudonymous user* it is
 talking to, and what happens when keys, claims, or behaviour go bad. It does
 not define a single global registry, a single reputation score, or a
-replacement for OAuth/OIDC, TLS, or PAP sessions. BAP trust is layered.
+replacement for OAuth/OIDC, TLS, or PAP sessions. Merchant Agent Protocol trust is layered.
 The layers are named, never numbered: the `L1`–`L4` namespace is reserved
 exclusively for **conformance levels** (`conformance_level`,
 DISCOVERY-AND-VERIFICATION.md §6) and the `T0`–`T4` namespace exclusively
@@ -18,7 +18,7 @@ namespace collision and a conformance bug (cycle 4).
 
 ```
 transport       TLS to the domain in the discovery document
-domain control  signed /.well-known/business-agent.json on that domain
+domain control  signed /.well-known/merchant-agent-protocol.json on that domain
 key continuity  signing keys with rotation/revocation history (TOFU+pin)
 attestation     third-party claims (legal entity, licence, insurance…)
 behaviour       receipts, dispute outcomes, conformance re-tests
@@ -34,19 +34,19 @@ property.
 
 ### 1.1 Identity anchor
 
-- A business's BAP identity is the pair `(domain, key_set)`. The domain is
+- A business's Merchant Agent Protocol identity is the pair `(domain, key_set)`. The domain is
   the `business.domain` field of the discovery document; the key set is
   `signing_keys[]` (`key_id`, `algorithm`, `public_key`, `use`, `status`,
   `valid_from`, `valid_until`) — see `schemas/discovery.schema.json`.
 - The discovery document MUST be served over HTTPS from
-  `https://<domain>/.well-known/business-agent.json`, MUST be signed by a
+  `https://<domain>/.well-known/merchant-agent-protocol.json`, MUST be signed by a
   key in its own `signing_keys` with `use: "discovery"` (or no `use`, meaning
   all uses),
   and the TLS certificate MUST be valid for `<domain>`. A document whose
   `business.domain` differs from the serving host (after IDNA/punycode
   normalisation) MUST be rejected with error `identity.domain_mismatch`.
 - Endpoints in the document MAY be on other hosts (e.g. a vertical-SaaS
-  provider operating BAP for many businesses), but every endpoint response
+  provider operating Merchant Agent Protocol for many businesses), but every endpoint response
   that creates a commitment (quote, receipt, lifecycle event) MUST be
   signed by a business key, not merely a provider key, unless the discovery
   document contains a signed `delegations[]` entry (§1.4).
@@ -65,8 +65,8 @@ property.
   mandate `principal_signing_key`) use the same three algorithms and
   encodings; no key class is Ed25519-only.
 - Canonicalisation: **the single normative definition is
-  [CANONICALIZATION.md](CANONICALIZATION.md)**. In short, the BAP canonical
-  form is the RFC 8785 (JCS) canonical form restricted to the subset BAP
+  [CANONICALIZATION.md](CANONICALIZATION.md)**. In short, the Merchant Agent Protocol canonical
+  form is the RFC 8785 (JCS) canonical form restricted to the subset Merchant Agent Protocol
   signed objects use — sorted keys, no whitespace, integers only in signed
   objects — which is byte-identical to RFC 8785 on that subset. Signatures
   are computed over the canonical form of the object with its `signature`
@@ -173,7 +173,7 @@ is only as strong as its issuer. Claim object:
 
 - A claim without a valid `issuer_signature` over the canonical claim
   object (CANONICALIZATION.md; signature field excluded), verifiable against keys published at
-  `https://<issuer>/.well-known/business-agent.json` or an issuer key
+  `https://<issuer>/.well-known/merchant-agent-protocol.json` or an issuer key
   document linked from `evidence_url`, MUST be treated as self-asserted
   (tier T0) regardless of the `issuer` string.
 - Expired or revoked claims (`expires_at` past, or evidence URL
@@ -204,8 +204,8 @@ tier rung.
 | T4 | Conformance-verified | T1+ and a current signed `conformance` claim from a re-test (§7) at the conformance level the business advertises |
 
 Vertical profiles MAY require a tier for specific capabilities (e.g.
-healthcare scheduling SHOULD require T3). Core BAP MUST NOT require T2+
-for participation; requiring it would recreate the gatekeeper BAP exists
+healthcare scheduling SHOULD require T3). Core Merchant Agent Protocol MUST NOT require T2+
+for participation; requiring it would recreate the gatekeeper Merchant Agent Protocol exists
 to avoid. A PA MUST NOT present T0/T1 businesses to the user as
 "verified" without qualification.
 
@@ -213,7 +213,7 @@ to avoid. A PA MUST NOT present T0/T1 businesses to the user as
 
 Registries are optional, plural, and competitive. A registry:
 
-- MAY crawl `/.well-known/business-agent.json`, archive key history,
+- MAY crawl `/.well-known/merchant-agent-protocol.json`, archive key history,
   re-run conformance tests, issue signed claims (§2), and publish a
   searchable index with per-business attestation tier (T0–T4, §2) and
   conformance level (L1–L4).
@@ -238,16 +238,16 @@ Registries are optional, plural, and competitive. A registry:
 ### 4.1 Agent platform identity
 
 - A PA platform publishes its own discovery-style identity document at
-  `https://<platform-domain>/.well-known/business-agent-client.json`:
+  `https://<platform-domain>/.well-known/merchant-agent-protocol-client.json`:
   platform name, signing keys (same profile as §1.2), abuse contact,
-  supported BAP versions, approval-surface attestation (§4.3).
+  supported Merchant Agent Protocol versions, approval-surface attestation (§4.3).
 - Every request that proposes, approves, or executes MUST be signed by a
   platform key and carry: `agent: {platform_domain, key_id}`,
   `request_id` (UUID, unique per request), `timestamp`, and a replay
   nonce. Businesses MUST reject stale (>5 min) or replayed
   `(platform_domain, request_id)` pairs within a 24h window
   (`identity.replay`).
-- Where PAP/OAuth sessions exist, the BAP signature is *in addition to*,
+- Where PAP/OAuth sessions exist, the Merchant Agent Protocol signature is *in addition to*,
   not instead of, session authentication; the session proves account
   linkage, the signature proves which platform asserted the approval.
 
@@ -255,9 +255,9 @@ Registries are optional, plural, and competitive. A registry:
 
 - The PA MUST present a per-business pseudonymous ID:
   `pseudonymous_id = base64url(HMAC-SHA256(user_secret,
-  "bap:" + business_domain))` or an equivalent pairwise identifier
+  "merchant-agent-protocol:" + business_domain))` or an equivalent pairwise identifier
   (cf. OIDC pairwise `sub`). The same user at two businesses MUST be
-  unlinkable from BAP messages alone; the same user returning to one
+  unlinkable from Merchant Agent Protocol messages alone; the same user returning to one
   business SHOULD be recognisable (for receipts, loyalty, abuse limits)
   unless the user rotates identity, which the PA MUST support.
 - Raw user identity (legal name, email, phone, address) MUST NOT be sent
@@ -318,22 +318,22 @@ Rules:
   (`approver.platform` / `grantor.platform`) MUST all be equal — a key
   from platform A can never present as platform B.
 - An authority claim that cannot be resolved MUST fail closed
-  (`bap.consent.signer_authority_unverifiable`); it MUST NOT be silently
+  (`merchant-agent-protocol.consent.signer_authority_unverifiable`); it MUST NOT be silently
   downgraded to self-asserted. Malformed/inconsistent claims are
-  `bap.consent.signer_authority_invalid`.
+  `merchant-agent-protocol.consent.signer_authority_invalid`.
 - A business MAY require platform-bound authority, advertised in
   discovery `policies.signer_authority_required: true`; missing or
   self-asserted signers are then refused
-  (`bap.consent.signer_authority_required`). The reference profile
-  implements this via `BAP_REQUIRE_SIGNER_AUTHORITY=1` with key
+  (`merchant-agent-protocol.consent.signer_authority_required`). The reference profile
+  implements this via `MERCHANT_AGENT_PROTOCOL_REQUIRE_SIGNER_AUTHORITY=1` with key
   resolution from a pinned directory snapshot
-  (`BAP_TRUSTED_PLATFORMS_FILE`: `{platforms:[{platform_domain,
+  (`MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE`: `{platforms:[{platform_domain,
   client_id, keys:[…]}]}`) — the verified result of fetching the CIMD /
   well-known key document, pinned by the operator. Production resolvers
   fetch live (SSRF-guarded, cached, key-continuity pinned per §1.3) and
   MUST apply the same active/status/validity/revocation checks against
   the signed body timestamp.
-- Error codes use the `bap.consent.*` taxonomy (schemas/error.schema.json);
+- Error codes use the `merchant-agent-protocol.consent.*` taxonomy (schemas/error.schema.json);
   older `identity.*` spellings in this document are descriptive, not wire
   codes.
 
@@ -343,15 +343,15 @@ Receipt IDs are identifiers, not capabilities (cycle 2 hardened
 cancel/dispute). For reads, a business MAY require authenticated
 receipt/status reads, advertised as discovery
 `policies.authenticated_reads: true` (reference profile:
-`BAP_REQUIRE_AUTHENTICATED_READS=1`). The reader signs
+`MERCHANT_AGENT_PROTOCOL_REQUIRE_AUTHENTICATED_READS=1`). The reader signs
 `{action: "receipt.read"|"status.read", receipt_id, requester, nonce,
 requested_at}` with the approval's agent key and sends it in
-`BAP-Read-Requester/-Platform/-Nonce/-Requested-At/-Key-Id/-Signature`
+`Merchant-Agent-Protocol-Read-Requester/-Platform/-Nonce/-Requested-At/-Key-Id/-Signature`
 headers (Web Bot Auth style signed request; GET has no body). The
 business MUST verify requester = approval approver, key = approval agent
 key, freshness within ±5 minutes, and nonce single-use. Missing proof is
-`401 bap.consent.authenticated_read_required`; invalid/stale/replayed
-proof is `403 bap.consent.authenticated_read_invalid`. Businesses that
+`401 merchant-agent-protocol.consent.authenticated_read_required`; invalid/stale/replayed
+proof is `403 merchant-agent-protocol.consent.authenticated_read_invalid`. Businesses that
 do not require authenticated reads MUST still serve reads `no-store`.
 
 ## 5. Reputation without a central gatekeeper
@@ -389,7 +389,7 @@ reputation credential about the counterparty:
   "≥10 completed, 0 no-shows in 12 months, attested by issuers X,Y") as
   signed summaries from an aggregator the user chooses; aggregators are
   plural like registries (§3).
-- Free-text reviews are out of scope for core BAP. Outcome codes are
+- Free-text reviews are out of scope for core Merchant Agent Protocol. Outcome codes are
   deliberately coarse to limit defamation and gaming surface.
 
 ### 5.2 Anti-gaming rules
@@ -411,7 +411,7 @@ reputation credential about the counterparty:
 ## 6. Abuse economics
 
 Scarce inventory (tables, appointments, rooms, slots) is where agents can
-do real damage: hold-and-abandon, scalping, quote-farming, spam. BAP makes
+do real damage: hold-and-abandon, scalping, quote-farming, spam. Merchant Agent Protocol makes
 the cost of abuse explicit and declared in advance, never improvised.
 
 ### 6.1 Declared policies
@@ -482,7 +482,12 @@ raw identity is prohibited.
 ```
 
 - A `quoted` commitment MUST state `hold_expires_at`; inventory is only
-  blocked from `held` onward unless the quote says otherwise.
+  blocked from `held` onward unless the quote says otherwise. Because a
+  quote *may* declare a hold from `quoted` onward (and reference
+  implementations do hold at quote time), agents, validators, and
+  registries MUST treat issuing a quote as potentially mutating —
+  never as a read-only probe against a production endpoint
+  (DISCOVERY-AND-VERIFICATION §7, R4 decision).
 - Expiry MUST release inventory and any payment hold automatically;
   retaining a hold past expiry without execution is `business_fault`.
 - Concurrent-hold limits (§6.1) are enforced at `held`, counted per
@@ -520,7 +525,7 @@ A PA MUST implement, at minimum:
   continuity (§1.3), expired quote, terms exceeding declared policy.
 - Let the user set floors: minimum tier by category/value, maximum
   deposit, whether mandate approvals (APPROVAL-UX §5) may be used at T0.
-- Never silently fall back from a BAP endpoint to browser automation for
+- Never silently fall back from a Merchant Agent Protocol endpoint to browser automation for
   the same commitment after a trust failure; fallback, if offered, is a
   new user decision with the failure disclosed.
 

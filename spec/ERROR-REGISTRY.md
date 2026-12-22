@@ -11,19 +11,19 @@ introduction, 2026-12-20). Checker: `tools/check_error_registry.mjs`.
 Until now each spec document and server introduced error codes ad hoc,
 with no central list (ROBUSTNESS.md §2.10). This document makes
 `error-registry.json` the single registry of record: if a code is not in
-it, it is not a BAP error code, and emitting it is non-conformant.
+it, it is not a Merchant Agent Protocol error code, and emitting it is non-conformant.
 
 Key words MUST, MUST NOT, SHOULD, MAY are RFC 2119.
 
 ## 1. The registry
 
 Every error is the unwrapped taxonomy object of
-`schemas/error.schema.json`: `code` is `bap.<category>.<name>`, the
+`schemas/error.schema.json`: `code` is `merchant-agent-protocol.<category>.<name>`, the
 category segment MUST equal the `category` field, and the category set
 is closed — `validation`, `consent`, `payment`, `capacity`, `policy`,
 `transient`, `business_fault`, `agent_fault`. Names are lowercase
 `[a-z_]+`. No other category may be emitted, by core, profiles,
-extensions, gateways, or registries claiming BAP conformance.
+extensions, gateways, or registries claiming Merchant Agent Protocol conformance.
 
 The registry file is `{version, updated, codes: [...]}` (plus rules and
 the legacy/false-positive lists below). Each entry records: `code`,
@@ -42,10 +42,10 @@ status; empty means the code was only declared (capability
 emitted. `http_status_default` is the normative default new emitters
 SHOULD use (assigned by this registry where unobserved, and normative
 until superseded by a registry change); it is `null` only for
-`bap.transient.unknown`, whose status is whatever the transport
+`merchant-agent-protocol.transient.unknown`, whose status is whatever the transport
 returned. `retryable` is the registered default, or `"variable"` where
-it depends on the rail/response (`bap.payment.rail_declined`,
-`bap.transient.unknown`); `retryable_default` mirrors the boolean
+it depends on the rail/response (`merchant-agent-protocol.payment.rail_declined`,
+`merchant-agent-protocol.transient.unknown`); `retryable_default` mirrors the boolean
 default for emitters.
 
 `http_status_variable: true` means implementations in this repo
@@ -70,7 +70,7 @@ a pre-1.0 cleanup (§8).
    cannot fix → `business_fault`; agent-side fault the business can
    attribute to the agent → `agent_fault` (no codes registered yet;
    first use needs extra care, since it assigns blame).
-3. **Name it** `bap.<category>.<name>`, name in lowercase snake_case,
+3. **Name it** `merchant-agent-protocol.<category>.<name>`, name in lowercase snake_case,
    describing the condition, not the remedy and not one implementation's
    internals. Profile/extension names follow §6.
 4. **Add the registry entry in the same PR/change** as the first
@@ -81,7 +81,7 @@ a pre-1.0 cleanup (§8).
    `introduced`, `status: "active"`, and `sources`. A spec document
    MUST NOT introduce a code in prose/table shorthand (`category.name`)
    without the registry entry; shorthand in prose means exactly
-   `bap.<category>.<name>`. A code is never reused or redefined (§5):
+   `merchant-agent-protocol.<category>.<name>`. A code is never reused or redefined (§5):
    a new meaning is a new code, and retirement is deprecation, not
    deletion.
 5. **Run the checker**: `node tools/check_error_registry.mjs` MUST pass
@@ -121,9 +121,9 @@ and stable even when names grow:
 If `category` itself is unknown or the body is not a taxonomy error
 object, the client MUST treat the outcome as unknown (like
 `transient` for safety: check status before any re-execution), MUST
-NOT present the raw body as a BAP error, and SHOULD log it as a
+NOT present the raw body as a Merchant Agent Protocol error, and SHOULD log it as a
 conformance defect of the business. (The TypeScript SDK synthesizes
-`bap.transient.unknown` for a codeless error body; that code is
+`merchant-agent-protocol.transient.unknown` for a codeless error body; that code is
 client-side only and businesses MUST NOT emit it.)
 
 A known code with an unexpected `category` field (segment ≠ field) is
@@ -141,11 +141,11 @@ defect.
   identical bytes immediately". For `capacity` it normally means retry
   later / re-search / re-quote (the original slot or price is not
   held). For `transient` on a mutating call it means retry with the
-  same idempotency key. For `bap.policy.rate_limited` it means retry
+  same idempotency key. For `merchant-agent-protocol.policy.rate_limited` it means retry
   after the declared delay.
 - Observed default rule in this repo, now normative: `retryable`
   defaults to true only for `transient` and `capacity`, plus
-  `bap.policy.rate_limited`; false otherwise. An emitter that deviates
+  `merchant-agent-protocol.policy.rate_limited`; false otherwise. An emitter that deviates
   for a specific code MUST still be truthful (CORE-PROFILE §7): a
   retryable error retried as directed can succeed; a non-retryable one
   cannot.
@@ -157,7 +157,7 @@ defect.
   `Retry-After`, 5xx only for `transient`/`business_fault` — observed
   exceptions are the variable codes of §8, not a licence to add more).
   `retryable: true` with a 4xx other than 408/409/425/429 is presumed
-  wrong unless the code is `capacity`/`bap.policy.rate_limited`;
+  wrong unless the code is `capacity`/`merchant-agent-protocol.policy.rate_limited`;
   `retryable: false` on a 503 is presumed wrong. A 429 MUST carry
   `Retry-After` or `retry_after_seconds`. New registrations MUST state
   a default status consistent with these rules, and the checker
@@ -191,21 +191,21 @@ defect.
 Profiles and extensions add names **within** core categories, never
 categories (PROFILES-AND-EXTENSIONS §4):
 
-- Profile codes: `bap.<category>.<profile>_<name>`, e.g.
-  `bap.capacity.appointment_slot_taken`. The profile prefix is the
+- Profile codes: `merchant-agent-protocol.<category>.<profile>_<name>`, e.g.
+  `merchant-agent-protocol.capacity.appointment_slot_taken`. The profile prefix is the
   registered profile ID. (Existing unprefixed profile-ish names —
   `slot_unavailable`, `no_tables`, `insufficient_stock` — are
   grandfathered as registered; new profile codes MUST be prefixed.)
-- Extension codes: `bap.<category>.<extension>_<name>` where
+- Extension codes: `merchant-agent-protocol.<category>.<extension>_<name>` where
   `<extension>` is the extension's registered short name; an extension
-  without a registered short name MUST NOT mint `bap.*` error codes
+  without a registered short name MUST NOT mint `merchant-agent-protocol.*` error codes
   (use the closest core code plus `details`). Reverse-domain names do
   not fit the `[a-z_]+` name pattern and MUST NOT be squeezed into it.
 - Vendor/business-specific codes that are not registered here MUST NOT
-  use the `bap.*` namespace at all: they belong in the vendor's own
+  use the `merchant-agent-protocol.*` namespace at all: they belong in the vendor's own
   namespace (e.g. in `details`/`extensions` alongside the closest
   registered core code), so clients never mistake an unregistered
-  vendor code for a protocol code. The only `bap.*` codes on the wire
+  vendor code for a protocol code. The only `merchant-agent-protocol.*` codes on the wire
   are the ones in this registry.
 - Profile/extension codes are registered in this same registry (with
   the profile/extension named in `sources`/`notes`), so unknown-code
@@ -225,8 +225,8 @@ on: unregistered codes, category-mismatched codes (name registered
 under another category), codes using a category outside the schema
 enum, duplicate or unsorted registry entries, and internally
 inconsistent registry entries. It prints registered/observed counts.
-Documented false positives (`bap.test.mjs`, the
-`data.bap.result.result_count` property path, and underscore-stripped
+Documented false positives (`merchant-agent-protocol.test.mjs`, the
+`data.merchant_agent_protocol.result.result_count` property path, and underscore-stripped
 concatenations that exist only in the generated `site/dist` search
 index) are listed in the registry's `false_positives_excluded`.
 Legacy non-conforming codes (§8) warn
@@ -244,8 +244,8 @@ except the legacy list.
 
 1. **Legacy non-schema categories — partly resolved loop 13.**
    `dispute` was added as a ninth category (schema + registry +
-   checker) conforming `bap.dispute.evidence_incomplete`; the transient
-   `bap.payment.evidence_incomplete` construction was removed. Still
+   checker) conforming `merchant-agent-protocol.dispute.evidence_incomplete`; the transient
+   `merchant-agent-protocol.payment.evidence_incomplete` construction was removed. Still
    open: pre-taxonomy shorthand tables use `approval.*`
    (APPROVAL-UX §8) and `identity.*` (TRUST-AND-IDENTITY §9), and the
    registry server returns bare `{error: "identity.domain_mismatch"}`-
@@ -285,5 +285,5 @@ except the legacy list.
 6. **`agent_fault` has zero codes** and `business_fault` only three;
    the taxonomy's blame-assigning categories are effectively unused.
 7. CORE-PROFILE §7's table implies `consent.unknown_approval`; the
-   only emitter uses `bap.validation.unknown_approval` (404).
+   only emitter uses `merchant-agent-protocol.validation.unknown_approval` (404).
    Registered as emitted.

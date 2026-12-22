@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency static docs-site generator for the Business Agent Protocol.
+ * Zero-dependency static docs-site generator for the Merchant Agent Protocol.
  *
  * Converts a curated set of repository Markdown files to HTML in site/dist/.
  * Run from anywhere:  node site/build.mjs
@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 const SITE_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(SITE_DIR, "..");
 const DIST = join(SITE_DIR, "dist");
-const REPO = "https://github.com/jingyao1991/business-agent-protocol";
+const REPO = "https://github.com/jingyao1991/merchant-agent-protocol";
 
 // ---------------------------------------------------------------------------
 // Page manifest: source Markdown -> output HTML, grouped for the sidebar nav.
@@ -496,7 +496,7 @@ const JS = `
 (function () {
   var root = document.documentElement;
   var saved = null;
-  try { saved = localStorage.getItem("bap-theme"); } catch (e) {}
+  try { saved = localStorage.getItem("merchant-agent-protocol-theme"); } catch (e) {}
   if (saved) root.dataset.theme = saved;
   var toggle = document.getElementById("theme-toggle");
   function isDark() {
@@ -508,7 +508,7 @@ const JS = `
   paint();
   if (toggle) toggle.addEventListener("click", function () {
     root.dataset.theme = isDark() ? "light" : "dark";
-    try { localStorage.setItem("bap-theme", root.dataset.theme); } catch (e) {}
+    try { localStorage.setItem("merchant-agent-protocol-theme", root.dataset.theme); } catch (e) {}
     paint();
   });
 
@@ -606,14 +606,14 @@ function shell({ title, description, out, body, landing = false }) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${esc(title)} · Business Agent Protocol</title>
+<title>${esc(title)} · Merchant Agent Protocol</title>
 <meta name="description" content="${esc(description)}">
 <link rel="stylesheet" href="${prefix}assets/style.css">
 </head>
 <body data-base="${prefix}">
 <header class="top">
   ${landing ? "" : '<button class="icon-btn" id="nav-toggle" aria-label="Toggle navigation">Menu</button>'}
-  <a class="brand" href="${prefix}index.html">BAP<span class="name-long"> · Business Agent Protocol</span><span class="tag">Draft 0.1</span></a>
+  <a class="brand" href="${prefix}index.html">Merchant Agent Protocol<span class="name-long"> · Merchant Agent Protocol</span><span class="tag">Draft 0.1</span></a>
   <nav>
     <div class="search">
       <input id="search-input" type="search" placeholder="Search docs…" aria-label="Search documentation">
@@ -625,7 +625,7 @@ function shell({ title, description, out, body, landing = false }) {
 </header>
 ${doc}
 <footer class="site">
-  Business Agent Protocol — Draft 0.1, design draft seeking design partners. No adopters yet; the spec will change.
+  Merchant Agent Protocol — Draft 0.1, design draft seeking design partners. No adopters yet; the spec will change.
   <a href="${REPO}">Source on GitHub</a> · <a href="${prefix}llms.txt">llms.txt</a> · Apache-2.0
 </footer>
 <script src="${prefix}assets/app.js"></script>
@@ -653,7 +653,7 @@ function landingHtml() {
 <section class="hero"><div class="inner">
   <div class="eyebrow">Open protocol · Draft 0.1</div>
   <h1>Businesses, transactable by personal agents — first-party.</h1>
-  <p class="lede">The Business Agent Protocol is the business contract layer for personal agents:
+  <p class="lede">The Merchant Agent Protocol is the business contract layer for personal agents:
   signed discovery, typed capabilities, binding quotes, user approval bound to the exact deal,
   and signed receipts — instead of bespoke connectors or browser automation.</p>
   <span class="status">Design draft, seeking design partners · No adopters yet · Spec will change</span>
@@ -670,7 +670,7 @@ function landingHtml() {
   <p class="sub">Book the table, reschedule the dentist, dispute the charge — the questions a real
   transaction must answer (who is this business, what exactly is offered, did the user approve
   <em>this</em> deal, what proof does each side hold) get answered the same way every time.
-  An optional business-agent conversation can advise and negotiate, but it cannot expand consent.</p>
+  An optional merchant-agent-protocol conversation can advise and negotiate, but it cannot expand consent.</p>
   <div class="lifecycle">
     ${steps.map(([n, t, d], i) => `${i ? '<span class="arrow" aria-hidden="true">→</span>' : ""}<div class="step"><div class="n">${n}</div><h3>${t}</h3><p>${d}</p></div>`).join("")}
   </div>
@@ -678,7 +678,7 @@ function landingHtml() {
 
 <section class="band">
   <h2>Conformance you can test, not a logo</h2>
-  <p class="sub">“We support BAP” is a claim the public validator checks against a live endpoint —
+  <p class="sub">“We support Merchant Agent Protocol” is a claim the public validator checks against a live endpoint —
   including signature verification, wrong-hash approval rejection, and idempotent replay.
   The reference implementation passes 31/31 checks at L4; schemas validate 22/22 and the
   TypeScript / Python SDKs pass 94/94 and 172/172 checks. Self-tested:
@@ -703,13 +703,13 @@ function landingHtml() {
   client, then runs the in-repo conformance validator (shares no code with
   the reference server; self-tested) against it (31/31 at L4).</p>
   <div class="quickstart">
-    <pre><code>git clone https://github.com/jingyao1991/business-agent-protocol
-cd business-agent-protocol
+    <pre><code>git clone https://github.com/jingyao1991/merchant-agent-protocol
+cd merchant-agent-protocol
 bash reference/typescript/demo.sh</code></pre>
     <ol>
       <li><strong>Small business?</strong> Don't implement the protocol yourself. Describe your
         business once in a <a href="${REPO}/blob/main/docs/MANIFEST.md">capability manifest</a> and
-        compile the discovery documents agents look for (BAP, PAP, A2A, MCP) from it — or onboard
+        compile the discovery documents agents look for (Merchant Agent Protocol, PAP, A2A, MCP) from it — or onboard
         with a <a href="${REPO}/tree/main/gateway">hosted gateway</a> that operates your business
         agent on your own domain under your terms
         (<a href="${REPO}/blob/main/docs/GATEWAY.md">gateway design</a>). Both are prototypes today:
@@ -719,7 +719,7 @@ bash reference/typescript/demo.sh</code></pre>
         optional and capability-scoped; <strong>anonymous/guest mode is first-class</strong> —
         discovery and search need no identity, and guest transactions use a per-business
         pseudonymous ID plus signed, hash-bound approval. Add PAP/OAuth sign-in only for account
-        access; a session is never consent. BAP composes with PAP/OAuth, MCP/OpenAPI/HTTPS, and
+        access; a session is never consent. Merchant Agent Protocol composes with PAP/OAuth, MCP/OpenAPI/HTTPS, and
         AP2-style payment mandates — it replaces none of them.</li>
       <li><strong>Implementing a business or vertical SaaS?</strong> Hand your coding agent the
         <a href="./kit.html">implementation kit</a> — survey, choose a conformance level,
@@ -729,9 +729,9 @@ bash reference/typescript/demo.sh</code></pre>
         <a href="./spec/core.html">core specification</a> and
         <a href="./spec/canonicalization.html">canonicalization &amp; signing</a>, use the
         TypeScript (94/94 checks) or Python (172/172 checks) SDKs in the
-        <a href="${REPO}">repository</a>, or bridge an existing BAP business into MCP hosts with the
+        <a href="${REPO}">repository</a>, or bridge an existing Merchant Agent Protocol business into MCP hosts with the
         <a href="./adapters/mcp.html">MCP adapter</a>.</li>
-      <li><strong>Already on PAP?</strong> BAP is designed to run over PAP sessions and add the
+      <li><strong>Already on PAP?</strong> Merchant Agent Protocol is designed to run over PAP sessions and add the
         contract layer — see the <a href="./adapters/pap.html">PAP adapter</a> (live guest
         surface, 79/79 local checks; no HTTPS deployment, live validator, sign-in,
         or real PAP host yet) and
@@ -741,7 +741,7 @@ bash reference/typescript/demo.sh</code></pre>
         profiles add capability schemas and policies, never weaken the core.</li>
     </ol>
     <p><strong>“Binding” is a protocol commitment, not yet a legal conclusion.</strong> A signed
-       quote binds the business as a matter of BAP conformance; whether it is a legally enforceable
+       quote binds the business as a matter of Merchant Agent Protocol conformance; whether it is a legally enforceable
        offer (and hash-bound approval a legal acceptance) by jurisdiction is an open legal-review
        item blocking 1.0 — see <a href="./spec/payments-and-liability.html">payments &amp; liability</a>.
        Nothing here is legal advice.</p>
@@ -751,7 +751,7 @@ bash reference/typescript/demo.sh</code></pre>
   </div>
 </section>`;
   return shell({
-    title: "Business Agent Protocol",
+    title: "Merchant Agent Protocol",
     description:
       "The business contract layer for personal agents: signed discovery, typed capabilities, binding quotes, hash-bound approval, signed receipts. Draft 0.1, seeking design partners.",
     out: "index.html",
@@ -864,12 +864,12 @@ function main() {
 
   writeOut("index.html", landingHtml());
   searchIndex.unshift({
-    title: "Business Agent Protocol",
+    title: "Merchant Agent Protocol",
     url: "index.html",
     section: "Start",
     headings: ["One lifecycle for every consequential action", "Conformance you can test, not a logo", "Quickstart"],
     text:
-      "Business Agent Protocol BAP business contract layer personal agents signed discovery typed capabilities " +
+      "Merchant Agent Protocol Merchant Agent Protocol business contract layer personal agents signed discovery typed capabilities " +
       "binding quotes hash-bound approval idempotent execute signed receipts conformance L1 L2 L3 L4 quickstart " +
       "appointments reservations design partners draft",
   });
