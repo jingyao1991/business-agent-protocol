@@ -368,15 +368,22 @@ export interface ReceiptActionRequest {
   [key: string]: unknown;
 }
 
+// Emitted core types + reserved core types (spec/EVENTS-AND-LIFECYCLE.md);
+// receivers MUST store/ignore unknown types, so the string fallback keeps
+// future/profile types representable (cycle 19 alignment).
 export type LifecycleEventType =
   | "quote.issued" | "quote.expired" | "approval.recorded"
-  | "execution.started" | "execution.completed" | "execution.failed"
-  | "payment.captured" | "receipt.issued" | "modification.requested" | "modification.completed"
-  | "cancellation.requested" | "cancellation.completed" | "refund.issued"
-  | "subscription.cancelled" | "dispute.opened" | "dispute.resolved" | "support.message"
+  | "execution.completed" | "payment.captured" | "receipt.issued"
+  | "cancellation.completed" | "refund.issued" | "subscription.cancelled"
   | "business.grant_issued" | "business.grant_revoked"
   | "business.grant_cascade_completed" | "business.key_rotated"
-  | "business.subscription_challenge";
+  | "business.subscription_challenge"
+  // reserved (specified, not yet emitted):
+  | "quote.expiring" | "receipt.status_changed" | "receipt.delayed"
+  | "receipt.shipped" | "receipt.delivered" | "receipt.price_changed"
+  | "receipt.modified" | "payment.failed" | "subscription.renewing"
+  | "business.policy_changed"
+  | (string & {});
 
 export interface LifecycleEvent {
   event_id: string;

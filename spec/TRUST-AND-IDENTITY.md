@@ -105,8 +105,9 @@ Rules:
   `pending` at least 7 days before activation, then mark it `active` and
   the predecessor `retired` with `valid_until` set. During overlap both
   keys verify; new signatures SHOULD use the newest `active` key. A PA
-  MUST accept signatures from `retired` keys only for objects whose
-  `signed_at` precedes `valid_until` (e.g. old receipts in a dispute).
+  MUST accept signatures from `retired` keys only for objects whose signed body
+  timestamp (`executed_at`/`occurred_at`/…) precedes `valid_until`
+  (never unauthenticated `signature.signed_at`; cycle 19) (e.g. old receipts in a dispute).
 - **Revocation (unplanned).** On suspected compromise the business MUST
   immediately publish an updated discovery document (timeline:
   GRANTS-AND-REVOCATION.md §5.1) marking the key `revoked` with
@@ -114,9 +115,9 @@ Rules:
   cessation`), signed by a *different* active key. If no uncompromised key
   exists, revocation is asserted by domain control alone (new document over
   TLS) and PAs MUST downgrade the business to attestation tier T0 and
-  warn on next transaction. Signatures from a revoked key with `signed_at` after
+  warn on next transaction. Signatures from a revoked key whose signed body timestamp is at/after
   `revoked_at` MUST be rejected (`identity.key_revoked`); signatures
-  before `revoked_at` remain verifiable but SHOULD be flagged in disputes.
+  with body timestamps before `revoked_at` remain verifiable but SHOULD be flagged in disputes.
 - **Continuity / pinning.** A PA SHOULD pin `(domain → key_ids, first_seen)`
   on first contact (TOFU) and MUST warn the user — and require fresh
   approval, never a standing mandate — when *all* previously pinned keys

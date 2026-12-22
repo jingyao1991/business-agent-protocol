@@ -51,7 +51,9 @@ const LIVE_KINDS = new Set<SignedDocumentKind>(["discovery", "quote"]);
  * - unknown status: verifies nothing (fail closed).
  *
  * Returns a human-readable violation reason, or null when usable.
- * `signedAt` is the document signature's signed_at.
+ * `signedAt` is the document's SIGNED body timestamp (updated_at/
+ * issued_at/executed_at/occurred_at/approved_at), never the
+ * unauthenticated signature.signed_at (KNOWN-ISSUES #5, cycle 19).
  */
 export function keyPolicyViolation(
   key: SigningKey,
@@ -59,6 +61,12 @@ export function keyPolicyViolation(
   kind: SignedDocumentKind,
 ): string | null {
   const signedMs = signedAt ? Date.parse(signedAt) : Number.NaN;
+  if (key.valid_from !== undefined) {
+    const fromMs = Date.parse(key.valid_from);
+    if (Number.isNaN(fromMs) || Number.isNaN(signedMs) || signedMs < fromMs) {
+      return `signing key ${key.key_id} was not yet valid at the ${kind} body timestamp`;
+    }
+  }
   switch (key.status) {
     case "active":
       return null;
@@ -887,7 +895,9 @@ export class MerchantAgentProtocolClient {
       throw new MerchantAgentProtocolVerificationError(`signing key ${String(signature?.key_id)} is published more than once in discovery`);
     }
     const key = matches[0];
-    const violation = keyPolicyViolation(key, signature?.signed_at, kind);
+    const bodyTs = ["updated_at","issued_at","executed_at","occurred_at","approved_at"]
+      .map((f) => doc[f]).find((v) => typeof v === "string") as string | undefined;
+    const violation = keyPolicyViolation(key, bodyTs, kind);
     if (violation) throw new MerchantAgentProtocolVerificationError(violation);
     if (key.algorithm !== "Ed25519" && key.algorithm !== "ES256" && key.algorithm !== "RS256") {
       throw new MerchantAgentProtocolVerificationError(`unsupported signing algorithm ${String(key.algorithm)}`);

@@ -1,4 +1,4 @@
-import type { MerchantAgentProtocolErrorObject } from "./types.js";
+import type { MerchantAgentProtocolErrorObject } from "./types.ts";
 /** A Merchant Agent Protocol error object returned by the business (schemas/error.schema.json). */
 export declare class MerchantAgentProtocolError extends Error {
     readonly status: number;

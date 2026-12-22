@@ -554,7 +554,8 @@ implement the ones your capabilities can produce, return them consistently):
 | Transient / unknown outcome | `merchant-agent-protocol.transient.*` (retryable, same idempotency key) |
 | Invalid approval signature | `merchant-agent-protocol.consent.invalid_signature` (403) |
 | Delegate / mandate / grant approval not supported (Core) | `merchant-agent-protocol.consent.delegated_approval_not_supported` (403) |
-| Malformed / non-object JSON, wrong content-type | `merchant-agent-protocol.validation.malformed_json` (400) |
+| Malformed / non-object JSON | `merchant-agent-protocol.validation.malformed_json` (400) |
+| Wrong content-type | `merchant-agent-protocol.validation.unsupported_content_type` (415) |
 | Body over 256 KiB | `merchant-agent-protocol.validation.request_too_large` (413) |
 | Cross-origin `Origin` on a mutating endpoint | `merchant-agent-protocol.policy.cross_origin_forbidden` (403) |
 | Unknown route | `merchant-agent-protocol.validation.unknown_route` (404) |
@@ -573,8 +574,9 @@ with the same idempotency key). `business` equality is by `domain`
 only; optional fields (`legal_name`) are descriptive. Sandbox payment
 tokens MUST match `^tok_(test|sandbox)_[A-Za-z0-9_-]+$` in test mode
 and MUST be refused in production mode; arbitrary tokens are refused
-`payment_authorization_invalid`. Duplicate JSON keys: last wins
-(matching vectors). Integral floats in requests are normalized to
+`payment_authorization_invalid`. Duplicate JSON keys are REJECTED
+(`merchant-agent-protocol.validation.duplicate_keys`, cycle 16; the
+former last-wins rule is withdrawn — parser divergence hole). Integral floats in requests are normalized to
 integers before hashing/echo.
 
 Errors never leak internals, other customers' data, or raw identifiers,
