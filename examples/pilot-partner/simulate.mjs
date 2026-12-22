@@ -9,7 +9,7 @@
 //   1. keygen      first signing key + public half into a manifest copy
 //   2. compile     manifest -> six bindings (tools/compile_manifest.mjs)
 //   3. serve       Core lifecycle server (server.mjs, manifest-driven)
-//   4. inspect     inspector dry-run (tools/bap.mjs) — approval preview
+//   4. inspect     inspector dry-run (tools/merchant-agent-protocol.mjs) — approval preview
 //   5. transact    personal-agent lifecycle via the TypeScript SDK
 //   6. validate    conformance validator --require L3
 import { spawn, execFile } from "node:child_process";
@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { BapClient, approvalPreview, simulatedPaymentAuthorization }
+import { MerchantAgentProtocolClient, approvalPreview, simulatedPaymentAuthorization }
   from "../../sdk/typescript/src/index.ts";
 
 const run = promisify(execFile);
@@ -35,7 +35,7 @@ export async function simulate({ log = console.log } = {}) {
     log(`[${(ms / 1000).toFixed(2)}s] ${name}`);
     return out;
   };
-  const work = mkdtempSync(join(tmpdir(), "bap-pilot-"));
+  const work = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-pilot-"));
   const manifestPath = join(work, "manifest.json");
   const keysPath = join(work, "keys.json");
   copyFileSync(join(here, "manifest.json"), manifestPath);
@@ -54,9 +54,9 @@ export async function simulate({ log = console.log } = {}) {
   const discovery = await step("2. compile: manifest -> six bindings", async () => {
     await run(process.execPath, [join(root, "tools/compile_manifest.mjs"), manifestPath, "--out", bindingsDir]);
     const files = readdirSync(bindingsDir).sort();
-    const expected = ["agent-card.json", "business-agent.json", "mcp-tools.json", "openapi.json", "poppy.json", "ucp-profile.json"];
+    const expected = ["agent-card.json", "mcp-tools.json", "merchant-agent-protocol.json", "openapi.json", "poppy.json", "ucp-profile.json"];
     if (JSON.stringify(files) !== JSON.stringify(expected)) throw new Error(`bindings: ${files}`);
-    const d = JSON.parse(readFileSync(join(bindingsDir, "business-agent.json"), "utf8"));
+    const d = JSON.parse(readFileSync(join(bindingsDir, "merchant-agent-protocol.json"), "utf8"));
     for (const field of ["graceful_gaps", "scopes_supported", "conversation_policy"])
       if (!d[field]) throw new Error(`compiled discovery missing ${field} (validator L1)`);
     if (!d.signature.value.startsWith("UNSIGNED"))
@@ -67,7 +67,7 @@ export async function simulate({ log = console.log } = {}) {
   const port = 20000 + Math.floor(Math.random() * 20000);
   const base = `http://127.0.0.1:${port}`;
   const server = spawn(process.execPath, [join(here, "server.mjs")], {
-    env: { ...process.env, PORT: String(port), BAP_MANIFEST: manifestPath, BAP_KEY_FILE: keysPath },
+    env: { ...process.env, PORT: String(port), MERCHANT_AGENT_PROTOCOL_MANIFEST: manifestPath, MERCHANT_AGENT_PROTOCOL_KEY_FILE: keysPath },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let serverLog = "";
@@ -84,7 +84,7 @@ export async function simulate({ log = console.log } = {}) {
 
     const dryRun = await step("4. inspect: inspector dry-run (verified approval preview, nothing approved)", async () => {
       const { stdout } = await run(process.execPath,
-        [join(root, "tools/bap.mjs"), "dry-run", base, "cleaning.book_visit"]);
+        [join(root, "tools/merchant-agent-protocol.mjs"), "dry-run", base, "cleaning.book_visit"]);
       if (!stdout.includes("verified locally") || !stdout.includes("nothing approved"))
         throw new Error(`unexpected dry-run output:\n${stdout}`);
       if (!stdout.includes("USD 154.00")) throw new Error(`dry-run price drifted:\n${stdout}`);
@@ -92,7 +92,7 @@ export async function simulate({ log = console.log } = {}) {
     });
 
     const receipt = await step("5. transact: SDK discover -> quote -> approve -> execute -> receipt", async () => {
-      const client = new BapClient({ baseUrl: base });
+      const client = new MerchantAgentProtocolClient({ baseUrl: base });
       const disc = await client.discover();
       if (disc.business.domain !== "brightnest-cleaning.example.com") throw new Error("wrong business");
       // Served discovery must be the compiled document, signed: same

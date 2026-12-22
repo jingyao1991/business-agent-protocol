@@ -407,7 +407,7 @@ function defaultTransport(urlString, { addresses, timeoutMs, maxBytes }) {
       headers: {
         accept: 'application/json',
         'accept-encoding': 'identity',
-        'user-agent': 'business-agent-protocol-identity/0.1',
+        'user-agent': 'merchant-agent-protocol-identity/0.1',
         connection: 'close',
       },
     }, (res) => {
@@ -594,7 +594,7 @@ function convertJwk(jwk, now) {
   }
   if (validUntilMs !== undefined && now >= validUntilMs) key.status = 'retired';
   else if (validFromMs !== undefined && now < validFromMs) key.status = 'pending';
-  // Standard JWK has no status/revocation; honour the BAP extensions
+  // Standard JWK has no status/revocation; honour the Merchant Agent Protocol extensions
   // status:"revoked" | revoked:true | revoked_at so a publisher can
   // revoke explicitly. A revoked key is never served from a stale pin.
   if (jwk.revoked === true || jwk.status === 'revoked' ||

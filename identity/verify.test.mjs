@@ -54,7 +54,7 @@ function signDoc(key, doc, signed_at = "2026-12-20T00:00:00.000Z") {
     algorithm: key.algorithm, key_id: key.key_id,
     value: signBytes(key, Buffer.from(canonical(unsigned), "utf8")), signed_at } };
 }
-const baseDoc = () => ({ type: "bap.test", amount_minor: 4500, nested: { b: 2, a: [1, "x"] } });
+const baseDoc = () => ({ type: "merchant-agent-protocol.test", amount_minor: 4500, nested: { b: 2, a: [1, "x"] } });
 
 // Canonical copy agrees with the §1 example shape (sorted, no whitespace).
 check("canonical sorts keys recursively, no whitespace",
@@ -259,7 +259,7 @@ for (const c of vectors.cases) {
 // A stub validator stands in for conformance/validate.mjs (which already
 // verifies all three algorithms); what is under test is the registry's
 // own discovery-signature gate now accepting ES256/RS256 signers.
-const tmp = mkdtempSync(join(tmpdir(), "bap-verify-test-"));
+const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-verify-test-"));
 const stubValidator = join(tmp, "validator.mjs");
 writeFileSync(stubValidator,
   `console.log(JSON.stringify({ passed: 1, total: 1, achieved: "L1", results: [] }));\n`);

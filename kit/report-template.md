@@ -1,4 +1,4 @@
-# BAP Implementation Report
+# Merchant Agent Protocol Implementation Report
 
 > Copy this file, fill every section, delete guidance in italics. An honest
 > report with named gaps is a successful outcome; an inflated level claim is
@@ -8,13 +8,13 @@
 
 - **Business:** _legal name, display name, domain_
 - **Implemented by / date:** _agent or human, date_
-- **BAP version pinned:** `0.1` _(Draft 0.1 — no adopters yet at time of
+- **Merchant Agent Protocol version pinned:** `0.1` _(Draft 0.1 — no adopters yet at time of
   writing; breaking changes expected before 1.0)_
 - **Target:** _L1/L2/L3/L4 [+ vertical profile + version]_
 - **Achieved:** _level actually passed, or "not yet passing"_
 - **Claim (exact wording to publish):** _e.g. "L3 + restaurant-reservations
   profile v0.1, validator <version>, verified <date>, sandbox" — never a
-  bare "BAP certified"_
+  bare "Merchant Agent Protocol certified"_
 - **Endpoints:** _discovery URL, capabilities URL, actions base URL;
   sandbox vs production for each_
 

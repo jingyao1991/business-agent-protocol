@@ -30,16 +30,16 @@ node examples/pilot-partner/test.mjs       # simulation + cleaning rules (13 che
    of [manifest.json](manifest.json). The committed manifest carries
    only an example public key; private material never enters it.
 2. **Compile** — `tools/compile_manifest.mjs` turns the manifest into
-   the six bindings (BAP discovery, PAP, A2A, MCP, OpenAPI, UCP stub).
+   the six bindings (Merchant Agent Protocol discovery, PAP, A2A, MCP, OpenAPI, UCP stub).
    The compiled discovery carries an `UNSIGNED-…` placeholder until
    the server signs it with the partner key.
 3. **Serve** — [server.mjs](server.mjs) is manifest-driven: it compiles
    the manifest at boot, signs the compiled discovery, and serves the
    Core lifecycle (`quote → approve → execute → receipt`) plus
-   `GET /bap/capabilities` and `GET /bap/openapi.json`. The served
+   `GET /merchant-agent-protocol/capabilities` and `GET /merchant-agent-protocol/openapi.json`. The served
    `capability_hash` is the compiler's hash, so manifest, bindings,
    discovery, and quotes cannot drift apart.
-4. **Inspect** — `tools/bap.mjs dry-run` renders the exact approval
+4. **Inspect** — `tools/merchant-agent-protocol.mjs dry-run` renders the exact approval
    preview (USD 154.00 for the published `example_input`: standard,
    2 bedrooms, inside-fridge) and approves nothing.
 5. **Transact** — the TypeScript SDK discovers, quotes, approves the
@@ -56,8 +56,8 @@ node examples/pilot-partner/test.mjs       # simulation + cleaning rules (13 che
 
 ```bash
 PORT=8795 node examples/pilot-partner/server.mjs
-# ephemeral signing key unless BAP_KEY_FILE is set (sandbox only)
-node tools/bap.mjs dry-run http://127.0.0.1:8795 cleaning.book_visit
+# ephemeral signing key unless MERCHANT_AGENT_PROTOCOL_KEY_FILE is set (sandbox only)
+node tools/merchant-agent-protocol.mjs dry-run http://127.0.0.1:8795 cleaning.book_visit
 node conformance/validate.mjs http://127.0.0.1:8795 --require L3
 ```
 
@@ -66,10 +66,10 @@ With a persistent key (the partner path):
 ```bash
 cp examples/pilot-partner/manifest.json /tmp/manifest.json
 node tools/keygen.mjs --key-id brightnest-2026-01 \
-  --out ~/.bap-keys/brightnest.json --manifest /tmp/manifest.json --replace
+  --out ~/.merchant-agent-protocol-keys/brightnest.json --manifest /tmp/manifest.json --replace
 # --replace: the template manifest carries an example public key under
 # this key_id; keygen refuses to replace a published key without it
-BAP_MANIFEST=/tmp/manifest.json BAP_KEY_FILE=~/.bap-keys/brightnest.json \
+MERCHANT_AGENT_PROTOCOL_MANIFEST=/tmp/manifest.json MERCHANT_AGENT_PROTOCOL_KEY_FILE=~/.merchant-agent-protocol-keys/brightnest.json \
   PORT=8795 node examples/pilot-partner/server.mjs
 ```
 

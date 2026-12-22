@@ -1,35 +1,35 @@
-// Maren & Oak — an independent seller's website + Business Agent.
+// Maren & Oak — an independent seller's website + Merchant Agent Protocol.
 // Zero dependencies: Node.js builtins only (Node >= 18).
 //
 // One process serves both audiences from the same catalog/inventory:
 //   Humans:  GET  /                                  storefront (storefront.html)
 //            GET  /api/products                      catalog JSON for the storefront
-//   Agents:  GET  /.well-known/business-agent.json   signed BAP discovery (L1)
-//            GET  /bap/capabilities                  typed capabilities     (L2)
-//            GET  /bap/openapi.json                  OpenAPI 3.1 wire API (live)
-//            POST /bap/actions/search                product.search
-//            POST /bap/actions/quote                 signed binding quote   (L2)
-//            POST /bap/actions/approve               hash-bound approval    (L2)
-//            POST /bap/actions/execute               idempotent order       (L3)
-//            GET  /bap/actions/receipts/:id          signed receipt         (L3)
-//            GET  /bap/actions/status/:receiptId     order status + events  (L4)
-//            POST /bap/actions/cancel                cancel + refund        (L4)
-//            POST /bap/actions/dispute               evidence bundle        (L4)
-//            POST /bap/actions/support               support ticket         (L4)
-//            POST /bap/events/subscriptions          PA event subscription  (L4)
-//            GET  /bap/events/subscriptions          list subscriptions     (L4)
-//            POST /bap/events/subscriptions/:id/renew  renew (+re-challenge)
-//            DELETE /bap/events/subscriptions/:id    delete subscription
-//            GET  /bap/events                        event replay (§8)
-//            POST /bap/grants                        scoped grant (signed)
-//            GET  /bap/grants                        list grants (token)
-//            GET  /bap/grants/:id/audit              grant audit trail (token)
-//            POST /bap/grants/:id/revoke             revoke + cascade (token)
-//            DELETE /bap/grants/:id                  revoke + cascade (token)
+//   Agents:  GET  /.well-known/merchant-agent-protocol.json   signed Merchant Agent Protocol discovery (L1)
+//            GET  /merchant-agent-protocol/capabilities                  typed capabilities     (L2)
+//            GET  /merchant-agent-protocol/openapi.json                  OpenAPI 3.1 wire API (live)
+//            POST /merchant-agent-protocol/actions/search                product.search
+//            POST /merchant-agent-protocol/actions/quote                 signed binding quote   (L2)
+//            POST /merchant-agent-protocol/actions/approve               hash-bound approval    (L2)
+//            POST /merchant-agent-protocol/actions/execute               idempotent order       (L3)
+//            GET  /merchant-agent-protocol/actions/receipts/:id          signed receipt         (L3)
+//            GET  /merchant-agent-protocol/actions/status/:receiptId     order status + events  (L4)
+//            POST /merchant-agent-protocol/actions/cancel                cancel + refund        (L4)
+//            POST /merchant-agent-protocol/actions/dispute               evidence bundle        (L4)
+//            POST /merchant-agent-protocol/actions/support               support ticket         (L4)
+//            POST /merchant-agent-protocol/events/subscriptions          PA event subscription  (L4)
+//            GET  /merchant-agent-protocol/events/subscriptions          list subscriptions     (L4)
+//            POST /merchant-agent-protocol/events/subscriptions/:id/renew  renew (+re-challenge)
+//            DELETE /merchant-agent-protocol/events/subscriptions/:id    delete subscription
+//            GET  /merchant-agent-protocol/events                        event replay (§8)
+//            POST /merchant-agent-protocol/grants                        scoped grant (signed)
+//            GET  /merchant-agent-protocol/grants                        list grants (token)
+//            GET  /merchant-agent-protocol/grants/:id/audit              grant audit trail (token)
+//            POST /merchant-agent-protocol/grants/:id/revoke             revoke + cascade (token)
+//            DELETE /merchant-agent-protocol/grants/:id                  revoke + cascade (token)
 //
 // Wire shapes follow the normative schemas in ../../schemas/.
 //
-// State is in-memory by default. Set BAP_STATE_FILE=/path/to/state.jsonl
+// State is in-memory by default. Set MERCHANT_AGENT_PROTOCOL_STATE_FILE=/path/to/state.jsonl
 // for durable persistence: an append-only JSONL store where every
 // mutation (quote, approval, execution, cancellation) is written as one
 // transaction line and fsynced BEFORE the success response, so a failed
@@ -47,8 +47,8 @@
 // any new appends; a corrupt non-final line fails startup rather than
 // silently dropping committed transactions. Single-process only: never
 // run two servers against one state file.
-// Compaction (cycle 5): when the log reaches BAP_STATE_COMPACT_BYTES
-// (default 16 MiB, 0 disables) or BAP_STATE_COMPACT_RECORDS tail records
+// Compaction (cycle 5): when the log reaches MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES
+// (default 16 MiB, 0 disables) or MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_RECORDS tail records
 // since the last snapshot (default 10000, 0 disables), the file is
 // atomically rewritten as meta + one checksummed "snapshot" record
 // capturing the full durable state (catalog inventory, every map/set,
@@ -63,7 +63,7 @@
 // unchanged. The snapshot contains the signing key and subscription
 // secrets: the file stays 0600, protect it like a secret.
 //
-// Signing keys otherwise persist via BAP_KEY_FILE / BAP_PRIVATE_KEY_PEM
+// Signing keys otherwise persist via MERCHANT_AGENT_PROTOCOL_KEY_FILE / MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM
 // (docs/KEY-CUSTODY.md); without state file or either of those, an
 // ephemeral dev key is used. Explicit key custody (env/file) takes
 // precedence over the state-file meta key for signing/discovery. Serve
@@ -81,8 +81,8 @@ import { isIP } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // Cycle-5 track A: serve the OpenAPI 3.1 wire API live at
-// GET /bap/openapi.json, generated from this server's actual
-// capabilities() so x-bap capability_hash values match signed discovery
+// GET /merchant-agent-protocol/openapi.json, generated from this server's actual
+// capabilities() so x-merchant-agent-protocol capability_hash values match signed discovery
 // exactly. Shared import of the manifest compiler's buildOpenApi (not a
 // duplicated builder): one source of truth, so the served document can
 // never drift from the compiler-emitted binding or drop approval
@@ -102,9 +102,9 @@ const PROTOCOL_VERSION = "0.1";
 const DOMAIN = "marenandoak.example.com";
 const LEGAL_NAME = "Maren & Oak Studio LLC (example)";
 const ORIGIN = `https://${DOMAIN}`; // canonical URLs in signed docs (schemas require https)
-// BAP_QUOTE_TTL_MS is a test hook (conformance/adversarial.mjs spawns a
+// MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS is a test hook (conformance/adversarial.mjs spawns a
 // short-TTL instance to exercise quote expiry); default 15 minutes.
-const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 15 * 60 * 1000) || 15 * 60 * 1000);
+const QUOTE_TTL_MS = Math.max(1, Number(process.env.MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS ?? 15 * 60 * 1000) || 15 * 60 * 1000);
 // Discovery environment declaration (schemas/discovery.schema.json,
 // KNOWN-ISSUES #7): validators/registries run mutating probes only
 // against environment:"test" (or loopback / explicit operator
@@ -112,23 +112,64 @@ const QUOTE_TTL_MS = Math.max(1, Number(process.env.BAP_QUOTE_TTL_MS ?? 15 * 60 
 // default is "test" -- but a deployment running with
 // NODE_ENV=production defaults to "production" (fail-safe: a real
 // deployment must opt into test probes explicitly with
-// BAP_ENVIRONMENT=test, never inherit them by forgetting to configure).
+// MERCHANT_AGENT_PROTOCOL_ENVIRONMENT=test, never inherit them by forgetting to configure).
 // An invalid value fails startup rather than silently declaring either.
-const BAP_ENVIRONMENT = (() => {
-  const raw = process.env.BAP_ENVIRONMENT;
+const MERCHANT_AGENT_PROTOCOL_ENVIRONMENT = (() => {
+  const raw = process.env.MERCHANT_AGENT_PROTOCOL_ENVIRONMENT;
   if (raw === undefined || raw === "") {
     return process.env.NODE_ENV === "production" ? "production" : "test";
   }
   if (raw !== "test" && raw !== "production") {
-    throw new Error(`BAP_ENVIRONMENT must be "test" or "production", got ${JSON.stringify(raw)}`);
+    throw new Error(`MERCHANT_AGENT_PROTOCOL_ENVIRONMENT must be "test" or "production", got ${JSON.stringify(raw)}`);
   }
   return raw;
 })();
 
+// Cycle-17 secure defaults (security review R3/R6/R8/R10): environment is
+// posture, not just a discovery declaration. Production implies
+// authenticated reads + signer authority (an explicit =0 refuses startup
+// rather than silently weakening either), requires persistent state/key
+// custody (checked immediately below), refuses sandbox payment tokens,
+// and every environment binds loopback unless HOST is explicitly set
+// (HOST=0.0.0.0 is the deliberate opt-in to network exposure; production
+// still belongs behind a TLS reverse proxy on the business domain).
+const IS_PRODUCTION = MERCHANT_AGENT_PROTOCOL_ENVIRONMENT === "production";
+const HOST = process.env.HOST?.trim() || "127.0.0.1";
+const displayHost = HOST.includes(":") && !HOST.startsWith("[") ? `[${HOST}]` : HOST;
+function productionFlag(name) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return IS_PRODUCTION;
+  if (raw === "1") return true;
+  if (raw === "0") {
+    if (IS_PRODUCTION) {
+      throw new Error(`${name}=0 must not disable this protection when MERCHANT_AGENT_PROTOCOL_ENVIRONMENT=production`);
+    }
+    return false;
+  }
+  throw new Error(`${name} must be "1" or "0", got ${JSON.stringify(raw)}`);
+}
+const SANDBOX_TOKEN_RE = /^tok_(test|sandbox)_[A-Za-z0-9_-]+$/;
+if (IS_PRODUCTION) {
+  // Evaluate both flags now so an explicit =0 fails with its own message
+  // instead of being masked by the missing-requirements error below.
+  productionFlag("MERCHANT_AGENT_PROTOCOL_REQUIRE_SIGNER_AUTHORITY");
+  productionFlag("MERCHANT_AGENT_PROTOCOL_REQUIRE_AUTHENTICATED_READS");
+  const missing = [];
+  if (!process.env.MERCHANT_AGENT_PROTOCOL_STATE_FILE) missing.push(
+    "MERCHANT_AGENT_PROTOCOL_STATE_FILE (persistent state; its meta record also persists the signing key unless explicit MERCHANT_AGENT_PROTOCOL_KEY_FILE/MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM custody supersedes it)");
+  if (!process.env.MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE) missing.push(
+    "MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE (signer authority is required in production; without a pinned platform directory every approval would fail closed)");
+  if (!process.env.MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN) missing.push(
+    "MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN (authenticated event replay; receipt_id alone must not be a bearer capability in production)");
+  if (missing.length) {
+    throw new Error(`MERCHANT_AGENT_PROTOCOL_ENVIRONMENT=production requires: ${missing.join("; ")}`);
+  }
+}
+
 const MAX_BODY_BYTES = 256 * 1024;
-// BAP_STATE_FILE enables the append-only JSONL persistence described in
+// MERCHANT_AGENT_PROTOCOL_STATE_FILE enables the append-only JSONL persistence described in
 // the header; unset (or empty) keeps the original in-memory behavior.
-const STATE_FILE = process.env.BAP_STATE_FILE || null;
+const STATE_FILE = process.env.MERCHANT_AGENT_PROTOCOL_STATE_FILE || null;
 // Cycle-4 bounded state (see the rate-limit block below fail()): defined
 // early because the state store appends the meta record during startup.
 function envInt(name, fallback, min = 0) {
@@ -137,12 +178,12 @@ function envInt(name, fallback, min = 0) {
   const n = Number(raw);
   return Number.isFinite(n) && n >= min ? Math.floor(n) : fallback;
 }
-const STATE_MAX_BYTES = envInt("BAP_STATE_MAX_BYTES", 256 * 1024 * 1024); // 0 = unlimited (operator opt-out)
+const STATE_MAX_BYTES = envInt("MERCHANT_AGENT_PROTOCOL_STATE_MAX_BYTES", 256 * 1024 * 1024); // 0 = unlimited (operator opt-out)
 // Cycle-5 compaction triggers (see header): rewrite meta+snapshot when the
 // log is at least this many bytes, or this many records sit in the tail
 // after the last snapshot. 0 disables that trigger.
-const STATE_COMPACT_BYTES = envInt("BAP_STATE_COMPACT_BYTES", 16 * 1024 * 1024);
-const STATE_COMPACT_RECORDS = envInt("BAP_STATE_COMPACT_RECORDS", 10_000);
+const STATE_COMPACT_BYTES = envInt("MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES", 16 * 1024 * 1024);
+const STATE_COMPACT_RECORDS = envInt("MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_RECORDS", 10_000);
 class StateCapacityError extends Error {
   constructor(resource, limit) {
     super(`state capacity reached for ${resource} (limit ${limit})`);
@@ -156,7 +197,7 @@ const CANCELLATION_POLICY =
 const REFUND_POLICY = "Refunds go to the original payment method within 5 business days of cancellation or return receipt.";
 
 // ---------------------------------------------------------------- catalog
-// The single source of truth. The human storefront and the business agent
+// The single source of truth. The human storefront and the Merchant Agent Protocol
 // read the same inventory, so a piece sold to a person disappears for
 // agents (and vice versa) — no marketplace feed to keep in sync.
 const catalog = [
@@ -347,28 +388,28 @@ const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArr
 //   web_bot_auth    - same binding, key published for HTTP Message
 //                     Signatures (Web Bot Auth) by platform_domain
 // Resolution in the reference profile is a pinned directory snapshot
-// (BAP_TRUSTED_PLATFORMS_FILE: {platforms:[{platform_domain, client_id,
+// (MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE: {platforms:[{platform_domain, client_id,
 // keys:[{key_id, algorithm, public_key, status, valid_from, valid_until,
 // revoked_at}]}]}), i.e. the verified result of fetching the CIMD /
 // well-known key document, pinned by the operator. Live fetching is a
 // production resolver concern (SSRF-guarded, cached, key-continuity
 // pinned); an authority claim that cannot be resolved FAILS CLOSED.
-// BAP_REQUIRE_SIGNER_AUTHORITY=1 refuses self-asserted/missing signers.
-const REQUIRE_SIGNER_AUTHORITY = process.env.BAP_REQUIRE_SIGNER_AUTHORITY === "1";
-const REQUIRE_AUTHENTICATED_READS = process.env.BAP_REQUIRE_AUTHENTICATED_READS === "1";
+// MERCHANT_AGENT_PROTOCOL_REQUIRE_SIGNER_AUTHORITY=1 refuses self-asserted/missing signers.
+const REQUIRE_SIGNER_AUTHORITY = productionFlag("MERCHANT_AGENT_PROTOCOL_REQUIRE_SIGNER_AUTHORITY");
+const REQUIRE_AUTHENTICATED_READS = productionFlag("MERCHANT_AGENT_PROTOCOL_REQUIRE_AUTHENTICATED_READS");
 function loadTrustedPlatforms() {
-  const file = process.env.BAP_TRUSTED_PLATFORMS_FILE;
+  const file = process.env.MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE;
   const map = new Map();
   if (!file) return map;
   const parsed = JSON.parse(readFileSync(file, "utf8"));
   if (!isPlainObject(parsed) || !Array.isArray(parsed.platforms)) {
-    throw new Error("BAP_TRUSTED_PLATFORMS_FILE: expected {platforms:[...]}");
+    throw new Error("MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE: expected {platforms:[...]}");
   }
   for (const entry of parsed.platforms) {
     if (!isPlainObject(entry) || typeof entry.platform_domain !== "string" ||
         typeof entry.client_id !== "string" || !Array.isArray(entry.keys) ||
         map.has(entry.platform_domain)) {
-      throw new Error("BAP_TRUSTED_PLATFORMS_FILE: malformed or duplicate platform entry");
+      throw new Error("MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE: malformed or duplicate platform entry");
     }
     map.set(entry.platform_domain, entry);
   }
@@ -378,7 +419,7 @@ const TRUSTED_PLATFORMS = loadTrustedPlatforms();
 const SIGNER_AUTHORITIES = new Set(["self_asserted", "platform_cimd", "web_bot_auth"]);
 function agentKeyOf(doc) {
   const ext = isPlainObject(doc?.extensions)
-    ? doc.extensions["org.businessagentprotocol.reference"] : undefined;
+    ? doc.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"] : undefined;
   return isPlainObject(ext?.agent_signing_key) ? ext.agent_signing_key : undefined;
 }
 /** Reject non-canonical numbers / lone surrogates anywhere in a signed or
@@ -636,23 +677,23 @@ function mandateIssue(body, quote, approver, cap, consented) {
   return null;
 }
 /** Authenticated receipt/status reads (option): when
- *  BAP_REQUIRE_AUTHENTICATED_READS=1, receipt_id alone is not enough.
+ *  MERCHANT_AGENT_PROTOCOL_REQUIRE_AUTHENTICATED_READS=1, receipt_id alone is not enough.
  *  The reader signs {action, receipt_id, requester, nonce, requested_at}
- *  with the approval's agent key and sends it in BAP-Read-* headers
+ *  with the approval's agent key and sends it in Merchant-Agent-Protocol-Read-* headers
  *  (Web Bot Auth style signed request, no body on GET). */
 const receiptReadNonces = new Map();
 function authenticatedReadIssue(req, receipt, action, approvalsMap) {
   if (!REQUIRE_AUTHENTICATED_READS) return null;
   const required = problem(401, "consent", "authenticated_read_required",
-    "This business requires authenticated receipt/status reads: sign the read request with the approval agent key (BAP-Read-* headers).");
+    "This business requires authenticated receipt/status reads: sign the read request with the approval agent key (Merchant-Agent-Protocol-Read-* headers).");
   const invalid = problem(403, "consent", "authenticated_read_invalid",
     "Signed read request does not match the receipt approval's approver/agent key, or is stale/replayed.");
-  const requesterId = req.headers["bap-read-requester"];
-  const platform = req.headers["bap-read-platform"];
-  const nonce = req.headers["bap-read-nonce"];
-  const requestedAt = req.headers["bap-read-requested-at"];
-  const signatureValue = req.headers["bap-read-signature"];
-  const keyId = req.headers["bap-read-key-id"];
+  const requesterId = req.headers["merchant-agent-protocol-read-requester"];
+  const platform = req.headers["merchant-agent-protocol-read-platform"];
+  const nonce = req.headers["merchant-agent-protocol-read-nonce"];
+  const requestedAt = req.headers["merchant-agent-protocol-read-requested-at"];
+  const signatureValue = req.headers["merchant-agent-protocol-read-signature"];
+  const keyId = req.headers["merchant-agent-protocol-read-key-id"];
   if (!requesterId || !platform || !nonce || !requestedAt || !signatureValue || !keyId) {
     return required;
   }
@@ -680,7 +721,7 @@ function authenticatedReadIssue(req, receipt, action, approvalsMap) {
 }
 
 // ------------------------------------------------------------ persistence
-// BAP_STATE_FILE append-only JSONL store (see header). One JSON object per
+// MERCHANT_AGENT_PROTOCOL_STATE_FILE append-only JSONL store (see header). One JSON object per
 // line, each a whole mutation transaction, appended + fsynced before the
 // success response; in-memory state is committed only after the append
 // succeeds, so a failed append changes nothing. Record shapes (v: 1):
@@ -1284,14 +1325,14 @@ function loadStateRecords() {
       // state. Never truncate it away like a torn append: fail loudly.
       const tailText = content.toString("utf8", line.start, line.end);
       if (parsedType === "snapshot" || /"type"\s*:\s*"snapshot"/.test(tailText)) {
-        throw new Error(`BAP_STATE_FILE ${STATE_FILE}: corrupt snapshot record at line ${idx + 1}: ${err.message}; refusing to start with partial state (restore from backup)`);
+        throw new Error(`MERCHANT_AGENT_PROTOCOL_STATE_FILE ${STATE_FILE}: corrupt snapshot record at line ${idx + 1}: ${err.message}; refusing to start with partial state (restore from backup)`);
       }
       if (idx === lines.length - 1) {
         truncateStateFile(line.start);
         console.error(`[seller] truncated torn final state record at line ${idx + 1} in ${STATE_FILE}`);
         return records;
       }
-      throw new Error(`BAP_STATE_FILE ${STATE_FILE}: corrupt record at line ${idx + 1}: ${err.message}`);
+      throw new Error(`MERCHANT_AGENT_PROTOCOL_STATE_FILE ${STATE_FILE}: corrupt record at line ${idx + 1}: ${err.message}`);
     }
   }
   if (lines.length > 0 && !lines[lines.length - 1].hasNewline) stateNeedsNewline = true;
@@ -1397,7 +1438,7 @@ function appendStateRecord(record, { initial = false } = {}) {
   // Compact BEFORE appending: in-memory state reflects exactly the
   // records already in the log, so the snapshot is a clean record
   // boundary and this record becomes the first tail record. This can
-  // also bring an over-cap log back under BAP_STATE_MAX_BYTES; if it
+  // also bring an over-cap log back under MERCHANT_AGENT_PROTOCOL_STATE_MAX_BYTES; if it
   // does not, the cap rules below apply unchanged (safety records
   // still append, new commitments still stop).
   maybeCompactState("pre-append");
@@ -1458,7 +1499,7 @@ function persistMutation(res, record) {
       return false;
     }
     fail(res, 500, "business_fault", "persistence_failed",
-      `Failed to persist transaction to BAP_STATE_FILE; no state was changed. (${err.message})`);
+      `Failed to persist transaction to MERCHANT_AGENT_PROTOCOL_STATE_FILE; no state was changed. (${err.message})`);
     return false;
   }
 }
@@ -1516,10 +1557,10 @@ function replayStateRecord(record) {
         return;
       }
       const quote = quotes.get(record.quote_id);
-      if (!quote) throw new Error(`BAP_STATE_FILE ${STATE_FILE}: execution for unknown quote ${record.quote_id}`);
+      if (!quote) throw new Error(`MERCHANT_AGENT_PROTOCOL_STATE_FILE ${STATE_FILE}: execution for unknown quote ${record.quote_id}`);
       for (const { sku, quantity } of record.items) {
         if (bySku.get(sku).inventory < quantity) {
-          throw new Error(`BAP_STATE_FILE ${STATE_FILE}: execution would drive ${sku} inventory negative`);
+          throw new Error(`MERCHANT_AGENT_PROTOCOL_STATE_FILE ${STATE_FILE}: execution would drive ${sku} inventory negative`);
         }
       }
       for (const { sku, quantity } of record.items) bySku.get(sku).inventory -= quantity;
@@ -1540,7 +1581,7 @@ function replayStateRecord(record) {
         return;
       }
       const order = orders.get(record.order_receipt_id);
-      if (!order) throw new Error(`BAP_STATE_FILE ${STATE_FILE}: cancellation for unknown order ${record.order_receipt_id}`);
+      if (!order) throw new Error(`MERCHANT_AGENT_PROTOCOL_STATE_FILE ${STATE_FILE}: cancellation for unknown order ${record.order_receipt_id}`);
       for (const { sku, quantity } of record.items) bySku.get(sku).inventory += quantity; // restock
       order.status = "cancelled";
       cancellations.set(record.order_receipt_id, record.cancellation);
@@ -1606,11 +1647,11 @@ function replayStateRecord(record) {
 const stateRecords = STATE_FILE ? loadStateRecords() : [];
 const stateMeta = stateRecords[0]?.type === "meta" ? stateRecords[0] : null;
 
-// Signing key: explicit custody (BAP_PRIVATE_KEY_PEM / BAP_KEY_FILE) wins;
+// Signing key: explicit custody (MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM / MERCHANT_AGENT_PROTOCOL_KEY_FILE) wins;
 // otherwise a state file's meta key is reused across restarts, and on
 // first creation the active key is persisted into the meta record.
-const explicitKeyCustody = Boolean(process.env.BAP_PRIVATE_KEY_PEM || process.env.BAP_KEY_FILE);
-const defaultKeyId = process.env.BAP_KEY_ID ?? "marenandoak-2026-1";
+const explicitKeyCustody = Boolean(process.env.MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM || process.env.MERCHANT_AGENT_PROTOCOL_KEY_FILE);
+const defaultKeyId = process.env.MERCHANT_AGENT_PROTOCOL_KEY_ID ?? "marenandoak-2026-1";
 let keySet;
 if (stateMeta && !explicitKeyCustody) {
   const restored = keyFromPrivate(
@@ -1631,7 +1672,7 @@ if (stateMeta && !explicitKeyCustody) {
   }, { initial: true });
   console.error(`[seller] generated signing key ${created.key_id} persisted in state file ${STATE_FILE} (0600) — back it up, never commit it`);
 } else {
-  keySet = loadKeySet({ file: process.env.BAP_KEY_FILE, privateKeyPem: process.env.BAP_PRIVATE_KEY_PEM,
+  keySet = loadKeySet({ file: process.env.MERCHANT_AGENT_PROTOCOL_KEY_FILE, privateKeyPem: process.env.MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM,
     keyId: defaultKeyId, label: "seller" });
   if (STATE_FILE && !stateMeta) {
     appendStateRecord({
@@ -1793,19 +1834,19 @@ function buildSubscriptionCancelledEvent(sub, cancelledBy, effectiveAt, sequence
 
 
 // --- Event replay (spec/EVENTS-AND-LIFECYCLE.md §8) -----------------------
-// GET /bap/events?subject=receipt:<id>&after_sequence=N&limit=100
-// GET /bap/events?subject=quote:<id> | subscription:<id> | business
-// GET /bap/events?subject=grant:<id>&after_sequence=N&limit=100
-// GET /bap/events?since=<RFC3339>&limit=100   (cross-subject catch-up,
+// GET /merchant-agent-protocol/events?subject=receipt:<id>&after_sequence=N&limit=100
+// GET /merchant-agent-protocol/events?subject=quote:<id> | subscription:<id> | business
+// GET /merchant-agent-protocol/events?subject=grant:<id>&after_sequence=N&limit=100
+// GET /merchant-agent-protocol/events?since=<RFC3339>&limit=100   (cross-subject catch-up,
 //   includes grant lifecycle events alongside receipt events)
 // Returns the same signed envelopes as status/webhook delivery, in global
 // sequence order (sequences are global monotonic from 0 in this
 // implementation; per-subject order is the subsequence, hash-chained via
 // previous_event_hash). after_sequence is exclusive. Pagination is by
 // opaque next_cursor bound to the query; pass it back as ?cursor=.
-// Auth/scope (§6.4): event history is personal data. When BAP_EVENTS_TOKEN
+// Auth/scope (§6.4): event history is personal data. When MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN
 // is set, replay requires `Authorization: Bearer <token>` plus an
-// `events.read` scope in the BAP-Scopes header. Without a token configured,
+// `events.read` scope in the Merchant-Agent-Protocol-Scopes header. Without a token configured,
 // receipt-scoped replay treats the unguessable receipt_id as a capability
 // (same model as status polling), but cross-subject `since` replay fails
 // closed (401) — it would otherwise leak every customer's events.
@@ -1813,15 +1854,15 @@ function buildSubscriptionCancelledEvent(sub, cancelledBy, effectiveAt, sequence
 // grant's management token or the events-token auth above; a grant
 // management token never authorizes cross-subject `since` replay.
 // Retention: events older than the window (default 30 days,
-// BAP_EVENT_RETENTION_DAYS; BAP_EVENT_RETENTION_MS overrides for tests)
+// MERCHANT_AGENT_PROTOCOL_EVENT_RETENTION_DAYS; MERCHANT_AGENT_PROTOCOL_EVENT_RETENTION_MS overrides for tests)
 // are not returned; the response flags the truncation as a gap so the PA
 // falls back to status polling (§9) instead of assuming completeness.
-const EVENT_RETENTION_DAYS = Math.max(0, Number(process.env.BAP_EVENT_RETENTION_DAYS ?? 30) || 0);
+const EVENT_RETENTION_DAYS = Math.max(0, Number(process.env.MERCHANT_AGENT_PROTOCOL_EVENT_RETENTION_DAYS ?? 30) || 0);
 const EVENT_RETENTION_MS = Math.max(0,
-  Number(process.env.BAP_EVENT_RETENTION_MS ?? EVENT_RETENTION_DAYS * 86400_000) || 0);
-const EVENTS_TOKEN = process.env.BAP_EVENTS_TOKEN || null;
+  Number(process.env.MERCHANT_AGENT_PROTOCOL_EVENT_RETENTION_MS ?? EVENT_RETENTION_DAYS * 86400_000) || 0);
+const EVENTS_TOKEN = process.env.MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN || null;
 function replayAuthError(req, crossSubject) {
-  const scopes = String(req.headers["bap-scopes"] ?? "").split(/[,\s]+/).filter(Boolean);
+  const scopes = String(req.headers["merchant-agent-protocol-scopes"] ?? "").split(/[,\s]+/).filter(Boolean);
   if (EVENTS_TOKEN) {
     const presented = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
     const a = createHash("sha256").update(presented).digest();
@@ -1832,13 +1873,13 @@ function replayAuthError(req, crossSubject) {
     }
     if (!scopes.includes("events.read")) {
       return [403, "consent", "event_replay_scope_required",
-        "Event replay requires the events.read scope (BAP-Scopes header)."];
+        "Event replay requires the events.read scope (Merchant-Agent-Protocol-Scopes header)."];
     }
     return null;
   }
   if (crossSubject) {
     return [401, "consent", "event_replay_unauthorized",
-      "Cross-subject event replay requires BAP_EVENTS_TOKEN + events.read scope; " +
+      "Cross-subject event replay requires MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN + events.read scope; " +
       "subject-scoped replay (subject=receipt:<id>, or subject=grant:<id> with the " +
       "grant management token) is available without it."];
   }
@@ -1999,9 +2040,9 @@ function handleEventReplay(req, res, url, allEvents, receiptExists) {
       pruned_event_count: pruned.length,
       retained_from: new Date(cutoffMs).toISOString(),
       recovery: subjectKind === "grant"
-        ? "Read the grant audit trail (GET /bap/grants/:id/audit) for authoritative state, " +
+        ? "Read the grant audit trail (GET /merchant-agent-protocol/grants/:id/audit) for authoritative state, " +
           "then resume replay from earliest_available_sequence."
-        : "Poll status (GET /bap/actions/status/:receiptId) for authoritative state, " +
+        : "Poll status (GET /merchant-agent-protocol/actions/status/:receiptId) for authoritative state, " +
           "then resume replay from earliest_available_sequence." };
   } else if (sinceMs !== null && sinceMs < cutoffMs) {
     gap = { detected: true, reason: "retention_window", scope: "time",
@@ -2047,10 +2088,10 @@ function handleEventReplay(req, res, url, allEvents, receiptExists) {
 
 // Extension negotiation (spec/MUST-IGNORE-AND-VERSIONING.md): unknown
 // optional extensions ignored; unknown required extensions refused.
-const SUPPORTED_EXTENSIONS = ["org.businessagentprotocol.reference"];
+const SUPPORTED_EXTENSIONS = ["io.github.jingyao1991.merchant-agent-protocol.reference"];
 function negotiateExtensions(req, res) {
-  res.setHeader("bap-protocol-version", PROTOCOL_VERSION);
-  const raw = req.headers["bap-extensions"];
+  res.setHeader("merchant-agent-protocol-protocol-version", PROTOCOL_VERSION);
+  const raw = req.headers["merchant-agent-protocol-extensions"];
   if (!raw) return true;
   const accepted = [];
   for (const part of String(raw).split(",")) {
@@ -2063,7 +2104,7 @@ function negotiateExtensions(req, res) {
       return false;
     }
   }
-  if (accepted.length) res.setHeader("bap-extensions-accepted", accepted.join(", "));
+  if (accepted.length) res.setHeader("merchant-agent-protocol-extensions-accepted", accepted.join(", "));
   return true;
 }
 
@@ -2075,7 +2116,7 @@ function send(res, status, body, contentType = "application/json", headers = {})
 /** Schema-shaped error (schemas/error.schema.json), sent unwrapped. */
 function fail(res, status, category, code, message, fieldErrors, details, headers) {
   send(res, status, {
-    code: `bap.${category}.${code}`,
+    code: `merchant-agent-protocol.${category}.${code}`,
     category,
     message,
     retryable: category === "transient" || category === "capacity",
@@ -2113,28 +2154,30 @@ class RequestError extends Error {
 //     records are evicted past their retention; live commitments and
 //     receipts/idempotency records inside retention are NEVER evicted —
 //     at cap, new work is refused 429 capacity.state_capacity_exceeded;
-//   * a JSONL byte cap (BAP_STATE_MAX_BYTES) so the append-only log cannot
+//   * a JSONL byte cap (MERCHANT_AGENT_PROTOCOL_STATE_MAX_BYTES) so the append-only log cannot
 //     fill the disk; safety records (cancel/revoke/delete) still append.
 // All limits are env-tunable; defaults are the declared discovery values
 // for quotes and generous-but-bounded elsewhere. Bucket maps are bounded
 // too (keys are attacker-chosen): full/idle buckets evict, and a new key
 // at bucket capacity fails closed with 429 rather than allocating.
-// X-Forwarded-For is honoured only with BAP_RATE_LIMIT_TRUST_PROXY=1
+// X-Forwarded-For is honoured only with MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_TRUST_PROXY=1
 // (behind a proxy that overwrites it); otherwise it is spoofable and the
 // socket address is the bucket key.
 const rateConfig = (name, limit, burst) => ({
-  limit: Math.max(1, envInt(`BAP_RATE_LIMIT_${name}_PER_MINUTE`, limit, 1)),
-  burst: Math.max(1, envInt(`BAP_RATE_LIMIT_${name}_BURST`, burst, 1)),
+  limit: Math.max(1, envInt(`MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_${name}_PER_MINUTE`, limit, 1)),
+  burst: Math.max(1, envInt(`MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_${name}_BURST`, burst, 1)),
 });
 const RATE_LIMITS = {
   read: rateConfig("READ", 600, 120),
   quote: rateConfig("QUOTE", 120, 30),
   write: rateConfig("WRITE", 600, 120),
   agent: rateConfig("AGENT", 120, 30),
+  agent_ip: rateConfig("AGENT_IP", 120, 30),
+  signed_ip: rateConfig("SIGNED_IP", 240, 60),
   challenge: rateConfig("CHALLENGE", 30, 10),
 };
-const RATE_MAX_BUCKETS = Math.max(16, envInt("BAP_RATE_LIMIT_MAX_BUCKETS", 10_000, 16));
-const RATE_TRUST_PROXY = process.env.BAP_RATE_LIMIT_TRUST_PROXY === "1";
+const RATE_MAX_BUCKETS = Math.max(16, envInt("MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_MAX_BUCKETS", 10_000, 16));
+const RATE_TRUST_PROXY = process.env.MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_TRUST_PROXY === "1";
 // Same semantics as gateway/outbound.mjs createEndpointRateLimiter
 // (duplicated: this server is a single self-contained file).
 function createTokenBucketLimiter(cfg) {
@@ -2186,10 +2229,12 @@ const inboundLimiters = {
   write: createTokenBucketLimiter(RATE_LIMITS.write),
 };
 const agentLimiter = createTokenBucketLimiter(RATE_LIMITS.agent);
+const agentIpLimiter = createTokenBucketLimiter(RATE_LIMITS.agent_ip);
+const signedIpLimiter = createTokenBucketLimiter(RATE_LIMITS.signed_ip);
 const challengeEndpointLimiter = createTokenBucketLimiter(RATE_LIMITS.challenge);
 const challengeAgentLimiter = createTokenBucketLimiter(RATE_LIMITS.challenge);
 const ALL_LIMITERS = [...Object.values(inboundLimiters), agentLimiter,
-  challengeEndpointLimiter, challengeAgentLimiter];
+  agentIpLimiter, signedIpLimiter, challengeEndpointLimiter, challengeAgentLimiter];
 
 function clientIp(req) {
   if (RATE_TRUST_PROXY) {
@@ -2203,7 +2248,7 @@ function clientIp(req) {
 function rateLimited(res, denial, scope, cfg) {
   const retryAfterSeconds = Math.max(1, Math.ceil(denial.retryAfterMs / 1000));
   send(res, 429, {
-    code: "bap.policy.rate_limited",
+    code: "merchant-agent-protocol.policy.rate_limited",
     category: "policy",
     message: `Rate limit exceeded (${scope}: ${cfg.limit}/minute, burst ${cfg.burst}); retry after ${retryAfterSeconds}s.`,
     retryable: true,
@@ -2217,7 +2262,7 @@ function rateLimited(res, denial, scope, cfg) {
 /** 429 when a bounded state map / the JSONL log is at capacity. */
 function stateCapacityExceeded(res, resource, limit) {
   send(res, 429, {
-    code: "bap.capacity.state_capacity_exceeded",
+    code: "merchant-agent-protocol.capacity.state_capacity_exceeded",
     category: "capacity",
     message: `Server state capacity reached for ${resource} (limit ${limit}); ` +
       "live commitments and receipts inside retention are never evicted to make room. Retry later.",
@@ -2239,20 +2284,31 @@ function consumeToken(limiter, key) {
 /** Router gate: per-IP bucket by route class. True = denied, response sent. */
 function inboundRateLimited(req, res, pathname) {
   if (pathname === "/health") return false; // liveness probes stay cheap
-  const cls = req.method === "POST" && pathname.endsWith("/bap/actions/quote") ? "quote"
+  const cls = req.method === "POST" && pathname.endsWith("/merchant-agent-protocol/actions/quote") ? "quote"
     : req.method === "GET" || req.method === "HEAD" ? "read" : "write";
   const denial = consumeToken(inboundLimiters[cls], clientIp(req));
   if (!denial) return false;
   rateLimited(res, denial, `${cls}_per_ip`, RATE_LIMITS[cls]);
   return true;
 }
-/** Per-agent bucket for signed writes; call only after signature verifies. */
-function agentRateLimited(res, agentPublicKey) {
-  const key = createHash("sha256").update(agentPublicKey).digest("hex");
-  const denial = consumeToken(agentLimiter, key);
-  if (!denial) return false;
-  rateLimited(res, denial, "signed_write_per_agent", RATE_LIMITS.agent);
-  return true;
+/** Signed-write buckets (cycle-17 R7, anti-Sybil): call only after the
+ *  signature verifies, so unsigned junk cannot burn a victim's buckets.
+ *  Three buckets must all pass: per-(IP+agent-key) pair, per-agent-key
+ *  (same key across IPs), and per-IP across ALL verified keys (rotating
+ *  free keypairs from one address cannot multiply the allowance past
+ *  the signed_ip cap, which sits well below the generic write bucket).
+ *  Buckets are consumed in pair -> agent -> IP order; a later denial
+ *  does not refund earlier tokens (same non-atomicity as challenge). */
+function agentRateLimited(req, res, agentPublicKey) {
+  const keyHash = createHash("sha256").update(agentPublicKey).digest("hex");
+  const ip = clientIp(req);
+  const byPair = consumeToken(agentIpLimiter, `${ip}|${keyHash}`);
+  if (byPair) { rateLimited(res, byPair, "signed_write_per_ip_agent", RATE_LIMITS.agent_ip); return true; }
+  const byAgent = consumeToken(agentLimiter, keyHash);
+  if (byAgent) { rateLimited(res, byAgent, "signed_write_per_agent", RATE_LIMITS.agent); return true; }
+  const byIp = consumeToken(signedIpLimiter, ip);
+  if (byIp) { rateLimited(res, byIp, "signed_write_per_ip", RATE_LIMITS.signed_ip); return true; }
+  return false;
 }
 /** Challenge buckets: per endpoint (origin+path) AND per agent. */
 function challengeRateLimited(res, endpoint, agentPublicKey) {
@@ -2270,21 +2326,21 @@ function challengeRateLimited(res, endpoint, agentPublicKey) {
 // retention defaults to the spec's dispute-window-plus-a-year guidance
 // (400 days); quote/approval retention is a short grace past expiry.
 const STATE_CAPS = {
-  quotes: Math.max(1, envInt("BAP_STATE_MAX_QUOTES", 50_000, 1)),
-  approvals: Math.max(1, envInt("BAP_STATE_MAX_APPROVALS", 50_000, 1)),
-  receipts: Math.max(1, envInt("BAP_STATE_MAX_RECEIPTS", 100_000, 1)),
-  subscriptions: Math.max(1, envInt("BAP_STATE_MAX_SUBSCRIPTIONS", 10_000, 1)),
-  deliveries: Math.max(1, envInt("BAP_STATE_MAX_DELIVERIES", 100_000, 1)),
-  grants: Math.max(1, envInt("BAP_STATE_MAX_GRANTS", 10_000, 1)),
+  quotes: Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_STATE_MAX_QUOTES", 50_000, 1)),
+  approvals: Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_STATE_MAX_APPROVALS", 50_000, 1)),
+  receipts: Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_STATE_MAX_RECEIPTS", 100_000, 1)),
+  subscriptions: Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_STATE_MAX_SUBSCRIPTIONS", 10_000, 1)),
+  deliveries: Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_STATE_MAX_DELIVERIES", 100_000, 1)),
+  grants: Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_STATE_MAX_GRANTS", 10_000, 1)),
 };
-const MAX_LIVE_QUOTES = Math.max(1, envInt("BAP_MAX_LIVE_QUOTES", 10_000, 1));
-const MAX_LIVE_QUOTES_PER_IP = Math.max(1, envInt("BAP_MAX_LIVE_QUOTES_PER_IP", 64, 1));
-const QUOTE_RETENTION_MS = envInt("BAP_QUOTE_RETENTION_MS", 3600_000);
-const APPROVAL_RETENTION_MS = envInt("BAP_APPROVAL_RETENTION_MS", 3600_000);
-const RECEIPT_RETENTION_MS = envInt("BAP_RECEIPT_RETENTION_MS", 400 * 86400_000);
-const SUBSCRIPTION_RETENTION_MS = envInt("BAP_SUBSCRIPTION_RETENTION_MS", 30 * 86400_000);
-const GRANT_RETENTION_MS = envInt("BAP_GRANT_RETENTION_MS", 400 * 86400_000);
-const STATE_SWEEP_INTERVAL_MS = envInt("BAP_STATE_SWEEP_INTERVAL_MS", 60_000);
+const MAX_LIVE_QUOTES = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_QUOTES", 10_000, 1));
+const MAX_LIVE_QUOTES_PER_IP = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_QUOTES_PER_IP", 64, 1));
+const QUOTE_RETENTION_MS = envInt("MERCHANT_AGENT_PROTOCOL_QUOTE_RETENTION_MS", 3600_000);
+const APPROVAL_RETENTION_MS = envInt("MERCHANT_AGENT_PROTOCOL_APPROVAL_RETENTION_MS", 3600_000);
+const RECEIPT_RETENTION_MS = envInt("MERCHANT_AGENT_PROTOCOL_RECEIPT_RETENTION_MS", 400 * 86400_000);
+const SUBSCRIPTION_RETENTION_MS = envInt("MERCHANT_AGENT_PROTOCOL_SUBSCRIPTION_RETENTION_MS", 30 * 86400_000);
+const GRANT_RETENTION_MS = envInt("MERCHANT_AGENT_PROTOCOL_GRANT_RETENTION_MS", 400 * 86400_000);
+const STATE_SWEEP_INTERVAL_MS = envInt("MERCHANT_AGENT_PROTOCOL_STATE_SWEEP_INTERVAL_MS", 60_000);
 // Which source IP holds each live quote (in-memory only; replayed quotes
 // have no owner and count against the global live cap only).
 const quoteOwnerIp = new Map();
@@ -2345,13 +2401,13 @@ async function readJson(req) {
 }
 
 // --- PA event subscriptions (spec/EVENTS-AND-LIFECYCLE.md §4) ------------
-// POST   /bap/events/subscriptions            register (signed) + challenge
-// GET    /bap/events/subscriptions?subscriber_id=&platform=   list (token)
-// POST   /bap/events/subscriptions/:id/renew  extend / re-challenge (token)
-// DELETE /bap/events/subscriptions/:id        tombstone (token)
+// POST   /merchant-agent-protocol/events/subscriptions            register (signed) + challenge
+// GET    /merchant-agent-protocol/events/subscriptions?subscriber_id=&platform=   list (token)
+// POST   /merchant-agent-protocol/events/subscriptions/:id/renew  extend / re-challenge (token)
+// DELETE /merchant-agent-protocol/events/subscriptions/:id        tombstone (token)
 //
 // Registration is signed by the PA's agent key exactly like an approval:
-// extensions["org.businessagentprotocol.reference"].agent_signing_key names
+// extensions["io.github.jingyao1991.merchant-agent-protocol.reference"].agent_signing_key names
 // the key and signature verifies over the canonical body minus signature,
 // with signed_at within ±5 minutes and a single-use nonce (persisted with
 // the subscription, so replay is rejected across restarts too). Scopes are
@@ -2377,11 +2433,11 @@ const envMs = (name, fallback) => {
   const value = Number(raw);
   return Number.isFinite(value) && value >= 0 ? Math.min(value, 300_000) : fallback;
 };
-const EVENT_CHALLENGE_TIMEOUT_MS = envMs("BAP_EVENT_CHALLENGE_TIMEOUT_MS", 5000);
-const EVENT_DELIVERY_TIMEOUT_MS = envMs("BAP_EVENT_DELIVERY_TIMEOUT_MS", 10000);
+const EVENT_CHALLENGE_TIMEOUT_MS = envMs("MERCHANT_AGENT_PROTOCOL_EVENT_CHALLENGE_TIMEOUT_MS", 5000);
+const EVENT_DELIVERY_TIMEOUT_MS = envMs("MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_TIMEOUT_MS", 10000);
 const EVENT_DELIVERY_RETRY_DELAYS_MS = (() => {
   const fallback = [60000, 300000, 1800000, 7200000, 21600000, 86400000, 86400000, 86400000];
-  const raw = process.env.BAP_EVENT_DELIVERY_RETRY_DELAYS_MS;
+  const raw = process.env.MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_RETRY_DELAYS_MS;
   if (raw === undefined || raw.trim() === "") return fallback;
   const delays = raw.split(",").map((part) => Number(part.trim()));
   return delays.every((d) => Number.isFinite(d) && d >= 0)
@@ -2400,23 +2456,23 @@ const SUBSCRIPTION_FIELDS = new Set([
 
 // Cycle-4 SSRF policy (EVENTS §4.1, same as gateway/outbound.mjs and the
 // reference server): https on port 443 to a public DNS name/IP only;
-// loopback http only under explicit BAP_ALLOW_LOOPBACK_CALLBACKS=1
+// loopback http only under explicit MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS=1
 // (local development, refused under NODE_ENV=production); every DNS
 // answer must be public; the connection is PINNED to the validated
 // addresses. Previously validate-then-fetch re-resolved independently —
 // a DNS-rebinding TOCTOU — and loopback was always allowed, making the
 // challenge POST an SSRF primitive against the seller's own host.
-const ALLOW_LOOPBACK_CALLBACKS = process.env.BAP_ALLOW_LOOPBACK_CALLBACKS === "1";
-const OUTBOUND_DNS_MOCK = process.env.BAP_OUTBOUND_DNS_MOCK === "1";
-const OUTBOUND_DNS_MOCK_FILE = process.env.BAP_OUTBOUND_DNS_MOCK_FILE || "";
-if (process.env.NODE_ENV === "production" && ALLOW_LOOPBACK_CALLBACKS) {
-  throw new Error("BAP_ALLOW_LOOPBACK_CALLBACKS must not be enabled when NODE_ENV=production");
+const ALLOW_LOOPBACK_CALLBACKS = process.env.MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS === "1";
+const OUTBOUND_DNS_MOCK = process.env.MERCHANT_AGENT_PROTOCOL_OUTBOUND_DNS_MOCK === "1";
+const OUTBOUND_DNS_MOCK_FILE = process.env.MERCHANT_AGENT_PROTOCOL_OUTBOUND_DNS_MOCK_FILE || "";
+if ((process.env.NODE_ENV === "production" || IS_PRODUCTION) && ALLOW_LOOPBACK_CALLBACKS) {
+  throw new Error("MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS must not be enabled when NODE_ENV=production");
 }
-if (process.env.NODE_ENV === "production" && OUTBOUND_DNS_MOCK) {
-  throw new Error("BAP_OUTBOUND_DNS_MOCK must not be enabled when NODE_ENV=production");
+if ((process.env.NODE_ENV === "production" || IS_PRODUCTION) && OUTBOUND_DNS_MOCK) {
+  throw new Error("MERCHANT_AGENT_PROTOCOL_OUTBOUND_DNS_MOCK must not be enabled when NODE_ENV=production");
 }
 if (OUTBOUND_DNS_MOCK && !OUTBOUND_DNS_MOCK_FILE) {
-  throw new Error("BAP_OUTBOUND_DNS_MOCK_FILE is required when BAP_OUTBOUND_DNS_MOCK=1");
+  throw new Error("MERCHANT_AGENT_PROTOCOL_OUTBOUND_DNS_MOCK_FILE is required when MERCHANT_AGENT_PROTOCOL_OUTBOUND_DNS_MOCK=1");
 }
 function expandIpv6(ip) {
   let text = ip.toLowerCase().split("%")[0];
@@ -2493,7 +2549,7 @@ function checkSubscriptionEndpointShape(endpoint) {
   const loopback = isLoopbackHost(host);
   if (loopback && !ALLOW_LOOPBACK_CALLBACKS) {
     throw new EndpointError(
-      "endpoint host is loopback; loopback callbacks require BAP_ALLOW_LOOPBACK_CALLBACKS=1 (local development only)");
+      "endpoint host is loopback; loopback callbacks require MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS=1 (local development only)");
   }
   if (url.protocol === "http:" && !loopback) {
     throw new EndpointError("endpoint must use https (http only for loopback in local development)");
@@ -2576,7 +2632,7 @@ function approvalOwnedBy(approval, subscriber, agentPublicKey) {
   if (!approval) return false;
   const approver = approval.approver ?? {};
   const agentKey = isPlainObject(approval.extensions)
-    ? approval.extensions["org.businessagentprotocol.reference"]?.agent_signing_key
+    ? approval.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key
     : null;
   return approver.pseudonymous_id === subscriber.pseudonymous_id &&
     approver.platform === subscriber.platform &&
@@ -2638,11 +2694,11 @@ const invalidManagementToken = (res) => fail(res, 403, "policy", "invalid_manage
 async function postSubscriptionEvent(sub, event, timeoutMs, readCapBytes = 0) {
   const headers = {
     "content-type": "application/json",
-    "bap-event-id": event.event_id,
-    "bap-event-type": event.event_type,
-    "bap-signature": event.signature.value,
-    "bap-subscription-id": sub.subscription_id,
-    ...(sub.subscription_secret ? { "bap-subscription-secret": sub.subscription_secret } : {}),
+    "merchant-agent-protocol-event-id": event.event_id,
+    "merchant-agent-protocol-event-type": event.event_type,
+    "merchant-agent-protocol-signature": event.signature.value,
+    "merchant-agent-protocol-subscription-id": sub.subscription_id,
+    ...(sub.subscription_secret ? { "merchant-agent-protocol-subscription-secret": sub.subscription_secret } : {}),
   };
   // Resolve + classify + PIN in one step: no check-then-fetch window.
   const shape = checkSubscriptionEndpointShape(sub.endpoint);
@@ -3027,7 +3083,7 @@ async function handleCreateSubscription(req, res) {
       "nonce must be a replay-protection string of 16-256 chars.");
   }
   const agentKey = isPlainObject(body.extensions)
-    ? (body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key ?? {})
+    ? (body.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key ?? {})
     : {};
   const signedAt = Date.parse(body.signature?.signed_at ?? "");
   if (!SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
@@ -3040,7 +3096,7 @@ async function handleCreateSubscription(req, res) {
       !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_subscription_signature",
       "Subscription signature does not verify against the agent signing key " +
-      "(extensions[\"org.businessagentprotocol.reference\"].agent_signing_key), " +
+      "(extensions[\"io.github.jingyao1991.merchant-agent-protocol.reference\"].agent_signing_key), " +
       "or signed_at is outside the ±5 minute window.");
   }
   if (subscriptionNonces.has(body.nonce) || subscriptionNonceReservations.has(body.nonce)) {
@@ -3350,11 +3406,11 @@ function handleDeleteSubscription(req, res, subscriptionId) {
 }
 
 // --- scoped grants + revocation cascade -----------------------------------
-// POST   /bap/grants                  issue (signed like a subscription)
-// GET    /bap/grants?grantor_id=&platform=   list (management token)
-// GET    /bap/grants/:id/audit        audit trail (management token)
-// POST   /bap/grants/:id/revoke       revoke + cascade (management token)
-// DELETE /bap/grants/:id              revoke + cascade (management token)
+// POST   /merchant-agent-protocol/grants                  issue (signed like a subscription)
+// GET    /merchant-agent-protocol/grants?grantor_id=&platform=   list (management token)
+// GET    /merchant-agent-protocol/grants/:id/audit        audit trail (management token)
+// POST   /merchant-agent-protocol/grants/:id/revoke       revoke + cascade (management token)
+// DELETE /merchant-agent-protocol/grants/:id              revoke + cascade (management token)
 //
 // A grant is the user's standing, scoped consent for one agent key:
 // scopes, optional capability restriction (empty = all capabilities),
@@ -3613,7 +3669,7 @@ async function handleCreateGrant(req, res) {
       "nonce must be a replay-protection string of 16-256 chars.");
   }
   const agentKey = isPlainObject(body.extensions)
-    ? (body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key ?? {})
+    ? (body.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key ?? {})
     : {};
   const signedAt = Date.parse(body.signature?.signed_at ?? "");
   if (!SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
@@ -3626,7 +3682,7 @@ async function handleCreateGrant(req, res) {
       !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_grant_signature",
       "Grant signature does not verify against the agent signing key " +
-      "(extensions[\"org.businessagentprotocol.reference\"].agent_signing_key), " +
+      "(extensions[\"io.github.jingyao1991.merchant-agent-protocol.reference\"].agent_signing_key), " +
       "or signed_at is outside the ±5 minute window.");
   }
   // Nonce replay is scoped per grantor + agent key: the same nonce under
@@ -3640,7 +3696,7 @@ async function handleCreateGrant(req, res) {
         "Grant nonce was already used for this grantor and agent key; grant requests are single-use.");
     }
   }
-  if (agentRateLimited(res, agentKey.public_key)) return;
+  if (agentRateLimited(req, res, agentKey.public_key)) return;
   sweepState();
   if (grants.size >= STATE_CAPS.grants) {
     return stateCapacityExceeded(res, "grants", STATE_CAPS.grants);
@@ -4053,11 +4109,11 @@ function extensionsIssue(extensions) {
   for (const field of Object.keys(extensions)) {
     if (!EXTENSION_KEY_RE.test(field)) return unknownCritical("extensions", field);
   }
-  const reference = extensions["org.businessagentprotocol.reference"];
+  const reference = extensions["io.github.jingyao1991.merchant-agent-protocol.reference"];
   if (reference !== undefined) {
-    if (!isPlainObject(reference)) return unknownCritical("extensions.org.businessagentprotocol.reference", "(value)");
+    if (!isPlainObject(reference)) return unknownCritical("extensions.io.github.jingyao1991.merchant-agent-protocol.reference", "(value)");
     const issue = closedKeysIssue(reference, ["agent_signing_key"],
-      "extensions.org.businessagentprotocol.reference");
+      "extensions.io.github.jingyao1991.merchant-agent-protocol.reference");
     if (issue) return issue;
     const agentKey = reference.agent_signing_key;
     if (agentKey !== undefined) {
@@ -4117,7 +4173,7 @@ function receiptOwnershipIssue(body, receipt, action, alreadyCancelled = false) 
   if (receiptVersionIssue) return { issue: receiptVersionIssue };
   const extRaw = body.extensions;
   const refRaw = isPlainObject(extRaw)
-    ? extRaw["org.businessagentprotocol.reference"] : undefined;
+    ? extRaw["io.github.jingyao1991.merchant-agent-protocol.reference"] : undefined;
   const agentRaw = isPlainObject(refRaw) ? refRaw.agent_signing_key : undefined;
   if ((extRaw !== undefined && !isPlainObject(extRaw)) ||
       (refRaw !== undefined && !isPlainObject(refRaw)) ||
@@ -4133,7 +4189,7 @@ function receiptOwnershipIssue(body, receipt, action, alreadyCancelled = false) 
     ["algorithm", "key_id", "value", "signed_at"], "signature");
   if (signatureIssue) return { issue: signatureIssue };
   const agentKey = isPlainObject(body.extensions)
-    ? body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key
+    ? body.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key
     : undefined;
   if (body.action === undefined || !isPlainObject(body.requester) ||
       typeof body.nonce !== "string" || typeof body.requested_at !== "string" ||
@@ -4143,7 +4199,7 @@ function receiptOwnershipIssue(body, receipt, action, alreadyCancelled = false) 
   const approval = approvals.get(String(receipt.approval_id));
   const approver = approval?.approver;
   const approvalAgentKey =
-    approval?.extensions?.["org.businessagentprotocol.reference"]?.agent_signing_key;
+    approval?.extensions?.["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key;
   const requester = body.requester;
   if (!approval || !isPlainObject(approver) || !isPlainObject(approvalAgentKey) ||
       body.action !== action ||
@@ -4316,6 +4372,18 @@ function validateApproval(body, quote) {
     if (typeof token !== "string" || !token || token.length > 256 || /^[0-9][0-9 -]{11,}[0-9]$/.test(token)) {
       return problem(403, "policy", "data_overcollection", "token_reference must be an opaque provider token, never a card/account number.");
     }
+    // Cycle-17 R3: sandbox-token rules enforced by environment
+    // (CORE-PROFILE): test accepts only tok_test_*/tok_sandbox_*,
+    // production refuses them; arbitrary tokens are refused in test.
+    const sandboxToken = SANDBOX_TOKEN_RE.test(token);
+    if (IS_PRODUCTION && sandboxToken) {
+      return problem(402, "payment", "payment_authorization_invalid",
+        "Sandbox payment tokens (tok_test_*/tok_sandbox_*) are refused in production environment.");
+    }
+    if (!IS_PRODUCTION && !sandboxToken) {
+      return problem(402, "payment", "payment_authorization_invalid",
+        "Test environment accepts only sandbox payment tokens matching ^tok_(test|sandbox)_[A-Za-z0-9_-]+$; arbitrary tokens are refused.");
+    }
     // status is a claim only: it must claim "authorized"; the business
     // records authoritative state (voided/captured) itself.
     if (!PAYMENT_METHODS.has(payment.method) || payment.status !== "authorized" ||
@@ -4425,9 +4493,9 @@ function discoveryCapabilities() {
 
 function discoveryDoc() {
   return signDoc({
-    bap_version: PROTOCOL_VERSION,
+    merchant_agent_protocol_version: PROTOCOL_VERSION,
     protocol_versions: [PROTOCOL_VERSION],
-    environment: BAP_ENVIRONMENT,
+    environment: MERCHANT_AGENT_PROTOCOL_ENVIRONMENT,
     business: {
       legal_name: LEGAL_NAME,
       display_name: "Maren & Oak",
@@ -4436,13 +4504,13 @@ function discoveryDoc() {
     },
     signing_keys: publicSigningKeys(keySet.keys, "discovery"),
     endpoints: {
-      capabilities: `${ORIGIN}/bap/capabilities`,
-      actions: `${ORIGIN}/bap/actions`,
-      conversation: `${ORIGIN}/bap/actions/support`,
-      events: `${ORIGIN}/bap/events`,
-      webhooks: `${ORIGIN}/bap/events/subscriptions`,
-      grants: `${ORIGIN}/bap/grants`,
-      openapi: `${ORIGIN}/bap/openapi.json`,
+      capabilities: `${ORIGIN}/merchant-agent-protocol/capabilities`,
+      actions: `${ORIGIN}/merchant-agent-protocol/actions`,
+      conversation: `${ORIGIN}/merchant-agent-protocol/actions/support`,
+      events: `${ORIGIN}/merchant-agent-protocol/events`,
+      webhooks: `${ORIGIN}/merchant-agent-protocol/events/subscriptions`,
+      grants: `${ORIGIN}/merchant-agent-protocol/grants`,
+      openapi: `${ORIGIN}/merchant-agent-protocol/openapi.json`,
     },
     capabilities: discoveryCapabilities(),
     supported_action_types: ["search", "order", "cancel", "support"],
@@ -4469,13 +4537,13 @@ function discoveryDoc() {
       { id: "receipts.read", change: "read", reversibility: "fully_reversible", personal_data: "pseudonymous" },
       { id: "payments.authorize", change: "write", reversibility: "time_limited", personal_data: "pseudonymous" },
     ],
-    extensions_supported: [{ id: "org.businessagentprotocol.reference", version: "1", required: false }],
+    extensions_supported: [{ id: "io.github.jingyao1991.merchant-agent-protocol.reference", version: "1", required: false }],
     graceful_gaps: {
       unsupported: [
         { action: "custom_commissions", reason: "Custom work needs a human conversation", alternative: `${ORIGIN}/support` },
         { action: "wholesale_orders", reason: "Wholesale is handled personally", alternative: `Email hello@${DOMAIN}` },
       ],
-      feedback_endpoint: `${ORIGIN}/bap/feedback`,
+      feedback_endpoint: `${ORIGIN}/merchant-agent-protocol/feedback`,
       human_hours: "Mon-Fri 9:00-17:00 PT",
     },
     conversation_policy: {
@@ -4484,9 +4552,9 @@ function discoveryDoc() {
     },
     updated_at: new Date().toISOString(),
     extensions: {
-      "org.businessagentprotocol.example": {
+      "io.github.jingyao1991.merchant-agent-protocol.example": {
         storefront_url: `${ORIGIN}/`,
-        note: "Independent seller example: humans shop the storefront, personal agents transact via BAP. Same catalog, same inventory.",
+        note: "Independent seller example: humans shop the storefront, personal agents transact via Merchant Agent Protocol. Same catalog, same inventory.",
       },
     },
   });
@@ -4558,14 +4626,14 @@ function capabilityDefinitions() {
         data_required: DATA_REQUIRED_ORDER,
         idempotency: { required: true, key_ttl_seconds: 86400 },
         error_codes: [
-          "bap.validation.unknown_capability",
-          "bap.validation.unknown_sku",
-          "bap.capacity.insufficient_inventory",
-          "bap.consent.commitment_hash_mismatch",
-          "bap.payment.payment_authorization_invalid",
+          "merchant-agent-protocol.validation.unknown_capability",
+          "merchant-agent-protocol.validation.unknown_sku",
+          "merchant-agent-protocol.capacity.insufficient_inventory",
+          "merchant-agent-protocol.consent.commitment_hash_mismatch",
+          "merchant-agent-protocol.payment.payment_authorization_invalid",
         ],
         extensions: {
-          "org.businessagentprotocol.reference": {
+          "io.github.jingyao1991.merchant-agent-protocol.reference": {
             example_input: { items: [{ sku: "speckled-mug", quantity: 1 }], shipping_region: "CA", shipping_method: "standard", payment_plan: "full" },
           },
         },
@@ -4591,7 +4659,7 @@ function capabilityDefinitions() {
         approval_requirement: "none",
         data_required: [],
         idempotency: { required: false, key_ttl_seconds: 0 },
-        error_codes: ["bap.validation.unknown_capability"],
+        error_codes: ["merchant-agent-protocol.validation.unknown_capability"],
       },
       {
         ...capabilityBase("order.cancel", "cancel", "Cancel an order", "Cancel before shipment for a full refund; idempotent, restocks inventory."),
@@ -4607,7 +4675,7 @@ function capabilityDefinitions() {
         approval_requirement: "user_approval",
         data_required: [{ field: "user.pseudonymous_id", purpose: "Match the order to its buyer", required: false, retention_days: 365 }],
         idempotency: { required: true, key_ttl_seconds: 86400 },
-        error_codes: ["bap.validation.unknown_receipt"],
+        error_codes: ["merchant-agent-protocol.validation.unknown_receipt"],
       },
       {
         ...capabilityBase("order.status", "support", "Order status", "Fulfillment status and signed lifecycle events for an order receipt."),
@@ -4623,10 +4691,10 @@ function capabilityDefinitions() {
         approval_requirement: "none",
         data_required: [],
         idempotency: { required: false, key_ttl_seconds: 0 },
-        error_codes: ["bap.validation.unknown_receipt"],
+        error_codes: ["merchant-agent-protocol.validation.unknown_receipt"],
       },
       {
-        ...capabilityBase("shop.support", "support", "Message the studio", "Support conversation with the seller's business agent; a human (Maren) can join. Conversation never expands consent — changes go through quote/approve/execute."),
+        ...capabilityBase("shop.support", "support", "Message the studio", "Support conversation with the seller's Merchant Agent Protocol; a human (Maren) can join. Conversation never expands consent — changes go through quote/approve/execute."),
         input_schema: {
           type: "object",
           required: ["message"],
@@ -4647,7 +4715,7 @@ function capabilityDefinitions() {
         approval_requirement: "none",
         data_required: [{ field: "user.pseudonymous_id", purpose: "Thread the conversation without raw identity", required: false, retention_days: 365 }],
         idempotency: { required: false, key_ttl_seconds: 0 },
-        error_codes: ["bap.validation.invalid_message"],
+        error_codes: ["merchant-agent-protocol.validation.invalid_message"],
       },
     ],
   };
@@ -4663,7 +4731,7 @@ function openApiDoc() {
   const caps = capabilities().capabilities;
   return buildOpenApi(null, caps, {
     base: ORIGIN,
-    ep: { openapi: `${ORIGIN}/bap/openapi.json` },
+    ep: { openapi: `${ORIGIN}/merchant-agent-protocol/openapi.json` },
     displayName: "Maren & Oak",
     capHashes: new Map(caps.map((c) => [c.capability_id, c.capability_hash])),
   });
@@ -4870,7 +4938,7 @@ async function handleQuote(req, res) {
     },
     approval_requirement: "user_approval",
     extensions: {
-      "org.businessagentprotocol.example": {
+      "io.github.jingyao1991.merchant-agent-protocol.example": {
         subtotal: money(subtotal),
         shipping: money(shipping),
         tax: money(tax),
@@ -4911,7 +4979,7 @@ async function handleApprove(req, res) {
   // Agent key carried in the reference-profile extension (production
   // deployments resolve platform keys from the platform's discovery doc).
   const agentKey = isPlainObject(body.extensions)
-    ? (body.extensions["org.businessagentprotocol.reference"]?.agent_signing_key ?? {})
+    ? (body.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key ?? {})
     : {};
   if (
     !SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
@@ -4943,7 +5011,7 @@ async function handleApprove(req, res) {
     return fail(res, 402, "payment", "payment_authorization_voided",
       "This payment authorization was voided by a grant revocation and cannot be reused.");
   }
-  if (agentRateLimited(res, agentKey.public_key)) return;
+  if (agentRateLimited(req, res, agentKey.public_key)) return;
   sweepState();
   if (approvals.size >= STATE_CAPS.approvals) {
     return stateCapacityExceeded(res, "approvals", STATE_CAPS.approvals);
@@ -5025,7 +5093,7 @@ async function handleExecute(req, res) {
   // still covering capability/scopes/data fields, and the quote still
   // fits the spending cap excluding this approval's own reservation.
   const approvalAgentKey = isPlainObject(approval.extensions)
-    ? (approval.extensions["org.businessagentprotocol.reference"]?.agent_signing_key ?? {})
+    ? (approval.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key ?? {})
     : {};
   const approvalPayment = isPlainObject(approval.payment_authorization)
     ? approval.payment_authorization : null;
@@ -5076,7 +5144,7 @@ async function handleExecute(req, res) {
     return fail(res, 402, "payment", "cap_mismatch",
       "payment_authorization.amount_cap must exactly equal the quote payment amount_cap (amount and currency).");
   }
-  const ext = quote.extensions["org.businessagentprotocol.example"];
+  const ext = quote.extensions["io.github.jingyao1991.merchant-agent-protocol.example"];
   const charged = ext.amount_due_on_execute;
   const receiptId = randomUUID();
   const orderReference = `MO-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -5121,7 +5189,7 @@ async function handleExecute(req, res) {
     terms_snapshot: { cancellation_policy: CANCELLATION_POLICY, refund_policy: REFUND_POLICY, terms_url: `${ORIGIN}/terms` },
     dispute: {
       window_ends_at: new Date(executedAt.getTime() + 90 * 86400_000).toISOString(),
-      route_url: `${ORIGIN}/bap/actions/dispute`,
+      route_url: `${ORIGIN}/merchant-agent-protocol/actions/dispute`,
     },
     support: { url: `${ORIGIN}/support`, email: `hello@${DOMAIN}` },
   });
@@ -5211,7 +5279,7 @@ async function handleCancel(req, res) {
     terms_snapshot: { cancellation_policy: CANCELLATION_POLICY, refund_policy: REFUND_POLICY, terms_url: `${ORIGIN}/terms` },
     dispute: {
       window_ends_at: new Date(executedAt.getTime() + 90 * 86400_000).toISOString(),
-      route_url: `${ORIGIN}/bap/actions/dispute`,
+      route_url: `${ORIGIN}/merchant-agent-protocol/actions/dispute`,
     },
     support: { url: `${ORIGIN}/support`, email: `hello@${DOMAIN}` },
   });
@@ -5281,10 +5349,10 @@ async function handleDispute(req, res) {
     requested_resolution: "refund",
     evidence: {
       discovery: {
-        bap_version: PROTOCOL_VERSION,
+        merchant_agent_protocol_version: PROTOCOL_VERSION,
         document_hash: sha256Hash(discovery),
         captured_at: new Date().toISOString(),
-        document_url: `${ORIGIN}/.well-known/business-agent.json`,
+        document_url: `${ORIGIN}/.well-known/merchant-agent-protocol.json`,
       },
       quote: quoteEvidence,
       approval,
@@ -5341,7 +5409,7 @@ const storefrontHtml = readFileSync(join(dirname(fileURLToPath(import.meta.url))
 //   * lifecycle events are bounded indirectly (finite events per receipt/
 //     grant, both capped) and evict with their receipt/grant, so replay
 //     gap detection over retained events stays exact.
-// Eviction is in-memory; the JSONL log is bounded by BAP_STATE_MAX_BYTES,
+// Eviction is in-memory; the JSONL log is bounded by MERCHANT_AGENT_PROTOCOL_STATE_MAX_BYTES,
 // replay rehydrates then re-sweeps, and cycle-5 snapshot compaction folds
 // the swept state into the next snapshot (the snapshot carries
 // eventSequence explicitly, so sequence validation stays exact).
@@ -5479,29 +5547,29 @@ if (STATE_SWEEP_INTERVAL_MS > 0) {
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const route = `${req.method} ${url.pathname}`;
-  const receiptMatch = url.pathname.match(/^\/bap\/actions\/receipts\/(.+)$/);
-  const statusMatch = url.pathname.match(/^\/bap\/actions\/status\/(.+)$/);
-  const subscriptionMatch = url.pathname.match(/^\/bap\/events\/subscriptions\/([^/]+)$/);
-  const subscriptionRenewMatch = url.pathname.match(/^\/bap\/events\/subscriptions\/([^/]+)\/renew$/);
-  const grantAuditMatch = url.pathname.match(/^\/bap\/grants\/([^/]+)\/audit$/);
-  const grantRevokeMatch = url.pathname.match(/^\/bap\/grants\/([^/]+)\/revoke$/);
-  const grantMatch = url.pathname.match(/^\/bap\/grants\/([^/]+)$/);
+  const receiptMatch = url.pathname.match(/^\/merchant-agent-protocol\/actions\/receipts\/(.+)$/);
+  const statusMatch = url.pathname.match(/^\/merchant-agent-protocol\/actions\/status\/(.+)$/);
+  const subscriptionMatch = url.pathname.match(/^\/merchant-agent-protocol\/events\/subscriptions\/([^/]+)$/);
+  const subscriptionRenewMatch = url.pathname.match(/^\/merchant-agent-protocol\/events\/subscriptions\/([^/]+)\/renew$/);
+  const grantAuditMatch = url.pathname.match(/^\/merchant-agent-protocol\/grants\/([^/]+)\/audit$/);
+  const grantRevokeMatch = url.pathname.match(/^\/merchant-agent-protocol\/grants\/([^/]+)\/revoke$/);
+  const grantMatch = url.pathname.match(/^\/merchant-agent-protocol\/grants\/([^/]+)$/);
   void (async () => {
     try {
       if (inboundRateLimited(req, res, url.pathname)) return;
       if (!negotiateExtensions(req, res)) return;
       if (route === "GET /") return send(res, 200, storefrontHtml, "text/html; charset=utf-8");
       if (route === "GET /api/products") return send(res, 200, { products: catalog.map(publicProduct) });
-      if (route === "GET /.well-known/business-agent.json") return send(res, 200, discoveryDoc());
-      if (route === "GET /bap/capabilities") return send(res, 200, capabilities());
+      if (route === "GET /.well-known/merchant-agent-protocol.json") return send(res, 200, discoveryDoc());
+      if (route === "GET /merchant-agent-protocol/capabilities") return send(res, 200, capabilities());
       // Read-bucket rate limited like every GET (inboundRateLimited above).
-      if (route === "GET /bap/openapi.json") return send(res, 200, openApiDoc());
-      if (route === "GET /bap/events") return handleEventReplay(req, res, url,
+      if (route === "GET /merchant-agent-protocol/openapi.json") return send(res, 200, openApiDoc());
+      if (route === "GET /merchant-agent-protocol/events") return handleEventReplay(req, res, url,
         [...eventsByReceipt.values(), ...eventsByGrant.values(),
          ...eventsByQuote.values(), ...eventsBySubscription.values()].flat(),
         (id) => receipts.has(id));
-      if (route === "POST /bap/grants") return await handleCreateGrant(req, res);
-      if (route === "GET /bap/grants") return handleListGrants(req, res, url);
+      if (route === "POST /merchant-agent-protocol/grants") return await handleCreateGrant(req, res);
+      if (route === "GET /merchant-agent-protocol/grants") return handleListGrants(req, res, url);
       if (req.method === "GET" && grantAuditMatch) {
         return handleGrantAudit(req, res, decodeURIComponent(grantAuditMatch[1]));
       }
@@ -5511,8 +5579,8 @@ const server = createServer((req, res) => {
       if (req.method === "DELETE" && grantMatch) {
         return await handleRevokeGrant(req, res, decodeURIComponent(grantMatch[1]));
       }
-      if (route === "POST /bap/events/subscriptions") return await handleCreateSubscription(req, res);
-      if (route === "GET /bap/events/subscriptions") return handleListSubscriptions(req, res, url);
+      if (route === "POST /merchant-agent-protocol/events/subscriptions") return await handleCreateSubscription(req, res);
+      if (route === "GET /merchant-agent-protocol/events/subscriptions") return handleListSubscriptions(req, res, url);
       if (req.method === "POST" && subscriptionRenewMatch) {
         return await handleRenewSubscription(req, res, decodeURIComponent(subscriptionRenewMatch[1]));
       }
@@ -5520,13 +5588,13 @@ const server = createServer((req, res) => {
         return handleDeleteSubscription(req, res, decodeURIComponent(subscriptionMatch[1]));
       }
       if (route === "GET /health") return send(res, 200, { ok: true });
-      if (route === "POST /bap/actions/search") return await handleSearch(req, res);
-      if (route === "POST /bap/actions/quote") return await handleQuote(req, res);
-      if (route === "POST /bap/actions/approve") return await handleApprove(req, res);
-      if (route === "POST /bap/actions/execute") return await handleExecute(req, res);
-      if (route === "POST /bap/actions/cancel") return await handleCancel(req, res);
-      if (route === "POST /bap/actions/dispute") return await handleDispute(req, res);
-      if (route === "POST /bap/actions/support") return await handleSupport(req, res);
+      if (route === "POST /merchant-agent-protocol/actions/search") return await handleSearch(req, res);
+      if (route === "POST /merchant-agent-protocol/actions/quote") return await handleQuote(req, res);
+      if (route === "POST /merchant-agent-protocol/actions/approve") return await handleApprove(req, res);
+      if (route === "POST /merchant-agent-protocol/actions/execute") return await handleExecute(req, res);
+      if (route === "POST /merchant-agent-protocol/actions/cancel") return await handleCancel(req, res);
+      if (route === "POST /merchant-agent-protocol/actions/dispute") return await handleDispute(req, res);
+      if (route === "POST /merchant-agent-protocol/actions/support") return await handleSupport(req, res);
       if (req.method === "GET" && receiptMatch) {
         const receipt = receipts.get(decodeURIComponent(receiptMatch[1]));
         if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.", undefined, undefined, NO_STORE_HEADERS);
@@ -5566,8 +5634,8 @@ const server = createServer((req, res) => {
 resumeEventSubscriptions();
 sweepState(true); // evict replayed records already past retention
 
-server.listen(PORT, () => {
-  console.log(`Maren & Oak (independent seller example) listening on http://127.0.0.1:${server.address().port}`);
-  console.log(`Storefront (humans):  http://127.0.0.1:${server.address().port}/`);
-  console.log(`Discovery (agents):   http://127.0.0.1:${server.address().port}/.well-known/business-agent.json`);
+server.listen(PORT, HOST, () => {
+  console.log(`Maren & Oak (independent seller example) listening on http://${displayHost}:${server.address().port}`);
+  console.log(`Storefront (humans):  http://${displayHost}:${server.address().port}/`);
+  console.log(`Discovery (agents):   http://${displayHost}:${server.address().port}/.well-known/merchant-agent-protocol.json`);
 });

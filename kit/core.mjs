@@ -1,4 +1,4 @@
-// Shared Core server kit for the Business Agent Protocol (Draft 0.1,
+// Shared Core server kit for the Merchant Agent Protocol (Draft 0.1,
 // zero adopters). Zero dependencies, Node >= 18, ESM only.
 //
 // This module is the consent-bearing floor that examples/pilot-partner
@@ -142,11 +142,11 @@ export function findNonCanonical(v, path) {
 
 // ---------- HTTP envelope ----------
 export function send(res, status, obj, headers = {}) {
-  res.writeHead(status, { "Content-Type": "application/json", "BAP-Protocol-Version": "0.1", ...headers });
+  res.writeHead(status, { "Content-Type": "application/json", "Merchant-Agent-Protocol-Protocol-Version": "0.1", ...headers });
   res.end(JSON.stringify(obj));
 }
 // Error envelope: category is derived from the code's middle segment
-// (bap.<category>.<name>), retryable defaults false.
+// (merchant-agent-protocol.<category>.<name>), retryable defaults false.
 export function err(res, status, code, message, opts = {}) {
   send(res, status, {
     code, category: code.split(".")[1], message, retryable: !!opts.retryable,
@@ -168,29 +168,29 @@ export async function readBody(req, res, { maxBytes = 256 * 1024 } = {}) {
   const chunks = []; let size = 0;
   for await (const c of req) {
     size += c.length;
-    if (size > maxBytes) { err(res, 413, "bap.validation.payload_too_large", "Request body too large"); return undefined; }
+    if (size > maxBytes) { err(res, 413, "merchant-agent-protocol.validation.payload_too_large", "Request body too large"); return undefined; }
     chunks.push(c);
   }
   let parsed;
   try { parsed = parseJsonStrict(Buffer.concat(chunks).toString("utf8")); }
   catch (e) {
     if (isDuplicateJsonKeyError(e)) {
-      err(res, 400, "bap.validation.duplicate_keys",
+      err(res, 400, "merchant-agent-protocol.validation.duplicate_keys",
         `Body contains duplicate JSON object key ${JSON.stringify(e.key)}; duplicate keys are rejected`);
     } else {
-      err(res, 400, "bap.validation.malformed_json", "Body is not valid JSON");
+      err(res, 400, "merchant-agent-protocol.validation.malformed_json", "Body is not valid JSON");
     }
     return undefined;
   }
-  if (!isObj(parsed)) { err(res, 400, "bap.validation.malformed_json", "Body must be a JSON object"); return undefined; }
+  if (!isObj(parsed)) { err(res, 400, "merchant-agent-protocol.validation.malformed_json", "Body must be a JSON object"); return undefined; }
   const bad = findNonCanonical(parsed, "");
-  if (bad) { err(res, 400, "bap.validation.non_canonical_number", `Non-canonical number at ${bad}`, { field_errors: [{ field: bad, issue: "must be a safe integer" }] }); return undefined; }
+  if (bad) { err(res, 400, "merchant-agent-protocol.validation.non_canonical_number", `Non-canonical number at ${bad}`, { field_errors: [{ field: bad, issue: "must be a safe integer" }] }); return undefined; }
   return parsed;
 }
 
 // Cross-origin POST guard (core-independent had it, pilot-partner did
 // not; the kit takes the stricter side). True means reject with
-// 403 bap.policy.origin_rejected. No Origin header (non-browser
+// 403 merchant-agent-protocol.policy.origin_rejected. No Origin header (non-browser
 // agents) is allowed; an unparseable Origin is rejected.
 export function originRejected(req) {
   const origin = req.headers?.origin;
@@ -255,101 +255,105 @@ export function verifyApproval(a, q, state, opts = {}) {
   const { approvals, seenNonces, usedAuthIds } = state;
   const now = nowMsOf(opts);
   for (const k of Object.keys(a)) if (!APPROVAL_KEYS.has(k))
-    return fail(400, "bap.validation.unknown_critical_field", `Unknown field ${k} in approval`);
+    return fail(400, "merchant-agent-protocol.validation.unknown_critical_field", `Unknown field ${k} in approval`);
   if (isObj(a.extensions)) for (const k of Object.keys(a.extensions))
     if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k))
-      return fail(400, "bap.validation.unknown_critical_field", `Non-namespaced extension key ${k}`);
+      return fail(400, "merchant-agent-protocol.validation.unknown_critical_field", `Non-namespaced extension key ${k}`);
   if (a.protocol_version !== undefined && a.protocol_version !== "0.1")
-    return fail(400, "bap.validation.unsupported_version", "Unsupported protocol_version");
+    return fail(400, "merchant-agent-protocol.validation.unsupported_version", "Unsupported protocol_version");
   if (a.grant_id !== undefined || a.mandate !== undefined || a.approval_method === "delegated_mandate" || a.approver?.type === "delegate")
-    return fail(403, "bap.consent.delegated_approval_not_supported", "Grant/mandate/delegate approval is extension-tier; explicit user approval required");
-  if (!q) return fail(404, "bap.validation.unknown_quote", "Unknown quote_id");
-  if (Date.parse(q.expires_at) <= now) return fail(410, "bap.consent.quote_expired", "Quote expired");
+    return fail(403, "merchant-agent-protocol.consent.delegated_approval_not_supported", "Grant/mandate/delegate approval is extension-tier; explicit user approval required");
+  if (!q) return fail(404, "merchant-agent-protocol.validation.unknown_quote", "Unknown quote_id");
+  if (Date.parse(q.expires_at) <= now) return fail(410, "merchant-agent-protocol.consent.quote_expired", "Quote expired");
   if (!isObj(a.commitment_hash) || a.commitment_hash.algorithm !== "sha-256" || a.commitment_hash.value !== q.commitment_hash.value)
-    return fail(403, "bap.consent.commitment_hash_mismatch", "commitment_hash does not match the quote");
+    return fail(403, "merchant-agent-protocol.consent.commitment_hash_mismatch", "commitment_hash does not match the quote");
   if (a.capability_id !== q.capability_id || a.business?.domain !== q.business.domain)
-    return fail(403, "bap.consent.commitment_hash_mismatch", "capability_id/business do not match the quote");
-  if (a.single_use !== true) return fail(403, "bap.consent.approval_replay", "single_use must be true");
+    return fail(403, "merchant-agent-protocol.consent.commitment_hash_mismatch", "capability_id/business do not match the quote");
+  if (a.single_use !== true) return fail(403, "merchant-agent-protocol.consent.approval_replay", "single_use must be true");
   if (typeof a.approval_id !== "string" || typeof a.nonce !== "string" || a.nonce.length < 16)
-    return fail(400, "bap.validation.invalid_approval", "approval_id and nonce (>=16 chars) required");
-  if (approvals.has(a.approval_id)) return fail(409, "bap.consent.approval_already_recorded", "approval_id already recorded");
-  if (seenNonces.has(a.nonce)) return fail(409, "bap.consent.approval_replay", "nonce already seen");
+    return fail(400, "merchant-agent-protocol.validation.invalid_approval", "approval_id and nonce (>=16 chars) required");
+  if (approvals.has(a.approval_id)) return fail(409, "merchant-agent-protocol.consent.approval_already_recorded", "approval_id already recorded");
+  if (seenNonces.has(a.nonce)) return fail(409, "merchant-agent-protocol.consent.approval_replay", "nonce already seen");
   const approvedAt = Date.parse(a.approved_at), expiresAt = Date.parse(a.expires_at);
   if (!approvedAt || Math.abs(now - approvedAt) > 5 * 60 * 1000)
-    return fail(403, "bap.consent.approval_expired", "approved_at outside ±5 minute tolerance");
-  if (!expiresAt || expiresAt <= now) return fail(410, "bap.consent.approval_expired", "Approval expired");
-  if (expiresAt > Date.parse(q.expires_at)) return fail(403, "bap.consent.approval_expired", "Approval expires after quote");
+    return fail(403, "merchant-agent-protocol.consent.approval_expired", "approved_at outside ±5 minute tolerance");
+  if (!expiresAt || expiresAt <= now) return fail(410, "merchant-agent-protocol.consent.approval_expired", "Approval expired");
+  if (expiresAt > Date.parse(q.expires_at)) return fail(403, "merchant-agent-protocol.consent.approval_expired", "Approval expires after quote");
   if (!isObj(a.approver) || a.approver.type !== "user" || !a.approver.pseudonymous_id || !a.approver.platform ||
       Object.keys(a.approver).some((k) => !["type", "pseudonymous_id", "platform"].includes(k)))
-    return fail(403, "bap.consent.invalid_approver", "approver must be {type:\"user\",pseudonymous_id,platform}");
+    return fail(403, "merchant-agent-protocol.consent.invalid_approver", "approver must be {type:\"user\",pseudonymous_id,platform}");
   if (!["explicit_confirmation", "biometric", "passkey"].includes(a.approval_method))
-    return fail(403, "bap.consent.strong_approval_required", "Unsupported approval_method");
+    return fail(403, "merchant-agent-protocol.consent.strong_approval_required", "Unsupported approval_method");
   // Stricter side of a divergence: core-independent enforced
   // strong_approval quotes, pilot-partner (user_approval only) never
   // had the branch. Keyed off the quote, so user_approval quotes are
   // unaffected. See README-core.md.
   if (q.approval_requirement === "strong_approval" && !["biometric", "passkey"].includes(a.approval_method))
-    return fail(403, "bap.consent.strong_approval_required", "Strong approval required");
+    return fail(403, "merchant-agent-protocol.consent.strong_approval_required", "Strong approval required");
   if (!moneyEq(a.scope?.max_amount, q.payment.amount_cap))
-    return fail(403, "bap.consent.cap_mismatch", "scope.max_amount must exactly equal quote payment.amount_cap");
+    return fail(403, "merchant-agent-protocol.consent.cap_mismatch", "scope.max_amount must exactly equal quote payment.amount_cap");
   const consented = a.scope?.data_fields_consented;
-  if (!Array.isArray(consented)) return fail(400, "bap.validation.invalid_approval", "scope.data_fields_consented required");
+  if (!Array.isArray(consented)) return fail(400, "merchant-agent-protocol.validation.invalid_approval", "scope.data_fields_consented required");
   const declared = new Set(q.data_required.map((d) => d.field));
   for (const d of q.data_required) if (d.required && !consented.includes(d.field))
-    return fail(403, "bap.consent.required_data_not_consented", `Required field ${d.field} not consented`);
+    return fail(403, "merchant-agent-protocol.consent.required_data_not_consented", `Required field ${d.field} not consented`);
   for (const f of consented) if (!declared.has(f))
-    return fail(403, "bap.policy.data_overcollection", `Consented field ${f} beyond declared data_required`);
+    return fail(403, "merchant-agent-protocol.policy.data_overcollection", `Consented field ${f} beyond declared data_required`);
   // One live approval per quote (re-approval allowed once the prior
   // approval has expired or been consumed).
   for (const prev of approvals.values())
     if (prev.quote_id === q.quote_id && !prev._consumed && Date.parse(prev.expires_at) > now)
-      return fail(409, "bap.consent.approval_already_recorded", "Quote already has a live approval");
+      return fail(409, "merchant-agent-protocol.consent.approval_already_recorded", "Quote already has a live approval");
   // Payment binding floor: the authorization must be bound to this
   // commitment, at exactly the quote cap, by an offered method, alive
   // no longer than the approval/quote, single-use, and an opaque
   // provider token — never a raw credential.
   if (q.payment.required) {
     const pa = a.payment_authorization;
-    if (!isObj(pa)) return fail(403, "bap.payment.payment_authorization_invalid", "payment_authorization required");
+    if (!isObj(pa)) return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid", "payment_authorization required");
     if (pa.commitment_hash?.value !== q.commitment_hash.value || pa.commitment_hash?.algorithm !== "sha-256")
-      return fail(403, "bap.payment.binding_mismatch", "payment_authorization not bound to commitment_hash");
+      return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "payment_authorization not bound to commitment_hash");
     if (!moneyEq(pa.amount_cap, q.payment.amount_cap))
-      return fail(403, "bap.payment.cap_mismatch", "payment_authorization amount_cap must exactly equal quote cap");
+      return fail(403, "merchant-agent-protocol.payment.cap_mismatch", "payment_authorization amount_cap must exactly equal quote cap");
     if (!q.payment.methods.includes(pa.method))
-      return fail(403, "bap.payment.payment_authorization_invalid", "method not among quote payment.methods");
+      return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid", "method not among quote payment.methods");
     if (!pa.valid_until || Date.parse(pa.valid_until) > expiresAt || Date.parse(pa.valid_until) > Date.parse(q.expires_at))
-      return fail(403, "bap.payment.authorization_expired", "valid_until must be <= approval and quote expiry");
+      return fail(403, "merchant-agent-protocol.payment.authorization_expired", "valid_until must be <= approval and quote expiry");
     if (Date.parse(pa.valid_until) <= now)
-      return fail(403, "bap.payment.authorization_expired", "payment_authorization expired");
+      return fail(403, "merchant-agent-protocol.payment.authorization_expired", "payment_authorization expired");
     if (pa.quote_id !== undefined && pa.quote_id !== q.quote_id)
-      return fail(403, "bap.payment.binding_mismatch", "payment_authorization quote_id mismatch");
+      return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "payment_authorization quote_id mismatch");
     if (pa.business !== undefined && pa.business?.domain !== q.business.domain)
-      return fail(403, "bap.payment.binding_mismatch", "payment_authorization payee mismatch");
+      return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "payment_authorization payee mismatch");
     if (pa.payer !== undefined && pa.payer?.pseudonymous_id !== a.approver.pseudonymous_id)
-      return fail(403, "bap.payment.binding_mismatch", "payment_authorization payer mismatch");
+      return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "payment_authorization payer mismatch");
     if (pa.grant_id !== undefined || pa.mandate_ref !== undefined)
-      return fail(403, "bap.payment.binding_mismatch", "Grant/mandate-backed authorization is extension-tier");
+      return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "Grant/mandate-backed authorization is extension-tier");
     if (typeof pa.token_reference !== "string" || !pa.token_reference || /^[0-9 -]{13,25}$/.test(pa.token_reference))
-      return fail(403, "bap.payment.payment_authorization_invalid", "token_reference must be an opaque provider token, never a raw credential");
+      return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid", "token_reference must be an opaque provider token, never a raw credential");
+    // Cycle-17 R3: kit servers are sandbox/test builds (simulated
+    // payments), so only sandbox tokens succeed; arbitrary tokens refuse.
+    if (!/^tok_(test|sandbox)_[A-Za-z0-9_-]+$/.test(pa.token_reference))
+      return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid", "test environment accepts only sandbox payment tokens (tok_test_*/tok_sandbox_*)");
     if (!pa.authorization_id || usedAuthIds.has(pa.authorization_id))
-      return fail(409, "bap.payment.authorization_reused", "payment_authorization already used");
+      return fail(409, "merchant-agent-protocol.payment.authorization_reused", "payment_authorization already used");
   }
   // Signer floor: self-asserted agent key in the reference extension,
   // consistent with any signer block, signature must verify over the
   // whole approval. Platform-bound authority is extension-tier.
-  const ext = a.extensions?.["org.businessagentprotocol.reference"]?.agent_signing_key;
+  const ext = a.extensions?.["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key;
   if (a.signer !== undefined) {
     if (a.signer?.authority !== "self_asserted")
-      return fail(403, "bap.consent.signer_authority_unverifiable", "Platform-bound signer authority is extension-tier and cannot be resolved here");
+      return fail(403, "merchant-agent-protocol.consent.signer_authority_unverifiable", "Platform-bound signer authority is extension-tier and cannot be resolved here");
     if (a.signer.public_key && ext?.public_key && a.signer.public_key !== ext.public_key)
-      return fail(403, "bap.consent.signer_authority_unverifiable", "signer public_key does not match presented agent key");
+      return fail(403, "merchant-agent-protocol.consent.signer_authority_unverifiable", "signer public_key does not match presented agent key");
     if ((a.signer.algorithm !== undefined &&
           (a.signer.algorithm !== a.signature?.algorithm ||
            (ext?.algorithm !== undefined && a.signer.algorithm !== ext.algorithm))) ||
         (a.signer.key_id !== undefined &&
           (a.signer.key_id !== a.signature?.key_id ||
            (ext?.key_id !== undefined && a.signer.key_id !== ext.key_id))))
-      return fail(403, "bap.consent.signer_authority_unverifiable", "signer key_id/algorithm does not match presented agent key");
+      return fail(403, "merchant-agent-protocol.consent.signer_authority_unverifiable", "signer key_id/algorithm does not match presented agent key");
   }
   // Agent key parity (CANONICALIZATION §2.1): Ed25519/ES256/RS256 with
   // the §2.1 public_key encoding for the named algorithm, bound to the
@@ -365,9 +369,9 @@ export function verifyApproval(a, q, state, opts = {}) {
       typeof ext.key_id !== "string" || !ext.key_id ||
       ext.key_id !== a.signature?.key_id ||
       (ext.status !== undefined && ext.status !== "active"))
-    return fail(403, "bap.consent.signer_authority_unverifiable", "Agent signing key extension missing or malformed");
+    return fail(403, "merchant-agent-protocol.consent.signer_authority_unverifiable", "Agent signing key extension missing or malformed");
   if (!verifySignedDocument(a, { ...ext, algorithm: agentAlgorithm }))
-    return fail(403, "bap.consent.invalid_signature", "Approval signature does not verify");
+    return fail(403, "merchant-agent-protocol.consent.invalid_signature", "Approval signature does not verify");
   return { ok: true };
 }
 
@@ -393,10 +397,10 @@ export function recordApproval(a, state) {
 // this passes and any capacity check passes, before side effects.
 export function verifyExecuteBinding(a, q, opts = {}) {
   const now = nowMsOf(opts);
-  if (a._consumed) return fail(409, "bap.consent.approval_replay", "Approval already consumed by a different idempotency key");
-  if (Date.parse(q.expires_at) <= now) return fail(410, "bap.consent.quote_expired", "Quote expired");
-  if (Date.parse(a.expires_at) <= now) return fail(410, "bap.consent.approval_expired", "Approval expired");
+  if (a._consumed) return fail(409, "merchant-agent-protocol.consent.approval_replay", "Approval already consumed by a different idempotency key");
+  if (Date.parse(q.expires_at) <= now) return fail(410, "merchant-agent-protocol.consent.quote_expired", "Quote expired");
+  if (Date.parse(a.expires_at) <= now) return fail(410, "merchant-agent-protocol.consent.approval_expired", "Approval expired");
   if (a.commitment_hash.value !== q.commitment_hash.value || !moneyEq(a.scope.max_amount, q.payment.amount_cap))
-    return fail(403, "bap.consent.cap_mismatch", "Approval no longer binds this quote");
+    return fail(403, "merchant-agent-protocol.consent.cap_mismatch", "Approval no longer binds this quote");
   return { ok: true };
 }

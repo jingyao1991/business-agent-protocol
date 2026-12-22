@@ -70,7 +70,7 @@ with `hashOf(quote)` *before* adding `commitment_hash` and signing.
 | `createSigner({privateKey, keyId})`, `signObject(obj, {...})`, `generateEd25519KeyPair()` | Ed25519 signing with the wire envelope `{algorithm, key_id, value, signed_at}`; strips any prior `signature`. |
 | `verifyEd25519(obj, publicKeyB64url)` | Strict verify: algorithm exactly `Ed25519`, value exactly 86 unpadded base64url chars. Returns `false` (never throws) on tampering, wrong key, or non-canonical content. |
 | `isObj`, `moneyEq`, `findNonCanonical(v, path)` | Predicates. `moneyEq` is exact amount+currency (a cap is an equality, not a ceiling). `findNonCanonical` returns the dotted path of the first unsafe number / lone-surrogate string, or `null`. |
-| `send(res, status, obj, headers?)`, `err(res, status, code, message, opts?)` | JSON response with `BAP-Protocol-Version: 0.1`; error envelope with category derived from the code. |
+| `send(res, status, obj, headers?)`, `err(res, status, code, message, opts?)` | JSON response with `Merchant-Agent-Protocol-Protocol-Version: 0.1`; error envelope with category derived from the code. |
 | `readBody(req, res, {maxBytes}?)` | Capped (default 256 KiB) JSON-object body reader. Writes its own error response (413 / 400 `malformed_json` / 400 `non_canonical_number` with field path) and returns `undefined` on failure. |
 | `originRejected(req)` | Cross-origin POST guard: no `Origin` (non-browser agent) is fine, mismatched or unparseable `Origin` is rejected. |
 | `createRateLimiter({limit, windowMs, maxEntries, now}?)` | Fixed-window per-key limiter, default 600/minute. Crude on purpose (see Limits). |
@@ -136,7 +136,7 @@ took the stricter side:
    manifest ever flips to `strong_approval`, it is now enforced
    instead of silently ignored.
 2. **Origin guard**: core-independent rejected cross-origin POSTs
-   (`403 bap.policy.origin_rejected`); pilot-partner did not check.
+   (`403 merchant-agent-protocol.policy.origin_rejected`); pilot-partner did not check.
    Kit exports `originRejected` and pilot-partner now applies it.
    This is a deliberate pilot behaviour change, browser-only:
    non-browser agents send no `Origin` and are unaffected (the SDK,
@@ -147,12 +147,12 @@ took the stricter side:
    its loopback default. Core-independent is unchanged (see above),
    so its all-interfaces bind remains a known wart of that example,
    not something the kit can fix for it.
-4. **Routes**: pilot serves `/health` and `/bap/openapi.json`;
+4. **Routes**: pilot serves `/health` and `/merchant-agent-protocol/openapi.json`;
    core-independent serves neither. Example/business layer, not kit.
-5. **Quote TTL**: core-independent allows a `BAP_QUOTE_TTL_MS`
+5. **Quote TTL**: core-independent allows a `MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS`
    override; pilot fixes 15 minutes. Business configuration, not kit.
 6. **Key source**: core-independent always generates an ephemeral
-   key; pilot loads `BAP_KEY_FILE` or falls back to ephemeral. The
+   key; pilot loads `MERCHANT_AGENT_PROTOCOL_KEY_FILE` or falls back to ephemeral. The
    kit takes a `privateKey` from the caller either way
    (`generateEd25519KeyPair` covers the ephemeral case).
 

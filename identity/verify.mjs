@@ -1,4 +1,4 @@
-// Shared strict signature verification for BAP Draft 0.1.
+// Shared strict signature verification for Merchant Agent Protocol Draft 0.1.
 //
 // Normative rules: spec/CANONICALIZATION.md §1 (canonical JSON) and §2.1
 // (algorithms and key/signature encodings). This is the one verifier the
@@ -38,7 +38,7 @@ export const SIGNING_ALGORITHMS = ["Ed25519", "ES256", "RS256"];
 
 /**
  * Canonical JSON (spec/CANONICALIZATION.md §1): the RFC 8785 (JCS) form
- * restricted to the subset BAP signed/hashed objects use — object keys
+ * restricted to the subset Merchant Agent Protocol signed/hashed objects use — object keys
  * sorted lexicographically by UTF-16 code unit recursively, arrays in
  * order, no whitespace, safe integers only, no lone surrogates.
  * Byte-identical to the copies in the registry/gateway/adapters/SDKs.

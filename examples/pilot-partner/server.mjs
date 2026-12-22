@@ -7,8 +7,8 @@
 // cleaning.book_visit. Nothing here is a real business or a real booking.
 //
 //   PORT=8795 node server.mjs
-//   BAP_MANIFEST=<path>   manifest to serve (default ./manifest.json)
-//   BAP_KEY_FILE=<path>   {"keys":[{key_id,public_key,private_key_pem,status}]}
+//   MERCHANT_AGENT_PROTOCOL_MANIFEST=<path>   manifest to serve (default ./manifest.json)
+//   MERCHANT_AGENT_PROTOCOL_KEY_FILE=<path>   {"keys":[{key_id,public_key,private_key_pem,status}]}
 //                         as written by tools/keygen.mjs. Without it an
 //                         ephemeral key is generated and published in
 //                         discovery (sandbox only; the manifest's example
@@ -31,7 +31,7 @@ export { canonicalize }; // preserved export for existing importers
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8795);
-const manifest = JSON.parse(readFileSync(process.env.BAP_MANIFEST || join(here, "manifest.json"), "utf8"));
+const manifest = JSON.parse(readFileSync(process.env.MERCHANT_AGENT_PROTOCOL_MANIFEST || join(here, "manifest.json"), "utf8"));
 const DOMAIN = manifest.business.domain;
 const BASE = `https://${DOMAIN}`;
 const BUSINESS = { domain: DOMAIN, legal_name: manifest.business.legal_name };
@@ -40,10 +40,10 @@ const CREWS_PER_SLOT = 2; // two crews can start a visit at the same time
 
 // ---------- partner key ----------
 let KEY_ID, privateKey;
-if (process.env.BAP_KEY_FILE) {
-  const keys = JSON.parse(readFileSync(process.env.BAP_KEY_FILE, "utf8")).keys ?? [];
+if (process.env.MERCHANT_AGENT_PROTOCOL_KEY_FILE) {
+  const keys = JSON.parse(readFileSync(process.env.MERCHANT_AGENT_PROTOCOL_KEY_FILE, "utf8")).keys ?? [];
   const active = keys.find((k) => k.status === "active" && k.private_key_pem);
-  if (!active) throw new Error("BAP_KEY_FILE has no active key with private_key_pem (see tools/keygen.mjs)");
+  if (!active) throw new Error("MERCHANT_AGENT_PROTOCOL_KEY_FILE has no active key with private_key_pem (see tools/keygen.mjs)");
   KEY_ID = active.key_id;
   privateKey = crypto.createPrivateKey(active.private_key_pem);
   // Publish exactly the keys the partner holds; the manifest must agree.
@@ -59,14 +59,14 @@ if (process.env.BAP_KEY_FILE) {
     valid_from: new Date(t0 - 86400000).toISOString(),
     valid_until: new Date(t0 + 365 * 86400000).toISOString(),
   }];
-  console.error("warning: no BAP_KEY_FILE; ephemeral signing key (sandbox only)");
+  console.error("warning: no MERCHANT_AGENT_PROTOCOL_KEY_FILE; ephemeral signing key (sandbox only)");
 }
 
 const sign = createSigner({ privateKey, keyId: KEY_ID });
 
 // ---------- compiled bindings are the served documents ----------
 const bindings = compileManifest(manifest);
-const discovery = sign({ ...bindings["business-agent.json"], updated_at: nowISO() });
+const discovery = sign({ ...bindings["merchant-agent-protocol.json"], updated_at: nowISO() });
 const openapi = bindings["openapi.json"];
 const capability = {
   ...manifest.capabilities.find((c) => c.capability_id === "cleaning.book_visit"),
@@ -100,7 +100,7 @@ function slotTaken(startsAt) {
 
 function handleQuote(req, res, body) {
   if (body.capability_id !== capability.capability_id)
-    return err(res, 404, "bap.validation.unknown_capability", "Unknown capability_id");
+    return err(res, 404, "merchant-agent-protocol.validation.unknown_capability", "Unknown capability_id");
   const p = body.parameters, fe = [];
   if (!isObj(p)) fe.push({ field: "parameters", issue: "must be an object" });
   else {
@@ -123,7 +123,7 @@ function handleQuote(req, res, body) {
          p.add_ons.some((x) => !Object.hasOwn(ADD_ON_LABEL, x ?? ""))))
       fe.push({ field: "parameters.add_ons", issue: "must be unique values from inside_fridge, inside_oven, laundry" });
   }
-  if (fe.length) return err(res, 400, "bap.validation.invalid_parameters", "Invalid parameters", { field_errors: fe });
+  if (fe.length) return err(res, 400, "merchant-agent-protocol.validation.invalid_parameters", "Invalid parameters", { field_errors: fe });
   const parameters = {
     service_type: p.service_type, bedrooms: p.bedrooms,
     starts_at: new Date(Date.parse(p.starts_at)).toISOString(),
@@ -131,7 +131,7 @@ function handleQuote(req, res, body) {
     ...(p.add_ons?.length ? { add_ons: [...p.add_ons] } : {}),
   };
   if (slotTaken(parameters.starts_at))
-    return err(res, 409, "bap.capacity.slot_unavailable", "No crew available at that start time; quote a different starts_at", { retryable: true });
+    return err(res, 409, "merchant-agent-protocol.capacity.slot_unavailable", "No crew available at that start time; quote a different starts_at", { retryable: true });
   const lineItems = [{
     description: `${SERVICE_LABEL[p.service_type]} (${p.bedrooms} bedroom${p.bedrooms > 1 ? "s" : ""})`,
     quantity: 1,
@@ -182,19 +182,19 @@ function handleApprove(req, res, a) {
 
 function handleExecute(req, res, body) {
   if (!body.idempotency_key || typeof body.idempotency_key !== "string")
-    return err(res, 400, "bap.validation.missing_idempotency_key", "idempotency_key is required");
+    return err(res, 400, "merchant-agent-protocol.validation.missing_idempotency_key", "idempotency_key is required");
   const payloadKey = canonicalize({ quote_id: body.quote_id ?? null, approval_id: body.approval_id ?? null });
   const prior = idempotency.get(body.idempotency_key);
   if (prior) {
     if (prior.payloadKey !== payloadKey)
-      return err(res, 409, "bap.validation.idempotency_key_reuse", "Idempotency key reused with a different payload");
+      return err(res, 409, "merchant-agent-protocol.validation.idempotency_key_reuse", "Idempotency key reused with a different payload");
     return send(res, 200, prior.receipt);
   }
   const q = quotes.get(body.quote_id);
-  if (!q) return err(res, 404, "bap.validation.unknown_quote", "Unknown quote_id");
+  if (!q) return err(res, 404, "merchant-agent-protocol.validation.unknown_quote", "Unknown quote_id");
   const a = approvals.get(body.approval_id);
   if (!a || a.quote_id !== q.quote_id)
-    return err(res, 403, "bap.consent.commitment_hash_mismatch", "Approval does not belong to this quote");
+    return err(res, 403, "merchant-agent-protocol.consent.commitment_hash_mismatch", "Approval does not belong to this quote");
   const binding = verifyExecuteBinding(a, q);
   if (!binding.ok) return err(res, binding.status, binding.code, binding.message);
   a._consumed = true;
@@ -230,42 +230,42 @@ export const server = http.createServer(async (req, res) => {
   try {
     const path = new URL(req.url, "http://localhost").pathname;
     if (rateLimited(req.socket.remoteAddress || "?"))
-      return err(res, 429, "bap.policy.rate_limited", "Rate limited", { retryable: true, retry_after_seconds: 60, headers: { "Retry-After": "60" } });
-    const pv = req.headers["bap-protocol-version"];
-    if (pv && pv !== "0.1") return err(res, 400, "bap.validation.unsupported_version", `Unsupported BAP-Protocol-Version ${pv}`);
-    if (req.headers["bap-extensions"] && /;required/.test(req.headers["bap-extensions"]))
-      return err(res, 400, "bap.validation.unsupported_extension", "Required extension not supported; supported: none");
+      return err(res, 429, "merchant-agent-protocol.policy.rate_limited", "Rate limited", { retryable: true, retry_after_seconds: 60, headers: { "Retry-After": "60" } });
+    const pv = req.headers["merchant-agent-protocol-protocol-version"];
+    if (pv && pv !== "0.1") return err(res, 400, "merchant-agent-protocol.validation.unsupported_version", `Unsupported Merchant-Agent-Protocol-Protocol-Version ${pv}`);
+    if (req.headers["merchant-agent-protocol-extensions"] && /;required/.test(req.headers["merchant-agent-protocol-extensions"]))
+      return err(res, 400, "merchant-agent-protocol.validation.unsupported_extension", "Required extension not supported; supported: none");
     if (req.method === "GET" && path === "/health") return send(res, 200, { ok: true, business: DOMAIN });
-    if (req.method === "GET" && path === "/.well-known/business-agent.json")
+    if (req.method === "GET" && path === "/.well-known/merchant-agent-protocol.json")
       return send(res, 200, discovery, { "Cache-Control": "public, max-age=3600" });
-    if (req.method === "GET" && path === "/bap/capabilities") return send(res, 200, { capabilities: [capability] });
-    if (req.method === "GET" && path === "/bap/openapi.json") return send(res, 200, openapi);
-    if (req.method === "GET" && path.startsWith("/bap/actions/receipts/")) {
-      const r = receipts.get(decodeURIComponent(path.slice("/bap/actions/receipts/".length)));
-      if (!r) return err(res, 404, "bap.validation.unknown_receipt", "Unknown receipt_id");
+    if (req.method === "GET" && path === "/merchant-agent-protocol/capabilities") return send(res, 200, { capabilities: [capability] });
+    if (req.method === "GET" && path === "/merchant-agent-protocol/openapi.json") return send(res, 200, openapi);
+    if (req.method === "GET" && path.startsWith("/merchant-agent-protocol/actions/receipts/")) {
+      const r = receipts.get(decodeURIComponent(path.slice("/merchant-agent-protocol/actions/receipts/".length)));
+      if (!r) return err(res, 404, "merchant-agent-protocol.validation.unknown_receipt", "Unknown receipt_id");
       return send(res, 200, r, { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
     }
-    if (req.method === "POST" && ["/bap/actions/quote", "/bap/actions/approve", "/bap/actions/execute"].includes(path)) {
+    if (req.method === "POST" && ["/merchant-agent-protocol/actions/quote", "/merchant-agent-protocol/actions/approve", "/merchant-agent-protocol/actions/execute"].includes(path)) {
       if (!(req.headers["content-type"] || "").startsWith("application/json"))
-        return err(res, 400, "bap.validation.invalid_content_type", "Content-Type must be application/json");
+        return err(res, 400, "merchant-agent-protocol.validation.invalid_content_type", "Content-Type must be application/json");
       if (originRejected(req))
-        return err(res, 403, "bap.policy.origin_rejected", "Cross-origin request rejected");
+        return err(res, 403, "merchant-agent-protocol.policy.origin_rejected", "Cross-origin request rejected");
       const body = await readBody(req, res);
       if (body === undefined) return;
       if (path.endsWith("/quote")) return handleQuote(req, res, body);
       if (path.endsWith("/approve")) return handleApprove(req, res, body);
       return handleExecute(req, res, body);
     }
-    return err(res, 404, "bap.validation.unknown_route", "Unknown route");
+    return err(res, 404, "merchant-agent-protocol.validation.unknown_route", "Unknown route");
   } catch {
-    return err(res, 503, "bap.transient.internal_error", "Internal error", { retryable: true });
+    return err(res, 503, "merchant-agent-protocol.transient.internal_error", "Internal error", { retryable: true });
   }
 });
 if (import.meta.url === `file://${process.argv[1]}`) {
   // Loopback only by default: this is a sandbox business with
-  // unauthenticated quote/approve/execute and (with BAP_KEY_FILE) a
+  // unauthenticated quote/approve/execute and (with MERCHANT_AGENT_PROTOCOL_KEY_FILE) a
   // real signing key. Binding all interfaces while logging 127.0.0.1
   // would expose it to the LAN (cycle-14). HOST overrides explicitly.
   const HOST = process.env.HOST || "127.0.0.1";
-  server.listen(PORT, HOST, () => console.log(`BrightNest pilot BAP server on http://${HOST}:${PORT} domain=${DOMAIN}`));
+  server.listen(PORT, HOST, () => console.log(`BrightNest pilot Merchant Agent Protocol server on http://${HOST}:${PORT} domain=${DOMAIN}`));
 }

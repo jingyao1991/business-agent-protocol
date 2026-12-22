@@ -254,6 +254,15 @@ await test('non-JSON content-type is rejected', async () => {
   await assertRejectsCode(env.resolver.resolveCimd(CLIENT_ID), 'invalid_content_type');
 });
 
+await test('duplicate JSON keys in identity document are rejected', async () => {
+  const env = makeEnv();
+  env.set(CLIENT_ID, { body: `{"client_id":"${CLIENT_ID}","client_id":"https://evil.example/client.json"}` });
+  await assertRejectsCode(env.resolver.resolveCimd(CLIENT_ID), 'duplicate_keys');
+  const env2 = makeEnv();
+  env2.set(CLIENT_ID, { body: '{nope' });
+  await assertRejectsCode(env2.resolver.resolveCimd(CLIENT_ID), 'invalid_json');
+});
+
 await test('duplicate kid and no-usable-keys are rejected', async () => {
   const env = makeEnv();
   serveCimd(env, { keys: [edA.jwk('dup'), edB.jwk('dup')] });
@@ -411,7 +420,7 @@ await test('forceRepin: operator re-pin bypasses overlap check once', async () =
 });
 
 await test('pinFile: persisted 0600, enforced by a fresh resolver instance', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'bap-pins-'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'merchant-agent-protocol-pins-'));
   const pinFile = path.join(dir, 'pins.json');
   try {
     const env = makeEnv({ resolverOpts: { pinFile } });

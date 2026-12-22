@@ -1,9 +1,9 @@
 {
-  "description": "Multi-tenant hosted BAP gateway prototype: brands onboard once, personal agents discover and transact via the Business Agent Protocol.",
+  "description": "Multi-tenant hosted Merchant Agent Protocol gateway prototype: brands onboard once, personal agents discover and transact via the Merchant Agent Protocol.",
   "engines": {
     "node": ">=18"
   },
-  "name": "business-agent-protocol-gateway",
+  "name": "merchant-agent-protocol-gateway",
   "private": true,
   "scripts": {
     "demo": "node demo.mjs",

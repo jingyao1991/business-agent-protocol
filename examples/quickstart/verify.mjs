@@ -24,7 +24,7 @@ try {
     try { if ((await fetch(`${base}/health`)).ok) break; } catch {}
     await new Promise((r) => setTimeout(r, 100));
   }
-  const dry = (await run(process.execPath, ["tools/bap.mjs", "dry-run", base])).stdout;
+  const dry = (await run(process.execPath, ["tools/merchant-agent-protocol.mjs", "dry-run", base])).stdout;
   check("inspector dry-run renders verified approval preview", dry.includes("verified locally"));
   const agent = (await run(process.execPath, ["examples/quickstart/agent.mjs", base])).stdout;
   check("quickstart agent completes lifecycle", agent.includes("Quickstart complete"));

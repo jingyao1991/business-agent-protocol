@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { simulate } from "./simulate.mjs";
-import { BapClient, approvalPreview, simulatedPaymentAuthorization }
+import { MerchantAgentProtocolClient, approvalPreview, simulatedPaymentAuthorization }
   from "../../sdk/typescript/src/index.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -35,7 +35,7 @@ try {
     try { if ((await fetch(`${base}/health`)).ok) break; } catch {}
     await new Promise((r) => setTimeout(r, 100));
   }
-  const client = new BapClient({ baseUrl: base });
+  const client = new MerchantAgentProtocolClient({ baseUrl: base });
   const startsAt = new Date(Date.now() + 21 * 86400000).toISOString();
   const params = {
     service_type: "deep", bedrooms: 3, starts_at: startsAt,

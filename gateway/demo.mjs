@@ -83,18 +83,18 @@ try {
   const listing = discover.json.listings[0];
   const domain = listing.domain;
 
-  const disc = await call("GET", `/brands/${domain}/.well-known/business-agent.json`);
+  const disc = await call("GET", `/brands/${domain}/.well-known/merchant-agent-protocol.json`);
   const brandKey = disc.json.signing_keys[0].public_key;
   console.log(`\n[MUSE] Fetched ${domain} discovery; signature verifies: ${verifyDoc(disc.json, brandKey)}`);
   console.log(`       Business identity is the brand; gateway operates under delegation: ` +
-    disc.json.extensions["org.businessagentprotocol.gateway"].delegations[0].delegate_domain);
+    disc.json.extensions["io.github.jingyao1991.merchant-agent-protocol.gateway"].delegations[0].delegate_domain);
 
-  const search = await call("POST", `/brands/${domain}/bap/actions/search`,
+  const search = await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/search`,
     { capability_id: "product.search", parameters: { query: "serum", in_stock_only: true } });
   const product = search.json.results[0];
   console.log(`\n[MUSE → BRAND AGENT] Search "serum" → ${product.name}, ${usd(product.price)}, ${product.inventory_available} in stock`);
 
-  const quote = (await call("POST", `/brands/${domain}/bap/actions/quote`, {
+  const quote = (await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/quote`, {
     capability_id: "product.order",
     parameters: { items: [{ sku: product.sku, quantity: 1 }], shipping_region: "CA" },
   })).json;
@@ -126,10 +126,10 @@ try {
         ? "deposit" : "full_payment",
       valid_until: quote.expires_at,
       method: "card_wallet", provider: "demo-wallet",
-      token_reference: "tok_demo_only", amount_cap: cap,
+      token_reference: "tok_test_demo_only", amount_cap: cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   const approval = {
     ...unsigned,
@@ -140,8 +140,8 @@ try {
     },
   };
   console.log("\n[USER → MUSE] APPROVE");
-  await call("POST", `/brands/${domain}/bap/actions/approve`, approval);
-  const exec = await call("POST", `/brands/${domain}/bap/actions/execute`,
+  await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/approve`, approval);
+  const exec = await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/execute`,
     { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `exec_${randomUUID()}` });
   const receipt = exec.json;
   console.log(`\n[BRAND AGENT → MUSE] Order ${receipt.references.business_reference} confirmed at ${listing.name}.`);
@@ -150,7 +150,7 @@ try {
   const log = await call("GET", `/admin/brands/${domain}/webhooks`, undefined, admin);
   console.log(`\n[OPERATOR] Brand order webhook log: ${log.json.webhooks.map((w) => `${w.type} (${w.status})`).join(", ")}`);
   console.log("\n[MUSE → USER] Done — bought directly from the independent brand. The gateway hosted the");
-  console.log("business agent, the brand kept its domain, customer, and margin, and the signed");
+  console.log("Merchant Agent Protocol, the brand kept its domain, customer, and margin, and the signed");
   console.log("receipt is your proof if anything goes wrong.");
 } finally {
   server.kill();

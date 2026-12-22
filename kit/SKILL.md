@@ -1,17 +1,17 @@
 ---
-name: implement-business-agent-protocol
-description: Implement the Business Agent Protocol (BAP) Draft 0.1 in a business codebase — survey the business, choose a conformance level and vertical profile, generate the signed discovery document and keys, implement typed capabilities with quote/approve/execute/receipt, apply canonicalization and signing rules, run the conformance validator, fix failures, and report. Use when a business or vertical-SaaS platform wants personal agents to transact with it first-party instead of via connectors or browser automation.
+name: implement-merchant-agent-protocol
+description: Implement the Merchant Agent Protocol Draft 0.1 in a business codebase — survey the business, choose a conformance level and vertical profile, generate the signed discovery document and keys, implement typed capabilities with quote/approve/execute/receipt, apply canonicalization and signing rules, run the conformance validator, fix failures, and report. Use when a business or vertical-SaaS platform wants personal agents to transact with it first-party instead of via connectors or browser automation.
 ---
 
-# Implement the Business Agent Protocol (Draft 0.1)
+# Implement the Merchant Agent Protocol (Draft 0.1)
 
 You are a coding agent working **inside a business's codebase**. Your job:
-make that business transactable by personal agents over BAP — signed
+make that business transactable by personal agents over Merchant Agent Protocol — signed
 discovery, typed capabilities, binding quotes, approval bound to the exact
 deal, idempotent execution, signed receipts — and prove it with the
 conformance validator, not with assertions.
 
-> **Honest status.** BAP is Draft 0.1 (started 2026-12-19). There are no
+> **Honest status.** Merchant Agent Protocol is Draft 0.1 (started 2026-12-19). There are no
 > adopters yet, the spec will change, and breaking changes are expected
 > before 1.0. Implement behind a feature flag / separate routes, pin the
 > version you implemented (`0.1`), and tell the business owner all of this
@@ -26,8 +26,8 @@ conformance validator, not with assertions.
 
 ## Sources of truth (read before writing code)
 
-Paths are relative to the BAP repository root. If you only have this kit,
-fetch the repo: <https://github.com/jingyao1991/business-agent-protocol>
+Paths are relative to the Merchant Agent Protocol repository root. If you only have this kit,
+fetch the repo: <https://github.com/jingyao1991/merchant-agent-protocol>
 
 | Question | Read |
 |---|---|
@@ -56,7 +56,7 @@ instead of guessing — ambiguity is a spec bug.
    creates, widens, or reuses them, and never overwrites the approver's
    signature.
 2. **Never take raw credentials.** No card numbers, passwords, or raw user
-   identity in any BAP object. Payment authorization carries token
+   identity in any Merchant Agent Protocol object. Payment authorization carries token
    references only; users are pseudonymous IDs unless a capability's
    declared `data_required` says otherwise.
 3. **Quotes are binding.** A signed quote's price/terms are honored until
@@ -73,7 +73,7 @@ instead of guessing — ambiguity is a spec bug.
    mismatch.
 5. **Idempotency on every mutating operation.** Same key + same payload →
    same result; same key + different payload → `409`-class
-   `bap.validation.*` error. Never double-execute on retry.
+   `merchant-agent-protocol.validation.*` error. Never double-execute on retry.
 6. **Data minimization.** Collect only fields declared in the capability's
    `data_required`, each with purpose and retention. Demanding more at
    quote time is a failure.
@@ -81,7 +81,7 @@ instead of guessing — ambiguity is a spec bug.
    advise or negotiate; commitments still go through
    Quote → Approve → Execute.
 8. **Errors are data.** Every error response is the unwrapped taxonomy
-   object `{code: "bap.<category>.<name>", category, message, retryable,
+   object `{code: "merchant-agent-protocol.<category>.<name>", category, message, retryable,
    occurred_at}` (`schemas/error.schema.json`). Categories: `validation`,
    `consent`, `payment`, `capacity`, `policy`, `transient`,
    `business_fault`, `agent_fault`.
@@ -89,7 +89,7 @@ instead of guessing — ambiguity is a spec bug.
    (ISO 4217 minor units). No floats anywhere a signature or hash covers.
 10. **Don't claim a level you haven't passed.** A conformance claim is
     "L3, validator <version>, verified <date>" from a fresh validator run
-    — never a bare "BAP certified", never self-declared.
+    — never a bare "Merchant Agent Protocol certified", never self-declared.
 
 ## Step 0 — Survey the business (before any code)
 
@@ -117,7 +117,7 @@ every later choice.
    enforce; proof-of-intent needed (none / approval / payment hold /
    deposit — `spec/TRUST-AND-IDENTITY.md` §6.2).
 6. **Existing agent surface.** PAP `poppy.json`, MCP server, OpenAPI?
-   BAP runs over PAP sessions and can be bridged to MCP
+   Merchant Agent Protocol runs over PAP sessions and can be bridged to MCP
    (`adapters/pap/`, `adapters/mcp/`); it does not replace them. Note
    what exists so discovery documents agree on identity.
 7. **Sandbox.** A test mode / test capability with test payment
@@ -134,7 +134,7 @@ Levels are cumulative (`spec/DISCOVERY-AND-VERIFICATION.md` §6):
 
 | Level | Claim | You implement |
 |---|---|---|
-| **L1 Discoverable** | Agents can find and verify you | Signed `/.well-known/business-agent.json`, typed capability list, taxonomy errors |
+| **L1 Discoverable** | Agents can find and verify you | Signed `/.well-known/merchant-agent-protocol.json`, typed capability list, taxonomy errors |
 | **L2 Quotable** | Agents can get binding offers | + Quote with `commitment_hash`, approval verification (wrong-hash rejected) |
 | **L3 Transactable** | Agents can complete deals | + Idempotent execute, payment bound to hash+cap, signed receipt, status polling |
 | **L4 Full lifecycle** | Agents can manage deals after | + Modify/cancel/refund/dispute on the receipt, signed lifecycle events/webhooks, key rotation |
@@ -170,14 +170,14 @@ just the summary below.
      PKCS#11 HSM, never leaves it; server calls `Sign`; IAM limited to
      sign/get-public-key on that one key.
    - **Secret-manager env var**: injected at deploy time (reference
-     servers read `BAP_PRIVATE_KEY_PEM`) from the platform secret store —
+     servers read `MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM`) from the platform secret store —
      never a committed `.env`, Dockerfile, CI log, or shell profile.
-   - **Key file**: `BAP_KEY_FILE` pointing outside the repo and web root
-     (e.g. `~/.bap-keys/<business>-2026-01.pem`), mode **0600** in a
+   - **Key file**: `MERCHANT_AGENT_PROTOCOL_KEY_FILE` pointing outside the repo and web root
+     (e.g. `~/.merchant-agent-protocol-keys/<business>-2026-01.pem`), mode **0600** in a
      0700 directory, owned by the service user. Group/world-readable =
      treat as exposed.
    Never in the repo, never in the discovery document, never in logs or
-   chat. The root `.gitignore` covers `*.pem`/`*.key`/`.bap-keys/`/
+   chat. The root `.gitignore` covers `*.pem`/`*.key`/`.merchant-agent-protocol-keys/`/
    `*-key.json`, but still check `git status` and run secret scanning —
    a key that ever lands in git history is compromised, not just
    misplaced. Ephemeral per-process keys are dev/demo only.
@@ -191,7 +191,7 @@ just the summary below.
    `valid_until`), `revoked` (archival only before `revoked_at`, with
    `revocation_reason` one of `compromise|loss|superseded|cessation`).
 3. **Build the discovery document** per `schemas/discovery.schema.json`,
-   modeled on `examples/discovery.example.json`: `bap_version`,
+   modeled on `examples/discovery.example.json`: `merchant_agent_protocol_version`,
    `protocol_versions`, `business{legal_name, display_name, domain,
    service_areas}`, top-level `signing_keys`, `endpoints{capabilities,
    actions, …}` (HTTPS), `supported_action_types`, `vertical_profiles`,
@@ -201,7 +201,7 @@ just the summary below.
    are self-asserted; don't overstate), `human_fallback{url,
    support_email}`, `updated_at`.
 4. **Sign it** (Step 5 rules) and serve at
-   `GET /.well-known/business-agent.json` on the business's own domain.
+   `GET /.well-known/merchant-agent-protocol.json` on the business's own domain.
    Domain in the document must match the serving domain.
 5. **Plan rotation and revocation now** (`docs/KEY-CUSTODY.md`):
    publish the successor as `pending` at least 7 days before activation,
@@ -242,7 +242,7 @@ Serve `GET <endpoints.capabilities>` returning typed capabilities per
   include a harmless example input:
   `example_input` under any reverse-domain extension (your own namespace
   is fine; the reference examples use
-  `org.businessagentprotocol.reference`) with a valid, sandbox-safe input
+  `io.github.jingyao1991.merchant-agent-protocol.reference`) with a valid, sandbox-safe input
   (the validator and inspector quote with it).
 
 ## Step 4 — Quote → Approve → Execute → Receipt (L2–L4)
@@ -251,13 +251,13 @@ Implement under `endpoints.actions` (reference layout; keep these shapes
 whatever your routing):
 
 ```
-POST /bap/actions/quote            → signed binding quote        (L2)
-POST /bap/actions/approve          → approval recorded           (L2)
-POST /bap/actions/execute          → signed receipt              (L3)
-GET  /bap/actions/receipts/:id     → signed receipt              (L3)
-GET  /bap/actions/status/:receiptId→ status + lifecycle events   (L4)
-POST /bap/actions/cancel           → signed cancellation receipt (L4)
-POST /bap/actions/dispute          → dispute evidence bundle     (L4)
+POST /merchant-agent-protocol/actions/quote            → signed binding quote        (L2)
+POST /merchant-agent-protocol/actions/approve          → approval recorded           (L2)
+POST /merchant-agent-protocol/actions/execute          → signed receipt              (L3)
+GET  /merchant-agent-protocol/actions/receipts/:id     → signed receipt              (L3)
+GET  /merchant-agent-protocol/actions/status/:receiptId→ status + lifecycle events   (L4)
+POST /merchant-agent-protocol/actions/cancel           → signed cancellation receipt (L4)
+POST /merchant-agent-protocol/actions/dispute          → dispute evidence bundle     (L4)
 ```
 
 **Quote** (`schemas/quote.schema.json`, `examples/quote.example.json`):
@@ -268,12 +268,12 @@ minor units, summing to price), `terms{summary, cancellation_policy, …}`,
 `expires_at` (future; hold inventory until then if you declared a hold),
 `status: "quoted"`. Compute `commitment_hash`, then sign (Step 5).
 Validate input against the capability's `input_schema` first; capacity
-failures are `bap.capacity.*`, not 500s. Demand no user data beyond
+failures are `merchant-agent-protocol.capacity.*`, not 500s. Demand no user data beyond
 `data_required` at this stage.
 
 **Approve** (`schemas/approval.schema.json`): accept the agent-signed
 approval object; verify (a) `commitment_hash` equals a live quote's hash —
-mismatch → reject `bap.consent.commitment_hash_mismatch`; (b) quote not
+mismatch → reject `merchant-agent-protocol.consent.commitment_hash_mismatch`; (b) quote not
 expired; (c) approval `single_use: true`, nonce not seen before,
 `expires_at` ≤ quote expiry; (d) scope covers the quote (max amount ≥
 price, data fields ⊆ declared); (e) payment authorization, if present, is
@@ -282,7 +282,7 @@ Record the approval **with the approver's signature intact**. Approval is
 not execution: no charge, no booking yet beyond the declared hold.
 
 **Execute** (L3): require an idempotency key (missing →
-`bap.validation.missing_idempotency_key`). Re-verify approval + payment
+`merchant-agent-protocol.validation.missing_idempotency_key`). Re-verify approval + payment
 binding, then perform the business action exactly once: write-ahead the
 idempotency key before side effects, so a timeout leaves a resolvable
 record, not a duplicate (`spec/MULTIPARTY-AND-FAILURE.md` §6–§7 — unknown
@@ -343,14 +343,14 @@ prove against the test vector before anything else:
 
 ## Step 6 — Validate, fix, re-validate
 
-Run this sequence as-is from the **BAP repo root** (Node ≥ 22.6; the
+Run this sequence as-is from the **Merchant Agent Protocol repo root** (Node ≥ 22.6; the
 demo runs in about a second). It is copy-paste safe: step 1 runs in a
 subshell so it does not strand your shell in `reference/typescript/`
 for the validator commands after it — the old `cd … && bash demo.sh`
 form broke exactly that.
 
 ```bash
-# 0. Schemas/examples sanity (from BAP repo root)
+# 0. Schemas/examples sanity (from Merchant Agent Protocol repo root)
 python3 tools/validate_schemas.py            # expect 22/22
 
 # 1. Reference demo — see green before debugging your own server

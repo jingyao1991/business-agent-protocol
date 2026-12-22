@@ -1,4 +1,4 @@
-# BAP Implementation Checklist (Draft 0.1)
+# Merchant Agent Protocol Implementation Checklist (Draft 0.1)
 
 Companion to [SKILL.md](SKILL.md). Check items only when verified, not when
 intended. Level sections are cumulative: L3 requires every L1 and L2 item.
@@ -38,7 +38,7 @@ Record evidence (command output, URLs, dates) in
       `signature` and `commitment_hash`; quote then signed including hash
 - [ ] Money always `{amount_minor, currency}`; no floats in signed objects
 - [ ] Error responses always unwrapped taxonomy objects
-      `{code: "bap.<category>.<name>", category, message, retryable,
+      `{code: "merchant-agent-protocol.<category>.<name>", category, message, retryable,
       occurred_at}` — including malformed-request paths
 - [ ] Objects closed; additions only under reverse-domain `extensions`
 - [ ] No raw credentials or raw user identity accepted or stored
@@ -47,7 +47,7 @@ Record evidence (command output, URLs, dates) in
 
 - [ ] Ed25519 keypair generated; private key in secret manager, not repo
 - [ ] Rotatable `key_id`; rotation overlap + revocation plan documented
-- [ ] `GET /.well-known/business-agent.json` on the business's own domain,
+- [ ] `GET /.well-known/merchant-agent-protocol.json` on the business's own domain,
       domain field matches serving domain
 - [ ] Discovery document schema-valid (`schemas/discovery.schema.json`):
       versions, business identity, top-level `signing_keys` (base64url raw
@@ -73,14 +73,14 @@ Record evidence (command output, URLs, dates) in
       `single_use`, nonce unseen, approval expiry ≤ quote expiry, scope
       covers price/data, payment authorization bound to same hash + cap,
       token references only
-- [ ] Wrong-hash approval rejected with `bap.consent.*`
+- [ ] Wrong-hash approval rejected with `merchant-agent-protocol.consent.*`
 - [ ] Recorded approval keeps approver signature intact (never overwritten)
 - [ ] Approval alone charges/books nothing beyond the declared hold
 
 ## 4. L3 — Transactable
 
 - [ ] `POST …/execute` requires idempotency key; missing key rejected
-      (`bap.validation.missing_idempotency_key`)
+      (`merchant-agent-protocol.validation.missing_idempotency_key`)
 - [ ] Idempotency key written ahead of side effects; same key+payload →
       identical receipt; same key, different payload → error
 - [ ] Approval + payment binding re-verified at execute; executed amount
@@ -114,7 +114,7 @@ Record evidence (command output, URLs, dates) in
 
 ## 6. Verification
 
-- [ ] `python3 tools/validate_schemas.py` → 22/22 (from BAP repo root)
+- [ ] `python3 tools/validate_schemas.py` → 22/22 (from Merchant Agent Protocol repo root)
 - [ ] Reference demo seen green (Node ≥ 22.6, ~1s):
       `(cd reference/typescript && bash demo.sh)` — subshell, so later
       validator commands still run from the repo root
@@ -135,7 +135,7 @@ Record evidence (command output, URLs, dates) in
 - [ ] `conformance_level` in discovery set to level actually passed,
       document re-signed, validator re-run after the change
 - [ ] Claim phrased "L<level> [+ profile v0.1], validator <version>,
-      verified <date>" — never bare "BAP certified"
+      verified <date>" — never bare "Merchant Agent Protocol certified"
 - [ ] Report completed from `kit/report-template.md`, including gaps,
       simulated parts, and Draft 0.1 caveats
 - [ ] Spec ambiguities encountered filed upstream as ambiguity reports

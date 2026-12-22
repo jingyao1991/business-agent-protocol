@@ -1,4 +1,4 @@
-# BAP in 5 minutes
+# Merchant Agent Protocol in 5 minutes
 
 Draft 0.1, zero adopters, simulated payments — but the path below is
 real, timed, and verified in CI (`verify.mjs`), so it cannot rot.
@@ -8,16 +8,16 @@ npm/PyPI yet — that is adoption blocker #1 in
 [docs/reviews/cycle-6.md](../../docs/reviews/cycle-6.md)).
 
 ```bash
-git clone https://github.com/jingyao1991/business-agent-protocol
-cd business-agent-protocol
+git clone https://github.com/jingyao1991/merchant-agent-protocol
+cd merchant-agent-protocol
 
 # 1. Start a business (reference implementation, Northwind Studio)
 PORT=8787 node reference/typescript/src/server.ts &
 
 # 2. Poke at it with the inspector — verified, read-only, no approval
-node tools/bap.mjs discover http://127.0.0.1:8787
-node tools/bap.mjs capabilities http://127.0.0.1:8787
-node tools/bap.mjs dry-run http://127.0.0.1:8787   # exact approval preview
+node tools/merchant-agent-protocol.mjs discover http://127.0.0.1:8787
+node tools/merchant-agent-protocol.mjs capabilities http://127.0.0.1:8787
+node tools/merchant-agent-protocol.mjs dry-run http://127.0.0.1:8787   # exact approval preview
 
 # 3. Transact as a personal agent (~40 lines: agent.mjs)
 node examples/quickstart/agent.mjs http://127.0.0.1:8787
@@ -38,6 +38,6 @@ Next steps by role:
 - **Business / vertical SaaS**: hand your coding agent
   [kit/SKILL.md](../../kit/SKILL.md), or describe yourself once with a
   [capability manifest](../../docs/MANIFEST.md) and compile every
-  binding (BAP, Poppy, A2A, MCP, OpenAPI).
+  binding (Merchant Agent Protocol, Poppy, A2A, MCP, OpenAPI).
 - **Small business**: the hosted [gateway](../../gateway/) prototype —
   onboard once, keep your domain/pricing/terms.

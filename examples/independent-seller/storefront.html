@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Maren &amp; Oak — Handmade Ceramics</title>
-<meta name="description" content="Hand-thrown stoneware and oak goods from a one-person studio. Buy here, or ask your personal agent — this shop speaks the Business Agent Protocol.">
-<!-- Personal agents: start at /.well-known/business-agent.json -->
-<link rel="alternate" type="application/json" href="/.well-known/business-agent.json" title="Business Agent Protocol discovery">
+<meta name="description" content="Hand-thrown stoneware and oak goods from a one-person studio. Buy here, or ask your personal agent — this shop speaks the Merchant Agent Protocol.">
+<!-- Personal agents: start at /.well-known/merchant-agent-protocol.json -->
+<link rel="alternate" type="application/json" href="/.well-known/merchant-agent-protocol.json" title="Merchant Agent Protocol discovery">
 <style>
   :root { --ink:#2b2118; --clay:#a15c3b; --cream:#faf5ee; --line:#e5d9c8; }
   * { box-sizing:border-box; }
@@ -37,7 +37,7 @@
   <div class="agent-banner">
     <strong>Shopping with a personal agent?</strong> You don't need a marketplace.
     This shop is discoverable and transactable directly: your agent (e.g. Muse) reads
-    <code>/.well-known/business-agent.json</code>, searches the same live inventory you see below,
+    <code>/.well-known/merchant-agent-protocol.json</code>, searches the same live inventory you see below,
     gets a signed binding quote, and only orders after <em>you</em> approve the exact total.
     No scraping, no browser automation, no Amazon cut.
   </div>
@@ -47,10 +47,10 @@
 </main>
 <footer>
   <p>Every piece is made by Maren. Free standard shipping over $150 · Free cancellation until your order ships · 30-day returns.</p>
-  <p>Humans: hello@marenandoak.example.com · Agents: <a href="/.well-known/business-agent.json">Business Agent Protocol discovery</a></p>
+  <p>Humans: hello@marenandoak.example.com · Agents: <a href="/.well-known/merchant-agent-protocol.json">Merchant Agent Protocol discovery</a></p>
 </footer>
 <script>
-  // The storefront and the business agent share one catalog/inventory:
+  // The storefront and the Merchant Agent Protocol share one catalog/inventory:
   // this page renders exactly what an agent's product.search returns.
   const fmt = (minor) => "$" + (minor / 100).toFixed(2);
   fetch("/api/products")

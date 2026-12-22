@@ -245,7 +245,7 @@ export async function postOutboundJson(raw, {
   body = "",
   timeoutMs = 10_000,
   maxResponseBytes = 64 * 1024,
-  userAgent = "business-agent-gateway/0.1",
+  userAgent = "merchant-agent-protocol-gateway/0.1",
   ...validateOptions
 } = {}) {
   const { url, addresses } = await validateOutboundUrl(raw, validateOptions);

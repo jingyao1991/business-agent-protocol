@@ -51,7 +51,7 @@
   },
   "dispute": {
     "window_ends_at": "2027-01-18T18:07:30Z",
-    "route_url": "https://bistro.example.com/bap/disputes"
+    "route_url": "https://bistro.example.com/merchant-agent-protocol/disputes"
   },
   "support": {
     "url": "https://bistro.example.com/support",

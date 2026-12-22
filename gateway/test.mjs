@@ -1,4 +1,4 @@
-// End-to-end test for the BAP hosted gateway prototype.
+// End-to-end test for the Merchant Agent Protocol hosted gateway prototype.
 // Spawns server.mjs on a random port, onboards two beauty brands, then
 // drives it the way a personal agent would: discover via the gateway ->
 // verify brand discovery -> search -> quote -> approve -> execute ->
@@ -100,7 +100,7 @@ try {
       receipt_id: receiptId, idempotency_key: key, action,
       requester: { type: "user", pseudonymous_id: "user_test_1", platform: "test-agent" },
       nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
-      extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+      extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
     };
     return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
       value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
@@ -132,7 +132,7 @@ try {
         commitment_hash: hashOverride ?? quote.commitment_hash,
         status: "authorized",
       },
-      extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+      extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
     };
     return {
       ...unsigned,
@@ -145,17 +145,17 @@ try {
     };
   }
   async function buy(domain, parameters) {
-    const quoteRes = await call("POST", `/brands/${domain}/bap/actions/quote`, { capability_id: "product.order", parameters });
+    const quoteRes = await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/quote`, { capability_id: "product.order", parameters });
     if (!quoteRes.ok) return { quoteRes };
     const quote = quoteRes.json;
     const approval = makeApproval(quote);
-    const approveRes = await call("POST", `/brands/${domain}/bap/actions/approve`, approval);
+    const approveRes = await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/approve`, approval);
     const execBody = { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `exec_${randomUUID()}` };
-    const execRes = await call("POST", `/brands/${domain}/bap/actions/execute`, execBody);
+    const execRes = await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/execute`, execBody);
     return { quote, approval, approveRes, execBody, execRes, receipt: execRes.json };
   }
   const available = async (domain, sku) => {
-    const { json } = await call("POST", `/brands/${domain}/bap/actions/search`,
+    const { json } = await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/search`,
       { capability_id: "product.search", parameters: { query: sku } });
     return json.results.find((p) => p.sku === sku)?.inventory_available;
   };
@@ -186,11 +186,11 @@ try {
     };
     const dupKeys = await rawBrand('{"domain":"dup.example.com","domain":"dup2.example.com","name":"Dup","catalog":[]}');
     check("duplicate keys -> 400 duplicate_keys, not retryable",
-      dupKeys.status === 400 && dupKeys.json.code === "bap.validation.duplicate_keys" &&
+      dupKeys.status === 400 && dupKeys.json.code === "merchant-agent-protocol.validation.duplicate_keys" &&
       dupKeys.json.category === "validation" && dupKeys.json.retryable === false);
     const malformed = await rawBrand("{nope");
     check("malformed JSON keeps invalid_json",
-      malformed.status === 400 && malformed.json.code === "bap.validation.invalid_json");
+      malformed.status === 400 && malformed.json.code === "merchant-agent-protocol.validation.invalid_json");
   }
 
   const onboardA = await call("POST", "/admin/brands", {
@@ -237,28 +237,28 @@ try {
   check("discover unknown capability returns empty", discoverNone.json.count === 0);
 
   console.log("Per-brand discovery documents (delegated signing)");
-  const discA = await call("GET", `/brands/${BRAND_A}/.well-known/business-agent.json`);
+  const discA = await call("GET", `/brands/${BRAND_A}/.well-known/merchant-agent-protocol.json`);
   const keyA = discA.json.signing_keys[0].public_key;
   check("brand A discovery signature verifies", verifyDoc(discA.json, keyA), discA.json.business.domain);
-  check("brand discovery declares environment (gateway-wide BAP_ENVIRONMENT, test default)", discA.json.environment === "test", discA.json.environment);
+  check("brand discovery declares environment (gateway-wide MERCHANT_AGENT_PROTOCOL_ENVIRONMENT, test default)", discA.json.environment === "test", discA.json.environment);
   check("brand A identity is the brand, gateway is delegate",
     discA.json.business.domain === BRAND_A &&
-    discA.json.extensions["org.businessagentprotocol.gateway"].delegations[0].delegate_domain.includes("gateway") &&
-    discA.json.endpoints.actions === `https://${BRAND_A}/bap/actions`);
-  const discB = await call("GET", `/brands/${BRAND_B}/.well-known/business-agent.json`);
+    discA.json.extensions["io.github.jingyao1991.merchant-agent-protocol.gateway"].delegations[0].delegate_domain.includes("gateway") &&
+    discA.json.endpoints.actions === `https://${BRAND_A}/merchant-agent-protocol/actions`);
+  const discB = await call("GET", `/brands/${BRAND_B}/.well-known/merchant-agent-protocol.json`);
   const keyB = discB.json.signing_keys[0].public_key;
   check("brand B discovery verifies under B key, not A key",
     verifyDoc(discB.json, keyB) && !verifyDoc(discB.json, keyA));
-  const capsA = (await call("GET", `/brands/${BRAND_A}/bap/capabilities`)).json.capabilities;
+  const capsA = (await call("GET", `/brands/${BRAND_A}/merchant-agent-protocol/capabilities`)).json.capabilities;
   check("capabilities typed and scoped to brand A",
     capsA.length === 5 && capsA.every((c) => c.business.domain === BRAND_A && c.input_schema?.type),
     capsA.map((c) => c.capability_id).join(", "));
   const storefront = await call("GET", `/brands/${BRAND_A}/`);
   check("human storefront served per brand", storefront.ok && storefront.text.includes("Lumière Skin") &&
-    storefront.text.includes("business-agent.json"));
+    storefront.text.includes("merchant-agent-protocol.json"));
 
   console.log("Tenant isolation: catalogs and search");
-  const searchB = await call("POST", `/brands/${BRAND_B}/bap/actions/search`,
+  const searchB = await call("POST", `/brands/${BRAND_B}/merchant-agent-protocol/actions/search`,
     { capability_id: "product.search", parameters: { query: "cleanser" } });
   check("brand B search cannot see brand A catalog", searchB.json.result_count === 0);
   const serumA = await available(BRAND_A, "vitamin-c-serum");
@@ -266,7 +266,7 @@ try {
   check("same sku, independent inventory per tenant", serumA === 40 && serumB === 5, `A=${serumA} B=${serumB}`);
 
   console.log("Agent buys from brand A (discovered via gateway)");
-  const quoteRes = await call("POST", `/brands/${BRAND_A}/bap/actions/quote`, {
+  const quoteRes = await call("POST", `/brands/${BRAND_A}/merchant-agent-protocol/actions/quote`, {
     capability_id: "product.order",
     parameters: { items: [{ sku: "vitamin-c-serum", quantity: 1 }], shipping_region: "CA", shipping_method: "standard" },
   });
@@ -277,31 +277,31 @@ try {
   check("quote signed by brand A delegated key (not B)", verifyDoc(quote, keyA) && !verifyDoc(quote, keyB));
   check("quote business is brand A", quote.business.domain === BRAND_A);
 
-  const badHash = await call("POST", `/brands/${BRAND_A}/bap/actions/approve`,
+  const badHash = await call("POST", `/brands/${BRAND_A}/merchant-agent-protocol/actions/approve`,
     makeApproval(quote, { algorithm: "sha-256", value: "0".repeat(64) }));
   check("wrong-hash approval rejected (consent)", !badHash.ok && badHash.json.category === "consent", badHash.json.code);
-  const crossApprove = await call("POST", `/brands/${BRAND_B}/bap/actions/approve`, makeApproval(quote));
+  const crossApprove = await call("POST", `/brands/${BRAND_B}/merchant-agent-protocol/actions/approve`, makeApproval(quote));
   check("brand A quote cannot be approved at brand B", crossApprove.status === 404, crossApprove.json.code);
 
   const approval = makeApproval(quote);
-  const approved = await call("POST", `/brands/${BRAND_A}/bap/actions/approve`, approval);
+  const approved = await call("POST", `/brands/${BRAND_A}/merchant-agent-protocol/actions/approve`, approval);
   check("hash-bound approval accepted, signature intact", approved.ok && verifyDoc(approved.json, agentKey.public_key));
   const execBody = { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `exec_${randomUUID()}` };
-  const crossExec = await call("POST", `/brands/${BRAND_B}/bap/actions/execute`, execBody);
+  const crossExec = await call("POST", `/brands/${BRAND_B}/merchant-agent-protocol/actions/execute`, execBody);
   check("brand A order cannot execute at brand B", crossExec.status === 404, crossExec.json.code);
-  const exec = await call("POST", `/brands/${BRAND_A}/bap/actions/execute`, execBody);
+  const exec = await call("POST", `/brands/${BRAND_A}/merchant-agent-protocol/actions/execute`, execBody);
   const receipt = exec.json;
   check("order executed at brand A", exec.status === 201 && receipt.status === "completed" &&
     receipt.business.domain === BRAND_A, receipt.references?.business_reference);
   check("receipt signed by A key, amount = quote total",
     verifyDoc(receipt, keyA) && receipt.amount_charged.amount_minor === quote.price.amount_minor);
-  const replay = await call("POST", `/brands/${BRAND_A}/bap/actions/execute`, execBody);
+  const replay = await call("POST", `/brands/${BRAND_A}/merchant-agent-protocol/actions/execute`, execBody);
   check("idempotent replay returns same receipt", replay.json.receipt_id === receipt.receipt_id);
   check("brand A inventory decremented, brand B untouched",
     (await available(BRAND_A, "vitamin-c-serum")) === 39 && (await available(BRAND_B, "vitamin-c-serum")) === 5);
-  const crossReceipt = await call("GET", `/brands/${BRAND_B}/bap/actions/receipts/${receipt.receipt_id}`);
+  const crossReceipt = await call("GET", `/brands/${BRAND_B}/merchant-agent-protocol/actions/receipts/${receipt.receipt_id}`);
   check("brand A receipt invisible at brand B", crossReceipt.status === 404);
-  const status = await call("GET", `/brands/${BRAND_A}/bap/actions/status/${receipt.receipt_id}`);
+  const status = await call("GET", `/brands/${BRAND_A}/merchant-agent-protocol/actions/status/${receipt.receipt_id}`);
   check("status with signed lifecycle events", status.json.status === "completed" &&
     status.json.lifecycle_events.length === 5 && status.json.lifecycle_events.every((e) => verifyDoc(e, keyA)),
     status.json.lifecycle_events.map((e) => e.event_type).join(" -> "));
@@ -324,7 +324,7 @@ try {
     buyB.execRes.status === 201 && verifyDoc(buyB.receipt, keyB) &&
     buyB.receipt.amount_charged.amount_minor === 5500, buyB.receipt.references?.business_reference);
   check("brand B inventory decremented", (await available(BRAND_B, "rose-nail-oil")) === 28);
-  const cancelB = await call("POST", `/brands/${BRAND_B}/bap/actions/cancel`,
+  const cancelB = await call("POST", `/brands/${BRAND_B}/merchant-agent-protocol/actions/cancel`,
     receiptAction("cancel", buyB.receipt.receipt_id, `cancel_${randomUUID()}`));
   check("brand B cancel refunds and restocks",
     cancelB.json.status === "cancelled" && cancelB.json.outcome.details.refund.amount_minor === 5500 &&
@@ -335,7 +335,7 @@ try {
     logB.json.webhooks.map((e) => e.type).join(", "));
 
   console.log("Cancel brand A order: refund, restock, webhook");
-  const cancelA = await call("POST", `/brands/${BRAND_A}/bap/actions/cancel`,
+  const cancelA = await call("POST", `/brands/${BRAND_A}/merchant-agent-protocol/actions/cancel`,
     receiptAction("cancel", receipt.receipt_id, `cancel_${randomUUID()}`));
   check("brand A cancellation signed, full refund",
     cancelA.json.status === "cancelled" && verifyDoc(cancelA.json, keyA) &&
@@ -348,13 +348,13 @@ try {
 
   console.log("Suspension removes a brand from discovery and actions");
   await call("POST", `/admin/brands/${BRAND_B}/suspend`, {}, admin);
-  const discSuspended = await call("GET", `/brands/${BRAND_B}/.well-known/business-agent.json`);
+  const discSuspended = await call("GET", `/brands/${BRAND_B}/.well-known/merchant-agent-protocol.json`);
   check("suspended brand discovery returns 410", discSuspended.status === 410, discSuspended.json.code);
   const discoverAfter = await call("GET", "/discover?capability=product.order");
   check("suspended brand excluded from /discover",
     discoverAfter.json.count === 1 && discoverAfter.json.listings[0].domain === BRAND_A);
   await call("POST", `/admin/brands/${BRAND_B}/activate`, {}, admin);
-  const discRestored = await call("GET", `/brands/${BRAND_B}/.well-known/business-agent.json`);
+  const discRestored = await call("GET", `/brands/${BRAND_B}/.well-known/merchant-agent-protocol.json`);
   check("reactivated brand discovery restored", discRestored.ok && verifyDoc(discRestored.json, keyB));
 
   console.log(`\nAll ${passed} checks passed — hosted gateway prototype green.`);

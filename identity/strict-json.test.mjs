@@ -59,7 +59,7 @@ for (const [name, text, key, path] of [
   const err = dupError(text);
   check(`duplicate rejected: ${name}`,
     err instanceof DuplicateJsonKeyError && err instanceof SyntaxError &&
-    err.code === DUPLICATE_KEYS_CODE && err.code === "bap.validation.duplicate_keys" &&
+    err.code === DUPLICATE_KEYS_CODE && err.code === "merchant-agent-protocol.validation.duplicate_keys" &&
     err.key === key && err.path === path && isDuplicateJsonKeyError(err),
     err ? `${err.name} key=${JSON.stringify(err.key)} path=${JSON.stringify(err.path)}` : "no throw");
 }

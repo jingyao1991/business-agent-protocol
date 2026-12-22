@@ -1,4 +1,4 @@
-// Strict JSON parsing for BAP receivers: duplicate object keys are
+// Strict JSON parsing for Merchant Agent Protocol receivers: duplicate object keys are
 // rejected at any depth, before canonicalization or signature
 // verification (docs/KNOWN-ISSUES.md #9; docs/0.2-PROPOSAL.md,
 // "Duplicate JSON keys: MUST reject").
@@ -19,7 +19,7 @@
 //     all is reported as malformed, never as duplicate_keys.
 //   * Well-formed JSON containing a duplicate object key at any depth
 //     throws DuplicateJsonKeyError (a SyntaxError subclass carrying
-//     code "bap.validation.duplicate_keys", the duplicated `key`, and
+//     code "merchant-agent-protocol.validation.duplicate_keys", the duplicated `key`, and
 //     its dotted `path`). Key comparison is on the *decoded* key, so
 //     "a" and "\u0061" collide, as do differently-escaped spellings
 //     of the same string.
@@ -41,7 +41,7 @@
 // canonical vectors (conformance/vectors/canonical.json) pin the
 // rejection across all of them.
 
-export const DUPLICATE_KEYS_CODE = "bap.validation.duplicate_keys";
+export const DUPLICATE_KEYS_CODE = "merchant-agent-protocol.validation.duplicate_keys";
 
 export class DuplicateJsonKeyError extends SyntaxError {
   constructor(key, path) {

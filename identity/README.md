@@ -67,6 +67,8 @@ All failures throw `ResolverError` (an `Error`) with a stable string
 `dns_resolution_failed`, `fetch_timeout`, `fetch_failed`,
 `redirect_rejected`, `http_error` (with `.status`), `response_too_large`,
 `invalid_content_type`, `invalid_content_encoding`, `invalid_json`,
+`duplicate_keys` (duplicate JSON object keys in a fetched identity
+document, rejected before any signature/continuity check),
 `invalid_cimd`, `client_id_mismatch`, `jwks_uri_host_mismatch`,
 `invalid_jwks`, `duplicate_kid`, `no_usable_keys`, `private_key_material`,
 `continuity_broken`, `pin_store_error`, `invalid_options`,
@@ -142,7 +144,7 @@ guarantees below lapse. Production code should use the default transport.
   types/curves are skipped, and a set with no usable key is rejected.
   Private-key parameters (`d`, `p`, `q`, …) anywhere in the set reject the
   whole document. `exp`/`nbf` become `valid_until`/`valid_from` and drive
-  `status` (`pending` / `active` / `retired`); the BAP extensions
+  `status` (`pending` / `active` / `retired`); the Merchant Agent Protocol extensions
   `status: "revoked"` / `revoked: true` / `revoked_at` mark a key
   `revoked`.
 
@@ -286,3 +288,25 @@ single-flight, continuity break, rotation overlap, stale fallback
 and Web Bot Auth directory + verify (Ed25519 and ES256/thumbprint),
 tampered method, expiry/lifetime/future-`created`, wrong `keyid`,
 content-digest mismatch/omission, and nonce replay.
+
+## `guarded-fetch.mjs` — shared SSRF-guarded fetch (R2)
+
+`guardedFetch(url, opts)` is the reusable form of the resolver's guarded
+fetch for counterparty-chosen URLs (today: the registry's
+discovery/capabilities fetches for submitted domains). Same pattern as
+above and `gateway/outbound.mjs`: resolve DNS ourselves, every answer
+must be acceptable (one private answer poisons the set), pin the
+connection to the validated addresses (custom `lookup`, `agent: false`,
+SNI/certificate against the hostname), re-validate on every call so
+rebinding between calls is refused, never follow redirects, byte-cap
+the body (decompressed size included), one deadline. Modes: `"public"`
+(default; https:443, FQDN/public literal, all answers globally
+routable per `resolver.mjs` `isPublicIp`), `"loopback"` (local dev;
+host and every answer must be loopback), `"private-operator"` (explicit
+operator opt-in for staging/LAN targets they named — never for
+submitter-chosen URLs). Injectable `dnsLookup`/`transport` for tests
+(same must-connect-only-to-`addresses` contract as the resolver).
+The conformance validator carries an independent copy of this policy so
+it stays a single self-contained file. Tests:
+`node identity/guarded-fetch.test.mjs` (mock-DNS private/mixed/
+rebinding, pinned-transport proof).

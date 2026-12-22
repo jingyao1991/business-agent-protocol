@@ -21,7 +21,7 @@ function check(name, cond, detail = "") {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const tmp = mkdtempSync(join(tmpdir(), "bap-domain-control-"));
+const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-domain-control-"));
 const mockFile = join(tmp, "mock-resolver.json");
 const stateFile = join(tmp, "state.jsonl");
 const writeMock = (mock) => writeFileSync(mockFile, JSON.stringify(mock));
@@ -32,7 +32,7 @@ function gatewayEnv(env = {}) {
   const merged = { ...process.env, PORT: "0", ...env };
   // Mode assertions must not depend on the caller's environment.
   for (const name of ["NODE_ENV", "GATEWAY_DEV_MODE", "GATEWAY_DOMAIN_VERIFICATION_MOCK",
-    "GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE", "BAP_STATE_FILE", "GATEWAY_KEY_FILE"]) {
+    "GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE", "MERCHANT_AGENT_PROTOCOL_STATE_FILE", "GATEWAY_KEY_FILE"]) {
     if (!(name in env)) delete merged[name];
   }
   return merged;
@@ -109,7 +109,7 @@ try {
     GATEWAY_DOMAIN_VERIFICATION_MOCK: "1",
     GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE: mockFile,
     GATEWAY_DOMAIN_CHALLENGE_MAX_ATTEMPTS: "3",
-    BAP_STATE_FILE: stateFile,
+    MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile,
   });
   let call = client(gw.base);
 
@@ -129,10 +129,10 @@ try {
 
   const noProof = await call("POST", "/admin/brands", brandBody("dns-brand.example.com"), admin);
   check("production onboarding without proof rejected",
-    noProof.status === 403 && noProof.json.code === "bap.consent.domain_control_required", noProof.json.code);
+    noProof.status === 403 && noProof.json.code === "merchant-agent-protocol.consent.domain_control_required", noProof.json.code);
   check("rejection explains both proof methods",
     noProof.json.details.methods.join() === "dns_txt,well_known" &&
-    noProof.json.details.dns_record_name === "_business-agent-challenge.dns-brand.example.com");
+    noProof.json.details.dns_record_name === "_merchant-agent-protocol-challenge.dns-brand.example.com");
   const discoverEmpty = await call("GET", "/discover?capability=product.order");
   check("unproven domain is not discoverable", discoverEmpty.json.count === 0);
 
@@ -141,24 +141,24 @@ try {
     { domain: "dns-brand.example.com", method: "dns_txt" }, admin);
   check("DNS challenge issued with instructions",
     dnsChallenge.status === 201 &&
-    dnsChallenge.json.instructions.record_name === "_business-agent-challenge.dns-brand.example.com" &&
+    dnsChallenge.json.instructions.record_name === "_merchant-agent-protocol-challenge.dns-brand.example.com" &&
     dnsChallenge.json.instructions.record_value.endsWith(dnsChallenge.json.token));
   check("challenge token is high-entropy and shown once",
-    /^bap_dcv_[A-Za-z0-9_-]{43}$/.test(dnsChallenge.json.token));
+    /^merchant_agent_protocol_dcv_[A-Za-z0-9_-]{43}$/.test(dnsChallenge.json.token));
   check("raw token is not persisted (hash only)",
     !readFileSync(stateFile, "utf8").includes(dnsChallenge.json.token));
 
   const pendingOnboard = await call("POST", "/admin/brands",
     brandBody("dns-brand.example.com", { domain_challenge_id: dnsChallenge.json.challenge_id }), admin);
   check("pending (unverified) challenge cannot onboard",
-    pendingOnboard.status === 403 && pendingOnboard.json.code === "bap.consent.domain_control_not_proven");
+    pendingOnboard.status === 403 && pendingOnboard.json.code === "merchant-agent-protocol.consent.domain_control_not_proven");
 
   const verifyMissing = await call("POST",
     `/admin/domain-challenges/${dnsChallenge.json.challenge_id}/verify`, {}, admin);
   check("verify before publishing fails with attempts remaining",
     verifyMissing.status === 422 && verifyMissing.json.details.challenge.attempts_remaining === 2);
   writeMock({
-    dns_txt: { "_business-agent-challenge.dns-brand.example.com": [["business-agent-domain-verification=bap_dcv_wrong"]] },
+    dns_txt: { "_merchant-agent-protocol-challenge.dns-brand.example.com": [["merchant-agent-protocol-domain-verification=merchant_agent_protocol_dcv_wrong"]] },
     well_known: {},
   });
   const verifyWrong = await call("POST",
@@ -167,7 +167,7 @@ try {
   // Split into TXT chunks the way a real resolver returns long values.
   const value = dnsChallenge.json.instructions.record_value;
   writeMock({
-    dns_txt: { "_business-agent-challenge.dns-brand.example.com": [[value.slice(0, 30), value.slice(30)]] },
+    dns_txt: { "_merchant-agent-protocol-challenge.dns-brand.example.com": [[value.slice(0, 30), value.slice(30)]] },
     well_known: {},
   });
   const verifyDns = await call("POST",
@@ -182,14 +182,14 @@ try {
   const mismatch = await call("POST", "/admin/brands",
     brandBody("other-brand.example.com", { domain_challenge_id: dnsChallenge.json.challenge_id }), admin);
   check("challenge cannot claim a different domain",
-    mismatch.status === 403 && mismatch.json.code === "bap.consent.domain_challenge_domain_mismatch");
+    mismatch.status === 403 && mismatch.json.code === "merchant-agent-protocol.consent.domain_challenge_domain_mismatch");
 
   const onboardDns = await call("POST", "/admin/brands",
     brandBody("dns-brand.example.com", { domain_challenge_id: dnsChallenge.json.challenge_id }), admin);
   check("verified DNS challenge onboards tenant",
     onboardDns.status === 201 && onboardDns.json.domain_control.status === "verified" &&
     onboardDns.json.domain_control.method === "dns_txt");
-  const discDns = await call("GET", "/brands/dns-brand.example.com/.well-known/business-agent.json");
+  const discDns = await call("GET", "/brands/dns-brand.example.com/.well-known/merchant-agent-protocol.json");
   check("discovery carries domain_control claim with expiry",
     discDns.json.verification_claims.length === 1 &&
     discDns.json.verification_claims[0].claim === "domain_control" &&
@@ -210,7 +210,7 @@ try {
     { domain: "wk-brand.example.com", method: "well_known" }, admin);
   check("well-known challenge issued with URL instructions",
     wkChallenge.status === 201 &&
-    wkChallenge.json.instructions.url === "https://wk-brand.example.com/.well-known/business-agent-challenge.txt");
+    wkChallenge.json.instructions.url === "https://wk-brand.example.com/.well-known/merchant-agent-protocol-challenge.txt");
   writeMock({ dns_txt: {}, well_known: { "wk-brand.example.com": { status: 302, body: wkChallenge.json.token } } });
   const verifyRedirect = await call("POST",
     `/admin/domain-challenges/${wkChallenge.json.challenge_id}/verify`, {}, admin);
@@ -222,10 +222,10 @@ try {
   const onboardWk = await call("POST", "/admin/brands",
     brandBody("wk-brand.example.com", { domain_challenge_id: wkChallenge.json.challenge_id }), admin);
   check("verified well-known challenge onboards tenant", onboardWk.status === 201);
-  const discWk = await call("GET", "/brands/wk-brand.example.com/.well-known/business-agent.json");
+  const discWk = await call("GET", "/brands/wk-brand.example.com/.well-known/merchant-agent-protocol.json");
   check("well-known proof publishes evidence_url",
     discWk.json.verification_claims[0].evidence_url ===
-      "https://wk-brand.example.com/.well-known/business-agent-challenge.txt");
+      "https://wk-brand.example.com/.well-known/merchant-agent-protocol-challenge.txt");
 
   console.log("Attempt limit");
   const limited = await call("POST", "/admin/domain-challenges",
@@ -235,13 +235,13 @@ try {
     await call("POST", `/admin/domain-challenges/${limited.json.challenge_id}/verify`, {}, admin);
   }
   writeMock({
-    dns_txt: { "_business-agent-challenge.limited.example.com": [[limited.json.instructions.record_value]] },
+    dns_txt: { "_merchant-agent-protocol-challenge.limited.example.com": [[limited.json.instructions.record_value]] },
     well_known: {},
   });
   const exhausted = await call("POST",
     `/admin/domain-challenges/${limited.json.challenge_id}/verify`, {}, admin);
   check("attempt limit locks challenge even after publishing",
-    exhausted.status === 429 && exhausted.json.code === "bap.capacity.domain_challenge_attempts_exhausted");
+    exhausted.status === 429 && exhausted.json.code === "merchant-agent-protocol.capacity.domain_challenge_attempts_exhausted");
 
   console.log("Restart: proof + pending challenge survive, consumption sticks");
   const restartChallenge = await call("POST", "/admin/domain-challenges",
@@ -251,17 +251,17 @@ try {
     GATEWAY_ADMIN_TOKEN: ADMIN,
     GATEWAY_DOMAIN_VERIFICATION_MOCK: "1",
     GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE: mockFile,
-    BAP_STATE_FILE: stateFile,
+    MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile,
   });
   call = client(gw.base);
-  const discAfterRestart = await call("GET", "/brands/dns-brand.example.com/.well-known/business-agent.json");
+  const discAfterRestart = await call("GET", "/brands/dns-brand.example.com/.well-known/merchant-agent-protocol.json");
   check("verified tenant still served after restart",
     discAfterRestart.ok && discAfterRestart.json.verification_claims.length === 1);
   const consumedAfterRestart = await call("POST",
     `/admin/domain-challenges/${dnsChallenge.json.challenge_id}/verify`, {}, admin);
   check("consumed challenge stays consumed after restart", consumedAfterRestart.status === 409);
   writeMock({
-    dns_txt: { "_business-agent-challenge.restart-brand.example.com": [[restartChallenge.json.instructions.record_value]] },
+    dns_txt: { "_merchant-agent-protocol-challenge.restart-brand.example.com": [[restartChallenge.json.instructions.record_value]] },
     well_known: {},
   });
   const verifyRestart = await call("POST",
@@ -283,7 +283,7 @@ try {
   const expiring = await call("POST", "/admin/domain-challenges",
     { domain: "expiring.example.com", method: "dns_txt" }, admin);
   writeMock({
-    dns_txt: { "_business-agent-challenge.expiring.example.com": [[expiring.json.instructions.record_value]] },
+    dns_txt: { "_merchant-agent-protocol-challenge.expiring.example.com": [[expiring.json.instructions.record_value]] },
     well_known: {},
   });
   await sleep(1100);
@@ -294,7 +294,7 @@ try {
 
   console.log("Explicit dev mode + legacy tenant migration");
   const legacyState = join(tmp, "legacy-state.jsonl");
-  gw = await startGateway({ GATEWAY_DEV_MODE: "1", BAP_STATE_FILE: legacyState });
+  gw = await startGateway({ GATEWAY_DEV_MODE: "1", MERCHANT_AGENT_PROTOCOL_STATE_FILE: legacyState });
   call = client(gw.base);
   const devHealth = await call("GET", "/health");
   check("dev mode is explicit and visible", devHealth.json.mode === "development");
@@ -302,7 +302,7 @@ try {
   check("dev mode onboards without proof, marked unverified",
     devOnboard.status === 201 && devOnboard.json.domain_control.status === "unverified" &&
     devOnboard.json.domain_control.method === "dev_mode");
-  const devDisc = await call("GET", "/brands/legacy-brand.example.com/.well-known/business-agent.json");
+  const devDisc = await call("GET", "/brands/legacy-brand.example.com/.well-known/merchant-agent-protocol.json");
   check("dev tenant carries no verification claim", devDisc.json.verification_claims.length === 0);
   await stopGateway(gw);
 
@@ -310,12 +310,12 @@ try {
     GATEWAY_ADMIN_TOKEN: ADMIN,
     GATEWAY_DOMAIN_VERIFICATION_MOCK: "1",
     GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE: mockFile,
-    BAP_STATE_FILE: legacyState,
+    MERCHANT_AGENT_PROTOCOL_STATE_FILE: legacyState,
   });
   call = client(gw.base);
-  const legacyDisc = await call("GET", "/brands/legacy-brand.example.com/.well-known/business-agent.json");
+  const legacyDisc = await call("GET", "/brands/legacy-brand.example.com/.well-known/merchant-agent-protocol.json");
   check("production refuses to serve unverified legacy tenant",
-    legacyDisc.status === 403 && legacyDisc.json.code === "bap.consent.domain_control_unverified");
+    legacyDisc.status === 403 && legacyDisc.json.code === "merchant-agent-protocol.consent.domain_control_unverified");
   const legacyDiscover = await call("GET", "/discover?capability=product.order");
   check("production discovery hides unverified legacy tenant", legacyDiscover.json.count === 0);
   const legacyChallenge = await call("POST", "/admin/domain-challenges",
@@ -326,7 +326,7 @@ try {
     `/admin/domain-challenges/${legacyChallenge.json.challenge_id}/verify`, {}, admin);
   check("verification attaches proof to existing tenant and consumes challenge",
     legacyVerify.ok && legacyVerify.json.tenant_attached === true && legacyVerify.json.status === "consumed");
-  const legacyDiscAfter = await call("GET", "/brands/legacy-brand.example.com/.well-known/business-agent.json");
+  const legacyDiscAfter = await call("GET", "/brands/legacy-brand.example.com/.well-known/merchant-agent-protocol.json");
   check("migrated tenant served with claim in production",
     legacyDiscAfter.ok && legacyDiscAfter.json.verification_claims.length === 1);
   await stopGateway(gw);

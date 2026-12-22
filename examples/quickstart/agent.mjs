@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// BAP 5-minute quickstart: a personal agent transacts with a business.
-// In a published world the import is "@business-agent-protocol/sdk";
+// Merchant Agent Protocol 5-minute quickstart: a personal agent transacts with a business.
+// In a published world the import is "@merchant-agent-protocol/sdk";
 // in this repo it is the relative path (SDKs are not on npm/PyPI yet).
-import { BapClient, approvalPreview, simulatedPaymentAuthorization }
+import { MerchantAgentProtocolClient, approvalPreview, simulatedPaymentAuthorization }
   from "../../sdk/typescript/src/index.ts";
 
 const baseUrl = process.argv[2] ?? "http://127.0.0.1:8787";
-const client = new BapClient({ baseUrl });
+const client = new MerchantAgentProtocolClient({ baseUrl });
 
 // 1. Discover + capabilities (signatures verified locally).
 const discovery = await client.discover();

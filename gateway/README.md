@@ -3,11 +3,11 @@
 A multi-tenant prototype of the business you build *on top of* the Business
 Agent Protocol: independent brands onboard once with the gateway and become
 discoverable and transactable by personal agents (Muse, and any agent that
-speaks BAP) — without implementing the protocol themselves, and without
+speaks Merchant Agent Protocol) — without implementing the protocol themselves, and without
 selling through Amazon or any marketplace.
 
 > **Status: prototype.** Tenant state is in-memory by default; set
-> `BAP_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
+> `MERCHANT_AGENT_PROTOCOL_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
 > (fsynced transaction per mutation, replayed on startup — tenants,
 > delegated keys, quotes, approvals/consumed, receipts, orders,
 > idempotency, inventory, events, webhook log, PA event subscriptions
@@ -15,8 +15,8 @@ selling through Amazon or any marketplace.
 > approvals and voided payment authorizations survive SIGKILL; torn
 > final line truncated; file is `0600` and holds delegated private keys,
 > protect like a secret; single-process only). Compaction: at
-> `BAP_STATE_COMPACT_BYTES` (default 16 MiB) or
-> `BAP_STATE_COMPACT_RECORDS` tail records (default 10000; `0` disables
+> `MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES` (default 16 MiB) or
+> `MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_RECORDS` tail records (default 10000; `0` disables
 > a trigger), checked before an append and on startup, the log is
 > atomically rewritten (0600 tmp + fsync + rename + directory fsync) as
 > one checksummed snapshot of the full durable state (every tenant silo
@@ -48,7 +48,7 @@ The gateway is the Shopify-pattern play instead: brands don't implement
 protocols, platforms do. The brand keeps its domain, brand, customer, and
 margin. The gateway provides:
 
-- a hosted business agent (discovery, capabilities, search, binding quote,
+- a hosted Merchant Agent Protocol (discovery, capabilities, search, binding quote,
   hash-bound approval, idempotent execute, signed receipt, status, cancel,
   dispute, support) under the brand's delegation;
 - a delegated signing key per brand, so every quote/receipt is signed as
@@ -72,7 +72,7 @@ margin. The gateway provides:
 Pitch to a brand: *"Skip the marketplace cut and rules. Your own site,
 discovered by Muse and other personal agents, you set the exact deal
 terms, signed receipts protect both sides. We handle the protocol."*
-Honest caveat until Muse speaks BAP natively: this is design partnership —
+Honest caveat until Muse speaks Merchant Agent Protocol natively: this is design partnership —
 be first discoverable and help set the standard — not live Muse traffic.
 
 ## Architecture
@@ -92,8 +92,8 @@ be first discoverable and help set the standard — not live Muse traffic.
    (agent endpoint)     │                                            │
                         │   GET /discover?capability=&q=             │
    Personal agent ──────┼─► GET /brands/:domain/.well-known/         │
-   (Muse)               │        business-agent.json   (signed)      │
-                        │   POST /brands/:domain/bap/actions/        │
+   (Muse)               │        merchant-agent-protocol.json   (signed)      │
+                        │   POST /brands/:domain/merchant-agent-protocol/actions/        │
                         │        search · quote · approve · execute  │
                         │        cancel · dispute · support          │
                         │   GET  .../receipts/:id · .../status/:id   │
@@ -106,8 +106,8 @@ per-brand delegated signing key held by the gateway. The brand's signed
 discovery document names the **brand's domain** as the business identity,
 publishes the delegated key, and records the delegation (delegate domain,
 scope, validity window) in the gateway extension. Canonical endpoint URLs
-live on the brand domain (`https://<brand>/bap/...`); in production the
-brand points `/.well-known/business-agent.json` and `/bap/*` at the gateway
+live on the brand domain (`https://<brand>/merchant-agent-protocol/...`); in production the
+brand points `/.well-known/merchant-agent-protocol.json` and `/merchant-agent-protocol/*` at the gateway
 (CNAME / reverse proxy), so agents discover the brand on its own domain.
 The `/brands/:domain/` prefix is how this prototype routes tenants on one
 host. **Delegation does not transfer liability** — the brand remains bound
@@ -154,10 +154,10 @@ then onboard with the challenge id:
 curl -X POST localhost:8792/admin/domain-challenges \
   -H 'x-admin-token: <admin-token>' -H 'content-type: application/json' \
   -d '{"domain":"brand.example","method":"dns_txt"}'
-#    -> publish TXT _business-agent-challenge.brand.example =
-#       business-agent-domain-verification=<token>
+#    -> publish TXT _merchant-agent-protocol-challenge.brand.example =
+#       merchant-agent-protocol-domain-verification=<token>
 #       (or method well_known: serve that value at
-#        https://brand.example/.well-known/business-agent-challenge.txt)
+#        https://brand.example/.well-known/merchant-agent-protocol-challenge.txt)
 # 2. Verify
 curl -X POST localhost:8792/admin/domain-challenges/<challenge_id>/verify \
   -H 'x-admin-token: <admin-token>' -H 'content-type: application/json' -d '{}'
@@ -187,7 +187,7 @@ curl -X POST localhost:8792/admin/brands \
   ]}'
 ```
 
-Then verify the hosted brand like any BAP business:
+Then verify the hosted brand like any Merchant Agent Protocol business:
 
 ```bash
 node ../conformance/validate.mjs \
@@ -208,20 +208,20 @@ node ../conformance/validate.mjs \
 | `POST /admin/brands/:domain/webhooks/:event_id/redrive` | operator | Redrive a dead-lettered webhook (fresh attempt budget) |
 | `POST /admin/brands/:domain/suspend` · `/activate` | operator | Remove / restore a brand from discovery + actions |
 | `GET /discover?capability=&action_type=&profile=&q=` | agents | Registry-style directory of hosted brands |
-| `GET /brands/:domain/.well-known/business-agent.json` | agents | Signed discovery (brand identity, delegated key) |
-| `GET /brands/:domain/bap/capabilities` | agents | Typed capabilities (`product.order` first) |
-| `POST /brands/:domain/bap/actions/search` | agents | Catalog search, no identity required |
+| `GET /brands/:domain/.well-known/merchant-agent-protocol.json` | agents | Signed discovery (brand identity, delegated key) |
+| `GET /brands/:domain/merchant-agent-protocol/capabilities` | agents | Typed capabilities (`product.order` first) |
+| `POST /brands/:domain/merchant-agent-protocol/actions/search` | agents | Catalog search, no identity required |
 | `POST …/quote` → `…/approve` → `…/execute` | agents | Binding signed quote → hash-bound approval → idempotent order |
 | `GET …/receipts/:id` · `GET …/status/:id` | agents | Signed receipt; status + signed lifecycle events + `last_sequence` |
-| `GET /brands/:domain/bap/events?subject=receipt:<id>` | agents | Event replay (§8), tenant-isolated. Event replay (EVENTS §8): `GET /bap/events?subject=receipt:<id>&after_sequence=N` or `?since=<RFC3339>`, cursor pagination, 30-day retention (`policies.event_retention_days`) with explicit gap reporting and dedup guidance. Set `BAP_EVENTS_TOKEN` to require bearer + `events.read` scope; without it, subject replay uses the receipt-ID capability and cross-subject `since` fails closed. |
+| `GET /brands/:domain/merchant-agent-protocol/events?subject=receipt:<id>` | agents | Event replay (§8), tenant-isolated. Event replay (EVENTS §8): `GET /merchant-agent-protocol/events?subject=receipt:<id>&after_sequence=N` or `?since=<RFC3339>`, cursor pagination, 30-day retention (`policies.event_retention_days`) with explicit gap reporting and dedup guidance. Set `MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN` to require bearer + `events.read` scope; without it, subject replay uses the receipt-ID capability and cross-subject `since` fails closed. |
 | `POST …/cancel` · `…/dispute` · `…/support` | agents | Refund+restock; evidence bundle; support ticket |
-| `POST /brands/:domain/bap/events/subscriptions` | agents | Register a PA event subscription (EVENTS §4): signed registration, synchronous ownership challenge, `201` + one-time `management_token` |
-| `GET /brands/:domain/bap/events/subscriptions?subscriber_id=&platform=` | agents | List the subscriber's subscriptions (Bearer management token of any of them, this tenant) with delivery counts |
+| `POST /brands/:domain/merchant-agent-protocol/events/subscriptions` | agents | Register a PA event subscription (EVENTS §4): signed registration, synchronous ownership challenge, `201` + one-time `management_token` |
+| `GET /brands/:domain/merchant-agent-protocol/events/subscriptions?subscriber_id=&platform=` | agents | List the subscriber's subscriptions (Bearer management token of any of them, this tenant) with delivery counts |
 | `POST …/events/subscriptions/:id/renew` · `DELETE …/events/subscriptions/:id` | agents | Renew (re-challenge if expired) / delete a subscription (Bearer management token) |
-| `POST /brands/:domain/bap/grants` | agents | Issue a standing consent grant (signed like subscription registration) → `201 {grant, management_token}` |
-| `GET /brands/:domain/bap/grants?grantor_id=&platform=` | agents | List the grantor's grants in this tenant (Bearer management token of any of them) |
-| `POST …/bap/grants/:id/revoke` · `DELETE …/bap/grants/:id/revoke` | agents | Revoke a grant + cascade (Bearer management token, optional `{reason}`, idempotent) |
-| `GET …/bap/grants/:id/audit` | agents | Grant audit log (Bearer management token) |
+| `POST /brands/:domain/merchant-agent-protocol/grants` | agents | Issue a standing consent grant (signed like subscription registration) → `201 {grant, management_token}` |
+| `GET /brands/:domain/merchant-agent-protocol/grants?grantor_id=&platform=` | agents | List the grantor's grants in this tenant (Bearer management token of any of them) |
+| `POST …/merchant-agent-protocol/grants/:id/revoke` · `DELETE …/merchant-agent-protocol/grants/:id/revoke` | agents | Revoke a grant + cascade (Bearer management token, optional `{reason}`, idempotent) |
+| `GET …/merchant-agent-protocol/grants/:id/audit` | agents | Grant audit log (Bearer management token) |
 | `GET /brands/:domain/` | humans | Mini storefront from the same catalog |
 
 Admin routes require `x-admin-token`; `GATEWAY_ADMIN_TOKEN` is mandatory
@@ -240,12 +240,12 @@ Delivery follows `spec/EVENTS-AND-LIFECYCLE.md` §5: at-least-once, retry
 with backoff + jitter (default schedule 1m, 5m, 30m, 2h, 6h, 24h, then
 daily ×2 — >72h before giving up), `429` + `Retry-After` honoured as a
 floor, 10s attempt timeout, byte-identical signed payload on every retry
-(receivers dedup by `event_id`; `BAP-Event-Id`/`BAP-Event-Type`/
-`BAP-Signature` headers mirror the envelope). After max attempts the entry
+(receivers dedup by `event_id`; `Merchant-Agent-Protocol-Event-Id`/`Merchant-Agent-Protocol-Event-Type`/
+`Merchant-Agent-Protocol-Signature` headers mirror the envelope). After max attempts the entry
 is **dead-lettered** — parked in the log with full attempt history, listed
 at `GET …/webhooks/dead-letter`, and redrivable via
 `POST …/webhooks/:event_id/redrive` — never silently dropped. With
-`BAP_STATE_FILE`, attempt state persists per attempt and pending retries
+`MERCHANT_AGENT_PROTOCOL_STATE_FILE`, attempt state persists per attempt and pending retries
 are rescheduled on startup (overdue ones fire immediately); dead-lettered
 entries stay parked across restart. Tuning: `GATEWAY_WEBHOOK_RETRY_DELAYS_MS`
 (comma list), `GATEWAY_WEBHOOK_MAX_ATTEMPTS`, `GATEWAY_WEBHOOK_TIMEOUT_MS`,
@@ -256,7 +256,7 @@ engine below — the two share neither timers, retry state, nor rate
 limiter, and a failing PA endpoint never blocks or fails execute/cancel.
 
 **PA event subscriptions** (`spec/EVENTS-AND-LIFECYCLE.md` §4, per brand
-at `/brands/:domain/bap/events/subscriptions`, advertised as
+at `/brands/:domain/merchant-agent-protocol/events/subscriptions`, advertised as
 `endpoints.webhooks` in the brand's discovery document): registration is
 signed like an approval (agent key in the reference extension, canonical
 body, `signed_at` ±5 min, single-use nonce per tenant), scoped
@@ -271,18 +271,18 @@ pre-activation backfill. The pending subscription is persisted first,
 then ownership is proven synchronously: a signed
 `business.subscription_challenge` event whose nonce the endpoint must
 echo exactly in a 2xx JSON body (`{challenge_nonce}` or `{nonce}`,
-16 KiB cap, no redirects, `BAP_EVENT_CHALLENGE_TIMEOUT_MS`, default 5s);
+16 KiB cap, no redirects, `MERCHANT_AGENT_PROTOCOL_EVENT_CHALLENGE_TIMEOUT_MS`, default 5s);
 failure persists `challenge_failed`, returns `422
-bap.policy.subscription_challenge_failed`, and never delivers. Success
+merchant-agent-protocol.policy.subscription_challenge_failed`, and never delivers. Success
 returns `201` with a `management_token` shown once (only its SHA-256
 hash is stored) for list/renew/delete; subscriptions expire (default
 30 days, max 90), renewal of an expired subscription re-challenges
 before delivery resumes, and deletion tombstones + cancels timers.
 Delivery POSTs the signed lifecycle envelope as-is with
-`BAP-Event-Id`/`BAP-Event-Type`/`BAP-Signature`/`BAP-Subscription-Id`
-(plus `BAP-Subscription-Secret` when registered), retries on the §5
-schedule (`BAP_EVENT_DELIVERY_RETRY_DELAYS_MS` comma list,
-`BAP_EVENT_DELIVERY_TIMEOUT_MS` default 10s, `429` + `Retry-After` as a
+`Merchant-Agent-Protocol-Event-Id`/`Merchant-Agent-Protocol-Event-Type`/`Merchant-Agent-Protocol-Signature`/`Merchant-Agent-Protocol-Subscription-Id`
+(plus `Merchant-Agent-Protocol-Subscription-Secret` when registered), retries on the §5
+schedule (`MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_RETRY_DELAYS_MS` comma list,
+`MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_TIMEOUT_MS` default 10s, `429` + `Retry-After` as a
 floor), then dead-letters; entries and outcomes persist in the state
 log, pending deliveries resume on startup, and a startup scan recreates
 deliveries for post-activation events that lack a record (crash between
@@ -290,7 +290,7 @@ commit and delivery record) without backfilling earlier or
 expired-gap events. Suspended/unverified tenants gate these routes
 exactly like the action routes.
 
-**Grants + revocation cascade** (per brand at `/brands/:domain/bap/grants`,
+**Grants + revocation cascade** (per brand at `/brands/:domain/merchant-agent-protocol/grants`,
 advertised as `endpoints.grants` in the brand's discovery document, with
 `orders.read` and `payments.authorize` in `scopes_supported`): issuance is
 signed like event-subscription registration (agent key in the reference
@@ -329,7 +329,7 @@ uncaptured payment authorizations voided (reuse fails
 `402 payment_authorization_voided`). Signed `business.grant_issued` /
 `business.grant_revoked` / `business.grant_cascade_completed` events
 (subject `{business, grant_id}`, global tenant sequence, hash-chained
-per grant) replay via `GET …/bap/events?subject=grant:<id>` with the
+per grant) replay via `GET …/merchant-agent-protocol/events?subject=grant:<id>` with the
 grant's Bearer token or the events auth, and are included in cross-subject
 `since` replay; the persisted audit log is at `GET …/grants/:id/audit`.
 **Brand order webhooks are not grant-bound:** the tenant `webhook_url`
@@ -346,7 +346,7 @@ or public IP literal (obfuscated IPv4 and v4-mapped IPv6 forms are
 normalized before classification), and DNS answers that are *all*
 public — private/loopback/link-local (incl. `169.254.169.254`
 metadata)/CGNAT/multicast/reserved answers reject the URL with
-`400 bap.validation.invalid_webhook_url` (stable `code` in
+`400 merchant-agent-protocol.validation.invalid_webhook_url` (stable `code` in
 `field_errors`), before the domain-control challenge is consumed.
 Every delivery attempt re-resolves and re-checks, pins the socket to
 the validated addresses (TLS SNI/certificate still verified against
@@ -373,16 +373,16 @@ delivery, redirect refusal, and per-endpoint rate limiting, with their
 contract shape instead of the brand-webhook one: https on port 443 with
 a public hostname, no credentials/fragment, private/reserved/loopback
 literals and DNS answers rejected as `400
-bap.validation.invalid_endpoint`, re-resolved, re-checked, and
+merchant-agent-protocol.validation.invalid_endpoint`, re-resolved, re-checked, and
 socket-pinned before the challenge and every delivery attempt. Loopback
 http endpoints require explicit dev mode (`GATEWAY_DEV_MODE=1` or
-`BAP_ALLOW_LOOPBACK_CALLBACKS=1`, refused under `NODE_ENV=production`),
+`MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS=1`, refused under `NODE_ENV=production`),
 and challenges are rate-limited per endpoint and per agent. Inbound
 requests are token-bucket rate-limited per IP by route class
 (read/quote/write/admin-writes) and per agent for signed writes, with
 per-tenant live-quote/retained-state caps and TTL eviction, all
-env-tunable (`BAP_RATE_LIMIT_*`, `BAP_MAX_LIVE_QUOTES*`,
-`BAP_STATE_MAX_*`, `BAP_*_RETENTION_MS`; see
+env-tunable (`MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_*`, `MERCHANT_AGENT_PROTOCOL_MAX_LIVE_QUOTES*`,
+`MERCHANT_AGENT_PROTOCOL_STATE_MAX_*`, `MERCHANT_AGENT_PROTOCOL_*_RETENTION_MS`; see
 `docs/reviews/cycle-4-track-a.md`).
 
 ## Production gaps
@@ -401,7 +401,7 @@ What stands between this prototype and a real gateway business:
    retention for the dispute window, break-glass and offboarding (brand
    leaves with its identity intact — the anti-lock-in promise).
 3. **Persistence & scale.** Optional single-process JSONL store
-   (`BAP_STATE_FILE`, with snapshot compaction) → durable per-tenant
+   (`MERCHANT_AGENT_PROTOCOL_STATE_FILE`, with snapshot compaction) → durable per-tenant
    database storage with locking/multi-writer safety, backups and
    encryption at rest;
    quote-hold expiry jobs, idempotency retention, multi-region serving,
@@ -435,7 +435,7 @@ What stands between this prototype and a real gateway business:
     only after approval), accessibility of approval rendering, legal review
     of liability defaults before 1.0.
 11. **Agent-side adoption.** The gateway is only as valuable as the agents
-    that query it: Muse native BAP support is the prize; until then, PAP
+    that query it: Muse native Merchant Agent Protocol support is the prize; until then, PAP
     and MCP adapters (`../adapters/`) are the bridge, and design-partner
     brands are the proof.
 
@@ -448,3 +448,26 @@ What stands between this prototype and a real gateway business:
 - `test.mjs` — end-to-end test (43 checks, explicit dev mode fixtures)
 - `domain-control.test.mjs` — domain-control proof test (44 checks, production mode + mock resolver)
 - `package.json` — `npm start` / `npm demo` / `npm test`
+
+## Secure defaults (cycle-17)
+
+Environment is posture, not just a discovery declaration
+(`MERCHANT_AGENT_PROTOCOL_ENVIRONMENT=test|production`, gateway-wide;
+`NODE_ENV=production` defaults to production). Test accepts only sandbox
+payment tokens (`tok_test_*`/`tok_sandbox_*`); production refuses them.
+Production implies authenticated receipt/status reads and platform-bound
+signer authority (setting either `MERCHANT_AGENT_PROTOCOL_REQUIRE_*` flag
+to `0` refuses startup), refuses `GATEWAY_DEV_MODE` and the mock domain
+resolver, and requires `MERCHANT_AGENT_PROTOCOL_STATE_FILE`,
+`GATEWAY_KEY_FILE` (persistent tenant keys), `GATEWAY_ADMIN_TOKEN`,
+`MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE`, and
+`MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN` — startup fails naming whatever is
+missing. The server binds `127.0.0.1` unless `HOST` is explicitly set
+(`HOST=0.0.0.0` opts into network exposure; production still belongs
+behind a TLS reverse proxy). Signed writes must pass per-(IP+agent-key),
+per-agent, and per-IP-across-all-keys token buckets, so rotating free
+keypairs from one address cannot multiply the allowance
+(`MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_AGENT_IP_*` / `_SIGNED_IP_*`).
+Proven by `conformance/cycle17-secure-defaults.mjs`. Per-tenant
+environment (review R9) remains a residual: one declaration covers every
+brand on this gateway.

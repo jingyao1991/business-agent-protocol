@@ -176,14 +176,14 @@ console.log("Per-endpoint rate limiter (fake clock)");
 }
 
 // ------------------------------------------------------------ integration
-const tmp = mkdtempSync(join(tmpdir(), "bap-outbound-"));
+const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-outbound-"));
 const children = [];
 const servers = [];
 function gatewayEnv(env = {}) {
   const merged = { ...process.env, PORT: "0", ...env };
   for (const name of ["NODE_ENV", "GATEWAY_DEV_MODE", "GATEWAY_DOMAIN_VERIFICATION_MOCK",
     "GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE", "GATEWAY_OUTBOUND_DNS_MOCK",
-    "GATEWAY_OUTBOUND_DNS_MOCK_FILE", "BAP_STATE_FILE", "GATEWAY_KEY_FILE",
+    "GATEWAY_OUTBOUND_DNS_MOCK_FILE", "MERCHANT_AGENT_PROTOCOL_STATE_FILE", "GATEWAY_KEY_FILE",
     "GATEWAY_WEBHOOK_RATE_LIMIT", "GATEWAY_WEBHOOK_RATE_WINDOW_MS",
     "GATEWAY_WEBHOOK_RATE_BURST", "GATEWAY_WEBHOOK_MAX_CONCURRENT_PER_ENDPOINT"]) {
     if (!(name in env)) delete merged[name];
@@ -258,7 +258,7 @@ function makeApproval(quote) {
       token_reference: "tok_test_only", amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   return {
     ...unsigned,
@@ -270,11 +270,11 @@ function makeApproval(quote) {
   };
 }
 async function buy(call, domain) {
-  const quote = (await call("POST", `/brands/${domain}/bap/actions/quote`,
+  const quote = (await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/quote`,
     { capability_id: "product.order", parameters: { items: [{ sku: "serum", quantity: 1 }] } })).json;
   const approval = makeApproval(quote);
-  await call("POST", `/brands/${domain}/bap/actions/approve`, approval);
-  const exec = await call("POST", `/brands/${domain}/bap/actions/execute`,
+  await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/approve`, approval);
+  const exec = await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/execute`,
     { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `exec_${randomUUID()}` });
   if (!exec.ok) throw new Error(`execute ${domain} failed: ${exec.status} ${JSON.stringify(exec.json)}`);
   return exec.json;
@@ -316,8 +316,8 @@ try {
   const challenge = await pcall("POST", "/admin/domain-challenges", { domain, method: "dns_txt" }, prodAdmin);
   writeFileSync(domainMockFile, JSON.stringify({
     dns_txt: {
-      [`_business-agent-challenge.${domain}`]:
-        [[`business-agent-domain-verification=${challenge.json.token}`]],
+      [`_merchant-agent-protocol-challenge.${domain}`]:
+        [[`merchant-agent-protocol-domain-verification=${challenge.json.token}`]],
     },
     well_known: {},
   }));
@@ -338,7 +338,7 @@ try {
   ];
   for (const [name, url, code] of badUrls) {
     const r = await pcall("POST", "/admin/brands", onboardBody(url), prodAdmin);
-    check(name, r.status === 400 && r.json.code === "bap.validation.invalid_webhook_url" &&
+    check(name, r.status === 400 && r.json.code === "merchant-agent-protocol.validation.invalid_webhook_url" &&
       r.json.field_errors?.[0]?.code === code, `${r.status} ${JSON.stringify(r.json.field_errors ?? r.json)}`);
   }
   writeOutboundMock({ "hooks.example.com": ["93.184.216.34", "10.0.0.5"] });

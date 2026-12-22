@@ -13,7 +13,7 @@
     {
       "key_id": "northwind-2026-01",
       "algorithm": "Ed25519",
-      "public_key": "dGVzdHB1YmxpY2tleWZvcmV4YW1wbGVvbmx5",
+      "public_key": "dGVzdHB1YmxpY2tleWZvcmV4YW1wbGVvbmx5AAAAAAA",
       "use": "discovery",
       "status": "active",
       "valid_from": "2026-12-01T00:00:00Z",
@@ -181,9 +181,9 @@
         "availability_percent": 99
       },
       "error_codes": [
-        "bap.validation.unknown_service",
-        "bap.validation.invalid_window",
-        "bap.capacity.no_availability"
+        "merchant-agent-protocol.validation.unknown_service",
+        "merchant-agent-protocol.validation.invalid_window",
+        "merchant-agent-protocol.capacity.no_availability"
       ],
       "vertical_profiles": [
         "appointments"
@@ -299,13 +299,13 @@
         "availability_percent": 99
       },
       "error_codes": [
-        "bap.validation.unknown_capability",
-        "bap.validation.unknown_service",
-        "bap.validation.invalid_starts_at",
-        "bap.validation.invalid_party_size",
-        "bap.capacity.slot_unavailable",
-        "bap.consent.commitment_hash_mismatch",
-        "bap.payment.payment_authorization_invalid"
+        "merchant-agent-protocol.validation.unknown_capability",
+        "merchant-agent-protocol.validation.unknown_service",
+        "merchant-agent-protocol.validation.invalid_starts_at",
+        "merchant-agent-protocol.validation.invalid_party_size",
+        "merchant-agent-protocol.capacity.slot_unavailable",
+        "merchant-agent-protocol.consent.commitment_hash_mismatch",
+        "merchant-agent-protocol.payment.payment_authorization_invalid"
       ],
       "vertical_profiles": [
         "appointments"
@@ -426,12 +426,12 @@
         "availability_percent": 99
       },
       "error_codes": [
-        "bap.validation.unknown_receipt",
-        "bap.validation.invalid_starts_at",
-        "bap.capacity.slot_unavailable",
-        "bap.policy.reschedule_not_allowed",
-        "bap.consent.commitment_hash_mismatch",
-        "bap.payment.payment_authorization_invalid"
+        "merchant-agent-protocol.validation.unknown_receipt",
+        "merchant-agent-protocol.validation.invalid_starts_at",
+        "merchant-agent-protocol.capacity.slot_unavailable",
+        "merchant-agent-protocol.policy.reschedule_not_allowed",
+        "merchant-agent-protocol.consent.commitment_hash_mismatch",
+        "merchant-agent-protocol.payment.payment_authorization_invalid"
       ],
       "vertical_profiles": [
         "appointments"
@@ -558,10 +558,10 @@
         "availability_percent": 99
       },
       "error_codes": [
-        "bap.validation.unknown_receipt",
-        "bap.policy.already_cancelled",
-        "bap.policy.cancellation_not_allowed",
-        "bap.consent.commitment_hash_mismatch"
+        "merchant-agent-protocol.validation.unknown_receipt",
+        "merchant-agent-protocol.policy.already_cancelled",
+        "merchant-agent-protocol.policy.cancellation_not_allowed",
+        "merchant-agent-protocol.consent.commitment_hash_mismatch"
       ],
       "vertical_profiles": [
         "appointments"
@@ -661,8 +661,8 @@
         "availability_percent": 99
       },
       "error_codes": [
-        "bap.validation.unknown_receipt",
-        "bap.policy.receipt_not_owned"
+        "merchant-agent-protocol.validation.unknown_receipt",
+        "merchant-agent-protocol.policy.receipt_not_owned"
       ],
       "vertical_profiles": [
         "appointments"
