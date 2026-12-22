@@ -155,6 +155,9 @@ jobs:
       - name: Cycle-5 JSONL compaction (snapshot+tail replay, crash safety, corrupt/torn snapshot, old logs, byte cap)
         run: node conformance/cycle5-compaction.mjs
 
+    - name: Cycle-17 secure defaults (sandbox-token by environment, production auth/persistence refusal, Sybil buckets, loopback bind)
+        run: node conformance/cycle17-secure-defaults.mjs
+
       - name: Inspector CLI (discover/capabilities/quote/dry-run, never approves)
         run: node tools/bap.test.mjs
 
@@ -191,6 +194,7 @@ jobs:
       - name: Cycle-16 hardening (duplicate-key rejection, agent-key parity, validator test-mode)
         run: |
           node identity/strict-json.test.mjs
+          node identity/guarded-fetch.test.mjs
           node conformance/agent-key-parity.mjs
           node conformance/validate.test.mjs
 
