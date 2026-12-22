@@ -2,7 +2,7 @@
 // Cycle-4 track A (docs/reviews/cycle-4-track-a.md): inbound rate
 // limiting, bounded state / TTL eviction, subscription-challenge SSRF.
 // Per server (reference, seller, gateway) with tight env-tuned limits:
-//   * quote farming capped per IP (429 bap.policy.rate_limited +
+//   * quote farming capped per IP (429 merchant-agent-protocol.policy.rate_limited +
 //     Retry-After + retry_after_seconds; discovery declares the limit)
 //   * signed-write agent bucket (unsigned spam cannot burn it)
 //   * live-quote hold cap per IP; executing frees a hold slot
@@ -47,7 +47,7 @@ function makeAgent(id) {
   };
   return { key, privateKey, signDoc };
 }
-const ext = (agent) => ({ "org.businessagentprotocol.reference": { agent_signing_key: agent.key } });
+const ext = (agent) => ({ "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agent.key } });
 function buildApproval(agent, approver, quote, capabilityId) {
   const cap = quote.payment.amount_cap;
   return agent.signDoc({
@@ -65,7 +65,7 @@ function buildApproval(agent, approver, quote, capabilityId) {
       payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
       purpose: quote.parameters?.payment_plan === "deposit" ? "deposit" : "full_payment",
       valid_until: quote.expires_at, method: "card_wallet", provider: "cycle4-wallet",
-      token_reference: "tok_cycle4_only", amount_cap: cap,
+      token_reference: "tok_test_cycle4_only", amount_cap: cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
     extensions: ext(agent),
@@ -95,7 +95,7 @@ const victimBase = `http://127.0.0.1:${victim.address().port}`;
 const challengeHits = () =>
   victimHits.filter((h) => h.body?.event_type === "business.subscription_challenge").length;
 
-const tmp = mkdtempSync(join(tmpdir(), "bap-cycle4-"));
+const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-cycle4-"));
 const dnsMockFile = join(tmp, "dns-mock.json");
 const domainMockFile = join(tmp, "domain-mock.json");
 writeFileSync(domainMockFile, JSON.stringify({ dns_txt: {}, well_known: {} }));
@@ -148,7 +148,7 @@ let instanceSeq = 0;
 async function startInstance(cfg, env, { gatewayDev = true, stateFile = null } = {}) {
   const domain = `cycle4-${cfg.label}-${instanceSeq++}.example.com`;
   const fullEnv = { ...env };
-  if (stateFile) fullEnv.BAP_STATE_FILE = stateFile;
+  if (stateFile) fullEnv.MERCHANT_AGENT_PROTOCOL_STATE_FILE = stateFile;
   if (cfg.label === "gateway") {
     fullEnv.GATEWAY_ADMIN_TOKEN = "cycle4-admin";
     if (gatewayDev) fullEnv.GATEWAY_DEV_MODE = "1";
@@ -192,20 +192,20 @@ async function startInstance(cfg, env, { gatewayDev = true, stateFile = null } =
   const api = {
     proc, base, prefix, domain,
     call: (method, path, body, headers) => call(base, method, `${prefix}${path}`, body, headers),
-    quote: () => api.call("POST", "/bap/actions/quote",
+    quote: () => api.call("POST", "/merchant-agent-protocol/actions/quote",
       { capability_id: cfg.capabilityId, parameters: cfg.quoteParams(seq++) }),
     async buy(agent, approver) {
       const quote = (await api.quote()).json;
       const approval = buildApproval(agent, approver, quote, cfg.capabilityId);
-      const approved = await api.call("POST", "/bap/actions/approve", approval);
+      const approved = await api.call("POST", "/merchant-agent-protocol/actions/approve", approval);
       const idempotencyKey = `cycle4_${randomUUID()}`;
-      const exec = await api.call("POST", "/bap/actions/execute",
+      const exec = await api.call("POST", "/merchant-agent-protocol/actions/execute",
         { quote_id: quote.quote_id, approval_id: approval.approval_id,
           idempotency_key: idempotencyKey });
       return { quote, approval, approved, exec, idempotencyKey };
     },
     subscribe: (agent, subscriber, endpoint) =>
-      api.call("POST", "/bap/events/subscriptions",
+      api.call("POST", "/merchant-agent-protocol/events/subscriptions",
         buildSubscription(agent, subscriber, endpoint)),
   };
   return api;
@@ -219,9 +219,9 @@ async function exerciseRateLimits(cfg) {
   const { label } = cfg;
   // Quote farming per IP.
   let api = await startInstance(cfg, {
-    BAP_RATE_LIMIT_QUOTE_PER_MINUTE: "3", BAP_RATE_LIMIT_QUOTE_BURST: "3",
+    MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_QUOTE_PER_MINUTE: "3", MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_QUOTE_BURST: "3",
   });
-  const discovery = (await api.call("GET", "/.well-known/business-agent.json")).json;
+  const discovery = (await api.call("GET", "/.well-known/merchant-agent-protocol.json")).json;
   check(`${label}: discovery declares enforced quote rate limit`,
     discovery.policies?.rate_limits?.requests_per_minute === 3 &&
     discovery.policies?.rate_limits?.burst === 3,
@@ -233,18 +233,18 @@ async function exerciseRateLimits(cfg) {
     quotes.map((q) => q.status).join(","));
   const denied = quotes[3];
   check(`${label}: 429 is taxonomy rate_limited with retry hints`,
-    denied.json?.code === "bap.policy.rate_limited" &&
+    denied.json?.code === "merchant-agent-protocol.policy.rate_limited" &&
     denied.json?.retryable === true &&
     Number.isInteger(denied.json?.retry_after_seconds) &&
     denied.headers.get("retry-after") === String(denied.json.retry_after_seconds) &&
     denied.json?.details?.limit_scope === "quote_per_ip",
     denied.json?.code ?? "");
-  const read = await api.call("GET", "/.well-known/business-agent.json");
+  const read = await api.call("GET", "/.well-known/merchant-agent-protocol.json");
   check(`${label}: read bucket unaffected by exhausted quote bucket`, read.ok);
 
   // Agent bucket: unsigned spam must not burn it; valid signed writes cap.
   api = await startInstance(cfg, {
-    BAP_RATE_LIMIT_AGENT_PER_MINUTE: "2", BAP_RATE_LIMIT_AGENT_BURST: "2",
+    MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_AGENT_PER_MINUTE: "2", MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_AGENT_BURST: "2",
   });
   const agent = makeAgent(`cycle4-${label}`);
   const approver = approverFor(label);
@@ -253,12 +253,12 @@ async function exerciseRateLimits(cfg) {
     const q = (await api.quote()).json;
     const forged = buildApproval(attacker, approver, q, cfg.capabilityId);
     forged.extensions = ext(agent); // claim victim key, signed by attacker
-    await api.call("POST", "/bap/actions/approve", forged);
+    await api.call("POST", "/merchant-agent-protocol/actions/approve", forged);
   }
   const approvals = [];
   for (let i = 0; i < 3; i++) {
     const q = (await api.quote()).json;
-    approvals.push(await api.call("POST", "/bap/actions/approve",
+    approvals.push(await api.call("POST", "/merchant-agent-protocol/actions/approve",
       buildApproval(agent, approver, q, cfg.capabilityId)));
   }
   check(`${label}: agent bucket caps signed writes, unsigned spam did not burn it`,
@@ -267,18 +267,18 @@ async function exerciseRateLimits(cfg) {
     approvals.map((a) => a.status).join(","));
 
   // Live-quote hold cap per IP; executing frees a slot.
-  api = await startInstance(cfg, { BAP_MAX_LIVE_QUOTES_PER_IP: "2" });
+  api = await startInstance(cfg, { MERCHANT_AGENT_PROTOCOL_MAX_LIVE_QUOTES_PER_IP: "2" });
   const q1 = await api.quote();
   const q2 = await api.quote();
   const q3 = await api.quote();
   check(`${label}: live-quote hold cap per IP refuses farming`,
     q1.ok && q2.ok && q3.status === 429 &&
-    q3.json?.code === "bap.capacity.state_capacity_exceeded" &&
+    q3.json?.code === "merchant-agent-protocol.capacity.state_capacity_exceeded" &&
     q3.json?.details?.resource === "live_quotes_per_ip",
     q3.json?.code ?? "");
   const approval = buildApproval(agent, approver, q1.json, cfg.capabilityId);
-  await api.call("POST", "/bap/actions/approve", approval);
-  const exec = await api.call("POST", "/bap/actions/execute",
+  await api.call("POST", "/merchant-agent-protocol/actions/approve", approval);
+  const exec = await api.call("POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: q1.json.quote_id, approval_id: approval.approval_id,
       idempotency_key: `cycle4_${randomUUID()}` });
   const q4 = await api.quote();
@@ -293,16 +293,16 @@ async function exerciseEviction(cfg) {
   // Expired quote evicted past retention; subscription tombstone evicted,
   // active subscription retained.
   let api = await startInstance(cfg, {
-    BAP_QUOTE_TTL_MS: "300", BAP_QUOTE_RETENTION_MS: "0",
-    BAP_APPROVAL_RETENTION_MS: "0", BAP_SUBSCRIPTION_RETENTION_MS: "0",
-    BAP_STATE_SWEEP_INTERVAL_MS: "50", BAP_ALLOW_LOOPBACK_CALLBACKS: "1",
+    MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS: "300", MERCHANT_AGENT_PROTOCOL_QUOTE_RETENTION_MS: "0",
+    MERCHANT_AGENT_PROTOCOL_APPROVAL_RETENTION_MS: "0", MERCHANT_AGENT_PROTOCOL_SUBSCRIPTION_RETENTION_MS: "0",
+    MERCHANT_AGENT_PROTOCOL_STATE_SWEEP_INTERVAL_MS: "50", MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS: "1",
   });
   const stale = (await api.quote()).json;
   await sleep(700);
-  const lateApprove = await api.call("POST", "/bap/actions/approve",
+  const lateApprove = await api.call("POST", "/merchant-agent-protocol/actions/approve",
     buildApproval(agent, approver, stale, cfg.capabilityId));
   check(`${label}: expired quote evicted past retention (unknown_quote)`,
-    lateApprove.status === 404 && lateApprove.json?.code === "bap.validation.unknown_quote",
+    lateApprove.status === 404 && lateApprove.json?.code === "merchant-agent-protocol.validation.unknown_quote",
     lateApprove.json?.code ?? String(lateApprove.status));
   const subscriber = subscriberFor(label, "evict");
   const activeSub = await api.subscribe(agent, subscriber, `${victimBase}/evict-active`);
@@ -311,11 +311,11 @@ async function exerciseEviction(cfg) {
     activeSub.status === 201 && doomedSub.status === 201,
     `${activeSub.status},${doomedSub.status} ${doomedSub.json?.code ?? ""}`);
   const deleted = await api.call("DELETE",
-    `/bap/events/subscriptions/${doomedSub.json.subscription_id}`, undefined,
+    `/merchant-agent-protocol/events/subscriptions/${doomedSub.json.subscription_id}`, undefined,
     { authorization: `Bearer ${doomedSub.json.management_token}` });
   await sleep(300);
   const list = await api.call("GET",
-    `/bap/events/subscriptions?subscriber_id=${subscriber.pseudonymous_id}&platform=${subscriber.platform}`,
+    `/merchant-agent-protocol/events/subscriptions?subscriber_id=${subscriber.pseudonymous_id}&platform=${subscriber.platform}`,
     undefined, { authorization: `Bearer ${activeSub.json.management_token}` });
   const listed = (list.json?.subscriptions ?? []).map((s) => s.subscription_id);
   check(`${label}: tombstone evicted past retention, active subscription retained`,
@@ -324,20 +324,20 @@ async function exerciseEviction(cfg) {
     listed.join(","));
 
   // Receipts cap: live commitment/receipt never evicted to make room.
-  api = await startInstance(cfg, { BAP_STATE_MAX_RECEIPTS: "1" });
+  api = await startInstance(cfg, { MERCHANT_AGENT_PROTOCOL_STATE_MAX_RECEIPTS: "1" });
   const first = await api.buy(agent, approver);
   const second = await api.buy(agent, approver);
   check(`${label}: receipts cap refuses second execution with 429 capacity`,
     first.exec.ok && second.exec.status === 429 &&
-    second.exec.json?.code === "bap.capacity.state_capacity_exceeded" &&
+    second.exec.json?.code === "merchant-agent-protocol.capacity.state_capacity_exceeded" &&
     second.exec.json?.details?.resource === "receipts",
     `first=${first.exec.status} second=${second.exec.status} ${second.exec.json?.code ?? ""}`);
   const receiptRead = await api.call("GET",
-    `/bap/actions/receipts/${first.exec.json.receipt_id}`);
-  const replay = await api.call("POST", "/bap/actions/execute",
+    `/merchant-agent-protocol/actions/receipts/${first.exec.json.receipt_id}`);
+  const replay = await api.call("POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: first.quote.quote_id, approval_id: first.approval.approval_id,
       idempotency_key: first.idempotencyKey });
-  const retrySecond = await api.call("POST", "/bap/actions/execute",
+  const retrySecond = await api.call("POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: second.quote.quote_id, approval_id: second.approval.approval_id,
       idempotency_key: second.idempotencyKey });
   check(`${label}: prior receipt + idempotent replay served at cap; refused approval unconsumed`,
@@ -352,7 +352,7 @@ async function exerciseSsrf(cfg) {
   const agent = makeAgent(`cycle4-ssrf-${label}`);
   const subscriber = subscriberFor(label, "ssrf");
   const env = {
-    BAP_OUTBOUND_DNS_MOCK: "1", BAP_OUTBOUND_DNS_MOCK_FILE: dnsMockFile,
+    MERCHANT_AGENT_PROTOCOL_OUTBOUND_DNS_MOCK: "1", MERCHANT_AGENT_PROTOCOL_OUTBOUND_DNS_MOCK_FILE: dnsMockFile,
     GATEWAY_OUTBOUND_DNS_MOCK: "1", GATEWAY_OUTBOUND_DNS_MOCK_FILE: dnsMockFile,
   };
   // Gateway runs in production mode here (verified tenant via mock DNS
@@ -383,15 +383,15 @@ async function exerciseSsrf(cfg) {
   }
   check(`${label}: SSRF endpoints all refused invalid_endpoint`,
     results.every((r) => r.status === 400 &&
-      r.json?.code === "bap.validation.invalid_endpoint"),
+      r.json?.code === "merchant-agent-protocol.validation.invalid_endpoint"),
     results.map((r) => `${r.status}:${r.json?.code}`).join(" "));
   check(`${label}: victim receiver never contacted by challenge`,
     victimHits.length === hitsBefore, `hits=${victimHits.length - hitsBefore}`);
 
   // Challenge rate limits per endpoint and per agent (dev loopback on).
   api = await startInstance(cfg, {
-    BAP_ALLOW_LOOPBACK_CALLBACKS: "1",
-    BAP_RATE_LIMIT_CHALLENGE_PER_MINUTE: "2", BAP_RATE_LIMIT_CHALLENGE_BURST: "2",
+    MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS: "1",
+    MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_CHALLENGE_PER_MINUTE: "2", MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_CHALLENGE_BURST: "2",
   });
   const hitsBeforeChallenge = challengeHits();
   const perEndpoint = [];
@@ -422,7 +422,7 @@ async function exerciseJsonlCap(cfg) {
   const { label } = cfg;
   const stateFile = join(tmp, `${label}-cap.jsonl`);
   const api = await startInstance(cfg,
-    { BAP_STATE_MAX_BYTES: "16384" }, { stateFile });
+    { MERCHANT_AGENT_PROTOCOL_STATE_MAX_BYTES: "16384" }, { stateFile });
   let capped = null;
   for (let i = 0; i < 40 && !capped; i++) {
     const q = await api.quote();
@@ -431,10 +431,10 @@ async function exerciseJsonlCap(cfg) {
   }
   const size = statSync(stateFile).size;
   check(`${label}: JSONL byte cap stops growth with 429 state_capacity_exceeded`,
-    capped?.json?.code === "bap.capacity.state_capacity_exceeded" &&
+    capped?.json?.code === "merchant-agent-protocol.capacity.state_capacity_exceeded" &&
     capped?.json?.details?.resource === "state_file_bytes" && size <= 16384,
     `code=${capped?.json?.code} size=${size}`);
-  const read = await api.call("GET", "/.well-known/business-agent.json");
+  const read = await api.call("GET", "/.well-known/merchant-agent-protocol.json");
   check(`${label}: reads still served when state log is at cap`, read.ok);
 }
 

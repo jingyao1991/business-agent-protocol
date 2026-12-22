@@ -27,7 +27,7 @@ const canonical = (v) => Array.isArray(v) ? `[${v.map(canonical).join(",")}]`
   : JSON.stringify(v);
 const sha256Hex = (v) => createHash("sha256").update(canonical(v), "utf8").digest("hex");
 
-// --- Minimal JSON-Schema subset validator (enough for BAP schemas) ---
+// --- Minimal JSON-Schema subset validator (enough for Merchant Agent Protocol schemas) ---
 const schemaStore = {};
 for (const name of ["common", "discovery", "manifest", "lifecycle-event"]) {
   const doc = readJson(`schemas/${name}.schema.json`);
@@ -188,8 +188,8 @@ check("spec: TRUST/EVENTS/PAYMENTS/APPROVAL point at §5.1, no 24h webhook grace
 check("sdk: TS LifecycleEvent signature required; both SDKs reject unsigned events",
   !read("sdk/typescript/src/types.ts").includes("signature?: Signature") &&
   read("sdk/typescript/src/client.ts").includes("event signature is required") &&
-  read("sdk/python/src/business_agent_protocol/client.py").includes("event signature is required") &&
-  !read("sdk/python/src/business_agent_protocol/client.py").includes("unsigned events pass"));
+  read("sdk/python/src/merchant_agent_protocol/client.py").includes("event signature is required") &&
+  !read("sdk/python/src/merchant_agent_protocol/client.py").includes("unsigned events pass"));
 
 // --- Live: discovery + emitted events on all three servers ---
 function makeAgent(id) {
@@ -263,7 +263,7 @@ function checkEvents(label, events, discovery, { chainStart = true } = {}) {
 async function exercise(label, base, prefix, capabilityId, parameters) {
   const agent = makeAgent(`cycle4-${label}`);
   const approver = { type: "user", pseudonymous_id: `user_cycle4_${label}`, platform: "cycle4-harness" };
-  const discovery = (await call(base, "GET", `${prefix}/.well-known/business-agent.json`)).json;
+  const discovery = (await call(base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`)).json;
   check(`${label}: discovery conformance_level is canonical L1-L4`,
     LEVELS.includes(discovery?.conformance_level), discovery?.conformance_level ?? "missing");
   check(`${label}: discovery self-declares no attestation tier`,
@@ -275,7 +275,7 @@ async function exercise(label, base, prefix, capabilityId, parameters) {
   check(`${label}: discovery validates discovery schema`, discErrors.length === 0,
     discErrors.slice(0, 3).join("; "));
 
-  const quote = (await call(base, "POST", `${prefix}/bap/actions/quote`,
+  const quote = (await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/quote`,
     { capability_id: capabilityId, parameters })).json;
   if (!quote?.quote_id) { check(`${label}: quote issued`, false, quote?.code ?? ""); return; }
   const cap = quote.payment.amount_cap;
@@ -291,19 +291,19 @@ async function exercise(label, base, prefix, capabilityId, parameters) {
       payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
       purpose: quote.parameters?.payment_plan === "deposit" ? "deposit" : "full_payment",
       valid_until: quote.expires_at, method: "card_wallet", provider: "cycle4-wallet",
-      token_reference: "tok_cycle4_only", amount_cap: cap,
+      token_reference: "tok_test_cycle4_only", amount_cap: cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agent.key } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agent.key } },
   });
-  const approved = await call(base, "POST", `${prefix}/bap/actions/approve`, approval);
-  const exec = await call(base, "POST", `${prefix}/bap/actions/execute`,
+  const approved = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`, approval);
+  const exec = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`,
     { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `cycle4_${randomUUID()}` });
   check(`${label}: approve+execute succeed`, approved.ok && exec.ok && !!exec.json?.receipt_id,
     exec.json?.code ?? approved.json?.code ?? "");
   if (!exec.json?.receipt_id) return;
   const receiptId = exec.json.receipt_id;
-  let status = (await call(base, "GET", `${prefix}/bap/actions/status/${receiptId}`)).json;
+  let status = (await call(base, "GET", `${prefix}/merchant-agent-protocol/actions/status/${receiptId}`)).json;
   let events = status?.lifecycle_events ?? [];
   checkEvents(`${label} execute`, events, discovery);
   check(`${label}: status last_sequence is the subject's latest global sequence`,
@@ -313,11 +313,11 @@ async function exercise(label, base, prefix, capabilityId, parameters) {
   const cancelBody = agent.signDoc({
     receipt_id: receiptId, idempotency_key: `cancel_${randomUUID()}`, action: "cancel",
     requester: approver, nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(),
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agent.key } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agent.key } },
   });
-  const cancel = await call(base, "POST", `${prefix}/bap/actions/cancel`, cancelBody);
+  const cancel = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/cancel`, cancelBody);
   check(`${label}: signed owner cancel succeeds`, cancel.ok, cancel.json?.code ?? "");
-  status = (await call(base, "GET", `${prefix}/bap/actions/status/${receiptId}`)).json;
+  status = (await call(base, "GET", `${prefix}/merchant-agent-protocol/actions/status/${receiptId}`)).json;
   events = status?.lifecycle_events ?? [];
   checkEvents(`${label} post-cancel`, events, discovery);
   const cancelEvent = events.find((e) => e.event_type === "cancellation.completed");

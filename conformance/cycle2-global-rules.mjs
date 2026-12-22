@@ -47,7 +47,7 @@ async function exercise(label, base, capabilityId, parameters) {
   const agent = makeAgent(`cycle2-${label}`);
   const attacker = makeAgent(`cycle2-attacker-${label}`);
   const approver = { type: "user", pseudonymous_id: `user_cycle2_${label}`, platform: "cycle2-harness" };
-  const quoteRes = await call(base, "POST", "/bap/actions/quote", { capability_id: capabilityId, parameters });
+  const quoteRes = await call(base, "POST", "/merchant-agent-protocol/actions/quote", { capability_id: capabilityId, parameters });
   const quote = quoteRes.json;
   check(`${label}: quote issued`, quoteRes.ok && quote?.payment?.amount_cap, quoteRes.json?.code ?? "");
   if (!quote?.payment?.amount_cap) return;
@@ -64,15 +64,15 @@ async function exercise(label, base, capabilityId, parameters) {
         authorization_id: `auth_${randomUUID()}`, quote_id: quote.quote_id, business: quote.business,
         payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
         purpose: "full_payment", valid_until: quote.expires_at,
-        method: "card_wallet", provider: "cycle2-wallet", token_reference: "tok_cycle2_only",
+        method: "card_wallet", provider: "cycle2-wallet", token_reference: "tok_test_cycle2_only",
         amount_cap: cap, commitment_hash: quote.commitment_hash, status: "authorized",
       },
-      extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agent.key } },
+      extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agent.key } },
     };
     if (mutate) mutate(approval);
     return agent.signDoc(approval);
   };
-  const approve = (a) => call(base, "POST", "/bap/actions/approve", a);
+  const approve = (a) => call(base, "POST", "/merchant-agent-protocol/actions/approve", a);
   const attacks = [
     ["scope cap above quote cap rejected", (a) => { a.scope.max_amount = { amount_minor: cap.amount_minor + 1, currency: cap.currency }; }],
     ["payment cap above quote cap rejected", (a) => { a.payment_authorization.amount_cap = { amount_minor: cap.amount_minor + 100, currency: cap.currency }; }],
@@ -94,7 +94,7 @@ async function exercise(label, base, capabilityId, parameters) {
   const approval = buildApproval();
   const approved = await approve(approval);
   check(`${label}: legitimate approval accepted after attacks`, approved.ok, approved.json?.code ?? "");
-  const exec = await call(base, "POST", "/bap/actions/execute",
+  const exec = await call(base, "POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `cycle2_${randomUUID()}` });
   check(`${label}: execute succeeds, receipt references authorization`,
     exec.ok && exec.json?.payment_authorization_id === approval.payment_authorization.authorization_id,
@@ -102,37 +102,37 @@ async function exercise(label, base, capabilityId, parameters) {
   const receipt = exec.json;
   if (!receipt?.receipt_id) return;
   // Receipt-ID capability hardening.
-  const unsignedCancel = await call(base, "POST", "/bap/actions/cancel",
+  const unsignedCancel = await call(base, "POST", "/merchant-agent-protocol/actions/cancel",
     { receipt_id: receipt.receipt_id, idempotency_key: `cancel_${randomUUID()}` });
   check(`${label}: unsigned cancel by receipt_id alone rejected`, !unsignedCancel.ok, unsignedCancel.json?.code ?? "");
   const signedAction = (signer, who, action, extra = {}) => signer.signDoc({
     receipt_id: receipt.receipt_id, idempotency_key: `cancel_${randomUUID()}`, action,
     requester: who, nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: signer.key } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: signer.key } },
   });
-  const wrongKey = await call(base, "POST", "/bap/actions/cancel", signedAction(attacker, approver, "cancel"));
+  const wrongKey = await call(base, "POST", "/merchant-agent-protocol/actions/cancel", signedAction(attacker, approver, "cancel"));
   check(`${label}: cancel signed by wrong key rejected`, !wrongKey.ok, wrongKey.json?.code ?? "");
-  const wrongUser = await call(base, "POST", "/bap/actions/cancel",
+  const wrongUser = await call(base, "POST", "/merchant-agent-protocol/actions/cancel",
     signedAction(agent, { ...approver, pseudonymous_id: "someone_else" }, "cancel"));
   check(`${label}: cancel by wrong requester rejected`, !wrongUser.ok, wrongUser.json?.code ?? "");
-  const unsignedDispute = await call(base, "POST", "/bap/actions/dispute",
+  const unsignedDispute = await call(base, "POST", "/merchant-agent-protocol/actions/dispute",
     { receipt_id: receipt.receipt_id, reason: "charged_incorrectly" });
   check(`${label}: unsigned dispute (evidence release) rejected`, !unsignedDispute.ok, unsignedDispute.json?.code ?? "");
-  const dispute = await call(base, "POST", "/bap/actions/dispute",
+  const dispute = await call(base, "POST", "/merchant-agent-protocol/actions/dispute",
     signedAction(agent, approver, "dispute", { reason: "charged_incorrectly" }));
   check(`${label}: signed dispute returns bundle with bound authorization`,
     dispute.ok && dispute.json?.evidence?.payment_authorization?.authorization_id === approval.payment_authorization.authorization_id,
     dispute.json?.code ?? "");
   // CSRF shape: cross-origin + non-JSON content type.
-  const crossOrigin = await call(base, "POST", "/bap/actions/cancel",
+  const crossOrigin = await call(base, "POST", "/merchant-agent-protocol/actions/cancel",
     signedAction(agent, approver, "cancel"), { origin: "https://evil.example.com" });
   check(`${label}: cross-origin mutating request rejected`, !crossOrigin.ok, crossOrigin.json?.code ?? "");
   const cancelBody = signedAction(agent, approver, "cancel");
-  const cancel = await call(base, "POST", "/bap/actions/cancel", cancelBody);
+  const cancel = await call(base, "POST", "/merchant-agent-protocol/actions/cancel", cancelBody);
   check(`${label}: signed owner cancel succeeds`, cancel.ok && cancel.json?.status === "cancelled", cancel.json?.code ?? "");
-  const replay = await call(base, "POST", "/bap/actions/cancel", cancelBody);
+  const replay = await call(base, "POST", "/merchant-agent-protocol/actions/cancel", cancelBody);
   check(`${label}: signed cancel replay idempotent`, replay.ok && replay.json?.receipt_id === cancel.json?.receipt_id);
-  const read = await call(base, "GET", `/bap/actions/receipts/${receipt.receipt_id}`);
+  const read = await call(base, "GET", `/merchant-agent-protocol/actions/receipts/${receipt.receipt_id}`);
   check(`${label}: receipt read is no-store`, (read.headers.get("cache-control") ?? "").includes("no-store"),
     read.headers.get("cache-control") ?? "none");
 }
@@ -140,9 +140,9 @@ async function exercise(label, base, capabilityId, parameters) {
 const ref = await start(["reference/typescript/src/server.ts"], { PORT: "0" }, /(http:\/\/127\.0\.0\.1:\d+)/);
 const seller = await start(["examples/independent-seller/server.mjs"], { PORT: "0" }, /(http:\/\/127\.0\.0\.1:\d+)/);
 try {
-  const caps = await call(ref.url, "GET", "/bap/capabilities");
+  const caps = await call(ref.url, "GET", "/merchant-agent-protocol/capabilities");
   const cap = caps.json.capabilities[0];
-  const example = cap.extensions?.["org.businessagentprotocol.reference"]?.example_input
+  const example = cap.extensions?.["io.github.jingyao1991.merchant-agent-protocol.reference"]?.example_input
     ?? { service_id: "haircut", starts_at: new Date(Date.now() + 86400000).toISOString(), party_size: 1 };
   await exercise("reference", ref.url, cap.capability_id, example);
   await exercise("seller", seller.url, "product.order", { items: [{ sku: "speckled-mug", quantity: 1 }] });

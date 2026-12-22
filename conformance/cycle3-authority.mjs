@@ -5,8 +5,8 @@
 // grant issuance consent proof, float-in-signed-object canonical
 // rejection, authenticated receipt/status reads option.
 // Spawns reference + seller + gateway (default profile) and a reference
-// instance with BAP_REQUIRE_SIGNER_AUTHORITY=1 +
-// BAP_REQUIRE_AUTHENTICATED_READS=1 + BAP_TRUSTED_PLATFORMS_FILE.
+// instance with MERCHANT_AGENT_PROTOCOL_REQUIRE_SIGNER_AUTHORITY=1 +
+// MERCHANT_AGENT_PROTOCOL_REQUIRE_AUTHENTICATED_READS=1 + MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE.
 import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -54,7 +54,7 @@ async function call(base, method, path, body, headers = {}) {
   let json = null; try { json = await res.json(); } catch {}
   return { status: res.status, ok: res.ok, json };
 }
-const ext = (agent) => ({ "org.businessagentprotocol.reference": { agent_signing_key: agent.key } });
+const ext = (agent) => ({ "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agent.key } });
 
 function buildApproval(agent, approver, quote, capabilityId, mutate) {
   const cap = quote.payment.amount_cap;
@@ -70,7 +70,7 @@ function buildApproval(agent, approver, quote, capabilityId, mutate) {
       payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
       purpose: quote.parameters?.payment_plan === "deposit" ? "deposit" : "full_payment",
       valid_until: quote.expires_at, method: "card_wallet", provider: "cycle3-wallet",
-      token_reference: "tok_cycle3_only", amount_cap: cap,
+      token_reference: "tok_test_cycle3_only", amount_cap: cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
     extensions: ext(agent),
@@ -118,7 +118,7 @@ function grantRequest(agent, grantor, business, scopes, mutate) {
 async function exercise(label, base, prefix, capabilityId, parameters, createScope) {
   const agent = makeAgent(`cycle3-${label}`);
   const approver = { type: "user", pseudonymous_id: `user_cycle3_${label}`, platform: "cycle3-harness" };
-  const discovery = (await call(base, "GET", `${prefix}/.well-known/business-agent.json`)).json;
+  const discovery = (await call(base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`)).json;
   const business = { domain: discovery.business.domain, legal_name: discovery.business.legal_name };
   check(`${label}: discovery advertises authority/read policy flags`,
     discovery.policies?.authenticated_reads === false &&
@@ -128,23 +128,23 @@ async function exercise(label, base, prefix, capabilityId, parameters, createSco
     const params = parameters.starts_at
       ? { ...parameters, starts_at: new Date(Date.parse(parameters.starts_at) + (quoteSeq++) * 86400_000).toISOString() }
       : parameters;
-    return (await call(base, "POST", `${prefix}/bap/actions/quote`,
+    return (await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/quote`,
       { capability_id: capabilityId, parameters: params })).json;
   };
   const quote = await newQuote();
   check(`${label}: quote issued`, !!quote?.quote_id, quote?.code ?? "");
   if (!quote?.quote_id) return;
-  const approve = (a) => call(base, "POST", `${prefix}/bap/actions/approve`, a);
+  const approve = (a) => call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`, a);
 
   // Float in signed parameters/extensions: taxonomy rejection, not 500/sig.
-  const floatQuote = await call(base, "POST", `${prefix}/bap/actions/quote`,
+  const floatQuote = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/quote`,
     { capability_id: capabilityId, parameters: { ...parameters, ratio: 1.5 } });
   check(`${label}: float quote parameter rejected non_canonical_number`,
-    floatQuote.json?.code === "bap.validation.non_canonical_number", floatQuote.json?.code ?? "");
+    floatQuote.json?.code === "merchant-agent-protocol.validation.non_canonical_number", floatQuote.json?.code ?? "");
   const floatApproval = await approve(buildApproval(agent, approver, quote, capabilityId,
     (a) => { a.extensions["com.example.ratio"] = { ratio: 0.25 }; }));
   check(`${label}: float in signed approval extension rejected non_canonical_number`,
-    floatApproval.json?.code === "bap.validation.non_canonical_number", floatApproval.json?.code ?? "");
+    floatApproval.json?.code === "merchant-agent-protocol.validation.non_canonical_number", floatApproval.json?.code ?? "");
 
   // Signer authority claims.
   const unverifiable = await approve(buildApproval(agent, approver, quote, capabilityId, (a) => {
@@ -153,19 +153,19 @@ async function exercise(label, base, prefix, capabilityId, parameters, createSco
       algorithm: "Ed25519", public_key: agent.key.public_key };
   }));
   check(`${label}: unverifiable platform authority claim fails closed`,
-    unverifiable.json?.code === "bap.consent.signer_authority_unverifiable", unverifiable.json?.code ?? "");
+    unverifiable.json?.code === "merchant-agent-protocol.consent.signer_authority_unverifiable", unverifiable.json?.code ?? "");
   const mismatched = await approve(buildApproval(agent, approver, quote, capabilityId, (a) => {
     a.signer = { authority: "platform_cimd", platform_domain: "other.example.com",
       client_id: "https://other.example.com/client.json", key_id: agent.key.key_id, algorithm: "Ed25519" };
   }));
   check(`${label}: signer platform != presenter platform rejected`,
-    mismatched.json?.code === "bap.consent.signer_authority_invalid", mismatched.json?.code ?? "");
+    mismatched.json?.code === "merchant-agent-protocol.consent.signer_authority_invalid", mismatched.json?.code ?? "");
 
   // Mandates: unrepresented, forged, out-of-scope, then valid standing.
   const noMandate = await approve(buildApproval(agent, approver, quote, capabilityId,
     (a) => { a.approval_method = "delegated_mandate"; }));
   check(`${label}: delegated_mandate without mandate object rejected`,
-    noMandate.json?.code === "bap.consent.mandate_required", noMandate.json?.code ?? "");
+    noMandate.json?.code === "merchant-agent-protocol.consent.mandate_required", noMandate.json?.code ?? "");
   const forged = await approve(buildApproval(agent, approver, quote, capabilityId, (a) => {
     a.approval_method = "delegated_mandate";
     a.mandate = buildMandate({ kind: "standing_mandate", principal: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
@@ -173,7 +173,7 @@ async function exercise(label, base, prefix, capabilityId, parameters, createSco
       hashMutate: (m) => { m.scope.max_amount = { amount_minor: 99999999, currency: m.scope.max_amount.currency }; } });
   }));
   check(`${label}: mandate scope tampered after principal signature rejected`,
-    forged.json?.code === "bap.consent.mandate_invalid", forged.json?.code ?? "");
+    forged.json?.code === "merchant-agent-protocol.consent.mandate_invalid", forged.json?.code ?? "");
   const exceeded = await approve(buildApproval(agent, approver, quote, capabilityId, (a) => {
     a.approval_method = "delegated_mandate";
     a.mandate = buildMandate({ kind: "standing_mandate", principal: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
@@ -181,7 +181,7 @@ async function exercise(label, base, prefix, capabilityId, parameters, createSco
       scopeMutate: (s) => { s.max_amount = { amount_minor: 1, currency: s.max_amount.currency }; } });
   }));
   check(`${label}: mandate max_amount below cap rejected scope_exceeded`,
-    exceeded.json?.code === "bap.consent.mandate_scope_exceeded", exceeded.json?.code ?? "");
+    exceeded.json?.code === "merchant-agent-protocol.consent.mandate_scope_exceeded", exceeded.json?.code ?? "");
   const subDelegation = await approve(buildApproval(agent, approver, quote, capabilityId, (a) => {
     a.approval_method = "delegated_mandate";
     a.mandate = buildMandate({ kind: "standing_mandate", principal: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
@@ -192,20 +192,20 @@ async function exercise(label, base, prefix, capabilityId, parameters, createSco
 
   // Grant consent proof.
   const grantor = { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform };
-  const noConsent = await call(base, "POST", `${prefix}/bap/grants`,
+  const noConsent = await call(base, "POST", `${prefix}/merchant-agent-protocol/grants`,
     grantRequest(agent, grantor, business, [createScope], (b) => { delete b.consent; }));
   check(`${label}: grant without consent proof rejected`,
-    noConsent.json?.code === "bap.consent.grant_consent_invalid", noConsent.json?.code ?? "");
-  const wrongTerms = await call(base, "POST", `${prefix}/bap/grants`,
+    noConsent.json?.code === "merchant-agent-protocol.consent.grant_consent_invalid", noConsent.json?.code ?? "");
+  const wrongTerms = await call(base, "POST", `${prefix}/merchant-agent-protocol/grants`,
     grantRequest(agent, grantor, business, [createScope],
       (b) => { b.purpose = "broader than consented"; }));
   check(`${label}: grant terms differing from consented terms_hash rejected`,
-    wrongTerms.json?.code === "bap.consent.grant_consent_invalid", wrongTerms.json?.code ?? "");
-  const wrongBusiness = await call(base, "POST", `${prefix}/bap/grants`,
+    wrongTerms.json?.code === "merchant-agent-protocol.consent.grant_consent_invalid", wrongTerms.json?.code ?? "");
+  const wrongBusiness = await call(base, "POST", `${prefix}/merchant-agent-protocol/grants`,
     grantRequest(agent, grantor, { domain: "evil.example.com" }, [createScope]));
   check(`${label}: grant consented for another business rejected`, !wrongBusiness.ok,
     wrongBusiness.json?.code ?? "");
-  const goodGrant = await call(base, "POST", `${prefix}/bap/grants`,
+  const goodGrant = await call(base, "POST", `${prefix}/merchant-agent-protocol/grants`,
     grantRequest(agent, grantor, business, [createScope]));
   check(`${label}: grant with consent proof issued, consent on signed grant doc`,
     goodGrant.status === 201 && goodGrant.json?.grant?.consent?.terms_hash?.value,
@@ -221,7 +221,7 @@ async function exercise(label, base, prefix, capabilityId, parameters, createSco
   });
   const approved = await approve(approval);
   check(`${label}: valid standing-mandate approval accepted`, approved.ok, approved.json?.code ?? "");
-  const exec = await call(base, "POST", `${prefix}/bap/actions/execute`,
+  const exec = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`,
     { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `cycle3_${randomUUID()}` });
   check(`${label}: mandate approval executes`, exec.ok && !!exec.json?.receipt_id, exec.json?.code ?? "");
 
@@ -244,7 +244,7 @@ async function exerciseAuthorityRequired() {
   const label = "authority-required";
   const platformDomain = "agents.example.com";
   const agent = makeAgent("cycle3-platform-key-1");
-  const tmp = mkdtempSync(join(tmpdir(), "bap-cycle3-"));
+  const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-cycle3-"));
   const trustedFile = join(tmp, "trusted-platforms.json");
   writeFileSync(trustedFile, JSON.stringify({ platforms: [{
     platform_domain: platformDomain,
@@ -254,29 +254,29 @@ async function exerciseAuthorityRequired() {
       valid_from: new Date(Date.now() - 86400_000).toISOString() }],
   }] }));
   const base = await start(["reference/typescript/src/server.ts"], {
-    BAP_REQUIRE_SIGNER_AUTHORITY: "1", BAP_REQUIRE_AUTHENTICATED_READS: "1",
-    BAP_TRUSTED_PLATFORMS_FILE: trustedFile,
+    MERCHANT_AGENT_PROTOCOL_REQUIRE_SIGNER_AUTHORITY: "1", MERCHANT_AGENT_PROTOCOL_REQUIRE_AUTHENTICATED_READS: "1",
+    MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE: trustedFile,
   }, /listening on (http:\/\/127\.0\.0\.1:\d+)/);
   const approver = { type: "user", pseudonymous_id: "user_cycle3_platform", platform: platformDomain };
-  const discovery = (await call(base, "GET", "/.well-known/business-agent.json")).json;
+  const discovery = (await call(base, "GET", "/.well-known/merchant-agent-protocol.json")).json;
   check(`${label}: discovery advertises required authority + authenticated reads`,
     discovery.policies?.signer_authority_required === true &&
     discovery.policies?.authenticated_reads === true);
-  const quote = (await call(base, "POST", "/bap/actions/quote", {
+  const quote = (await call(base, "POST", "/merchant-agent-protocol/actions/quote", {
     capability_id: "appointment.reserve",
     parameters: { service_id: "haircut",
       starts_at: new Date(Date.UTC(2032, 0, 5, 10)).toISOString(), party_size: 1 },
   })).json;
-  const approve = (a) => call(base, "POST", "/bap/actions/approve", a);
+  const approve = (a) => call(base, "POST", "/merchant-agent-protocol/actions/approve", a);
   const noSigner = await approve(buildApproval(agent, approver, quote, "appointment.reserve"));
   check(`${label}: approval without signer refused`,
-    noSigner.json?.code === "bap.consent.signer_authority_required", noSigner.json?.code ?? "");
+    noSigner.json?.code === "merchant-agent-protocol.consent.signer_authority_required", noSigner.json?.code ?? "");
   const selfAsserted = await approve(buildApproval(agent, approver, quote, "appointment.reserve", (a) => {
     a.signer = { authority: "self_asserted", platform_domain: platformDomain,
       key_id: agent.key.key_id, algorithm: "Ed25519", public_key: agent.key.public_key };
   }));
   check(`${label}: self-asserted signer refused`,
-    selfAsserted.json?.code === "bap.consent.signer_authority_required", selfAsserted.json?.code ?? "");
+    selfAsserted.json?.code === "merchant-agent-protocol.consent.signer_authority_required", selfAsserted.json?.code ?? "");
   const signer = { authority: "platform_cimd", platform_domain: platformDomain,
     client_id: `https://${platformDomain}/.well-known/oauth-client.json`,
     key_id: agent.key.key_id, algorithm: "Ed25519", public_key: agent.key.public_key };
@@ -284,37 +284,37 @@ async function exerciseAuthorityRequired() {
     (a) => { a.signer = signer; });
   const approved = await approve(approval);
   check(`${label}: platform_cimd-bound approval accepted`, approved.ok, approved.json?.code ?? "");
-  const exec = await call(base, "POST", "/bap/actions/execute",
+  const exec = await call(base, "POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `cycle3_${randomUUID()}` });
   check(`${label}: execute succeeds`, exec.ok && !!exec.json?.receipt_id, exec.json?.code ?? "");
   const receiptId = exec.json.receipt_id;
-  const unauth = await call(base, "GET", `/bap/actions/receipts/${receiptId}`);
+  const unauth = await call(base, "GET", `/merchant-agent-protocol/actions/receipts/${receiptId}`);
   check(`${label}: receipt read by id alone refused 401`,
-    unauth.status === 401 && unauth.json?.code === "bap.consent.authenticated_read_required",
+    unauth.status === 401 && unauth.json?.code === "merchant-agent-protocol.consent.authenticated_read_required",
     unauth.json?.code ?? String(unauth.status));
   const readHeaders = (action, nonce, who = approver, signerAgent = agent) => {
     const requestedAt = new Date().toISOString();
     const doc = { action, receipt_id: receiptId,
       requester: { type: who.type, pseudonymous_id: who.pseudonymous_id, platform: who.platform },
       nonce, requested_at: requestedAt };
-    return { "bap-read-requester": who.pseudonymous_id, "bap-read-platform": who.platform,
-      "bap-read-nonce": nonce, "bap-read-requested-at": requestedAt,
-      "bap-read-key-id": signerAgent.key.key_id,
-      "bap-read-signature": signerAgent.signValue(doc) };
+    return { "merchant-agent-protocol-read-requester": who.pseudonymous_id, "merchant-agent-protocol-read-platform": who.platform,
+      "merchant-agent-protocol-read-nonce": nonce, "merchant-agent-protocol-read-requested-at": requestedAt,
+      "merchant-agent-protocol-read-key-id": signerAgent.key.key_id,
+      "merchant-agent-protocol-read-signature": signerAgent.signValue(doc) };
   };
   const nonce = `readnonce-${randomUUID()}`;
-  const signedRead = await call(base, "GET", `/bap/actions/receipts/${receiptId}`,
+  const signedRead = await call(base, "GET", `/merchant-agent-protocol/actions/receipts/${receiptId}`,
     undefined, readHeaders("receipt.read", nonce));
   check(`${label}: signed receipt read accepted`, signedRead.ok &&
     signedRead.json?.receipt_id === receiptId, signedRead.json?.code ?? "");
-  const replay = await call(base, "GET", `/bap/actions/receipts/${receiptId}`,
+  const replay = await call(base, "GET", `/merchant-agent-protocol/actions/receipts/${receiptId}`,
     undefined, readHeaders("receipt.read", nonce));
   check(`${label}: signed read nonce replay refused`, !replay.ok, replay.json?.code ?? "");
   const attacker = makeAgent("cycle3-attacker");
-  const wrongKey = await call(base, "GET", `/bap/actions/status/${receiptId}`,
+  const wrongKey = await call(base, "GET", `/merchant-agent-protocol/actions/status/${receiptId}`,
     undefined, readHeaders("status.read", `readnonce-${randomUUID()}`, approver, attacker));
   check(`${label}: status read signed by wrong key refused`, !wrongKey.ok, wrongKey.json?.code ?? "");
-  const signedStatus = await call(base, "GET", `/bap/actions/status/${receiptId}`,
+  const signedStatus = await call(base, "GET", `/merchant-agent-protocol/actions/status/${receiptId}`,
     undefined, readHeaders("status.read", `readnonce-${randomUUID()}`));
   check(`${label}: signed status read accepted`, signedStatus.ok, signedStatus.json?.code ?? "");
   rmSync(tmp, { recursive: true, force: true });
