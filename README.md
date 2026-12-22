@@ -1,11 +1,27 @@
-# Business Agent Protocol (BAP)
+# Merchant Agent Protocol
 
-[![CI](https://github.com/jingyao1991/business-agent-protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/jingyao1991/business-agent-protocol/actions/workflows/ci.yml)
+> **Renamed 2026-12-20/21.** This project was developed briefly as
+> "Business Agent Protocol (BAP)", then "Counterbound" (2026-12-20),
+> and renamed to **Merchant Agent Protocol** (2026-12-21) before any
+> publish/announce — first to avoid collision with Enna's Business
+> Agent Protocol (businessagentprotocol.org, draft 0.1, 2026-10-10, a
+> different project), then for a descriptive name people can place
+> instantly. No abbreviation is used ("MAP" is ambiguous); write the
+> name out. Schema namespace is
+> `https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/`
+> (interim, until an owned domain is registered). Historical reviews
+> under `docs/reviews/` keep the old names with a banner; see
+> [docs/RENAME.md](docs/RENAME.md).
 
-**A first-party protocol businesses can implement so personal agents can
-transact with them directly — with binding quotes, user approval bound to the
-exact deal, and signed receipts — instead of scraping websites or driving a
-browser.**
+[![CI](https://github.com/jingyao1991/merchant-agent-protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/jingyao1991/merchant-agent-protocol/actions/workflows/ci.yml)
+
+**Binding quotes, approved deals, signed receipts — how a business
+contracts with a customer's agent.** A first-party protocol businesses
+can implement so personal agents can transact with them directly, with
+user approval bound to the exact deal, instead of scraping websites or
+driving a browser. "Merchant" here means any business selling goods
+*or services* — appointments, reservations, home services, and local
+services are the wedge, not just retail checkout.
 
 > **Status: Draft 0.1 — design draft, seeking criticism and (pre-Gate-B,
 > sandbox-only) design-partner conversations.** Hardening Gates A/B
@@ -44,21 +60,21 @@ browser.**
 TypeScript type stripping) — no `npm install`, no dependencies:
 
 ```bash
-git clone https://github.com/jingyao1991/business-agent-protocol
-cd business-agent-protocol
+git clone https://github.com/jingyao1991/merchant-agent-protocol
+cd merchant-agent-protocol
 bash reference/typescript/demo.sh
 ```
 
 **Poke at a business / transact in 5 minutes:**
 [examples/quickstart/](examples/quickstart/) — inspector
-(`node tools/bap.mjs dry-run <base-url>`, verified approval preview,
+(`node tools/merchant-agent-protocol.mjs dry-run <base-url>`, verified approval preview,
 never approves) plus a ~40-line agent; verified in CI so it cannot rot.
 **Design-partner sandbox:** `node tools/sandbox.mjs` starts the reference,
 seller, and appointments businesses locally in one command — see
 [docs/SANDBOX.md](docs/SANDBOX.md) (simulated payments, zero adopters).
 
-**SDKs:** not yet published — `npm install @business-agent-protocol/sdk`
-and `pip install business-agent-protocol` do **not** work yet (names
+**SDKs:** not yet published — `npm install @merchant-agent-protocol/sdk`
+and `pip install merchant-agent-protocol` do **not** work yet (names
 unclaimed as of 2026-12-20, publish pending maintainer accounts; see
 [docs/PUBLISHING.md](docs/PUBLISHING.md)). Until then use the repo-local
 SDKs in [sdk/typescript/](sdk/typescript/) / [sdk/python/](sdk/python/)
@@ -76,7 +92,7 @@ sign up for yet):
 
 1. **Describe yourself once with a capability manifest.**
    [docs/MANIFEST.md](docs/MANIFEST.md): one manifest compiles into the
-   discovery documents agents look for (BAP `business-agent.json`, PAP
+   discovery documents agents look for (Merchant Agent Protocol `merchant-agent-protocol.json`, PAP
    `poppy.json`, A2A agent card, MCP tool list, OpenAPI 3.1 document,
    and — commerce only — a UCP profile **stub** that must not be
    published as live checkout support). Generated documents advertise;
@@ -87,7 +103,7 @@ sign up for yet):
    serve the actions behind them — that's path 2, or your own server.
 2. **Onboard with a hosted gateway.** [gateway/](gateway/) is a
    multi-tenant prototype of the Shopify-pattern pass-through: a brand
-   onboards once, the gateway operates its business agent (signed
+   onboards once, the gateway operates its Merchant Agent Protocol (signed
    discovery on the brand's own domain, delegated signing key, binding
    quotes, signed receipts, order webhooks back into the brand's
    systems), and the brand keeps its domain, customer, pricing, and
@@ -100,7 +116,7 @@ the SDKs in [sdk/typescript/](sdk/typescript/) /
 [sdk/python/](sdk/python/). See [How to implement](#how-to-implement).
 
 **You do not need to build or run an OAuth server to start.** That
-burden is real in PAP-style session layers, so BAP names it plainly:
+burden is real in PAP-style session layers, so Merchant Agent Protocol names it plainly:
 account linking (OAuth-style) is **optional and capability-scoped**, and
 **anonymous/guest mode is a first-class path** — discovery and search
 need no identity at all, and guest transactions (per-business
@@ -112,7 +128,7 @@ it never replaces per-commitment approval. See
 [spec/TRUST-AND-IDENTITY.md](spec/TRUST-AND-IDENTITY.md) §4.
 
 > **"Binding" is a protocol commitment, not yet a legal conclusion.**
-> A signed quote binds the business *as a matter of BAP conformance* —
+> A signed quote binds the business *as a matter of Merchant Agent Protocol conformance* —
 > honour the price/terms until expiry or fail validation and owe the
 > draft liability defaults. Whether a signed quote is a legally
 > enforceable offer and hash-bound approval a legal acceptance, in which
@@ -144,12 +160,12 @@ Neither door answers the questions a real transaction needs answered:
 - What proof does each side hold afterwards, and how do modify / cancel /
   refund / dispute work as first-class operations instead of support tickets?
 
-BAP is a protocol for answering those questions the same way for every
+Merchant Agent Protocol is a protocol for answering those questions the same way for every
 business and every agent.
 
-## What BAP is
+## What Merchant Agent Protocol is
 
-BAP is the **business contract layer** for personal agents. A business
+Merchant Agent Protocol is the **business contract layer** for personal agents. A business
 publishes one signed discovery document describing who it is and what agents
 may do. It advertises **typed capabilities** (search, quote, reserve, order,
 pay, modify, cancel, support, …) with schemas, pricing, and policies. Every
@@ -173,34 +189,34 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
 
 Around that core: scoped, revocable consent; data minimization (the business
 receives only the fields the approved action needs, and never raw user
-identity by default); an optional business-agent conversation channel that
+identity by default); an optional merchant-agent-protocol conversation channel that
 can advise and negotiate but **cannot expand consent**; abuse/reputation
 economics for scarce actions (holds, deposits, proof of user intent); and
-conformance levels so "we support BAP" is a testable claim, not a logo.
+conformance levels so "we support Merchant Agent Protocol" is a testable claim, not a logo.
 
-## What BAP is not
+## What Merchant Agent Protocol is not
 
-- **Not a replacement for MCP.** MCP is tool transport; BAP capabilities can
+- **Not a replacement for MCP.** MCP is tool transport; Merchant Agent Protocol capabilities can
   be exposed over MCP, OpenAPI, or plain HTTPS.
 - **Not a replacement for the Personal Agent Protocol (PAP / "Poppy").**
   PAP is the session/identity layer — discovery, sign-in, sessions spanning
-  web, APIs, and company-agent conversations. BAP is designed to run *over*
+  web, APIs, and company-agent conversations. Merchant Agent Protocol is designed to run *over*
   PAP sessions (or plain OAuth) and adds what PAP doesn't cover: typed
   capabilities with commitment semantics, approval bound to an exact payload,
   payments bound to commitments, signed receipts, dispute/liability defaults,
   and conformance. See [spec/POSITIONING-VS-PAP.md](spec/POSITIONING-VS-PAP.md).
-- **Not a retail checkout protocol.** UCP/ACP cover commerce checkout; BAP
+- **Not a retail checkout protocol.** UCP/ACP cover commerce checkout; Merchant Agent Protocol
   is the *general* contract layer, starting where checkout protocols don't
   go — appointments, reservations, local services, and the rest of the
   non-cart economy.
-- **Not a payment network, identity provider, or agent framework.** BAP
+- **Not a payment network, identity provider, or agent framework.** Merchant Agent Protocol
   binds existing payment authorization (e.g. AP2-style mandates, card
   wallets, bank, invoicing, escrow) to commitments; it doesn't move money
   itself. It composes with OAuth/OIDC rather than replacing them.
 - **Not a walled garden.** No single platform owns it — see
   [Governance](#governance-and-neutrality).
 
-## Where BAP sits
+## Where Merchant Agent Protocol sits
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -221,7 +237,7 @@ conformance levels so "we support BAP" is a testable claim, not a logo.
 └──────┬───────┘  └───────┬────────┘  └──────┬──────────────────┘
        │                  │                  │
 ┌──────▼──────────────────▼──────────────────▼────────────────────┐
-│  Business (optionally via its own Business Agent)               │
+│  Business (optionally via its own business agent)               │
 │  vertical SaaS · marketplace · direct implementation            │
 └─────────────────────────────────────────────────────────────────┘
 
@@ -238,16 +254,16 @@ Friday 7pm, quiet corner if possible."*
 (shapes below are abbreviated; normative shapes are in [schemas/](schemas/)):
 
 ```json
-GET https://trattoria.example.com/.well-known/business-agent.json
+GET https://trattoria.example.com/.well-known/merchant-agent-protocol.json
 {
-  "bap_version": "0.1",
+  "merchant_agent_protocol_version": "0.1",
   "protocol_versions": ["0.1"],
   "business": { "legal_name": "Trattoria Example LLC", "domain": "trattoria.example.com" },
   "signing_keys": [{ "key_id": "2026-12", "algorithm": "Ed25519",
                      "public_key": "<base64url raw key>", "status": "active" }],
   "endpoints": {
-    "capabilities": "https://trattoria.example.com/bap/capabilities",
-    "actions": "https://trattoria.example.com/bap/actions"
+    "capabilities": "https://trattoria.example.com/merchant-agent-protocol/capabilities",
+    "actions": "https://trattoria.example.com/merchant-agent-protocol/actions"
   },
   "supported_action_types": ["reserve", "cancel"],
   "conformance_level": "L3",
@@ -262,7 +278,7 @@ GET https://trattoria.example.com/.well-known/business-agent.json
 quote — exact price, terms, expiry, cancellation policy:
 
 ```json
-POST /bap/actions/quote
+POST /merchant-agent-protocol/actions/quote
 { "capability_id": "restaurant.reserve_table",
   "parameters": { "party_size": 2, "starts_at": "2026-12-25T19:00:00-08:00" } }
 
@@ -288,7 +304,7 @@ approves *its commitment hash* — approval for this table, this time, this
 cancellation policy, and nothing else:
 
 ```json
-POST /bap/actions/approve
+POST /merchant-agent-protocol/actions/approve
 {
   "approval_id": "22222222-2222-4222-8222-222222222222",
   "quote_id": "11111111-1111-4111-8111-111111111111",
@@ -305,7 +321,7 @@ POST /bap/actions/approve
 signed receipt both sides can verify later — including in a dispute:
 
 ```json
-POST /bap/actions/execute
+POST /merchant-agent-protocol/actions/execute
 { "quote_id": "11111111-1111-4111-8111-111111111111",
   "approval_id": "22222222-2222-4222-8222-222222222222",
   "idempotency_key": "exec_01J…" }
@@ -318,7 +334,7 @@ POST /bap/actions/execute
   "outcome": { "summary": "Table for 2 reserved.", "details": { "confirmation_code": "TE-4821" } },
   "amount_charged": { "amount_minor": 2000, "currency": "USD" },
   "dispute": { "window_ends_at": "2027-01-24T00:00:00Z",
-               "route_url": "https://trattoria.example.com/bap/actions/dispute" },
+               "route_url": "https://trattoria.example.com/merchant-agent-protocol/actions/dispute" },
   "signature": { "algorithm": "Ed25519", "key_id": "2026-12", "value": "…" }
 }
 ```
@@ -331,19 +347,19 @@ error taxonomy, and liability defaults are in
 
 ## Conformance levels
 
-"Supports BAP" should mean something checkable. Levels are cumulative, and
+"Supports Merchant Agent Protocol" should mean something checkable. Levels are cumulative, and
 each is verified by the public conformance suite in
 [conformance/](conformance/) — claims are meant to be re-tested, not
 self-declared once and forgotten.
 
 | Level | Name | Means |
 |-------|------|-------|
-| **L1** | Discoverable | Signed `/.well-known/business-agent.json`, valid identity/keys, capability list with schemas |
+| **L1** | Discoverable | Signed `/.well-known/merchant-agent-protocol.json`, valid identity/keys, capability list with schemas |
 | **L2** | Quotable | Binding signed quotes with price, terms, expiry, cancellation policy; standard error taxonomy |
 | **L3** | Transactable | Approval-hash verification, idempotent execute, payment authorization bound to commitment, signed receipts |
 | **L4** | Full lifecycle | Modify / cancel / refund / dispute on receipts, lifecycle event webhooks, support conversation, reputation/abuse policies |
 
-First implementation? Build the [BAP Core Profile](spec/CORE-PROFILE.md) —
+First implementation? Build the [Merchant Agent Protocol Core Profile](spec/CORE-PROFILE.md) —
 the minimal weekend-implementable subset (discovery, capabilities,
 quote → approve → execute → receipt, canonicalization/signing, errors,
 must-ignore), with grants, mandates, subscriptions/events, multi-party,
@@ -393,9 +409,9 @@ right now.
 | Path | What's there |
 |------|--------------|
 | [spec/CORE.md](spec/CORE.md) | Normative core specification, Draft 0.1 |
-| [spec/CORE-PROFILE.md](spec/CORE-PROFILE.md) | BAP Core Profile: minimal weekend-implementable subset, extension-tier table, claim rules vs L1–L4, checklist, time estimate |
+| [spec/CORE-PROFILE.md](spec/CORE-PROFILE.md) | Merchant Agent Protocol Core Profile: minimal weekend-implementable subset, extension-tier table, claim rules vs L1–L4, checklist, time estimate |
 | [spec/OVERVIEW.md](spec/OVERVIEW.md) | Actors and end-to-end flow at a glance |
-| [spec/POSITIONING-VS-PAP.md](spec/POSITIONING-VS-PAP.md) | How BAP relates to PAP/Poppy — interoperate, don't fork |
+| [spec/POSITIONING-VS-PAP.md](spec/POSITIONING-VS-PAP.md) | How Merchant Agent Protocol relates to PAP/Poppy — interoperate, don't fork |
 | [spec/GRANTS-AND-REVOCATION.md](spec/GRANTS-AND-REVOCATION.md) | Scoped expiring grants, binding rules, spending-cap accounting, revocation cascade + audit |
 | [schemas/](schemas/) | JSON Schemas: capability, quote/commitment, approval, receipt, lifecycle, dispute bundle |
 | [reference/typescript/](reference/typescript/) | Reference implementation — business server + agent client |
@@ -403,15 +419,15 @@ right now.
 | [kit/](kit/) | Agent-executable implementation skill, checklist, report template |
 | [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (94/94 checks, Ed25519/ES256/RS256) |
 | [sdk/python/](sdk/python/) | Stdlib-only Python SDK (172/172 checks incl. vector suites) |
-| [docs/MANIFEST.md](docs/MANIFEST.md) | Capability manifest: describe a business once, compile BAP/PAP/A2A/MCP discovery documents |
-| [gateway/](gateway/) | Hosted-gateway prototype: multi-tenant pass-through so small brands onboard once instead of implementing BAP |
+| [docs/MANIFEST.md](docs/MANIFEST.md) | Capability manifest: describe a business once, compile Merchant Agent Protocol/PAP/A2A/MCP discovery documents |
+| [gateway/](gateway/) | Hosted-gateway prototype: multi-tenant pass-through so small brands onboard once instead of implementing Merchant Agent Protocol |
 | [adapters/](adapters/) | PAP/Poppy live guest surface (79/79 local checks, loop 11; no HTTPS/live validator/sign-in/real PAP host yet), A2A bridge (58/58; official SDK client interop 2026-12-20) and MCP bridges (stdio 35/35, streamable HTTP 57/57; no real MCP host run yet) |
 | [registry/](registry/) | Verified-registry prototype: verified-only listings, signed expiring badges, 4 labelled reference seed entries, zero adopters (85/85 checks) |
 | [examples/](examples/) | Example discovery documents and action flows |
 | [research/](research/) | PAP deep dive, market landscape, adoption strategy |
 | [ROADMAP.md](ROADMAP.md) | Thesis, wedge, build sequence, risks |
 | [docs/ANNOUNCE.md](docs/ANNOUNCE.md) | Draft launch announcement |
-| [docs/CONFORMANCE-BY-BINDING.md](docs/CONFORMANCE-BY-BINDING.md) | Per-binding conformance checklist (Poppy/A2A/MCP/UCP/BAP core) + upstream validator test plan |
+| [docs/CONFORMANCE-BY-BINDING.md](docs/CONFORMANCE-BY-BINDING.md) | Per-binding conformance checklist (Poppy/A2A/MCP/UCP/Merchant Agent Protocol core) + upstream validator test plan |
 | [docs/WATCHLIST.md](docs/WATCHLIST.md) | Upstream standards watchlist with re-check dates (Poppy 1.1/payments, A2A 1.1, UCP, IETF agentproto, foundations) |
 | [docs/BRIEF-COMPLIANCE.md](docs/BRIEF-COMPLIANCE.md) | Line-by-line audit vs the fundamentals brief (§5–§7): status, evidence, gaps, open decisions |
 | [docs/SANDBOX.md](docs/SANDBOX.md) | One-command local design-partner sandbox (reference + seller + appointments) |
@@ -429,7 +445,7 @@ right now.
   an implementation kit, PAP/A2A/MCP adapters, and a verified-registry
   prototype. SDKs are not yet published to npm/PyPI, and the registry
   is a prototype (in-memory store), not a hosted service.
-- **No adopters yet.** No business runs BAP in production, no agent platform
+- **No adopters yet.** No business runs Merchant Agent Protocol in production, no agent platform
   has committed to it, payments are simulated only (mock provider, no
   live rails, no AP2 mandate alignment yet), and nothing here is a
   standard until independent implementations interoperate — there are
@@ -456,7 +472,7 @@ right now.
 
 ## Governance and neutrality
 
-A protocol owned by one platform is a product feature. BAP is intended to be
+A protocol owned by one platform is a product feature. Merchant Agent Protocol is intended to be
 nobody's moat:
 
 - **Open licensing:** Apache-2.0 for code and schemas; spec text intended
@@ -464,8 +480,8 @@ nobody's moat:
   in competition with its authors.
 - **Open process:** changes via public proposals and discussion — see
   [GOVERNANCE.md](GOVERNANCE.md). No private spec drops; if it isn't in
-  this repo, it isn't BAP.
-- **Interoperate first:** BAP composes with PAP, MCP, AP2, UCP rather than
+  this repo, it isn't Merchant Agent Protocol.
+- **Interoperate first:** Merchant Agent Protocol composes with PAP, MCP, AP2, UCP rather than
   competing at their layers. Where an existing format fits (e.g. payment
   mandates), reuse it.
 - **Foundation intent:** if adoption makes neutrality the bottleneck, the
