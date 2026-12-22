@@ -187,8 +187,8 @@ just the summary below.
    bytes, JWK `x`) — no PEM, no JWK document on the wire. Statuses:
    `pending` (published ≥7 days pre-activation, never signs/verifies),
    `active` (signs live discovery/quotes), `retiring`/`retired`
-   (archival receipt/event verification only, `signed_at` ≤
-   `valid_until`), `revoked` (archival only before `revoked_at`, with
+   (archival receipt/event verification only, signed body
+   timestamp ≤ `valid_until`, never `signature.signed_at`), `revoked` (archival only before `revoked_at`, with
    `revocation_reason` one of `compromise|loss|superseded|cessation`).
 3. **Build the discovery document** per `schemas/discovery.schema.json`,
    modeled on `examples/discovery.example.json`: `merchant_agent_protocol_version`,

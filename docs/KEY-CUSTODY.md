@@ -24,9 +24,9 @@ at/after-`revoked_at` signatures on seeing the update, bounded by the
 |---|---|---|
 | `pending` | No | No — published ahead of activation so agents can cache/pin it; it must not sign yet |
 | `active` | Yes | Yes |
-| `retiring` | No | Yes, if `signed_at` ≤ `valid_until` (when `valid_until` is published) |
-| `retired` | No | Yes, if `signed_at` ≤ `valid_until` (when `valid_until` is published) |
-| `revoked` | No | Only if `signed_at` is strictly before `revoked_at`; a revoked key with no `revoked_at` verifies nothing |
+| `retiring` | No | Yes, if signed body timestamp ≤ `valid_until` (when `valid_until` is published) |
+| `retired` | No | Yes, if signed body timestamp ≤ `valid_until` (when `valid_until` is published) |
+| `revoked` | No | Only if signed body timestamp is strictly before `revoked_at`; a revoked key with no `revoked_at` verifies nothing |
 
 Unknown statuses verify nothing. The SDKs (`isKeyUsableForDocument` /
 `is_key_usable_for_document`) and the conformance validator enforce exactly

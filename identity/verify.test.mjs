@@ -54,7 +54,7 @@ function signDoc(key, doc, signed_at = "2026-12-20T00:00:00.000Z") {
     algorithm: key.algorithm, key_id: key.key_id,
     value: signBytes(key, Buffer.from(canonical(unsigned), "utf8")), signed_at } };
 }
-const baseDoc = () => ({ type: "merchant-agent-protocol.test", amount_minor: 4500, nested: { b: 2, a: [1, "x"] } });
+const baseDoc = () => ({ type: "merchant-agent-protocol.test", executed_at: "2026-12-20T00:00:00.000Z", amount_minor: 4500, nested: { b: 2, a: [1, "x"] } });
 
 // Canonical copy agrees with the §1 example shape (sorted, no whitespace).
 check("canonical sorts keys recursively, no whitespace",

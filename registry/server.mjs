@@ -290,6 +290,10 @@ export function parseTrustedProxies(entries) {
       throw new Error(`trustedProxies: ${JSON.stringify(raw)} is not an exact IP or CIDR`);
     }
     const prefix = prefixText === undefined ? base.bits : Number(prefixText);
+    // Refuse trust-everything CIDRs: /0 (or near) makes XFF fully spoofable (cycle 19).
+    if (prefix < (base.bits === 32 ? 8 : 16)) {
+      throw new Error(`trustedProxies: ${JSON.stringify(raw)} prefix too broad (min /8 v4, /16 v6)`);
+    }
     const shift = BigInt(base.bits - prefix);
     parsed.push({ version: base.version, prefix,
       network: shift === 0n ? base.value : (base.value >> shift) << shift });

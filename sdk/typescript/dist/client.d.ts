@@ -1,5 +1,5 @@
-import type { KeyPair } from "./crypto.js";
-import type { Approval, Approver, BusinessRef, Capability, Discovery, Hash, Money, PaymentPurpose, Quote, Receipt, SigningKey, Status } from "./types.js";
+import type { KeyPair } from "./crypto.ts";
+import type { Approval, Approver, BusinessRef, Capability, Discovery, Hash, Money, PaymentPurpose, Quote, Receipt, SigningKey, Status } from "./types.ts";
 /**
  * Which class of signed business document is being verified.
  * "discovery" and "quote" are live documents; "receipt" and "lifecycle"
@@ -24,7 +24,9 @@ export type SignedDocumentKind = "discovery" | "quote" | "receipt" | "lifecycle"
  * - unknown status: verifies nothing (fail closed).
  *
  * Returns a human-readable violation reason, or null when usable.
- * `signedAt` is the document signature's signed_at.
+ * `signedAt` is the document's SIGNED body timestamp (updated_at/
+ * issued_at/executed_at/occurred_at/approved_at), never the
+ * unauthenticated signature.signed_at (KNOWN-ISSUES #5, cycle 19).
  */
 export declare function keyPolicyViolation(key: SigningKey, signedAt: string | undefined, kind: SignedDocumentKind): string | null;
 /** Boolean form of {@link keyPolicyViolation}. */

@@ -195,6 +195,7 @@ export interface KeyPair {
   privateKey: KeyObject | null;
   status: SigningKey["status"];
   valid_from?: string;
+  valid_from?: string;
   valid_until?: string;
   revoked_at?: string;
   revocation_reason?: SigningKey["revocation_reason"];
@@ -308,6 +309,7 @@ export interface PresentedSigningKey {
   algorithm: SigningAlgorithm;
   public_key: string;
   status?: string;
+  valid_from?: string;
   valid_until?: string;
   revoked_at?: string;
 }
@@ -316,10 +318,22 @@ export interface PresentedSigningKey {
  *  under `active`; archival also under retiring/retired signed at/before
  *  valid_until, or revoked signed strictly before revoked_at. Missing
  *  status counts as active unless requireExplicitStatus. */
-function keyUsable(key: PresentedSigningKey, signedAt: unknown,
+
+// Governing timestamp for key-status policy: the SIGNED body timestamp,
+// never signature.signed_at (unauthenticated, inside the removed object;
+// KNOWN-ISSUES #5, cycle 19). Fail closed (NaN) when absent.
+function governingMs(doc: Record<string, unknown>) {
+  for (const f of ["updated_at","issued_at","executed_at","occurred_at","approved_at"]) {
+    if (typeof doc?.[f] === "string") return Date.parse(doc[f]);
+  }
+  return Number.NaN;
+}
+
+function keyUsable(key: PresentedSigningKey, doc: Record<string, unknown>,
     opts: { archival?: boolean; requireExplicitStatus?: boolean }): boolean {
   const status = key.status ?? (opts.requireExplicitStatus ? undefined : "active");
-  const signedMs = typeof signedAt === "string" ? Date.parse(signedAt) : Number.NaN;
+  const signedMs = governingMs(doc);
+  if (key.valid_from !== undefined) { const fromMs = Date.parse(key.valid_from); if (Number.isNaN(fromMs) || Number.isNaN(signedMs) || signedMs < fromMs) return false; }
   switch (status) {
     case "active": return true;
     case "retiring":
@@ -360,7 +374,7 @@ export function verifyDocument(
   if (candidates.length !== 1) return false;
   const key = candidates[0];
   if (key.algorithm !== sig.algorithm) return false;
-  if (!keyUsable(key, sig.signed_at, opts)) return false;
+  if (!keyUsable(key, doc, opts)) return false;
   const { signature: _ignored, ...unsigned } = doc;
   let message: Buffer;
   try {

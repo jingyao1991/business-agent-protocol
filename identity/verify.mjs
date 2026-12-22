@@ -178,12 +178,25 @@ export function verifySignature(algorithm, publicKeyB64Url, bytes, sigB64Url) {
  * verify. A missing status counts as `active` unless
  * `requireExplicitStatus` is set (the registry's stricter listing rule:
  * a discovery signer must publish status:"active" explicitly).
- * `signed_at` is the document signature's advisory timestamp; it only
- * ever narrows archival acceptance here, never widens live acceptance.
+ * The governing timestamp is the signed body timestamp (updated_at/
+ * issued_at/executed_at/occurred_at/approved_at), never the
+ * unauthenticated signature.signed_at (KNOWN-ISSUES #5, cycle 19).
  */
-function keyUsable(key, signedAt, { archival, requireExplicitStatus }) {
+
+// Governing timestamp for key-status policy: the SIGNED body timestamp,
+// never signature.signed_at (unauthenticated, inside the removed object;
+// KNOWN-ISSUES #5, cycle 19). Fail closed (NaN) when absent.
+function governingMs(doc) {
+  for (const f of ["updated_at","issued_at","executed_at","occurred_at","approved_at"]) {
+    if (typeof doc?.[f] === "string") return Date.parse(doc[f]);
+  }
+  return Number.NaN;
+}
+
+function keyUsable(key, doc, { archival, requireExplicitStatus }) {
   const status = key.status ?? (requireExplicitStatus ? undefined : "active");
-  const signedMs = typeof signedAt === "string" ? Date.parse(signedAt) : Number.NaN;
+  const signedMs = governingMs(doc);
+  if (key.valid_from !== undefined) { const fromMs = Date.parse(key.valid_from); if (Number.isNaN(fromMs) || Number.isNaN(signedMs) || signedMs < fromMs) return false; }
   switch (status) {
     case "active":
       return true;
@@ -232,7 +245,7 @@ export function verifyDocument(doc, keys, { archival = false, requireExplicitSta
   if (candidates.length !== 1) return false;
   const key = candidates[0];
   if (key.algorithm !== sig.algorithm) return false;
-  if (!keyUsable(key, sig.signed_at, { archival, requireExplicitStatus })) return false;
+  if (!keyUsable(key, doc, { archival, requireExplicitStatus })) return false;
   const { signature: _ignored, ...unsigned } = doc;
   let message;
   try {

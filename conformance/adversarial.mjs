@@ -108,8 +108,20 @@ function verifyDoc(doc, publicKeyB64Url) {
 // may verify under retiring/retired keys signed at or before
 // valid_until, or a revoked key signed strictly before revoked_at
 // (revoked without revoked_at verifies nothing).
+
+// Governing timestamp for key-status policy: the SIGNED body timestamp,
+// never signature.signed_at (unauthenticated, inside the removed object;
+// KNOWN-ISSUES #5, cycle 19). Fail closed (NaN) when absent.
+function governingMs(doc) {
+  for (const f of ["updated_at","issued_at","executed_at","occurred_at","approved_at"]) {
+    if (typeof doc?.[f] === "string") return Date.parse(doc[f]);
+  }
+  return Number.NaN;
+}
+
 function keyUsableFor(key, doc, kind) {
-  const signedMs = Date.parse(doc?.signature?.signed_at ?? "");
+  const signedMs = governingMs(doc);
+  if (key?.valid_from !== undefined) { const fromMs = Date.parse(key.valid_from); if (Number.isNaN(fromMs) || Number.isNaN(signedMs) || signedMs < fromMs) return false; }
   switch (key?.status) {
     case "active": return true;
     case "retiring":

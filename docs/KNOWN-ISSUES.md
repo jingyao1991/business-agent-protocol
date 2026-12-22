@@ -23,7 +23,7 @@ C = live money / real users, D = 1.0.
 | 2 | **Payments are simulated.** No real payment rail has moved money; authorization is bound to `commitment_hash` + cap in a mock provider only. Cap enforcement at capture time, holds expiring, partial capture, 3-D Secure, chargeback mapping: unmodeled where money and protocol state diverge. AP2/Poppy payment-format alignment is pending upstream. | Nothing here may be described as payment-ready. | C |
 | 3 | **No real user has approved a real commitment.** Approval UX is specified (mandatory rendering set, dark-pattern prohibitions, rendering record) but no reference approval surface has had usability or accessibility review by qualified reviewers; mandates/delegated approval have no legal review. | Consent quality is asserted, not evidenced. | C |
 | 4 | **Identity authority is specified, not live.** Self-asserted keys are the default profile. Loop 13 (2026-12-20) built live CIMD/Web Bot Auth resolution (`identity/resolver.mjs`: SSRF guard + validated-IP pinning, cache, continuity pins/stale fallback, RFC 9421 verify; 34/34 faked-DNS/transport tests) + snapshot refresh bridge for the synchronous reference/gateway check. Still unproven against any real CIMD/WBA document; adapters/SDKs sign self-asserted and are refused by authority-required businesses; no OAuth-PKCE/sign-in. | A business cannot yet verify *which platform* approved beyond key possession + self-assertion. | B |
-| 5 | **`signed_at` is unauthenticated.** It sits inside the removed `signature` object, so anyone can rewrite it without invalidating the signature (CANONICALIZATION §2). Freshness/revocation must be judged from the signed body timestamp; moving `signed_at` into the signed body is a queued 0.2 breaking change. | Implementers who trust `signed_at` alone get revocation/freshness wrong. | B (documented mitigation), fixed in 0.2 |
+| 5 | **`signed_at` is unauthenticated.** It sits inside the removed `signature` object, so anyone can rewrite it without invalidating the signature (CANONICALIZATION §2). Cycle 19 (2026-12-22) found this repo's own verifiers judging revocation windows from `signed_at` and fixed all six to the signed body timestamp (+ `valid_from` enforcement, tamper suite `conformance/cycle19-signed-at.mjs` 6/6); moving `signed_at` into the signed body remains a queued 0.2 breaking change, and subscription-registration freshness still needs a signed-body `requested_at`. | Implementers who trust `signed_at` alone get revocation/freshness wrong. | B, fixed in 0.2 |
 | 6 | **Public-tree hygiene undecided.** Announce drafts, design-partner outreach material, and unsubmitted upstream proposals live in the public tree; domain control of the protocol namespace is not evidenced in-repo. Deletion does not unpublish. | Decision (accept / history-rewrite / fresh repo) required before announcement or outreach. Nobody has been contacted. | A |
 | 7 | **Registry is prototype-grade.** Validator-earned levels and signed expiring badges exist, but attestation tiers T2/T3 (legal identity, licensing) are unimplemented, Cycle 16 implemented the test-mode mandate (signed `environment`; validator/registry/adversarial refuse mutating probes against non-test remote endpoints absent exact-host operator override) and Cycle 17 track A gated quote probes too (R4: a quote may hold capacity, so production endpoints get discovery/capabilities only, capped at L1) and added the registry/validator SSRF DNS guard + validated-IP pinning (R2), but the `environment` declaration is honesty-based and neither has live-deployment evidence. A badge means "passed these checks on this date", never "safe to transact". | False-confidence risk if badge copy outruns checks. | C |
 
@@ -41,10 +41,10 @@ C = live money / real users, D = 1.0.
 | # | Issue | Notes |
 |---|---|---|
 | 16 | Multi-party actions (split payment, sub-receipts) specified, implemented nowhere. | Explicitly defer or harden before 1.0; shipping early multiplies every P0 by N participants. Gate D. |
-| 17 | Reserved lifecycle event types (`quote.expiring`, `receipt.shipped`, …) are schema-defined but not emitted; implementations emit a subset. | Emit only when real transitions exist; untested types drift. |
+| 17 | Reserved lifecycle event types (`quote.expiring`, `receipt.shipped`, …) are table-defined in EVENTS-AND-LIFECYCLE (not schema-conditional) and not emitted; cycle 19 aligned TS `LifecycleEventType` with the registry. Schema per-type payload conditionals + receiver fixtures still missing. | Emit only when real transitions exist; untested types drift. |
 | 18 | Governance is single-maintainer; no patent policy in force; liability matrix unreviewed by counsel. | Blocking for 1.0 claims, not for draft discussion. Gate D. |
 | 19 | Voice/non-visual approval rules unreviewed; transport binding (methods, size limits, TLS, redirects) is convention + implementation agreement, not a normative binding document. | Needed before non-HTTP or voice surfaces claim conformance. |
-| 20 | CHANGELOG/tagged release do not exist yet; deprecation policy has never been exercised. | First tagged release + one exercised deprecation before 1.0. Gate D. |
+| 20 | CHANGELOG seeded cycle 19 (2026-12-22, retroactive cycles 16–19); tagged release does not exist yet; deprecation policy has never been exercised. | First tagged release + one exercised deprecation before 1.0. Gate D. |
 
 ## Recently resolved (kept for the record)
 
@@ -119,6 +119,17 @@ C = live money / real users, D = 1.0.
   CI-step sweep in `docs/reviews/cycle-18.md`. Gates unchanged: zero
   adopters, zero unaffiliated implementations, payments simulated,
   SDKs unpublished, nobody contacted.
+
+- **2026-12-22 — Cycle 19: signed_at revocation bypass closed**
+  (issue #5 mitigation now enforced): all six key-policy verifiers
+  judge from signed body timestamps, `valid_from` enforced, tamper
+  suite 6/6, identity verify 123/123, full local sweep 56/56 CI
+  steps (pip-install skipped; cycle-18/19 suites wired into ci.yml
+  locally, workflow push needs browser). CORE-PROFILE duplicate-key/
+  content-type contradictions fixed; TS event types aligned;
+  CHANGELOG seeded. Drafts re-dated to cycle 18 / CI #260. Gates
+  unchanged: zero adopters, simulated payments, SDKs unpublished,
+  nobody contacted.
 
 ## What "resolved" means here
 

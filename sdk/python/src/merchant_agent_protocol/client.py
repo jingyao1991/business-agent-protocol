@@ -110,13 +110,20 @@ def key_policy_violation(
     - unknown status: verifies nothing (fail closed).
 
     ``key`` is a discovery ``signing_keys`` entry, ``signed_at`` the
-    document signature's ``signed_at``, ``kind`` one of ``discovery``,
+    document's SIGNED body timestamp (never the unauthenticated
+    ``signature.signed_at``; KNOWN-ISSUES #5, cycle 19), ``kind`` one
+    of ``discovery``,
     ``quote``, ``receipt``, ``lifecycle``. Returns a human-readable
     violation reason, or None when the key is usable.
     """
     key_id = key.get("key_id")
     status = key.get("status")
     live = kind in LIVE_DOCUMENT_KINDS
+    if key.get("valid_from") is not None:
+        valid_from = _parse_iso(key.get("valid_from"))
+        signed0 = _parse_iso(signed_at)
+        if valid_from is None or signed0 is None or signed0 < valid_from:
+            return f"signing key {key_id} was not yet valid at the {kind} body timestamp"
     if status == "active":
         return None
     if status == "pending":
@@ -569,9 +576,11 @@ class MerchantAgentProtocolClient:
             raise MerchantAgentProtocolVerificationError(
                 f"{what}: signature key_id {key_id!r} is not in the discovery signing_keys"
             )
-        violation = key_policy_violation(
-            entry, sig.get("signed_at") if isinstance(sig, Mapping) else None, kind
-        )
+        body_ts = next(
+            (doc.get(f) for f in ("updated_at", "issued_at", "executed_at",
+                                  "occurred_at", "approved_at")
+             if isinstance(doc.get(f), str)), None)
+        violation = key_policy_violation(entry, body_ts, kind)
         if violation is not None:
             raise MerchantAgentProtocolVerificationError(f"{what}: {violation}")
         if not verify_with_signing_key(doc, entry):

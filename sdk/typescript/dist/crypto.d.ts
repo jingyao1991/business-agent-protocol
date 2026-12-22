@@ -1,5 +1,5 @@
 import type { KeyObject } from "node:crypto";
-import type { Hash, Signature, SigningAlgorithm, SigningKey } from "./types.js";
+import type { Hash, Signature, SigningAlgorithm, SigningKey } from "./types.ts";
 /**
  * Canonical JSON: the RFC 8785 (JCS) form restricted to the subset Merchant Agent Protocol
  * signed objects use — object keys sorted lexicographically by UTF-16 code

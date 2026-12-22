@@ -293,6 +293,7 @@ export function createApprovalGate({
     recordDecision(quote, decision) {
       const t = now();
       prune(t);
+      if (!presented.has(quote.commitmentHash) && presented.size >= maxEntries) return;
       presented.set(quote.commitmentHash, { at: t, decision });
       if (decision === "declined") declines.set(declineKey(quote), t);
     },

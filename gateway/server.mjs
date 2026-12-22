@@ -5428,7 +5428,11 @@ function discoveryDoc(t) {
     extensions: {
       "io.github.jingyao1991.merchant-agent-protocol.gateway": {
         hosted_by: GATEWAY_DOMAIN,
-        domain_control: { ...t.domain_control },
+        // Public: status/method/dates only, never challenge_id/evidence (cycle 19).
+        domain_control: { status: t.domain_control.status,
+          ...(t.domain_control.method ? { method: t.domain_control.method } : {}),
+          ...(t.domain_control.verified_at ? { verified_at: t.domain_control.verified_at } : {}),
+          ...(t.domain_control.reverify_by ? { reverify_by: t.domain_control.reverify_by } : {}) },
         gateway_discovery_url: `${GATEWAY_ORIGIN}/brands/${t.domain}/.well-known/merchant-agent-protocol.json`,
         delegations: [
           {
