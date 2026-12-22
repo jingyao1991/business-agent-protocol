@@ -180,7 +180,14 @@ export function commitmentHash(quote: Record<string, unknown>): Hash {
 export function hashesEqual(a: unknown, b: unknown): boolean {
   const ha = a as Hash | undefined;
   const hb = b as Hash | undefined;
-  return Boolean(ha && hb && ha.algorithm === "sha-256" && hb.algorithm === "sha-256" && ha.value === hb.value);
+  // Closed hash objects (cycle 18): extra fields are unknown critical
+  // terms, never ignored — equality requires exactly {algorithm, value}.
+  const closed = (h: Hash) => Object.keys(h).length === 2 &&
+    Object.prototype.hasOwnProperty.call(h, "algorithm") &&
+    Object.prototype.hasOwnProperty.call(h, "value");
+  return Boolean(ha && hb && closed(ha) && closed(hb) &&
+    ha.algorithm === "sha-256" && hb.algorithm === "sha-256" &&
+    typeof ha.value === "string" && ha.value === hb.value);
 }
 
 export interface KeyPair {

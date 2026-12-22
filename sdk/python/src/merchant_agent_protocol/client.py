@@ -631,13 +631,30 @@ class MerchantAgentProtocolClient:
         return caps
 
     def quote(self, capability_id: str, parameters: Mapping[str, Any]) -> dict:
-        """Request a binding quote; verifies hash and signature."""
+        """Request a binding quote; verifies hash and signature.
+
+        The request is signed (cycle-18 abuse tiers, TRUST-AND-IDENTITY
+        section 6): proof of agent-key possession over {capability_id,
+        parameters, nonce, requested_at, audience}. Businesses may give
+        unsigned requests a smaller hold budget; the SDK always signs
+        when verified discovery names the business domain (audience).
+        """
         self._ensure_discovered()
-        quote = self._request(
-            "POST",
-            f"{self._actions_url}/quote",
-            {"capability_id": capability_id, "parameters": dict(parameters), "protocol_version": "0.1"},
-        )
+        body: dict = {"capability_id": capability_id,
+                      "parameters": dict(parameters), "protocol_version": "0.1"}
+        audience = ((self.discovery or {}).get("business") or {}).get("domain")
+        if audience:
+            nonce = f"qr-{uuid.uuid4()}"
+            requested_at = _now_iso()
+            signed = sign_document(
+                {"capability_id": capability_id, "parameters": dict(parameters),
+                 "nonce": nonce, "requested_at": requested_at, "audience": audience},
+                self.keypair, self.agent_key_id)
+            body["agent_signing_key"] = self.keypair.signing_key(self.agent_key_id)
+            body["quote_request"] = {"nonce": nonce, "requested_at": requested_at,
+                                     "audience": audience,
+                                     "signature": signed["signature"]}
+        quote = self._request("POST", f"{self._actions_url}/quote", body)
         self._verify_quote(quote)
         return quote
 

@@ -41,6 +41,15 @@
 //                               registries must leave this off — see README)
 //   REGISTRY_SEED_FILE          seed file path (default: bundled seed.json
 //                               beside this file; "none" disables seeding)
+//   REGISTRY_TRUSTED_PROXIES    comma-separated exact proxy IPs/CIDRs.
+//                               Only when the socket peer is in this list
+//                               is X-Forwarded-For honoured (last entry =
+//                               proxy-observed client) for rate-limit
+//                               buckets. Default: none — XFF is ignored
+//                               and the socket address is the bucket key,
+//                               so submitters behind one proxy share the
+//                               per-IP budget (fail-safe) until the
+//                               operator names that proxy here.
 //   REGISTRY_ALLOW_PRODUCTION_PROBES
 //                               comma-separated exact hosts the OPERATOR
 //                               allows mutating validator probes against
@@ -61,12 +70,21 @@
 //
 // Storage: in-memory by default (test/dev); REGISTRY_STATE_FILE persists
 // listings to a JSON file (atomic rewrite) and is required in production.
+// Cycle 18: a state file is single-writer enforced — createRegistry takes
+// an exclusive `<state>.lock` (owner pid + token); a second process (or a
+// second instance in this process) on the same file fails closed at
+// startup instead of racing last-writer-wins and losing listings. A lock
+// whose owner pid is dead is reclaimed; a lock held by a live pid (or a
+// fresh unreadable lock, which may be mid-creation) is never stolen.
+// Every persist re-checks lock ownership, so if an operator deletes the
+// lock and starts a successor, the predecessor's writes fail closed.
 // This remains a prototype of the verification semantics, not a
 // transparency log. See README.md.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { verifyDocument } from "../identity/verify.mjs";
@@ -219,6 +237,85 @@ const publicSigningKeys = (keys, use) => keys.map((k) => ({
 }));
 
 // --- registry ----------------------------------------------------------------
+// --- trusted-proxy client IP (cycle 18) -----------------------------------
+// Rate-limit buckets key on the client IP. The socket peer is the only
+// unspoofable source; X-Forwarded-For is honoured ONLY when the socket
+// peer is an operator-configured trusted proxy (exact IP or CIDR), and
+// then only its LAST entry (the address that proxy observed; earlier
+// entries are client-spoofable). Default: no trusted proxies, XFF ignored
+// — unchanged fail-safe behaviour (all submitters behind one proxy share
+// one per-IP budget) until the operator opts in by naming the proxy.
+const normalizeIp = (ip) => {
+  const text = String(ip ?? "").trim().toLowerCase();
+  return text.startsWith("::ffff:") && isIP(text.slice(7)) === 4 ? text.slice(7) : text;
+};
+function ipToBigInt(ip) {
+  const text = normalizeIp(ip);
+  const version = isIP(text);
+  if (version === 4) {
+    return { version, bits: 32,
+      value: text.split(".").reduce((acc, octet) => (acc << 8n) | BigInt(octet), 0n) };
+  }
+  if (version === 6) {
+    let body = text;
+    if (body.includes(".")) { // embedded IPv4 tail, e.g. ::ffff:1.2.3.4 (normalized above only for ::ffff:)
+      const idx = body.lastIndexOf(":");
+      const v4 = body.slice(idx + 1).split(".").map(Number);
+      body = body.slice(0, idx + 1) +
+        ((v4[0] << 8) | v4[1]).toString(16) + ":" + ((v4[2] << 8) | v4[3]).toString(16);
+    }
+    const [head, tail] = body.split("::");
+    const headParts = head ? head.split(":") : [];
+    const tailParts = tail ? tail.split(":") : [];
+    const parts = body.includes("::")
+      ? [...headParts, ...Array(8 - headParts.length - tailParts.length).fill("0"), ...tailParts]
+      : body.split(":");
+    if (parts.length !== 8) return null;
+    return { version, bits: 128,
+      value: parts.reduce((acc, part) => (acc << 16n) | BigInt(parseInt(part || "0", 16)), 0n) };
+  }
+  return null;
+}
+/** Parse operator trusted-proxy entries (exact IPs / CIDRs). Fail closed
+ *  on anything malformed: a typo must not silently widen or narrow trust. */
+export function parseTrustedProxies(entries) {
+  const parsed = [];
+  for (const raw of entries ?? []) {
+    const entry = String(raw).trim();
+    if (!entry) continue;
+    const [addr, prefixText, ...rest] = entry.split("/");
+    const base = ipToBigInt(addr);
+    if (!base || rest.length || (prefixText !== undefined &&
+        (!/^\d+$/.test(prefixText) || Number(prefixText) > base.bits))) {
+      throw new Error(`trustedProxies: ${JSON.stringify(raw)} is not an exact IP or CIDR`);
+    }
+    const prefix = prefixText === undefined ? base.bits : Number(prefixText);
+    const shift = BigInt(base.bits - prefix);
+    parsed.push({ version: base.version, prefix,
+      network: shift === 0n ? base.value : (base.value >> shift) << shift });
+  }
+  return parsed;
+}
+function ipIsTrustedProxy(ip, trustedProxies) {
+  const parsed = ipToBigInt(ip);
+  if (!parsed) return false;
+  return trustedProxies.some((t) => {
+    if (t.version !== parsed.version) return false;
+    const shift = BigInt(parsed.bits - t.prefix);
+    return shift === 0n ? parsed.value === t.network
+      : (parsed.value >> shift) === (t.network >> shift);
+  });
+}
+/** Bucket-key IP for a request: last XFF entry only via a trusted proxy. */
+export function clientIpFor(req, trustedProxies) {
+  const socketIp = normalizeIp(req.socket?.remoteAddress ?? "unknown");
+  if (trustedProxies.length && ipIsTrustedProxy(socketIp, trustedProxies)) {
+    const last = String(req.headers?.["x-forwarded-for"] ?? "").split(",").at(-1).trim();
+    if (isIP(last)) return normalizeIp(last);
+  }
+  return socketIp || "unknown";
+}
+
 export function createRegistry(options = {}) {
   const now = options.now ?? (() => Date.now());
   const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
@@ -237,6 +334,7 @@ export function createRegistry(options = {}) {
     return host;
   }));
   const validatorTimeoutMs = options.validatorTimeoutMs ?? 60_000;
+  const trustedProxies = parseTrustedProxies(options.trustedProxies ?? []);
   // Programmatic test injection only (never env/API/submitter): mock DNS
   // / transport for the SSRF guard, so private/rebinding answers can be
   // tested without real DNS. An injected transport must connect only to
@@ -316,8 +414,22 @@ export function createRegistry(options = {}) {
       listings.set(listing.domain, listing);
     }
   }
+  // Single-writer lock (acquired below, after state load validation, so a
+  // construction failure never leaks it; no persist can happen before
+  // createRegistry returns, so acquiring after load is race-free for
+  // writes: the loser of a startup race fails before serving).
+  let stateLock = null; // { path, token, release() }
+  function assertStateLockOwned() {
+    if (!stateFile) return;
+    let owner = null;
+    try { owner = JSON.parse(readFileSync(stateLock.path, "utf8")); } catch { /* missing/corrupt */ }
+    if (!stateLock || owner?.token !== stateLock.token) {
+      throw new Error("registry state lock lost (another registry owns the state file); refusing to write");
+    }
+  }
   function persistListings(next) {
     if (!stateFile) return;
+    assertStateLockOwned();
     mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 });
     const tmp = `${stateFile}.tmp-${process.pid}`;
     writeFileSync(tmp, JSON.stringify({ version: 1, listings: [...next.values()] }, null, 2) + "\n",
@@ -1042,6 +1154,71 @@ export function createRegistry(options = {}) {
       `<text x="${46 + (w - 46) / 2}" y="14" fill="#fff" font-family="Verdana,sans-serif" font-size="11" text-anchor="middle">${esc(value)}</text></svg>`;
   }
 
+  // --- single-writer state lock (cycle 18) ----------------------------------
+  // Two registries on one state file used to race last-writer-wins: each
+  // held its own in-memory listings and rewrote the whole file per
+  // mutation, silently losing the other's listings. Now the second
+  // starter fails closed. Reclaim rules: owner pid dead -> reclaim; owner
+  // pid alive (including this process) -> refuse; unreadable lock younger
+  // than 30s -> refuse (may be mid-creation); older unreadable -> reclaim.
+  // PID reuse by an unrelated live process fails closed too — the error
+  // names the lock file for the operator to remove after verifying no
+  // registry is running. The lock is released on server close / process
+  // exit, and only if the token still matches (never delete a successor's).
+  if (stateFile) {
+    const lockPath = `${stateFile}.lock`;
+    const token = randomUUID();
+    mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 });
+    const pidAlive = (pid) => {
+      if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+      try { process.kill(pid, 0); return true; }
+      catch (err) { return err.code === "EPERM"; }
+    };
+    let acquired = false;
+    for (let attempt = 0; attempt < 4 && !acquired; attempt++) {
+      try {
+        const fd = openSync(lockPath, "wx", 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify(
+            { pid: process.pid, token, started_at: new Date().toISOString() }) + "\n");
+        } finally { closeSync(fd); }
+        acquired = true;
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
+        let owner = null, mtimeMs = 0;
+        try {
+          owner = JSON.parse(readFileSync(lockPath, "utf8"));
+          mtimeMs = statSync(lockPath).mtimeMs;
+        } catch { /* unreadable: judged by age below */ }
+        const ownerPid = owner?.pid;
+        const reclaimable = owner
+          ? !pidAlive(ownerPid)
+          : Date.now() - mtimeMs > 30_000;
+        if (!reclaimable) {
+          throw new Error(
+            `REGISTRY_STATE_FILE ${stateFile} is already owned by another registry ` +
+            `(lock ${lockPath}${ownerPid ? `, owner pid ${ownerPid}` : ""}); refusing to start ` +
+            `a second writer. Stop the other registry first; if none is running, remove the lock file.`);
+        }
+        try { unlinkSync(lockPath); } catch { /* raced reclaim: loop retries O_EXCL */ }
+      }
+    }
+    if (!acquired) {
+      throw new Error(`REGISTRY_STATE_FILE ${stateFile}: could not acquire state lock ${lockPath}; refusing to start`);
+    }
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      try {
+        const owner = JSON.parse(readFileSync(lockPath, "utf8"));
+        if (owner?.token === token) unlinkSync(lockPath);
+      } catch { /* already gone/replaced: nothing of ours to remove */ }
+    };
+    stateLock = { path: lockPath, token, release };
+    process.once("exit", release);
+  }
+
   // --- HTTP layer -------------------------------------------------------------
   function send(res, status, body, contentType = "application/json") {
     res.writeHead(status, { "content-type": contentType, "cache-control": "no-store" });
@@ -1098,7 +1275,9 @@ export function createRegistry(options = {}) {
             verification_rate_limit_per_hour_per_ip: verificationRateLimitPerIp,
             verification_rate_limit_per_hour_per_domain: verificationRateLimitPerDomain,
             environment,
+            trusted_proxy_count: trustedProxies.length,
             state_persistence: stateFile ? "file" : "in-memory (test/dev only)",
+            state_lock: stateFile ? "single-writer (exclusive lock file)" : "none (in-memory)",
             key_source: keySet.source ?? "injected",
             max_concurrent_verifications: maxConcurrentVerifications,
             redirects_followed: false,
@@ -1125,7 +1304,7 @@ export function createRegistry(options = {}) {
           return send(res, 400, { error: "invalid_domain", detail: "POST {domain: \"business.example.com\"}" });
         }
         const domain = body.domain.toLowerCase();
-        const { httpStatus, body: out } = await submit(domain, body.base_url, req.socket.remoteAddress ?? "unknown");
+        const { httpStatus, body: out } = await submit(domain, body.base_url, clientIpFor(req, trustedProxies));
         return send(res, httpStatus, out);
       }
 
@@ -1205,7 +1384,7 @@ export function createRegistry(options = {}) {
         if (!DOMAIN_RE.test(domain)) {
           return send(res, 400, { error: "invalid_domain", detail: "POST /reverify/business.example.com" });
         }
-        const { httpStatus, body } = await reverify(domain, req.socket.remoteAddress ?? "unknown");
+        const { httpStatus, body } = await reverify(domain, clientIpFor(req, trustedProxies));
         return send(res, httpStatus, body);
       }
 
@@ -1215,7 +1394,7 @@ export function createRegistry(options = {}) {
       return send(res, 500, { error: "registry_error", detail: clip(err.message) });
     }
   });
-  server.on("close", () => clearInterval(rateLimitSweeper));
+  server.on("close", () => { clearInterval(rateLimitSweeper); stateLock?.release(); });
 
   return { server, listings, registryDomain, keyId: keySet.active.key_id, registryPublicKey,
     referenceEntries: referenceEntries.map(publicSeed), counts: registryCounts, seedMeta,
@@ -1225,7 +1404,8 @@ export function createRegistry(options = {}) {
     rateLimitStateSize: () => verificationAttempts.size,
     rateLimitBucketSizes: () => ({ pair: verificationAttempts.size,
       ip: verificationAttemptsByIp.size, domain: verificationAttemptsByDomain.size }),
-    environment, stateFile,
+    environment, stateFile, trustedProxyCount: trustedProxies.length,
+    releaseStateLock: () => stateLock?.release(),
     inFlightVerifications: () => inFlightVerifications };
 }
 
@@ -1245,6 +1425,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       process.env.MERCHANT_AGENT_PROTOCOL_ENVIRONMENT ??
       (["production", "prod"].includes(String(process.env.NODE_ENV ?? "").trim().toLowerCase()) ? "production" : "test"),
     stateFile: process.env.REGISTRY_STATE_FILE,
+    trustedProxies: (process.env.REGISTRY_TRUSTED_PROXIES ?? "")
+      .split(",").map((h) => h.trim()).filter(Boolean),
   });
   const { server, registryDomain } = registry;
   const port = Number(process.env.PORT ?? 8790);

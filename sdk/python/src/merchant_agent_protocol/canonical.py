@@ -191,6 +191,8 @@ def hashes_equal(a: Any, b: Any) -> bool:
     return (
         isinstance(a, Mapping)
         and isinstance(b, Mapping)
+        and set(a.keys()) == {"algorithm", "value"}
+        and set(b.keys()) == {"algorithm", "value"}
         and a.get("algorithm") == "sha-256"
         and b.get("algorithm") == "sha-256"
         and isinstance(a.get("value"), str)

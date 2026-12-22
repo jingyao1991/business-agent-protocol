@@ -1441,7 +1441,6 @@ function handleEventReplay(req: IncomingMessage, res: ServerResponse, url: URL,
     // Grant event history is the grantor's: the grant's management token
     // authorizes it, or the configured events-token auth (§6.4) does.
     const grant = grants.get(grantId);
-    if (!grant) return fail(res, 404, "validation", "unknown_grant", "grant_id not found.");
     if (!managementTokenMatches(grant, bearerToken(req))) {
       if (!EVENTS_TOKEN) return invalidManagementToken(res, "grant");
       const authError = replayAuthError(req, false);
@@ -1452,10 +1451,7 @@ function handleEventReplay(req: IncomingMessage, res: ServerResponse, url: URL,
     // subscription's management token (tombstone retained) authorizes
     // it, or the configured events-token auth does.
     const sub = subscriptions.get(subscriptionId);
-    if (!sub && !eventsBySubscription.has(subscriptionId)) {
-      return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
-    }
-    if (!(sub && managementTokenMatches(sub, bearerToken(req)))) {
+    if (!managementTokenMatches(sub, bearerToken(req))) {
       if (!EVENTS_TOKEN) return invalidManagementToken(res);
       const authError = replayAuthError(req, false);
       if (authError) return fail(res, authError[0], authError[1] as ErrorCategory, authError[2], authError[3]);
@@ -1605,13 +1601,29 @@ function handleEventReplay(req: IncomingMessage, res: ServerResponse, url: URL,
 const SUPPORTED_EXTENSIONS = ["io.github.jingyao1991.merchant-agent-protocol.reference"];
 function negotiateExtensions(req: IncomingMessage, res: ServerResponse): boolean {
   res.setHeader("merchant-agent-protocol-protocol-version", PROTOCOL_VERSION);
+  // Cycle 18 (KNOWN-ISSUES #11): the request version header is read,
+  // never silently downgraded. A present unsupported value refuses
+  // before any route/state handling; absent means 0.1 in Draft 0.1.
+  const versionHeader = req.headers["merchant-agent-protocol-protocol-version"];
+  if (versionHeader !== undefined && String(versionHeader).trim() !== PROTOCOL_VERSION) {
+    fail(res, 400, "validation", "unsupported_version",
+      `Unsupported Merchant-Agent-Protocol-Protocol-Version; this business speaks ${PROTOCOL_VERSION}.`);
+    return false;
+  }
   const raw = req.headers["merchant-agent-protocol-extensions"];
   if (!raw) return true;
   const accepted = [];
   for (const part of String(raw).split(",")) {
     const [id, ...params] = part.trim().split(";").map((x) => x.trim());
     if (!id) continue;
-    if (SUPPORTED_EXTENSIONS.includes(id)) { accepted.push(id); continue; }
+    // Extension version params are checked (cycle 18): a known id at
+    // an unsupported ;v= is treated as unknown — refused when
+    // ;required, ignored (not accepted) otherwise.
+    const versionParam = params.find((x) => x.startsWith("v="));
+    if (SUPPORTED_EXTENSIONS.includes(id) &&
+        (versionParam === undefined || versionParam === "v=1")) {
+      accepted.push(id); continue;
+    }
     if (params.includes("required")) {
       fail(res, 400, "validation", "unsupported_extension",
         `Required extension ${id} is not supported. Supported: ${SUPPORTED_EXTENSIONS.join(", ")}`);
@@ -1625,7 +1637,8 @@ function negotiateExtensions(req: IncomingMessage, res: ServerResponse): boolean
 const NO_STORE_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 function send(res: ServerResponse, status: number, body: unknown,
     headers?: Record<string, string>): void {
-  res.writeHead(status, { "content-type": "application/json", ...headers });
+  res.writeHead(status, { "content-type": "application/json",
+    "cache-control": "no-store", "referrer-policy": "no-referrer", ...headers });
   res.end(JSON.stringify(body, null, 2));
 }
 
@@ -1798,7 +1811,7 @@ function rateLimited(res: ServerResponse, denial: RateDenial, scope: string, cfg
   }, { "retry-after": String(retryAfterSeconds) });
 }
 /** 429 when a bounded state map / the JSONL log is at capacity. */
-function stateCapacityExceeded(res: ServerResponse, resource: string, limit: number): void {
+function stateCapacityExceeded(res: ServerResponse, resource: string, limit: number, extraDetails?: Record<string, unknown>): void {
   send(res, 429, {
     code: "merchant-agent-protocol.capacity.state_capacity_exceeded",
     category: "capacity",
@@ -1807,7 +1820,7 @@ function stateCapacityExceeded(res: ServerResponse, resource: string, limit: num
     retryable: true,
     retry_after_seconds: 60,
     http_status: 429,
-    details: { resource, limit },
+    details: { resource, limit, ...(extraDetails ?? {}) },
     correlation_id: `corr_${randomUUID()}`,
     occurred_at: new Date().toISOString(),
   }, { "retry-after": "60" });
@@ -1882,6 +1895,147 @@ const STATE_SWEEP_INTERVAL_MS = envInt("MERCHANT_AGENT_PROTOCOL_STATE_SWEEP_INTE
 // Which source IP holds each live quote (in-memory only; replayed quotes
 // have no owner and count against the global live cap only).
 const quoteOwnerIp = new Map<string, string>();
+// --- Cycle-18 abuse tiers (KNOWN-ISSUES #14) -------------------------------
+// A quote is a hold on scarce inventory/slots, and quote requests were
+// unsigned: the only brakes were per-IP buckets/caps, so a distributed
+// flooder (many IPs, each under its cap) could exhaust the global hold
+// budget / slot calendar and deny legitimate agents, at zero identity
+// cost. Now two declared tiers (discovery policies.abuse_policy):
+//   unsigned  - still accepted (discovery/first contact stays open), but
+//               a smaller per-IP live-hold cap, a shorter hold TTL, and
+//               a global sub-budget (default 80% of live holds) so an
+//               unsigned flood can never consume the whole budget;
+//   signed    - proof-of-possession quote request: agent_signing_key +
+//               quote_request {nonce, requested_at, audience, signature}
+//               over canonical {capability_id, parameters, nonce,
+//               requested_at, audience}. Full TTL, per-agent live-hold
+//               cap, access to the reserved global headroom. A claimed
+//               signed tier that does not verify is REJECTED, never
+//               silently downgraded (downgrade would mask replay/bugs).
+//               Nonces are single-use per agent key (bounded map, recorded
+//               only after the signature verifies, so unsigned junk
+//               cannot fill it); audience binds the request to this
+//               business, so a captured request cannot be replayed at
+//               another business to burn that agent's hold budget.
+// Contention adaptation: when live holds and distinct source IPs both
+// pass declared thresholds (flood posture, not one busy agent), the
+// unsigned per-IP cap and TTL halve (floors apply); signed terms are
+// unchanged. Legitimate agents sign (SDKs do by default) and are
+// unaffected; Sybil keys are still bounded per-IP across all keys and
+// by the unsigned sub-budget until they actually transact.
+const MAX_LIVE_UNSIGNED_QUOTES_PER_IP = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_UNSIGNED_QUOTES_PER_IP", 8, 1));
+const MAX_LIVE_SIGNED_QUOTES_PER_AGENT = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_SIGNED_QUOTES_PER_AGENT", 16, 1));
+const UNSIGNED_QUOTE_TTL_MS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_UNSIGNED_QUOTE_TTL_MS", 300_000, 1));
+const UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT = Math.min(100, Math.max(1,
+  envInt("MERCHANT_AGENT_PROTOCOL_UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT", 80, 1)));
+const QUOTE_CONTENTION_LIVE_HOLDS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_QUOTE_CONTENTION_LIVE_HOLDS", 64, 1));
+const QUOTE_CONTENTION_SOURCE_IPS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_QUOTE_CONTENTION_SOURCE_IPS", 16, 1));
+const QUOTE_REQUEST_MAX_SKEW_MS = 5 * 60_000;
+const quoteOwnerAgent = new Map(); // quote_id -> sha256(agent public_key), signed tier only
+const quoteRequestNonces = new Map(); // `${agentKeyHash}|${nonce}` -> expiry ms
+const abusePolicyDeclaration = () => ({
+  signed_quote_requests: "optional",
+  unsigned_live_holds_per_ip: Math.min(MAX_LIVE_QUOTES_PER_IP, MAX_LIVE_UNSIGNED_QUOTES_PER_IP),
+  signed_live_holds_per_agent: MAX_LIVE_SIGNED_QUOTES_PER_AGENT,
+  unsigned_hold_ttl_seconds: Math.round(Math.min(QUOTE_TTL_MS, UNSIGNED_QUOTE_TTL_MS) / 1000),
+  signed_hold_ttl_seconds: Math.round(QUOTE_TTL_MS / 1000),
+  unsigned_global_hold_percent: UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT,
+  contention_adaptive: true,
+});
+/** Resolve the abuse tier of a quote request. Returns {tier, agentKeyHash}
+ *  or {error:{status,category,code,message}}. Unsigned = neither field
+ *  present; a partial/invalid signed claim is an error, not a downgrade. */
+function quoteRequestTier(body, capabilityId, parameters, audience) {
+  const hasKey = body.agent_signing_key !== undefined;
+  const hasRequest = body.quote_request !== undefined;
+  if (!hasKey && !hasRequest) return { tier: "unsigned", agentKeyHash: null };
+  const invalid = (message) => ({ error: { status: 403, category: "validation",
+    code: "invalid_quote_request_signature", message } });
+  const key = body.agent_signing_key;
+  const request = body.quote_request;
+  const closedKeys = (obj, allowed) => isPlainObject(obj) &&
+    Object.keys(obj).every((k) => allowed.includes(k));
+  if (!hasKey || !hasRequest || !isPlainObject(key) || !isPlainObject(request) ||
+      !closedKeys(key, ["key_id", "algorithm", "public_key", "status"]) ||
+      !closedKeys(request, ["nonce", "requested_at", "audience", "signature"]) ||
+      !closedKeys(request.signature, ["algorithm", "key_id", "value", "signed_at"]) ||
+      typeof key.key_id !== "string" || !key.key_id ||
+      !SIGNING_ALGORITHMS.includes(key.algorithm) ||
+      typeof key.public_key !== "string" || !key.public_key ||
+      (key.status !== undefined && key.status !== "active") ||
+      typeof request.nonce !== "string" || !/^[!-~]{16,128}$/.test(request.nonce) ||
+      typeof request.requested_at !== "string" ||
+      request.audience !== audience ||
+      !isPlainObject(request.signature) ||
+      request.signature.key_id !== key.key_id ||
+      request.signature.algorithm !== key.algorithm ||
+      typeof request.signature.value !== "string") {
+    return invalid("Signed quote request requires agent_signing_key {key_id, algorithm, public_key} and quote_request {nonce, requested_at, audience, signature} naming this business as audience; unsigned requests omit both fields.");
+  }
+  const requestedMs = Date.parse(request.requested_at);
+  if (!Number.isFinite(requestedMs) || Math.abs(Date.now() - requestedMs) > QUOTE_REQUEST_MAX_SKEW_MS) {
+    return invalid("quote_request.requested_at must be within 5 minutes of server time.");
+  }
+  const signedObject = { capability_id: capabilityId, parameters,
+    nonce: request.nonce, requested_at: request.requested_at,
+    audience: request.audience, signature: request.signature };
+  if (!verifyDoc(signedObject, key.public_key, key.algorithm)) {
+    return invalid("quote_request signature does not verify against agent_signing_key over {capability_id, parameters, nonce, requested_at, audience}.");
+  }
+  const agentKeyHash = createHash("sha256").update(key.public_key).digest("hex");
+  const nonceKey = `${audience}|${agentKeyHash}|${request.nonce}`;
+  const now = Date.now();
+  for (const [k, expiry] of quoteRequestNonces) {
+    if (expiry <= now) quoteRequestNonces.delete(k);
+  }
+  if (quoteRequestNonces.has(nonceKey)) {
+    return { error: { status: 409, category: "consent", code: "nonce_replay",
+      message: "quote_request nonce was already used by this agent key; signed quote requests are single-use." } };
+  }
+  if (quoteRequestNonces.size >= RATE_MAX_BUCKETS) {
+    return { error: { status: 429, category: "capacity", code: "state_capacity_exceeded",
+      message: "Signed quote-request nonce state is at capacity; retry later or send an unsigned request." } };
+  }
+  quoteRequestNonces.set(nonceKey, requestedMs + QUOTE_REQUEST_MAX_SKEW_MS);
+  return { tier: "signed", agentKeyHash };
+}
+/** Hold admission under the abuse tiers. Counts are live (unexpired,
+ *  unexecuted) holds; quotes with no recorded owner (replayed state)
+ *  count as unsigned. Returns {denial:{resource,limit}|null, ttlMs,
+ *  contention}. */
+function abuseHoldTerms({ tier, liveQuotes, liveUnsignedQuotes, liveQuotesForIp,
+    liveUnsignedForIp, liveForAgent, distinctSourceIps, globalCap }) {
+  const contention = liveQuotes >= QUOTE_CONTENTION_LIVE_HOLDS &&
+    distinctSourceIps >= QUOTE_CONTENTION_SOURCE_IPS;
+  if (tier === "unsigned") {
+    let perIpCap = Math.min(MAX_LIVE_QUOTES_PER_IP, MAX_LIVE_UNSIGNED_QUOTES_PER_IP);
+    if (contention) perIpCap = Math.max(1, Math.floor(perIpCap / 2));
+    if (liveUnsignedForIp >= perIpCap) {
+      return { denial: { resource: "live_unsigned_quotes_per_ip", limit: perIpCap }, ttlMs: 0, contention };
+    }
+    const unsignedGlobalCap = Math.max(1, Math.floor(globalCap * UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT / 100));
+    if (liveUnsignedQuotes >= unsignedGlobalCap) {
+      return { denial: { resource: "live_unsigned_quotes", limit: unsignedGlobalCap }, ttlMs: 0, contention };
+    }
+    let ttlMs = Math.min(QUOTE_TTL_MS, UNSIGNED_QUOTE_TTL_MS);
+    if (contention) ttlMs = Math.max(1, Math.floor(ttlMs / 2));
+    if (liveQuotes >= globalCap) {
+      return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention };
+    }
+    return { denial: null, ttlMs, contention };
+  }
+  if (liveForAgent >= MAX_LIVE_SIGNED_QUOTES_PER_AGENT) {
+    return { denial: { resource: "live_signed_quotes_per_agent", limit: MAX_LIVE_SIGNED_QUOTES_PER_AGENT }, ttlMs: 0, contention };
+  }
+  if (liveQuotesForIp >= MAX_LIVE_QUOTES_PER_IP) {
+    return { denial: { resource: "live_quotes_per_ip", limit: MAX_LIVE_QUOTES_PER_IP }, ttlMs: 0, contention };
+  }
+  if (liveQuotes >= globalCap) {
+    return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention };
+  }
+  return { denial: null, ttlMs: QUOTE_TTL_MS, contention };
+}
+
 // --- Cycle-3: signer authority, mandates, canonical-safe numbers, -------
 // --- authenticated reads (docs/reviews/cycle-3.md) -----------------------
 // Approval signer authority: an approval may carry a first-class `signer`
@@ -2204,7 +2358,7 @@ function authenticatedReadIssue(req, receipt, action, approvalsMap) {
   if (!requesterId || !platform || !nonce || !requestedAt || !signatureValue || !keyId) {
     return required;
   }
-  const approval = approvalsMap.get(String(receipt.approval_id));
+  const approval = receipt ? approvalsMap.get(String(receipt.approval_id)) : undefined;
   const approver = isPlainObject(approval?.approver) ? approval.approver : undefined;
   const agentKey = approval ? agentKeyOf(approval) : undefined;
   if (!approval || !approver || !agentKey ||
@@ -2481,11 +2635,18 @@ function receiptOwnershipIssue(body: Record<string, unknown>, receipt: Doc, acti
  */
 function validateApproval(body: Record<string, unknown>, quote: Doc): ApprovalProblem | null {
   const price = quote.price as Money;
+  // Cycle 18: version first, so a 0.2 peer learns unsupported_version
+  // (the negotiation signal), not unknown_critical_field for its new
+  // fields. Signature object is closed: it is excluded from the signed
+  // canonical form, so extras would be unsigned mutable terms.
+  const versionIssue = protocolVersionIssue(body);
+  if (versionIssue) return versionIssue;
   for (const field of Object.keys(body)) {
     if (!APPROVAL_FIELDS.has(field)) return unknownCritical("approval", field);
   }
-  const versionIssue = protocolVersionIssue(body);
-  if (versionIssue) return versionIssue;
+  const signatureIssue = closedKeysIssue(body.signature,
+    ["algorithm", "key_id", "value", "signed_at"], "signature");
+  if (signatureIssue) return signatureIssue;
   const extIssue = extensionsIssue(body.extensions);
   if (extIssue) return extIssue;
   const canonicalIssue = canonicalSafeIssue(body);
@@ -2789,6 +2950,7 @@ function discoveryDoc(): Doc {
         authenticated_reads: REQUIRE_AUTHENTICATED_READS,
         signer_authority_required: REQUIRE_SIGNER_AUTHORITY,
         rate_limits: { requests_per_minute: RATE_LIMITS.quote.limit, burst: RATE_LIMITS.quote.burst },
+        abuse_policy: abusePolicyDeclaration(),
       },
       verification_claims: [{ claim: "domain_control", issuer: BUSINESS_DOMAIN }],
       scopes_supported: [
@@ -3236,13 +3398,19 @@ function grantNonceReplayed(grantor: { pseudonymous_id: string; platform: string
 async function handleCreateGrant(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
   const reject = (issue: ApprovalProblem): void => fail(res, issue.status, issue.category, issue.code, issue.message);
+  const grantVersionFirst = protocolVersionIssue(body);
+  if (grantVersionFirst) return reject(grantVersionFirst);
   for (const field of Object.keys(body)) {
     if (!GRANT_FIELDS.has(field)) {
-      return reject(problem(400, "validation", "unknown_field", `Unknown grant field: ${field}`));
+      return reject(problem(400, "validation", "unknown_critical_field", `Unknown grant field: ${field}`));
     }
   }
   const grantVersionIssue = protocolVersionIssue(body);
   if (grantVersionIssue) return reject(grantVersionIssue);
+  const grantExtIssue = extensionsIssue(body.extensions);
+  if (grantExtIssue) return reject(grantExtIssue);
+  const grantSigIssue = closedKeysIssue(body.signature, ["algorithm", "key_id", "value", "signed_at"], "signature");
+  if (grantSigIssue) return reject(grantSigIssue);
   const grantCanonicalIssue = canonicalSafeIssue(body);
   if (grantCanonicalIssue) return reject(grantCanonicalIssue);
   // Grantor: pseudonymous identity only, exactly {pseudonymous_id, platform}.
@@ -3250,7 +3418,7 @@ async function handleCreateGrant(req: IncomingMessage, res: ServerResponse): Pro
   if (isPlainObject(grantorRaw)) {
     for (const field of Object.keys(grantorRaw)) {
       if (!["pseudonymous_id", "platform"].includes(field)) {
-        return reject(problem(400, "validation", "unknown_field", `Unknown grant field: grantor.${field}`));
+        return reject(problem(400, "validation", "unknown_critical_field", `Unknown grant field: grantor.${field}`));
       }
     }
   }
@@ -3456,19 +3624,16 @@ function handleListGrants(req: IncomingMessage, res: ServerResponse, url: URL): 
 
 function handleGrantAudit(req: IncomingMessage, res: ServerResponse, id: string): void {
   const grant = grants.get(id);
-  if (!grant) return fail(res, 404, "validation", "unknown_grant", "grant_id not found.");
   if (!managementTokenMatches(grant, bearerToken(req))) return invalidManagementToken(res, "grant");
   return send(res, 200, { grant_id: grant.grant_id, audit: structuredClone(grant.audit) });
 }
 
 async function handleRevokeGrant(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
   let grant = grants.get(id);
-  if (!grant) return fail(res, 404, "validation", "unknown_grant", "grant_id not found.");
   if (!managementTokenMatches(grant, bearerToken(req))) return invalidManagementToken(res, "grant");
   const body = await readJson(req);
   // Re-read after the await: a concurrent revoke must not run the cascade twice.
   grant = grants.get(id);
-  if (!grant) return fail(res, 404, "validation", "unknown_grant", "grant_id not found.");
   if (!managementTokenMatches(grant, bearerToken(req))) return invalidManagementToken(res, "grant");
   const grantRecord: GrantRecord = grant;
   for (const field of Object.keys(body)) {
@@ -3996,12 +4161,17 @@ function bearerToken(req: IncomingMessage): string {
   return match ? match[1].trim() : "";
 }
 function managementTokenMatches(
-  record: { management_token_hash: string }, presented: string,
+  record: { management_token_hash: string } | undefined | null, presented: string,
 ): boolean {
-  if (!presented) return false;
-  const presentedHash = createHash("sha256").update(presented).digest();
-  const storedHash = Buffer.from(record.management_token_hash, "hex");
-  return storedHash.length === presentedHash.length && timingSafeEqual(presentedHash, storedHash);
+  // Cycle-18: always hash + timing-safe compare (dummy hash for a missing
+  // record) so unknown-id and wrong-token are indistinguishable in
+  // response and coarse timing (existence oracle, #13).
+  const presentedHash = createHash("sha256").update(presented || "").digest();
+  const storedHash = record?.management_token_hash
+    ? Buffer.from(record.management_token_hash, "hex") : Buffer.alloc(32);
+  const matches = storedHash.length === presentedHash.length &&
+    timingSafeEqual(presentedHash, storedHash);
+  return Boolean(record && presented && matches);
 }
 const invalidManagementToken = (res: ServerResponse, noun = "subscription"): void =>
   fail(res, 403, "policy", "invalid_management_token",
@@ -4095,19 +4265,25 @@ function subscriptionNonceReplayed(subscriber: { pseudonymous_id: string; platfo
 async function handleCreateSubscription(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
   const reject = (issue: ApprovalProblem): void => fail(res, issue.status, issue.category, issue.code, issue.message);
+  const subVersionFirst = protocolVersionIssue(body);
+  if (subVersionFirst) return reject(subVersionFirst);
   for (const field of Object.keys(body)) {
     if (!SUBSCRIPTION_FIELDS.has(field)) {
-      return reject(problem(400, "validation", "unknown_field", `Unknown subscription field: ${field}`));
+      return reject(problem(400, "validation", "unknown_critical_field", `Unknown subscription field: ${field}`));
     }
   }
   const subscriptionVersionIssue = protocolVersionIssue(body);
   if (subscriptionVersionIssue) return reject(subscriptionVersionIssue);
+  const subExtIssue = extensionsIssue(body.extensions);
+  if (subExtIssue) return reject(subExtIssue);
+  const subSigIssue = closedKeysIssue(body.signature, ["algorithm", "key_id", "value", "signed_at"], "signature");
+  if (subSigIssue) return reject(subSigIssue);
   // Subscriber: pseudonymous identity only, exactly {pseudonymous_id, platform}.
   const subscriberRaw = body.subscriber;
   if (isPlainObject(subscriberRaw)) {
     for (const field of Object.keys(subscriberRaw)) {
       if (!["pseudonymous_id", "platform"].includes(field)) {
-        return reject(problem(400, "validation", "unknown_field", `Unknown subscription field: subscriber.${field}`));
+        return reject(problem(400, "validation", "unknown_critical_field", `Unknown subscription field: subscriber.${field}`));
       }
     }
   }
@@ -4151,7 +4327,7 @@ async function handleCreateSubscription(req: IncomingMessage, res: ServerRespons
     if (isPlainObject(filter)) {
       for (const field of Object.keys(filter)) {
         if (field !== "receipt_ids") {
-          return reject(problem(400, "validation", "unknown_field", `Unknown subscription field: subject_filter.${field}`));
+          return reject(problem(400, "validation", "unknown_critical_field", `Unknown subscription field: subject_filter.${field}`));
         }
       }
     }
@@ -4353,7 +4529,6 @@ function handleListSubscriptions(req: IncomingMessage, res: ServerResponse, url:
 
 async function handleRenewSubscription(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
   let sub = subscriptions.get(id);
-  if (!sub) return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
   if (!managementTokenMatches(sub, bearerToken(req))) return invalidManagementToken(res);
   if (sub.status === "deleted") {
     return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
@@ -4444,7 +4619,6 @@ async function handleRenewSubscription(req: IncomingMessage, res: ServerResponse
 
 function handleDeleteSubscription(req: IncomingMessage, res: ServerResponse, id: string): void {
   const sub = subscriptions.get(id);
-  if (!sub) return fail(res, 404, "validation", "unknown_subscription", "subscription_id not found.");
   if (!managementTokenMatches(sub, bearerToken(req))) return invalidManagementToken(res);
   if (sub.status !== "deleted") {
     const effectiveAt = new Date().toISOString();
@@ -4762,6 +4936,8 @@ async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<v
       { field: "parameters.party_size", issue: "must be an integer 1-4" },
     ]);
   }
+  const tier = quoteRequestTier(body, CAPABILITY_ID, parameters, BUSINESS_DOMAIN);
+  if (tier.error) return fail(res, tier.error.status, tier.error.category, tier.error.code, tier.error.message);
   if (bookedSlots.has(slotKey(parameters.service_id, startsAt))) {
     return fail(res, 409, "capacity", "slot_unavailable", "That slot is already booked.");
   }
@@ -4769,17 +4945,30 @@ async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<v
   // per source IP and globally, plus the total retained-quotes cap.
   sweepState();
   const ip = clientIp(req);
-  let liveQuotes = 0, liveQuotesForIp = 0;
+  let liveQuotes = 0, liveUnsignedQuotes = 0, liveQuotesForIp = 0, liveUnsignedForIp = 0, liveForAgent = 0;
+  const sourceIps = new Set<string>();
   for (const q of quotes.values()) {
     if (executedQuotes.has(String(q.quote_id)) || Date.parse(String(q.expires_at)) <= Date.now()) continue;
     liveQuotes++;
-    if (quoteOwnerIp.get(String(q.quote_id)) === ip) liveQuotesForIp++;
+    const ownerIp = quoteOwnerIp.get(String(q.quote_id));
+    const ownerAgent = quoteOwnerAgent.get(String(q.quote_id));
+    if (ownerIp) sourceIps.add(ownerIp);
+    if (!ownerAgent) liveUnsignedQuotes++;
+    if (ownerIp === ip) {
+      liveQuotesForIp++;
+      if (!ownerAgent) liveUnsignedForIp++;
+    }
+    if (tier.agentKeyHash && ownerAgent === tier.agentKeyHash) liveForAgent++;
   }
-  if (liveQuotesForIp >= MAX_LIVE_QUOTES_PER_IP) {
-    return stateCapacityExceeded(res, "live_quotes_per_ip", MAX_LIVE_QUOTES_PER_IP);
-  }
-  if (liveQuotes >= MAX_LIVE_QUOTES) {
-    return stateCapacityExceeded(res, "live_quotes", MAX_LIVE_QUOTES);
+  const holdTerms = abuseHoldTerms({ tier: tier.tier, liveQuotes, liveUnsignedQuotes,
+    liveQuotesForIp, liveUnsignedForIp, liveForAgent,
+    distinctSourceIps: sourceIps.size, globalCap: MAX_LIVE_QUOTES });
+  if (holdTerms.denial) {
+    return stateCapacityExceeded(res, holdTerms.denial.resource, holdTerms.denial.limit,
+      { tier: tier.tier, contention: holdTerms.contention,
+        ...(tier.tier === "unsigned"
+          ? { hint: "Unsigned quote requests have a smaller hold budget; sign the quote request (agent_signing_key + quote_request, see discovery policies.abuse_policy) for the signed tier." }
+          : {}) });
   }
   if (quotes.size >= STATE_CAPS.quotes) {
     return stateCapacityExceeded(res, "quotes", STATE_CAPS.quotes);
@@ -4794,7 +4983,7 @@ async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<v
     business: businessRef,
     status: "quoted",
     issued_at: new Date(now).toISOString(),
-    expires_at: new Date(now + QUOTE_TTL_MS).toISOString(),
+    expires_at: new Date(now + holdTerms.ttlMs).toISOString(),
     parameters: { service_id: parameters.service_id, starts_at: startsAt, party_size: partySize },
     price,
     line_items: [
@@ -4817,6 +5006,7 @@ async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<v
   const quote = signDoc(unsignedQuote, key) as Doc;
   commit({ type: "quote_issued", quote });
   quoteOwnerIp.set(String(quote.quote_id), ip);
+  if (tier.agentKeyHash) quoteOwnerAgent.set(String(quote.quote_id), tier.agentKeyHash);
   send(res, 200, quote);
 }
 
@@ -4878,6 +5068,18 @@ async function handleApprove(req: IncomingMessage, res: ServerResponse): Promise
 
 async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
+  // Cycle 18: execute is commitment-class. Version first, then a
+  // closed envelope — unknown price/timing fields (tip, partial
+  // capture) are refused, never silently dropped, and a refused
+  // execute consumes neither approval nor idempotency key.
+  const versionIssue = protocolVersionIssue(body);
+  if (versionIssue) return fail(res, versionIssue.status, versionIssue.category, versionIssue.code, versionIssue.message);
+  for (const field of Object.keys(body)) {
+    if (!["quote_id", "approval_id", "idempotency_key", "protocol_version"].includes(field)) {
+      return fail(res, 400, "validation", "unknown_critical_field",
+        `Unknown critical field: execute.${field}; execute unknowns are refused, not ignored.`);
+    }
+  }
   const idempotencyKey = typeof body.idempotency_key === "string" ? body.idempotency_key : "";
   if (!idempotencyKey) return fail(res, 400, "validation", "missing_idempotency_key", "idempotency_key is required.");
   if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
@@ -5226,6 +5428,8 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
 
 async function handleSupport(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const body = await readJson(req);
+  const versionIssue = protocolVersionIssue(body);
+  if (versionIssue) return fail(res, versionIssue.status, versionIssue.category, versionIssue.code, versionIssue.message);
   const message = typeof body.message === "string" ? body.message.trim() : "";
   if (!message || message.length > 4000) return fail(res, 400, "validation", "invalid_message", "message is required (max 4000 chars).");
   const wantsHuman = /\b(human|person|allergy|medical|complaint)\b/i.test(message);
@@ -5351,11 +5555,15 @@ function sweepState(force = false): void {
     quotes.delete(quoteId);
     executedQuotes.delete(quoteId);
     quoteOwnerIp.delete(quoteId);
+    quoteOwnerAgent.delete(quoteId);
   }
   for (const quoteId of quoteOwnerIp.keys()) {
     const quote = quotes.get(quoteId);
     if (!quote || executedQuotes.has(quoteId) ||
-        Date.parse(String(quote.expires_at)) <= now) quoteOwnerIp.delete(quoteId);
+        Date.parse(String(quote.expires_at)) <= now) {
+      quoteOwnerIp.delete(quoteId);
+      quoteOwnerAgent.delete(quoteId);
+    }
   }
   // Subscriptions: deleted / challenge_failed / expired past retention.
   // Active and pending (in-challenge) are live and never evicted.
@@ -5475,16 +5683,22 @@ const server = createServer((req, res) => {
       }
       if (req.method === "GET" && receiptMatch) {
         const receipt = receipts.get(decodeURIComponent(receiptMatch[1]));
-        if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.", undefined, NO_STORE_HEADERS);
+        // Cycle-18: authenticated-read check BEFORE existence, so an
+        // unauthenticated probe cannot distinguish existent from
+        // nonexistent receipt_ids (existence oracle, #13).
         const readIssue = authenticatedReadIssue(req, receipt, "receipt.read", approvals);
         if (readIssue) return fail(res, readIssue.status, readIssue.category, readIssue.code, readIssue.message, undefined, NO_STORE_HEADERS);
+        if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.", undefined, NO_STORE_HEADERS);
         return send(res, 200, receipt, NO_STORE_HEADERS);
       }
       if (req.method === "GET" && statusMatch) {
         const receipt = receipts.get(decodeURIComponent(statusMatch[1]));
-        if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.", undefined, NO_STORE_HEADERS);
+        // Cycle-18: authenticated-read check BEFORE existence, so an
+        // unauthenticated probe cannot distinguish existent from
+        // nonexistent receipt_ids (existence oracle, #13).
         const readIssue = authenticatedReadIssue(req, receipt, "status.read", approvals);
         if (readIssue) return fail(res, readIssue.status, readIssue.category, readIssue.code, readIssue.message, undefined, NO_STORE_HEADERS);
+        if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.", undefined, NO_STORE_HEADERS);
         const cancelled = cancellations.has(String(receipt.receipt_id));
         return send(res, 200, {
           receipt_id: receipt.receipt_id,
@@ -5498,7 +5712,8 @@ const server = createServer((req, res) => {
     } catch (err) {
       if (err instanceof RequestError) return fail(res, err.status, err.category, err.code, err.message);
       if (err instanceof StateCapacityError) return stateCapacityExceeded(res, err.resource, err.limit);
-      return fail(res, 500, "business_fault", "internal_error", err instanceof Error ? err.message : "internal error");
+      console.error(`[internal_error] ${err instanceof Error ? err.message : err}`);
+      return fail(res, 500, "business_fault", "internal_error", "Internal error; quote the correlation_id when reporting this.");
     }
   })();
 });
