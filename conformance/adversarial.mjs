@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Business Agent Protocol adversarial / robustness harness.
+// Merchant Agent Protocol adversarial / robustness harness.
 // Zero dependencies: Node.js builtins only. Independent implementation of
 // the checking side (canonical JSON + Ed25519 verification re-implemented
 // here, as in validate.mjs) so a pass means the wire protocol held up,
@@ -75,7 +75,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
 // --- independent canonical JSON / hashing / signatures ---------------------
-// BAP canonical form (spec/CANONICALIZATION.md): RFC 8785 (JCS) restricted
+// Merchant Agent Protocol canonical form (spec/CANONICALIZATION.md): RFC 8785 (JCS) restricted
 // to the signed-object subset — sorted keys, no whitespace, integers only.
 function canonical(v) {
   if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
@@ -176,7 +176,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   }
   const isTaxonomyError = (r) =>
     r.json && ERROR_CATEGORIES.has(r.json.category) &&
-    typeof r.json.code === "string" && r.json.code.startsWith(`bap.${r.json.category}.`) &&
+    typeof r.json.code === "string" && r.json.code.startsWith(`merchant-agent-protocol.${r.json.category}.`) &&
     typeof r.json.message === "string" && typeof r.json.retryable === "boolean" &&
     typeof r.json.occurred_at === "string";
   // An attack is safely rejected iff: HTTP 4xx (never 5xx, never 2xx) with
@@ -188,20 +188,20 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
       `${r.status} ${r.json?.code ?? JSON.stringify(r.json)?.slice(0, 80) ?? ""}`);
 
   // ---- discovery / capability / baseline parameters -------------------------
-  const disc = await call("GET", "/.well-known/business-agent.json");
+  const disc = await call("GET", "/.well-known/merchant-agent-protocol.json");
   const d = disc.json ?? {};
   const signingKeys = d.signing_keys ?? [];
   check("setup: signed discovery verifies against published, active signer key",
     disc.ok && verifyBusinessDoc(signingKeys, d, "live"), d.business?.domain ?? "");
   const pathOf = (u) => { try { return new URL(u).pathname.replace(/\/$/, ""); } catch { return ""; } };
-  const capabilitiesPath = pathOf(d.endpoints?.capabilities) || "/bap/capabilities";
-  const actionsPath = pathOf(d.endpoints?.actions) || "/bap/actions";
+  const capabilitiesPath = pathOf(d.endpoints?.capabilities) || "/merchant-agent-protocol/capabilities";
+  const actionsPath = pathOf(d.endpoints?.actions) || "/merchant-agent-protocol/actions";
   const caps = (await call("GET", capabilitiesPath)).json?.capabilities ?? [];
   const cap = caps.find((c) => c.action_type === "reserve" && c.approval_requirement === "user_approval")
     ?? caps.find((c) => c.action_type === "order" && c.approval_requirement === "user_approval")
     ?? caps.find((c) => c.approval_requirement === "user_approval") ?? {};
   check("setup: transactable capability found", Boolean(cap.capability_id), cap.capability_id ?? "");
-  const exampleInput = cap.extensions?.["org.businessagentprotocol.reference"]?.example_input ?? {};
+  const exampleInput = cap.extensions?.["io.github.jingyao1991.merchant-agent-protocol.reference"]?.example_input ?? {};
   const isSeller = Array.isArray(exampleInput.items);
   const freshParams = () => {
     const p = clone(exampleInput);
@@ -255,13 +255,13 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
         purpose: paymentPurpose(quote), valid_until: quote.expires_at,
         method: "card_wallet",
         provider: "adversarial-harness",
-        token_reference: "tok_adversarial_test_only",
+        token_reference: "tok_test_adversarial_only",
         amount_cap: clone(quote.payment.amount_cap),
         commitment_hash: clone(quote.commitment_hash),
         status: "authorized",
       },
       extensions: {
-        "org.businessagentprotocol.reference": {
+        "io.github.jingyao1991.merchant-agent-protocol.reference": {
           agent_signing_key: { key_id: signer.key_id, algorithm: "Ed25519", public_key: signer.public_key, status: "active" },
         },
       },
@@ -279,7 +279,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
       requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
       nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(),
       ...extra,
-      extensions: { "org.businessagentprotocol.reference": {
+      extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": {
         agent_signing_key: { key_id: signer.key_id, algorithm: "Ed25519", public_key: signer.public_key, status: "active" },
       } },
     });
@@ -599,9 +599,9 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
     if (eq.ok) {
       const waitMs = Math.max(0, Date.parse(eq.json.expires_at) - Date.now()) + 400;
       if (waitMs > 20_000) {
-        // Server ignored BAP_QUOTE_TTL_MS: report, never hang the harness.
+        // Server ignored MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS: report, never hang the harness.
         check("expired quote: approval/execute after quote expiry are rejected", false,
-          `quote TTL too long to test (${Math.round(waitMs / 1000)}s); server must honor BAP_QUOTE_TTL_MS in self-test`);
+          `quote TTL too long to test (${Math.round(waitMs / 1000)}s); server must honor MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS in self-test`);
       } else {
       await sleep(waitMs);
       const expiredApproval = buildApproval(eq.json, (a) => {
@@ -747,7 +747,7 @@ async function main() {
         const main1 = await spawnServer(TARGETS[name]);
         children.push(main1.child);
         // Short-TTL twin instance purely for expired-quote attacks.
-        const expiry = await spawnServer(TARGETS[name], { BAP_QUOTE_TTL_MS: "1500" });
+        const expiry = await spawnServer(TARGETS[name], { MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS: "1500" });
         children.push(expiry.child);
         const mainBase = name === "gateway" ? await onboardGatewayBrand(main1.base) : main1.base;
         const expiryBase = name === "gateway" ? await onboardGatewayBrand(expiry.base) : expiry.base;
@@ -770,7 +770,7 @@ async function main() {
     console.log(JSON.stringify({ passed: totalPass, failed: totalFail, skipped: totalSkip, runs }, null, 2));
   } else {
     for (const run of runs) {
-      console.log(`\nBusiness Agent Protocol adversarial harness — ${run.label} (${run.base})\n`);
+      console.log(`\nMerchant Agent Protocol adversarial harness — ${run.label} (${run.base})\n`);
       for (const r of run.results) {
         console.log(`  ${r.skipped ? "SKIP" : r.pass ? "PASS" : "FAIL"}  ${r.name}${r.detail ? `  (${r.detail})` : ""}`);
       }

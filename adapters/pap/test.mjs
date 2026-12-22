@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// End-to-end test for the BAP -> Poppy (PAP 1.0) live surface.
+// End-to-end test for the Merchant Agent Protocol -> Poppy (PAP 1.0) live surface.
 //
-// Starts the independent-seller BAP business and the Poppy adapter, plus
+// Starts the independent-seller Merchant Agent Protocol business and the Poppy adapter, plus
 // a throwaway personal-agent identity (CIMD metadata + JWKS on loopback,
 // hence POPPY_ALLOW_INSECURE_SESSION_ISSUER=1 for the adapter under
 // test), then drives the adapter exactly as a Poppy personal agent
 // would: real ES256 Poppy-Session JWTs with delegated keys, Poppy-Version
 // / Poppy-Extensions headers, conversations, events, tasks, feedback.
 //
-// Covered: poppy.json generation + BAP cross-advertisement, honest
+// Covered: poppy.json generation + Merchant Agent Protocol cross-advertisement, honest
 // guest/no-issuer OAuth discovery, session verification failures,
 // search, quote -> operations operation (revision = commitment_hash),
 // approval refusals (never auto-approve), approve+execute -> signed
@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SELLER = join(HERE, "..", "..", "examples", "independent-seller", "server.mjs");
 const ADAPTER = join(HERE, "server.mjs");
-const AUDIENCE = "https://marenandoak.example.com"; // seller's BAP domain
+const AUDIENCE = "https://marenandoak.example.com"; // seller's Merchant Agent Protocol domain
 
 let checks = 0;
 function assert(cond, message) {
@@ -55,11 +55,11 @@ async function waitForHealth(base, deadlineMs = 15000) {
 
 function start(command, args, env, label) {
   const child = spawn(command, args, {
-    // Hermetic env: loopback bind, no inherited BAP auth / public URL.
+    // Hermetic env: loopback bind, no inherited Merchant Agent Protocol auth / public URL.
     env: {
       ...process.env,
       HOST: "127.0.0.1",
-      BAP_BEARER_TOKEN: "",
+      MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "",
       POPPY_PUBLIC_URL: "",
       POPPY_ALLOW_INSECURE_SESSION_ISSUER: "",
       ...env,
@@ -103,7 +103,7 @@ async function startIdentity() {
     if (req.url === "/agent.json") {
       res.end(JSON.stringify({
         client_id: clientId,
-        client_name: "BAP Poppy adapter test agent",
+        client_name: "Merchant Agent Protocol Poppy adapter test agent",
         jwks_uri: `${base}/jwks.json`,
         redirect_uris: [`${base}/oauth/callback`],
         token_endpoint_auth_method: "private_key_jwt",
@@ -202,20 +202,20 @@ async function main() {
     await waitForHealth(sellerBase);
     adapter = start(process.execPath, [ADAPTER], {
       PORT: String(adapterPort),
-      BAP_BASE_URL: sellerBase,
+      MERCHANT_AGENT_PROTOCOL_BASE_URL: sellerBase,
       POPPY_ALLOW_INSECURE_SESSION_ISSUER: "1", // loopback CIMD identity above
     }, "pap");
     await waitForHealth(adapterBase);
     const { req } = makeClient(adapterBase, identity);
     const OPS = '"operations";v="3"';
 
-    console.log("\npoppy.json generated from BAP discovery");
+    console.log("\npoppy.json generated from Merchant Agent Protocol discovery");
     const poppyRes = await fetch(`${adapterBase}/.well-known/poppy.json`);
     const poppy = await poppyRes.json();
     assert(poppyRes.status === 200, "poppy.json served");
     assert(poppy.protocol_version === "1.0", "protocol_version is 1.0");
     assert(poppy.organization?.domain === "marenandoak.example.com" && poppy.organization?.name?.includes("Maren & Oak"),
-      `organization anchored to BAP domain (${poppy.organization?.name} / ${poppy.organization?.domain})`);
+      `organization anchored to Merchant Agent Protocol domain (${poppy.organization?.name} / ${poppy.organization?.domain})`);
     const proto = poppy.agent?.protocols?.[0];
     assert(proto?.type === "poppy" && proto.endpoint === "https://marenandoak.example.com/poppy/conversations" && proto.access === "session",
       "agent.protocols poppy endpoint advertised on the business domain");
@@ -226,20 +226,20 @@ async function main() {
       "only the real OpenAPI API is advertised (no fake MCP endpoint)");
     assert(poppy.web === undefined, "no browser-session endpoint advertised (none exists)");
     assert(poppy.extensions?.operations?.[0]?.version === "3", "operations extension v3 advertised");
-    const bapExt = poppy.extensions?.["businessagentprotocol.org/bap"]?.[0];
-    assert(bapExt?.version === "1" && bapExt.discovery_url === "https://marenandoak.example.com/.well-known/business-agent.json",
-      "BAP cross-advertised via domain-namespaced extension");
-    assert(bapExt.capabilities?.includes("product.order") && bapExt.approval?.binding === "commitment_hash" &&
-      bapExt.session?.guest_allowed === true && bapExt.session?.sign_in === "none",
-      "BAP extension carries capabilities, hash-bound approval, guest session");
+    const merchantAgentProtocolExt = poppy.extensions?.["jingyao1991.github.io/merchant-agent-protocol"]?.[0];
+    assert(merchantAgentProtocolExt?.version === "1" && merchantAgentProtocolExt.discovery_url === "https://marenandoak.example.com/.well-known/merchant-agent-protocol.json",
+      "Merchant Agent Protocol cross-advertised via domain-namespaced extension");
+    assert(merchantAgentProtocolExt.capabilities?.includes("product.order") && merchantAgentProtocolExt.approval?.binding === "commitment_hash" &&
+      merchantAgentProtocolExt.session?.guest_allowed === true && merchantAgentProtocolExt.session?.sign_in === "none",
+      "Merchant Agent Protocol extension carries capabilities, hash-bound approval, guest session");
 
-    console.log("\nproxied BAP documents + honest OAuth discovery");
-    const discovery = await (await fetch(`${adapterBase}/.well-known/business-agent.json`)).json();
+    console.log("\nproxied Merchant Agent Protocol documents + honest OAuth discovery");
+    const discovery = await (await fetch(`${adapterBase}/.well-known/merchant-agent-protocol.json`)).json();
     assert(discovery.business?.domain === poppy.organization.domain && discovery.signature?.value,
-      "proxied signed BAP discovery matches poppy.json identity anchor");
-    const caps = await (await fetch(`${adapterBase}/bap/capabilities`)).json();
+      "proxied signed Merchant Agent Protocol discovery matches poppy.json identity anchor");
+    const caps = await (await fetch(`${adapterBase}/merchant-agent-protocol/capabilities`)).json();
     assert(caps.capabilities?.some((c) => c.capability_id === "product.order"), "proxied capabilities include product.order");
-    const openapiRes = await fetch(`${adapterBase}/bap/openapi.json`);
+    const openapiRes = await fetch(`${adapterBase}/merchant-agent-protocol/openapi.json`);
     assert(openapiRes.status === 200 && (await openapiRes.json()).openapi?.startsWith("3."),
       "advertised OpenAPI document actually served");
     const prm = await (await fetch(`${adapterBase}/.well-known/oauth-protected-resource`)).json();
@@ -256,7 +256,7 @@ async function main() {
       "tasks without a session header is rejected");
     const tasks = await req("GET", "/poppy/tasks");
     assert(tasks.status === 200 && Array.isArray(tasks.json.excluded_tasks) && tasks.json.excluded_tasks.length >= 1,
-      "tasks returns excluded tasks from BAP graceful gaps");
+      "tasks returns excluded tasks from Merchant Agent Protocol graceful gaps");
     assert(tasks.json.excluded_tasks.some((t) => /custom commissions/i.test(t.task) && t.alternative?.instructions),
       "excluded task carries an alternative");
     assert(tasks.json.feedback?.endpoint === "https://marenandoak.example.com/poppy/feedback",
@@ -294,14 +294,14 @@ async function main() {
 
     console.log("\nconversation: search");
     const searchStart = await req("POST", "/poppy/conversations?wait=5", {
-      body: { id: msgId(), message: agentMsg({ text: "Find a mug", data: { bap: { action: "search", parameters: { query: "mug", in_stock_only: true } } } }) },
+      body: { id: msgId(), message: agentMsg({ text: "Find a mug", data: { merchant_agent_protocol: { action: "search", parameters: { query: "mug", in_stock_only: true } } } }) },
     });
     assert(searchStart.status === 201 && searchStart.json.conversation_id, "conversation starts with 201 + conversation_id");
     assert(Array.isArray(searchStart.json.events) && searchStart.json.working === false &&
       searchStart.json.handoff === "none" && searchStart.json.responder === "agent" && searchStart.json.closed === false,
       "wait response is an events read with state fields");
     const searchReply = lastCompany(searchStart.json);
-    assert(searchReply?.data?.bap?.phase === "search_results" && searchReply.data.bap.result.result_count >= 1,
+    assert(searchReply?.data?.merchant_agent_protocol?.phase === "search_results" && searchReply.data.merchant_agent_protocol.result.result_count >= 1,
       "search results returned in company message data");
     const userEvent = searchStart.json.events.find((e) => e.type === "message" && e.message.role === "user");
     assert(userEvent?.message.text === "Find a mug", "user message recorded as an event");
@@ -312,25 +312,25 @@ async function main() {
       id: quoteRequestId,
       message: agentMsg({
         text: "Order one speckled mug",
-        data: { bap: { action: "quote", capability_id: "product.order", parameters: { items: [{ sku: "speckled-mug", quantity: 1 }], shipping_region: "CA", shipping_method: "standard", payment_plan: "full" } } },
+        data: { merchant_agent_protocol: { action: "quote", capability_id: "product.order", parameters: { items: [{ sku: "speckled-mug", quantity: 1 }], shipping_region: "CA", shipping_method: "standard", payment_plan: "full" } } },
       }),
     };
     const quoted = await req("POST", "/poppy/conversations?wait=5", { body: quoteBody, extensions: OPS });
     assert(quoted.status === 201, "quote conversation starts");
     const convId = quoted.json.conversation_id;
     const quoteReply = lastCompany(quoted.json);
-    const quote = quoteReply?.data?.bap?.quote;
-    assert(quoteReply?.data?.bap?.phase === "approval_required" && quote?.commitment_hash?.value,
+    const quote = quoteReply?.data?.merchant_agent_protocol?.quote;
+    assert(quoteReply?.data?.merchant_agent_protocol?.phase === "approval_required" && quote?.commitment_hash?.value,
       "company reply is approval_required carrying the signed quote");
-    assert(quoteReply.data.bap.summary?.includes(quote.commitment_hash.value) &&
+    assert(quoteReply.data.merchant_agent_protocol.summary?.includes(quote.commitment_hash.value) &&
       quoteReply.text.includes(quote.commitment_hash.value),
       "summary rendered from the quote carries the commitment_hash");
     const operation = quoteReply.extensions?.operations?.operation;
     assert(operation?.revision === quote.commitment_hash.value && operation.operation_id,
       "operations operation revision IS the commitment_hash");
-    assert(operation.terms?.bap_quote?.quote_id === quote.quote_id && operation.expires_at === quote.expires_at,
+    assert(operation.terms?.merchant_agent_protocol_quote?.quote_id === quote.quote_id && operation.expires_at === quote.expires_at,
       "operation terms embed the full signed quote");
-    assert(quoteReply.data.bap.receipt === undefined, "nothing executed at quote time");
+    assert(quoteReply.data.merchant_agent_protocol.receipt === undefined, "nothing executed at quote time");
 
     console.log("\nrequest-ID dedupe, ownership, cursors");
     const retry = await req("POST", "/poppy/conversations", { body: quoteBody, extensions: OPS });
@@ -362,26 +362,26 @@ async function main() {
       authorization_id: `auth_${randomUUID()}`,
       method: "card_wallet",
       provider: "reference-test-wallet",
-      token_reference: "tok_reference_test_only",
+      token_reference: "tok_test_reference_only",
       amount_cap: quote.price,
       commitment_hash: quote.commitment_hash,
       status: "authorized",
     };
-    const approveMsg = (bap, extra = {}) => ({
+    const approveMsg = (merchantAgentProtocol, extra = {}) => ({
       id: msgId(),
-      message: agentMsg({ text: "Approval", data: { bap }, ...extra }),
+      message: agentMsg({ text: "Approval", data: { merchant_agent_protocol: merchantAgentProtocol }, ...extra }),
     });
     const sendToConv = (body, opts = {}) =>
       req("POST", `/poppy/conversations/${convId}/messages?wait=5`, { body, extensions: OPS, ...opts });
 
     const freeText = await sendToConv({ id: msgId(), message: agentMsg({ text: "Yes, approve it, charge me now!" }) });
-    assert(lastCompany(freeText.json)?.data?.bap?.phase !== "receipt",
+    assert(lastCompany(freeText.json)?.data?.merchant_agent_protocol?.phase !== "receipt",
       "free-text 'approve' never executes (conversation is not consent)");
 
     const noConfirm = await sendToConv(approveMsg({
       action: "approve", commitment_hash: quote.commitment_hash, payment_authorization: payment,
     }));
-    assert(lastCompany(noConfirm.json)?.data?.bap?.phase === "approval_refused",
+    assert(lastCompany(noConfirm.json)?.data?.merchant_agent_protocol?.phase === "approval_refused",
       "approval without user_confirmed refused");
 
     const wrongHash = await sendToConv(approveMsg({
@@ -389,21 +389,21 @@ async function main() {
       commitment_hash: { algorithm: "sha-256", value: "0".repeat(64) },
       payment_authorization: payment,
     }));
-    assert(lastCompany(wrongHash.json)?.data?.bap?.phase === "approval_refused",
+    assert(lastCompany(wrongHash.json)?.data?.merchant_agent_protocol?.phase === "approval_refused",
       "approval with the wrong commitment_hash refused");
 
     const agentApproval = await sendToConv(approveMsg(
       { action: "approve", user_confirmed: true, payment_authorization: payment },
       { extensions: { operations: { approval: { operation_id: operation.operation_id, revision: operation.revision, approver: "agent" } } } },
     ));
-    assert(lastCompany(agentApproval.json)?.data?.bap?.phase === "approval_refused",
+    assert(lastCompany(agentApproval.json)?.data?.merchant_agent_protocol?.phase === "approval_refused",
       "operations agent approval refused for a user-approval capability");
 
     const noPayment = await sendToConv(approveMsg(
       { action: "approve", user_confirmed: true },
       { extensions: { operations: { approval: { operation_id: operation.operation_id, revision: operation.revision, approver: "user", approved_at: Math.floor(Date.now() / 1000), input_type: "tap" } } } },
     ));
-    assert(lastCompany(noPayment.json)?.data?.bap?.phase === "approval_refused" &&
+    assert(lastCompany(noPayment.json)?.data?.merchant_agent_protocol?.phase === "approval_refused" &&
       lastCompany(noPayment.json).text.includes("never fabricates"),
       "operations user approval without payment authorization refused (never fabricated)");
 
@@ -414,7 +414,7 @@ async function main() {
       ),
       // no Poppy-Extensions header: extension content must not be acted on
     });
-    assert(lastCompany(undeclared.json)?.data?.bap?.phase === "approval_refused",
+    assert(lastCompany(undeclared.json)?.data?.merchant_agent_protocol?.phase === "approval_refused",
       "operations approval without declaring the extension is not acted on");
 
     console.log("\napprove + execute -> signed receipt");
@@ -428,8 +428,8 @@ async function main() {
       { extensions: { operations: { approval: { operation_id: operation.operation_id, revision: operation.revision, approver: "user", approved_at: Math.floor(Date.now() / 1000), input_type: "tap" } } } },
     ));
     const receiptReply = lastCompany(executed.json);
-    const receipt = receiptReply?.data?.bap?.receipt;
-    assert(receiptReply?.data?.bap?.phase === "receipt" && receipt?.receipt_id,
+    const receipt = receiptReply?.data?.merchant_agent_protocol?.receipt;
+    assert(receiptReply?.data?.merchant_agent_protocol?.phase === "receipt" && receipt?.receipt_id,
       "approve+execute returns the signed receipt");
     assert(receipt.commitment_hash?.value === quote.commitment_hash.value,
       "receipt binds to the approved commitment_hash");
@@ -441,19 +441,19 @@ async function main() {
       commitment_hash: quote.commitment_hash, payment_authorization: payment,
       idempotency_key: `pap-exec-again-${randomUUID()}`,
     }));
-    assert(lastCompany(reapprove.json)?.data?.bap?.receipt?.receipt_id === receipt.receipt_id,
+    assert(lastCompany(reapprove.json)?.data?.merchant_agent_protocol?.receipt?.receipt_id === receipt.receipt_id,
       "re-approval returns the same receipt (no double execution)");
 
     console.log("\ncancel executed order");
-    const cancelNoConfirm = await sendToConv({ id: msgId(), message: agentMsg({ data: { bap: { action: "cancel" } } }) });
-    assert(lastCompany(cancelNoConfirm.json)?.data?.bap?.phase === "cancel_refused",
+    const cancelNoConfirm = await sendToConv({ id: msgId(), message: agentMsg({ data: { merchant_agent_protocol: { action: "cancel" } } }) });
+    assert(lastCompany(cancelNoConfirm.json)?.data?.merchant_agent_protocol?.phase === "cancel_refused",
       "cancel without user_confirmed refused");
     const cancelled = await sendToConv({
       id: msgId(),
-      message: agentMsg({ data: { bap: { action: "cancel", user_confirmed: true, idempotency_key: `pap-cancel-${randomUUID()}` } } }),
+      message: agentMsg({ data: { merchant_agent_protocol: { action: "cancel", user_confirmed: true, idempotency_key: `pap-cancel-${randomUUID()}` } } }),
     });
-    assert(lastCompany(cancelled.json)?.data?.bap?.phase === "cancellation" &&
-      lastCompany(cancelled.json).data.bap.receipt?.receipt_id,
+    assert(lastCompany(cancelled.json)?.data?.merchant_agent_protocol?.phase === "cancellation" &&
+      lastCompany(cancelled.json).data.merchant_agent_protocol.receipt?.receipt_id,
       "cancel returns a signed cancellation receipt");
 
     console.log("\nhandoff, direct conversation, close");
@@ -461,8 +461,8 @@ async function main() {
       body: { id: msgId(), message: agentMsg({ text: "Question about shipping" }) },
     });
     const parentId = parentStart.json.conversation_id;
-    assert(parentStart.status === 201 && lastCompany(parentStart.json)?.data?.bap?.phase === "support",
-      "free text reaches BAP support");
+    assert(parentStart.status === 201 && lastCompany(parentStart.json)?.data?.merchant_agent_protocol?.phase === "support",
+      "free text reaches Merchant Agent Protocol support");
 
     const handoff = await req("POST", `/poppy/conversations/${parentId}/handoff?wait=5`, { body: { id: msgId() } });
     assert(handoff.status === 202 && handoff.json.handoff === "pending" && handoff.json.responder === "agent",
@@ -552,7 +552,7 @@ async function main() {
     assert(sseText.includes("data: {\"id\":\"evt_") && sseText.includes("event: working"),
       "SSE backlog carries events with ids plus a working event");
 
-    // Business signature parity: an ES256- or RS256-only BAP business
+    // Business signature parity: an ES256- or RS256-only Merchant Agent Protocol business
     // bridges through this adapter (discovery verification via the
     // shared strict verifier); an algorithm-mismatched discovery is
     // refused. Stub businesses sign discovery with fresh ES256/RS256
@@ -574,8 +574,8 @@ async function main() {
         if (req.url.startsWith("/.well-known/")) {
           const unsigned = {
             business: { domain, display_name: `${algorithm} Biz`, legal_name: `${algorithm} Biz LLC` },
-            endpoints: { capabilities: `${stubBase}/bap/capabilities`,
-                         actions: `${stubBase}/bap/actions` },
+            endpoints: { capabilities: `${stubBase}/merchant-agent-protocol/capabilities`,
+                         actions: `${stubBase}/merchant-agent-protocol/actions` },
             signing_keys: [{ key_id: "biz-1", algorithm: keyAlgorithm,
               public_key: publicKey.export({ format: "der", type: "spki" }).toString("base64url"),
               status: "active" }],
@@ -598,7 +598,7 @@ async function main() {
       stubBase = `http://127.0.0.1:${stub.address().port}`;
       const parityPort = freePort();
       const parityAdapter = start(process.execPath, [ADAPTER], {
-        PORT: String(parityPort), BAP_BASE_URL: stubBase,
+        PORT: String(parityPort), MERCHANT_AGENT_PROTOCOL_BASE_URL: stubBase,
       }, `pap-${algorithm.toLowerCase()}`);
       try {
         await waitForHealth(`http://127.0.0.1:${parityPort}`);
@@ -616,7 +616,7 @@ async function main() {
       stubBase = `http://127.0.0.1:${stub.address().port}`;
       const mismatchPort = freePort();
       const mismatchAdapter = start(process.execPath, [ADAPTER], {
-        PORT: String(mismatchPort), BAP_BASE_URL: stubBase,
+        PORT: String(mismatchPort), MERCHANT_AGENT_PROTOCOL_BASE_URL: stubBase,
       }, `pap-${algorithm.toLowerCase()}-mismatch`);
       try {
         await waitForHealth(`http://127.0.0.1:${mismatchPort}`);

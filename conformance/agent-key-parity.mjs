@@ -94,12 +94,12 @@ function makeApproval(quote, agent, signOpts, extra = {}) {
                quote.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment",
       valid_until: quote.expires_at,
       method: "card_wallet", provider: "parity-test-wallet",
-      token_reference: "tok_parity_test_only",
+      token_reference: "tok_test_parity_only",
       amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash,
       status: "authorized",
     },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agent.entry } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agent.entry } },
     ...extra,
   };
   return signWith(agent, unsigned, signOpts);
@@ -166,14 +166,14 @@ try {
   // Reference TypeScript server.
   {
     const base = await startServer("reference", "reference/typescript/src/server.ts");
-    const caps = (await call(base, "GET", "/bap/capabilities")).json.capabilities;
+    const caps = (await call(base, "GET", "/merchant-agent-protocol/capabilities")).json.capabilities;
     const cap = caps.find((c) => c.action_type === "reserve") ?? caps[0];
-    const example = cap.extensions?.["org.businessagentprotocol.reference"]?.example_input ?? {};
+    const example = cap.extensions?.["io.github.jingyao1991.merchant-agent-protocol.reference"]?.example_input ?? {};
     let n = 0;
-    await parityFlow("reference", base, "/bap/actions", async () => {
+    await parityFlow("reference", base, "/merchant-agent-protocol/actions", async () => {
       const parameters = { ...example,
         starts_at: new Date(Date.now() + (10 + n++) * 86400_000).toISOString() };
-      const res = await call(base, "POST", "/bap/actions/quote",
+      const res = await call(base, "POST", "/merchant-agent-protocol/actions/quote",
         { capability_id: cap.capability_id, parameters });
       if (!res.ok) throw new Error(`reference quote failed: ${JSON.stringify(res.json)}`);
       return res.json;
@@ -184,7 +184,7 @@ try {
     for (const agent of agents) {
       const parameters = { ...example,
         starts_at: new Date(Date.now() + (30 + n++) * 86400_000).toISOString() };
-      const quote = (await call(base, "POST", "/bap/actions/quote",
+      const quote = (await call(base, "POST", "/merchant-agent-protocol/actions/quote",
         { capability_id: cap.capability_id, parameters })).json;
       const principal = { pseudonymous_id: "user_parity_1", platform: "parity-agent" };
       const core = {
@@ -203,12 +203,12 @@ try {
       const principalSig = signWith(agent, core).signature;
       const extra = (sig) => ({ approval_method: "delegated_mandate",
         mandate: { ...core, mandate_hash: mandateHash, principal_signature: sig } });
-      const confused = await call(base, "POST", "/bap/actions/approve",
+      const confused = await call(base, "POST", "/merchant-agent-protocol/actions/approve",
         makeApproval(quote, agent, {},
           extra({ ...principalSig, algorithm: agent.algorithm === "ES256" ? "RS256" : "ES256" })));
       check(`reference: ${agent.algorithm} principal_signature relabeled refused`,
         !confused.ok, `HTTP ${confused.status} ${confused.json?.code ?? ""}`);
-      const genuine = await call(base, "POST", "/bap/actions/approve",
+      const genuine = await call(base, "POST", "/merchant-agent-protocol/actions/approve",
         makeApproval(quote, agent, {}, extra(principalSig)));
       check(`reference: ${agent.algorithm} principal-signed standing mandate accepted`,
         genuine.ok, `HTTP ${genuine.status} ${genuine.json?.code ?? ""}`);
@@ -217,7 +217,7 @@ try {
   // Appointments example: each quote holds one slot; take distinct slots.
   {
     const base = await startServer("appointments", "examples/appointments/server.mjs");
-    const search = await call(base, "POST", "/bap/actions/search", {
+    const search = await call(base, "POST", "/merchant-agent-protocol/actions/search", {
       capability_id: "appointment.search_availability",
       parameters: { service_id: "haircut",
         window_start: new Date(Date.now() + 2 * 86400_000).toISOString(),
@@ -225,9 +225,9 @@ try {
     });
     const slots = search.json.slots;
     let n = 0;
-    await parityFlow("appointments", base, "/bap/actions", async () => {
+    await parityFlow("appointments", base, "/merchant-agent-protocol/actions", async () => {
       const slot = slots[n++];
-      const res = await call(base, "POST", "/bap/actions/quote", {
+      const res = await call(base, "POST", "/merchant-agent-protocol/actions/quote", {
         capability_id: "appointment.reserve",
         parameters: { service_id: "haircut", starts_at: slot.starts_at,
           slot_id: slot.slot_id, provider_id: slot.provider_id, party_size: 1 },
@@ -239,8 +239,8 @@ try {
   // Independent seller.
   {
     const base = await startServer("seller", "examples/independent-seller/server.mjs");
-    await parityFlow("seller", base, "/bap/actions", async () => {
-      const res = await call(base, "POST", "/bap/actions/quote", {
+    await parityFlow("seller", base, "/merchant-agent-protocol/actions", async () => {
+      const res = await call(base, "POST", "/merchant-agent-protocol/actions/quote", {
         capability_id: "product.order",
         parameters: { items: [{ sku: "speckled-mug", quantity: 1 }],
           shipping_region: "CA", shipping_method: "standard", payment_plan: "full" },
@@ -259,8 +259,8 @@ try {
       catalog: [{ sku: "parity-serum", name: "Parity Serum", price_minor: 5000, inventory: 50 }],
     }, { "x-admin-token": "parity-admin" });
     if (onboard.status !== 201) throw new Error(`gateway onboard failed: ${JSON.stringify(onboard.json)}`);
-    await parityFlow("gateway", base, `/brands/${domain}/bap/actions`, async () => {
-      const res = await call(base, "POST", `/brands/${domain}/bap/actions/quote`, {
+    await parityFlow("gateway", base, `/brands/${domain}/merchant-agent-protocol/actions`, async () => {
+      const res = await call(base, "POST", `/brands/${domain}/merchant-agent-protocol/actions/quote`, {
         capability_id: "product.order",
         parameters: { items: [{ sku: "parity-serum", quantity: 1 }],
           shipping_region: "CA", shipping_method: "standard", payment_plan: "full" },

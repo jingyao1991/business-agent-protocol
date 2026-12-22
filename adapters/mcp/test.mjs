@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// End-to-end test for the BAP -> MCP adapter.
+// End-to-end test for the Merchant Agent Protocol -> MCP adapter.
 //
-// Starts the reference BAP business (reference/typescript/src/server.ts)
+// Starts the reference Merchant Agent Protocol business (reference/typescript/src/server.ts)
 // and the MCP adapter (server.mjs), then drives the adapter over stdio
 // JSON-RPC exactly as an MCP host would: initialize, tools/list,
-// bap_discover, bap_list_capabilities, bap_quote, a refused approval
+// merchant_agent_protocol_discover, merchant_agent_protocol_list_capabilities, merchant_agent_protocol_quote, a refused approval
 // (missing commitment_hash / no user confirmation), then the full
 // approve -> execute -> receipt -> status -> cancel lifecycle.
 // Exits non-zero on the first failed assertion.
@@ -98,7 +98,7 @@ function structured(result) {
 }
 
 async function main() {
-  console.log(`Starting reference BAP business on ${BASE_URL} ...`);
+  console.log(`Starting reference Merchant Agent Protocol business on ${BASE_URL} ...`);
   const business = spawn(process.execPath, [REFERENCE_SERVER], {
     env: { ...process.env, PORT: String(PORT) },
     stdio: ["ignore", "pipe", "pipe"],
@@ -111,7 +111,7 @@ async function main() {
 
     console.log("Starting MCP adapter (stdio) ...");
     adapter = spawn(process.execPath, [ADAPTER], {
-      env: { ...process.env, BAP_BASE_URL: BASE_URL, BAP_BEARER_TOKEN: "" },
+      env: { ...process.env, MERCHANT_AGENT_PROTOCOL_BASE_URL: BASE_URL, MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     adapter.stderr.on("data", (d) => process.stderr.write(`[adapter] ${d}`));
@@ -121,11 +121,11 @@ async function main() {
     const init = await mcp.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
-      clientInfo: { name: "bap-mcp-adapter-test", version: "0.1.0" },
+      clientInfo: { name: "merchant-agent-protocol-mcp-adapter-test", version: "0.1.0" },
     });
     assert(!init.error, "initialize succeeds");
     assert(init.result.protocolVersion === "2025-03-26", `protocol version negotiated (${init.result.protocolVersion})`);
-    assert(init.result.serverInfo.name === "business-agent-protocol-mcp-adapter", "serverInfo identifies the adapter");
+    assert(init.result.serverInfo.name === "merchant-agent-protocol-mcp-adapter", "serverInfo identifies the adapter");
     assert(Boolean(init.result.capabilities.tools), "tools capability declared");
     mcp.notify("notifications/initialized");
 
@@ -134,45 +134,45 @@ async function main() {
     const tools = listed.result.tools;
     const names = tools.map((t) => t.name);
     const expected = [
-      "bap_discover",
-      "bap_list_capabilities",
-      "bap_quote",
-      "bap_approve",
-      "bap_execute",
-      "bap_receipt",
-      "bap_status",
-      "bap_cancel",
+      "merchant_agent_protocol_discover",
+      "merchant_agent_protocol_list_capabilities",
+      "merchant_agent_protocol_quote",
+      "merchant_agent_protocol_approve",
+      "merchant_agent_protocol_execute",
+      "merchant_agent_protocol_receipt",
+      "merchant_agent_protocol_status",
+      "merchant_agent_protocol_cancel",
     ];
-    assert(JSON.stringify(names) === JSON.stringify(expected), `all 8 BAP tools exposed (${names.join(", ")})`);
+    assert(JSON.stringify(names) === JSON.stringify(expected), `all 8 Merchant Agent Protocol tools exposed (${names.join(", ")})`);
     assert(
       tools.every((t) => t.inputSchema?.type === "object" && typeof t.description === "string" && t.description.length > 0),
       "every tool has a description and object inputSchema",
     );
-    const approveTool = tools.find((t) => t.name === "bap_approve");
+    const approveTool = tools.find((t) => t.name === "merchant_agent_protocol_approve");
     assert(
       ["commitment_hash", "approver", "user_confirmed"].every((f) => approveTool.inputSchema.required.includes(f)),
-      "bap_approve requires commitment_hash + approver + user_confirmed (never auto-approve)",
+      "merchant_agent_protocol_approve requires commitment_hash + approver + user_confirmed (never auto-approve)",
     );
 
-    console.log("bap_discover");
-    const discovery = structured(await mcp.callTool("bap_discover"));
+    console.log("merchant_agent_protocol_discover");
+    const discovery = structured(await mcp.callTool("merchant_agent_protocol_discover"));
     assert(discovery.business?.legal_name?.includes("Northwind"), `discovery identifies the business (${discovery.business?.legal_name})`);
     assert(Array.isArray(discovery.signing_keys) && discovery.signing_keys[0].algorithm === "Ed25519", "discovery carries signing keys");
     assert(Boolean(discovery.endpoints?.capabilities && discovery.endpoints?.actions), "discovery declares capabilities/actions endpoints");
 
-    console.log("bap_list_capabilities");
-    const { capabilities } = structured(await mcp.callTool("bap_list_capabilities"));
+    console.log("merchant_agent_protocol_list_capabilities");
+    const { capabilities } = structured(await mcp.callTool("merchant_agent_protocol_list_capabilities"));
     const capability = capabilities[0];
     assert(capability.capability_id === "appointment.reserve", `typed capability listed (${capability.capability_id})`);
     assert(Boolean(capability.input_schema && capability.approval_requirement === "user_approval"), "capability carries input schema + approval requirement");
 
-    console.log("bap_quote");
+    console.log("merchant_agent_protocol_quote");
     const startsAt = new Date(Date.now() + (7 + Math.random() * 30) * 86400_000).toISOString();
-    const quoteResult = await mcp.callTool("bap_quote", {
+    const quoteResult = await mcp.callTool("merchant_agent_protocol_quote", {
       capability_id: capability.capability_id,
       parameters: { service_id: "haircut", starts_at: startsAt, party_size: 1 },
     });
-    assert(quoteResult.isError === false, "bap_quote succeeds");
+    assert(quoteResult.isError === false, "merchant_agent_protocol_quote succeeds");
     const quote = structured(quoteResult);
     assert(typeof quote.quote_id === "string" && quote.status === "quoted", `binding quote issued (${quote.quote_id})`);
     assert(quote.price.amount_minor === 4500 && quote.price.currency === "USD", "quote fixes exact price (4500 USD minor units)");
@@ -182,32 +182,32 @@ async function main() {
     );
     assert(Boolean(quote.signature?.value && quote.expires_at), "quote is signed and expires");
 
-    console.log("bap_approve refuses without explicit commitment_hash / confirmation");
-    const noHash = await mcp.callTool("bap_approve", {
+    console.log("merchant_agent_protocol_approve refuses without explicit commitment_hash / confirmation");
+    const noHash = await mcp.callTool("merchant_agent_protocol_approve", {
       quote_id: quote.quote_id,
       capability_id: quote.capability_id,
-      approver: { type: "user", pseudonymous_id: "user_test", platform: "bap-mcp-adapter-test" },
+      approver: { type: "user", pseudonymous_id: "user_test", platform: "merchant-agent-protocol-mcp-adapter-test" },
       scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id"] },
       expires_at: quote.expires_at,
       user_confirmed: true,
     });
     assert(noHash.isError === true, "approval without commitment_hash is refused");
-    const noConfirm = await mcp.callTool("bap_approve", {
+    const noConfirm = await mcp.callTool("merchant_agent_protocol_approve", {
       quote_id: quote.quote_id,
       capability_id: quote.capability_id,
       commitment_hash: quote.commitment_hash,
-      approver: { type: "user", pseudonymous_id: "user_test", platform: "bap-mcp-adapter-test" },
+      approver: { type: "user", pseudonymous_id: "user_test", platform: "merchant-agent-protocol-mcp-adapter-test" },
       scope: { max_amount: quote.price, data_fields_consented: ["user.pseudonymous_id"] },
       expires_at: quote.expires_at,
     });
     assert(noConfirm.isError === true, "approval without user_confirmed is refused (never auto-approve)");
 
-    console.log("bap_approve (explicit hash + approver + confirmation)");
-    const approvalResult = await mcp.callTool("bap_approve", {
+    console.log("merchant_agent_protocol_approve (explicit hash + approver + confirmation)");
+    const approvalResult = await mcp.callTool("merchant_agent_protocol_approve", {
       quote_id: quote.quote_id,
       capability_id: quote.capability_id,
       commitment_hash: quote.commitment_hash,
-      approver: { type: "user", pseudonymous_id: "user_test", platform: "bap-mcp-adapter-test" },
+      approver: { type: "user", pseudonymous_id: "user_test", platform: "merchant-agent-protocol-mcp-adapter-test" },
       scope: {
         max_amount: quote.price,
         data_fields_consented: ["user.pseudonymous_id"],
@@ -220,20 +220,20 @@ async function main() {
         authorization_id: `auth_${randomUUID()}`,
         method: "card_wallet",
         provider: "reference-test-wallet",
-        token_reference: "tok_reference_test_only",
+        token_reference: "tok_test_reference_only",
         amount_cap: quote.price,
         commitment_hash: quote.commitment_hash,
         status: "authorized",
       },
     });
-    assert(approvalResult.isError === false, "bap_approve succeeds with explicit commitment_hash + approver");
+    assert(approvalResult.isError === false, "merchant_agent_protocol_approve succeeds with explicit commitment_hash + approver");
     const approval = structured(approvalResult);
     assert(approval.single_use === true && approval.commitment_hash.value === quote.commitment_hash.value, "recorded approval is single-use and hash-bound");
 
-    console.log("bap_execute -> bap_receipt -> bap_status");
+    console.log("merchant_agent_protocol_execute -> merchant_agent_protocol_receipt -> merchant_agent_protocol_status");
     const idempotencyKey = `exec_${randomUUID()}`;
     const receipt = structured(
-      await mcp.callTool("bap_execute", {
+      await mcp.callTool("merchant_agent_protocol_execute", {
         quote_id: quote.quote_id,
         approval_id: approval.approval_id,
         idempotency_key: idempotencyKey,
@@ -241,29 +241,29 @@ async function main() {
     );
     assert(receipt.status === "completed" && Boolean(receipt.receipt_id), `signed receipt issued (${receipt.outcome?.details?.booking_reference})`);
     const replay = structured(
-      await mcp.callTool("bap_execute", {
+      await mcp.callTool("merchant_agent_protocol_execute", {
         quote_id: quote.quote_id,
         approval_id: approval.approval_id,
         idempotency_key: idempotencyKey,
       }),
     );
     assert(replay.receipt_id === receipt.receipt_id, "idempotent execute replay returns the same receipt");
-    const fetched = structured(await mcp.callTool("bap_receipt", { receipt_id: receipt.receipt_id }));
-    assert(fetched.receipt_id === receipt.receipt_id && Boolean(fetched.signature?.value), "bap_receipt fetches the signed receipt");
-    const status = structured(await mcp.callTool("bap_status", { receipt_id: receipt.receipt_id }));
-    assert(status.status === "completed" && status.lifecycle_events.length === 5, "bap_status reports status + signed lifecycle events");
+    const fetched = structured(await mcp.callTool("merchant_agent_protocol_receipt", { receipt_id: receipt.receipt_id }));
+    assert(fetched.receipt_id === receipt.receipt_id && Boolean(fetched.signature?.value), "merchant_agent_protocol_receipt fetches the signed receipt");
+    const status = structured(await mcp.callTool("merchant_agent_protocol_status", { receipt_id: receipt.receipt_id }));
+    assert(status.status === "completed" && status.lifecycle_events.length === 5, "merchant_agent_protocol_status reports status + signed lifecycle events");
 
-    console.log("bap_cancel");
-    const cancelRefused = await mcp.callTool("bap_cancel", { receipt_id: receipt.receipt_id });
+    console.log("merchant_agent_protocol_cancel");
+    const cancelRefused = await mcp.callTool("merchant_agent_protocol_cancel", { receipt_id: receipt.receipt_id });
     assert(cancelRefused.isError === true, "cancel without user_confirmed is refused");
     const cancellation = structured(
-      await mcp.callTool("bap_cancel", { receipt_id: receipt.receipt_id, user_confirmed: true }),
+      await mcp.callTool("merchant_agent_protocol_cancel", { receipt_id: receipt.receipt_id, user_confirmed: true }),
     );
-    assert(cancellation.status === "cancelled", "bap_cancel issues a signed cancellation receipt");
+    assert(cancellation.status === "cancelled", "merchant_agent_protocol_cancel issues a signed cancellation receipt");
 
     await securityChecks();
 
-    console.log(`\nAll ${checks} checks passed — MCP adapter bridges the BAP lifecycle end-to-end.`);
+    console.log(`\nAll ${checks} checks passed — MCP adapter bridges the Merchant Agent Protocol lifecycle end-to-end.`);
   } finally {
     adapter?.kill("SIGTERM");
     business.kill("SIGTERM");
@@ -271,10 +271,10 @@ async function main() {
 }
 
 // --- Security: discovery signature, endpoint containment, https -----------
-// Stub BAP business whose signed discovery points its endpoints at a
+// Stub Merchant Agent Protocol business whose signed discovery points its endpoints at a
 // second ("evil") origin. With a loopback base the adapter must rewrite
 // endpoint paths onto the base origin and never contact the evil origin
-// (or send it the BAP bearer token); an unsigned/tampered discovery and
+// (or send it the Merchant Agent Protocol bearer token); an unsigned/tampered discovery and
 // a redirect must be refused before any endpoint is followed.
 function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -299,17 +299,17 @@ async function securityChecks() {
   const stubCapabilityAuth = [];
   const stub = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
-    if (url.pathname === "/.well-known/business-agent.json") {
+    if (url.pathname === "/.well-known/merchant-agent-protocol.json") {
       if (stubMode === "redirect") {
-        res.writeHead(302, { location: `${evilOrigin}/.well-known/business-agent.json` });
+        res.writeHead(302, { location: `${evilOrigin}/.well-known/merchant-agent-protocol.json` });
         return res.end();
       }
       const doc = {
-        bap_version: "0.1",
+        merchant_agent_protocol_version: "0.1",
         protocol_versions: ["0.1"],
         business: { legal_name: "Containment Test LLC", display_name: "Containment Test", domain: "shop.example" },
         signing_keys: [{ key_id: "biz-1", algorithm: "Ed25519", public_key: publicKeyB64Url, status: "active" }],
-        endpoints: { capabilities: `${evilOrigin}/bap/capabilities`, actions: `${evilOrigin}/bap/actions` },
+        endpoints: { capabilities: `${evilOrigin}/merchant-agent-protocol/capabilities`, actions: `${evilOrigin}/merchant-agent-protocol/actions` },
         supported_action_types: ["order"],
         conformance_level: "L4",
         policies: {},
@@ -326,7 +326,7 @@ async function securityChecks() {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify(signed));
     }
-    if (url.pathname === "/bap/capabilities") {
+    if (url.pathname === "/merchant-agent-protocol/capabilities") {
       stubCapabilityAuth.push(req.headers.authorization ?? null);
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({
@@ -342,7 +342,7 @@ async function securityChecks() {
   const adapters = [];
   const spawnAdapter = (env) => {
     const child = spawn(process.execPath, [ADAPTER], {
-      env: { ...process.env, BAP_BEARER_TOKEN: "", ...env },
+      env: { ...process.env, MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "", ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     child.stderr.on("data", (d) => process.stderr.write(`[adapter-security] ${d}`));
@@ -352,38 +352,38 @@ async function securityChecks() {
   try {
     // Validly signed discovery, cross-origin endpoints, loopback base:
     // endpoints are rewritten onto the base origin; evil is never hit.
-    const mcp1 = spawnAdapter({ BAP_BASE_URL: stubBase, BAP_BEARER_TOKEN: "bap-secret" });
-    const discovery = await mcp1.callTool("bap_discover");
-    assert(discovery.isError === false, "bap_discover accepts a validly signed discovery document");
-    const caps = await mcp1.callTool("bap_list_capabilities");
+    const mcp1 = spawnAdapter({ MERCHANT_AGENT_PROTOCOL_BASE_URL: stubBase, MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "merchant-agent-protocol-secret" });
+    const discovery = await mcp1.callTool("merchant_agent_protocol_discover");
+    assert(discovery.isError === false, "merchant_agent_protocol_discover accepts a validly signed discovery document");
+    const caps = await mcp1.callTool("merchant_agent_protocol_list_capabilities");
     assert(caps.isError === false && structured(caps).capabilities?.[0]?.capability_id === "product.order",
       "capabilities are fetched from the base origin, not the discovery-named cross-origin host");
     assert(evilHits.length === 0, "cross-origin discovery endpoints are never contacted (loopback rewrite to base origin)");
-    assert(stubCapabilityAuth.length >= 1 && stubCapabilityAuth.every((h) => h === "Bearer bap-secret"),
-      "BAP bearer token is sent only to the configured base origin");
+    assert(stubCapabilityAuth.length >= 1 && stubCapabilityAuth.every((h) => h === "Bearer merchant-agent-protocol-secret"),
+      "Merchant Agent Protocol bearer token is sent only to the configured base origin");
 
     // Tampered discovery signature: refused, endpoints never followed.
     stubMode = "tampered";
     const capsBefore = stubCapabilityAuth.length;
-    const mcp2 = spawnAdapter({ BAP_BASE_URL: stubBase, BAP_BEARER_TOKEN: "bap-secret" });
-    const tampered = await mcp2.callTool("bap_discover");
+    const mcp2 = spawnAdapter({ MERCHANT_AGENT_PROTOCOL_BASE_URL: stubBase, MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "merchant-agent-protocol-secret" });
+    const tampered = await mcp2.callTool("merchant_agent_protocol_discover");
     assert(tampered.isError === true && /signature does not verify/.test(JSON.stringify(structured(tampered))),
-      "bap_discover refuses a discovery document whose signature does not verify");
-    const tamperedCaps = await mcp2.callTool("bap_list_capabilities");
+      "merchant_agent_protocol_discover refuses a discovery document whose signature does not verify");
+    const tamperedCaps = await mcp2.callTool("merchant_agent_protocol_list_capabilities");
     assert(tamperedCaps.isError === true && stubCapabilityAuth.length === capsBefore && evilHits.length === 0,
       "unverified discovery endpoints are never followed");
 
     // http non-loopback base: refused before any fetch.
     stubMode = "ok";
-    const mcp3 = spawnAdapter({ BAP_BASE_URL: "http://shop.example" });
-    const httpsRefused = await mcp3.callTool("bap_discover");
+    const mcp3 = spawnAdapter({ MERCHANT_AGENT_PROTOCOL_BASE_URL: "http://shop.example" });
+    const httpsRefused = await mcp3.callTool("merchant_agent_protocol_discover");
     assert(httpsRefused.isError === true && /https/.test(JSON.stringify(structured(httpsRefused))),
-      "http non-loopback BAP_BASE_URL is refused (https required)");
+      "http non-loopback MERCHANT_AGENT_PROTOCOL_BASE_URL is refused (https required)");
 
     // Redirects from the business are refused, never followed cross-origin.
     stubMode = "redirect";
-    const mcp4 = spawnAdapter({ BAP_BASE_URL: stubBase, BAP_BEARER_TOKEN: "bap-secret" });
-    const redirected = await mcp4.callTool("bap_discover");
+    const mcp4 = spawnAdapter({ MERCHANT_AGENT_PROTOCOL_BASE_URL: stubBase, MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN: "merchant-agent-protocol-secret" });
+    const redirected = await mcp4.callTool("merchant_agent_protocol_discover");
     assert(redirected.isError === true && evilHits.length === 0,
       "discovery redirect is refused and the redirect target (with auth) is never contacted");
   } finally {

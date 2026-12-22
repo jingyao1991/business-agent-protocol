@@ -1,7 +1,7 @@
 # Conformance validator
 
 Checks whether a business endpoint actually does what the
-[Business Agent Protocol core spec](../spec/CORE.md) claims — the
+[Merchant Agent Protocol core spec](../spec/CORE.md) claims — the
 "does it do what it claims" harness. Zero dependencies, Node >= 18.
 The validator shares no code with the reference server: it re-implements
 canonical-JSON hashing and Ed25519/ES256/RS256 verification independently
@@ -18,6 +18,8 @@ means the wire protocol agrees, not that two copies of the same code do.
 
 ```bash
 node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json]
+                  [--allow-production-probes=<host>]
+                  [--allow-private-addresses]
 
 # against the reference implementation:
 node ../reference/typescript/src/server.ts &   # :8787
@@ -27,6 +29,38 @@ node validate.mjs http://127.0.0.1:8787
 Exit code is `0` when the achieved level meets `--require` (default `L4`),
 `1` otherwise — suitable for CI. `--json` emits a machine-readable report
 for registries/badges.
+
+**Test-mode gate (KNOWN-ISSUES #7, R4).** The quote/approve/execute/
+cancel/dispute probes are mutating — a quote may hold
+capacity/inventory until expiry, the rest create and cancel a real
+transaction — so they run only against a loopback endpoint, an
+endpoint whose *signed* discovery document declares
+`environment: "test"` over HTTPS, or an exact host named with
+`--allow-production-probes=<host>` (loudly logged on stderr and recorded
+in the report). `environment: "production"`, an absent/invalid
+declaration, or an unsigned `"test"` claim means mutating probes are
+refused: only read-only checks (discovery, capabilities) still run, no
+quote request is sent, refused checks are reported
+`SKIP`/`skipped: true` (19 of 31), and the achieved level is capped
+honestly (a production endpoint earns at most L1 here). The JSON
+report records `environment`, `mutating_probes` and `quote_probes`
+(`"ran"`/`"refused"`), `mutating_probes_reason`,
+`production_probe_override`, and `ssrf_guard`.
+
+**SSRF guard (R2).** Every validator call resolves DNS itself, refuses
+if any A/AAAA answer is non-public (private/loopback/link-local/
+metadata/mixed-rebinding answers never reach a socket), and pins the
+connection to the validated addresses with SNI/certificate
+verification against the hostname, re-validating per call; redirects
+are never followed and bodies are byte-capped. Non-loopback bases
+must be https on port 443; loopback bases must resolve only to
+loopback. `--allow-private-addresses` is the explicit operator opt-in
+for a staging/LAN target the operator themselves named (loudly
+logged, `ssrf_guard: "private-operator"` in the report) — registries
+must never pass it for submitter-chosen domains. This is an
+independent copy of the `identity/guarded-fetch.mjs` policy, keeping
+the validator one self-contained file. Gate + guard tests (incl. mock
+DNS private/mixed/rebinding): `node validate.test.mjs`.
 
 Offline vector artifacts (no server needed):
 
@@ -38,7 +72,7 @@ node signature-vectors.mjs   # vectors/signatures.json: 17 Ed25519/ES256/RS256 c
 ## What it checks (31 checks)
 
 - **L1 Discoverable** — discovery document at
-  `/.well-known/business-agent.json`; protocol versions; business identity
+  `/.well-known/merchant-agent-protocol.json`; protocol versions; business identity
   with signing key; endpoints; policies/human fallback/support; discovery
   signature verifies against the published key.
 - **L2 Quotable** — capabilities listed and typed (`capability_id`,
@@ -48,13 +82,13 @@ node signature-vectors.mjs   # vectors/signatures.json: 17 Ed25519/ES256/RS256 c
   `{sha-256, SHA-256 of the canonical quote minus
   signature/commitment_hash}`; quote signature verifies; an approval
   signed over the **wrong** commitment hash is rejected with a
-  `bap.consent.*` error, and a correct schema-shaped agent-signed approval
+  `merchant-agent-protocol.consent.*` error, and a correct schema-shaped agent-signed approval
   is accepted with its signature intact.
 - **L3 Transactable** — execute with approval + payment authorization;
   receipt signature verifies; receipt amount/hash match the quote;
   idempotent replay returns the same receipt; receipt retrievable by id;
   errors use the standard taxonomy (unwrapped
-  `{code:"bap.<category>.<code>", category, message, retryable,
+  `{code:"merchant-agent-protocol.<category>.<code>", category, message, retryable,
   occurred_at}`; categories `validation`, `consent`, `payment`,
   `capacity`, `policy`, `transient`, `business_fault`, `agent_fault`);
   execute without an idempotency key is rejected.
@@ -86,7 +120,7 @@ Attacks include: approval replay (exact resubmit, nonce reuse, approval_id
 reuse), approval reuse after execution and after cancellation, quote
 tampering (price / commitment_hash / signature, client-side verification
 plus server rejection), expired quote (self-test spawns a short-TTL
-instance via the servers' `BAP_QUOTE_TTL_MS` test hook) and expired /
+instance via the servers' `MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS` test hook) and expired /
 future-dated / outliving approvals, wrong approver (second approval for a
 quote, approval for quote A executing quote B), double execution with
 different idempotency keys (sequential and concurrent), idempotency-key
@@ -104,9 +138,10 @@ TTL is server-chosen); everything else runs. Like the validator, it
 creates and cancels real example orders — sandbox only.
 
 The validator books and then cancels a real (example) appointment using the
-capability's reference-extension `example_input`, with a randomized future slot — run it
-against production endpoints only if that side effect is acceptable, or
-point it at a sandbox.
+capability's reference-extension `example_input`, with a randomized future
+slot — but only where the test-mode gate above allows mutating probes
+(loopback, signed `environment: "test"`, or an explicit
+`--allow-production-probes=<host>` override).
 
 ## Fault-injection harness
 
@@ -141,7 +176,7 @@ has its own harness: `node webhook-retry.mjs` — flaky endpoint delivered
 after backoff retries (byte-identical payload, §5 headers), 429 +
 Retry-After honoured, dead endpoint dead-lettered after max attempts and
 redriven to delivery, pending retry redelivered after SIGKILL restart
-from `BAP_STATE_FILE` while dead-lettered entries stay parked
+from `MERCHANT_AGENT_PROTOCOL_STATE_FILE` while dead-lettered entries stay parked
 (18 checks, CI). Event replay (§8) has its own harness:
 `node event-replay.mjs` — subject + `since` queries on reference/seller/
 gateway, bearer + `events.read` scope fail-closed, cursor pagination,
@@ -152,7 +187,7 @@ Restart asserts both modes: without persistence, seller state is
 in-memory and a restart loses quotes/approvals/receipts/orders — the
 harness asserts the integrity boundary (taxonomy errors, no phantom or
 double order in the new process) and that signing keys survive when
-`BAP_KEY_FILE` is set. With `BAP_STATE_FILE` + `BAP_KEY_FILE`, restart
+`MERCHANT_AGENT_PROTOCOL_KEY_FILE` is set. With `MERCHANT_AGENT_PROTOCOL_STATE_FILE` + `MERCHANT_AGENT_PROTOCOL_KEY_FILE`, restart
 mid-flow and after a committed order must survive: same key,
 pre-restart quote/approval executable, receipt retrievable, idempotent
 retry returns the original. Crash-recovery persistence for all three servers (reference, seller,
@@ -239,11 +274,11 @@ node grants.mjs   # exit 0 = green (CI)
 ## Cycle-5 OpenAPI-serving harness
 
 `cycle5-openapi.mjs` proves all three servers (reference, seller, gateway
-tenant) serve `GET /bap/openapi.json` live from their actual capabilities
-(gateway: `/brands/:domain/bap/openapi.json`, tenant-scoped) and advertise
+tenant) serve `GET /merchant-agent-protocol/openapi.json` live from their actual capabilities
+(gateway: `/brands/:domain/merchant-agent-protocol/openapi.json`, tenant-scoped) and advertise
 `endpoints.openapi` inside signed discovery: OpenAPI 3.1, base URL =
 public/brand origin, core lifecycle + exactly one operation per discovery
-capability, every `x-bap` `capability_hash` equal to the signed-discovery
+capability, every `x-merchant-agent-protocol` `capability_hash` equal to the signed-discovery
 hash, approval semantics preserved, read rate-limit bucket, gateway tenant
 isolation (no cross-tenant name/domain/hash leakage), unknown tenant 404,
 suspended tenant 410 (39 checks).
@@ -274,10 +309,10 @@ node cycle5-events.mjs   # exit 0 = green (CI)
 ## Cycle-5 JSONL compaction harness
 
 `cycle5-compaction.mjs` proves snapshot compaction of the
-`BAP_STATE_FILE` JSONL log on all three servers (reference, seller,
+`MERCHANT_AGENT_PROTOCOL_STATE_FILE` JSONL log on all three servers (reference, seller,
 gateway tenant): state built with compaction disabled (grant + bound
 subscription, execute x2, cancel + delivery, redundant subscription
-renewals), SIGKILL, restart with `BAP_STATE_COMPACT_BYTES=1` — startup
+renewals), SIGKILL, restart with `MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES=1` — startup
 compaction shrinks the log to meta + one checksummed snapshot (gateway:
 snapshot only), `0600`, stale compaction tmp cleaned, signing key
 unchanged; receipt/idempotent replay, approval replay and
