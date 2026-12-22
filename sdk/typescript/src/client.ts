@@ -525,10 +525,29 @@ export class MerchantAgentProtocolClient {
    */
   async quote(capabilityId: string, parameters: Record<string, unknown>): Promise<Quote> {
     const actions = await this.actionsBase();
+    // Signed quote request (cycle-18 abuse tiers, TRUST-AND-IDENTITY §6):
+    // proof of agent-key possession over {capability_id, parameters,
+    // nonce, requested_at, audience}. Businesses may give unsigned
+    // requests a smaller hold budget; the SDK always signs when the
+    // verified discovery names the business domain (audience).
+    const audience = this.discoveryDoc?.business?.domain;
+    const signedRequest = audience ? (() => {
+      const nonce = `qr-${randomUUID()}`;
+      const requested_at = new Date().toISOString();
+      const signed = sign(
+        { capability_id: capabilityId, parameters, nonce, requested_at, audience },
+        this.agentKey,
+      );
+      return {
+        agent_signing_key: signingKey(this.agentKey),
+        quote_request: { nonce, requested_at, audience, signature: signed.signature },
+      };
+    })() : {};
     const quote = (await this.request("POST", `${actions}/quote`, {
       capability_id: capabilityId,
       parameters,
       protocol_version: "0.1",
+      ...signedRequest,
     })) as Quote;
     await this.verifyQuote(quote);
     return quote;
