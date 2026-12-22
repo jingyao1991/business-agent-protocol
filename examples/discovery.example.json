@@ -1,5 +1,5 @@
 {
-  "bap_version": "0.1",
+  "merchant_agent_protocol_version": "0.1",
   "protocol_versions": [
     "0.1"
   ],
@@ -24,13 +24,13 @@
     }
   ],
   "endpoints": {
-    "connect": "https://bistro.example.com/bap/connect",
-    "capabilities": "https://bistro.example.com/bap/capabilities",
-    "actions": "https://bistro.example.com/bap/actions",
-    "conversation": "https://bistro.example.com/bap/conversation",
-    "webhooks": "https://bistro.example.com/bap/webhooks",
-    "keys": "https://bistro.example.com/.well-known/business-agent-keys.json",
-    "openapi": "https://bistro.example.com/bap/openapi.json"
+    "connect": "https://bistro.example.com/merchant-agent-protocol/connect",
+    "capabilities": "https://bistro.example.com/merchant-agent-protocol/capabilities",
+    "actions": "https://bistro.example.com/merchant-agent-protocol/actions",
+    "conversation": "https://bistro.example.com/merchant-agent-protocol/conversation",
+    "webhooks": "https://bistro.example.com/merchant-agent-protocol/webhooks",
+    "keys": "https://bistro.example.com/.well-known/merchant-agent-protocol-keys.json",
+    "openapi": "https://bistro.example.com/merchant-agent-protocol/openapi.json"
   },
   "supported_action_types": [
     "search",
@@ -92,7 +92,7 @@
   ],
   "extensions_supported": [
     {
-      "id": "org.businessagentprotocol.reference",
+      "id": "io.github.jingyao1991.merchant-agent-protocol.reference",
       "version": "1",
       "required": false
     }
@@ -110,7 +110,7 @@
         "alternative": "Call the bistro: see human_fallback"
       }
     ],
-    "feedback_endpoint": "https://bistro.example.com/bap/feedback",
+    "feedback_endpoint": "https://bistro.example.com/merchant-agent-protocol/feedback",
     "human_hours": "Tue-Sun 15:00-22:00 PT"
   },
   "conversation_policy": {

@@ -109,7 +109,7 @@ class Lifecycle(unittest.TestCase):
         cls.httpd.shutdown()
 
     def quote(self):
-        st, q, _ = req(self.port, "POST", "/bap/actions/quote",
+        st, q, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote",
                        {"capability_id": srv.CAP_ID,
                         "parameters": {"item_id": "sandbox-slot", "quantity": 1}})
         self.assertEqual(st, 200, q)
@@ -151,15 +151,15 @@ class Lifecycle(unittest.TestCase):
         return a
 
     def test_discovery_and_capabilities(self):
-        st, d, h = req(self.port, "GET", "/.well-known/business-agent.json")
+        st, d, h = req(self.port, "GET", "/.well-known/merchant-agent-protocol.json")
         self.assertEqual(st, 200)
-        self.assertEqual(h.get("BAP-Protocol-Version"), "0.1")
+        self.assertEqual(h.get("Merchant-Agent-Protocol-Protocol-Version"), "0.1")
         pub = srv.b64u_decode_strict(d["signing_keys"][0]["public_key"], 32)
         body = {k: v for k, v in d.items() if k != "signature"}
         self.assertTrue(srv.ed25519_verify(
             pub, srv.canonicalize(body).encode(),
             srv.b64u_decode_strict(d["signature"]["value"], 64)))
-        st, caps, _ = req(self.port, "GET", "/bap/capabilities")
+        st, caps, _ = req(self.port, "GET", "/merchant-agent-protocol/capabilities")
         cap = caps["capabilities"][0]
         self.assertEqual(cap["capability_hash"],
                          d["capabilities"][0]["capability_hash"])
@@ -173,10 +173,10 @@ class Lifecycle(unittest.TestCase):
                 if k not in ("signature", "commitment_hash")}
         self.assertEqual(srv.sha256_hex(frag), q["commitment_hash"]["value"])
         a = self.approval(q)
-        st, rec, _ = req(self.port, "POST", "/bap/actions/approve", a)
+        st, rec, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/approve", a)
         self.assertEqual(st, 200, rec)
         self.assertEqual(rec["signature"], a["signature"])  # intact
-        st, r1, _ = req(self.port, "POST", "/bap/actions/execute",
+        st, r1, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/execute",
                         {"quote_id": q["quote_id"],
                          "approval_id": a["approval_id"],
                          "idempotency_key": "key-1-" + uuid.uuid4().hex})
@@ -185,26 +185,26 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(r1["amount_charged"], q["price"])
         # same key+payload -> same receipt; different payload -> 409
         key = r1["idempotency_key"]
-        st, r2, _ = req(self.port, "POST", "/bap/actions/execute",
+        st, r2, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/execute",
                         {"quote_id": q["quote_id"],
                          "approval_id": a["approval_id"],
                          "idempotency_key": key})
         self.assertEqual(r2["receipt_id"], r1["receipt_id"])
-        st, e, _ = req(self.port, "POST", "/bap/actions/execute",
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/execute",
                        {"quote_id": q["quote_id"],
                         "approval_id": str(uuid.uuid4()),
                         "idempotency_key": key})
         self.assertEqual((st, e["code"]),
-                         (409, "bap.validation.idempotency_key_reuse"))
+                         (409, "merchant-agent-protocol.validation.idempotency_key_reuse"))
         # consumed approval, fresh key -> replay refusal
-        st, e, _ = req(self.port, "POST", "/bap/actions/execute",
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/execute",
                        {"quote_id": q["quote_id"],
                         "approval_id": a["approval_id"],
                         "idempotency_key": "fresh-" + uuid.uuid4().hex})
-        self.assertEqual(e["code"], "bap.consent.approval_replay")
+        self.assertEqual(e["code"], "merchant-agent-protocol.consent.approval_replay")
         # receipt read
         st, r3, h = req(self.port, "GET",
-                        f"/bap/actions/receipts/{r1['receipt_id']}")
+                        f"/merchant-agent-protocol/actions/receipts/{r1['receipt_id']}")
         self.assertEqual(st, 200)
         self.assertIn("no-store", h.get("Cache-Control"))
 
@@ -213,81 +213,81 @@ class Lifecycle(unittest.TestCase):
         # wrong hash (properly signed) -> consent mismatch, quote not burned
         bad = self.approval(q, commitment_hash={
             "algorithm": "sha-256", "value": "0" * 64})
-        st, e, _ = req(self.port, "POST", "/bap/actions/approve", bad)
-        self.assertEqual(e["code"], "bap.consent.commitment_hash_mismatch")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/approve", bad)
+        self.assertEqual(e["code"], "merchant-agent-protocol.consent.commitment_hash_mismatch")
         # cap mismatch
         a = self.approval(q)
         a["scope"] = {"max_amount": {"amount_minor": 1, "currency": "USD"},
                       "data_fields_consented": ["user.pseudonymous_id"]}
         a = self.approval(q, scope=a["scope"])
-        st, e, _ = req(self.port, "POST", "/bap/actions/approve", a)
-        self.assertEqual(e["code"], "bap.consent.cap_mismatch")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/approve", a)
+        self.assertEqual(e["code"], "merchant-agent-protocol.consent.cap_mismatch")
         # unknown critical field
         a = self.approval(q, surprise=1)
-        st, e, _ = req(self.port, "POST", "/bap/actions/approve", a)
-        self.assertEqual(e["code"], "bap.validation.unknown_critical_field")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/approve", a)
+        self.assertEqual(e["code"], "merchant-agent-protocol.validation.unknown_critical_field")
         # tampered signature
         a = self.approval(q)
         a["nonce"] = uuid.uuid4().hex  # mutate after signing
-        st, e, _ = req(self.port, "POST", "/bap/actions/approve", a)
-        self.assertEqual(e["code"], "bap.consent.invalid_signature")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/approve", a)
+        self.assertEqual(e["code"], "merchant-agent-protocol.consent.invalid_signature")
         # valid approval, then second distinct approval refused
         a = self.approval(q)
-        st, _, _ = req(self.port, "POST", "/bap/actions/approve", a)
+        st, _, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/approve", a)
         self.assertEqual(st, 200)
-        st, e, _ = req(self.port, "POST", "/bap/actions/approve",
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/approve",
                        self.approval(q))
-        self.assertEqual(e["code"], "bap.consent.approval_already_recorded")
+        self.assertEqual(e["code"], "merchant-agent-protocol.consent.approval_already_recorded")
         # replay exact approval
-        st, e, _ = req(self.port, "POST", "/bap/actions/approve", a)
-        self.assertEqual(e["code"], "bap.consent.approval_replay")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/approve", a)
+        self.assertEqual(e["code"], "merchant-agent-protocol.consent.approval_replay")
 
     def test_transport_floor(self):
-        st, e, _ = req(self.port, "POST", "/bap/actions/quote", raw=b"{nope")
-        self.assertEqual((st, e["code"]), (400, "bap.validation.malformed_json"))
-        st, e, _ = req(self.port, "POST", "/bap/actions/quote",
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote", raw=b"{nope")
+        self.assertEqual((st, e["code"]), (400, "merchant-agent-protocol.validation.malformed_json"))
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote",
                        raw=b'{"capability_id":"x","parameters":'
                            b'{"quantity":1,"quantity":2}}')
         self.assertEqual((st, e["code"]),
-                         (400, "bap.validation.duplicate_keys"))
+                         (400, "merchant-agent-protocol.validation.duplicate_keys"))
         self.assertEqual(e["category"], "validation")
         self.assertFalse(e["retryable"])
-        st, e, _ = req(self.port, "POST", "/bap/actions/quote",
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote",
                        {"capability_id": "nope.nope", "parameters": {}})
-        self.assertEqual(e["code"], "bap.validation.unknown_capability")
-        st, e, _ = req(self.port, "POST", "/bap/actions/quote",
+        self.assertEqual(e["code"], "merchant-agent-protocol.validation.unknown_capability")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote",
                        {"capability_id": srv.CAP_ID,
                         "parameters": {"item_id": "x", "bogus": 1}})
-        self.assertEqual(e["code"], "bap.validation.invalid_parameters")
+        self.assertEqual(e["code"], "merchant-agent-protocol.validation.invalid_parameters")
         self.assertTrue(e["field_errors"])
-        st, e, _ = req(self.port, "POST", "/bap/actions/quote",
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote",
                        {"capability_id": srv.CAP_ID,
                         "parameters": {"item_id": "x", "quantity": 1.5}})
-        self.assertEqual(e["code"], "bap.validation.non_canonical_number")
-        st, e, _ = req(self.port, "POST", "/bap/actions/execute",
+        self.assertEqual(e["code"], "merchant-agent-protocol.validation.non_canonical_number")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/execute",
                        {"quote_id": str(uuid.uuid4()),
                         "approval_id": str(uuid.uuid4())})
-        self.assertEqual(e["code"], "bap.validation.missing_idempotency_key")
+        self.assertEqual(e["code"], "merchant-agent-protocol.validation.missing_idempotency_key")
         st, e, _ = req(self.port, "GET", "/nope")
-        self.assertEqual((st, e["code"]), (404, "bap.validation.unknown_route"))
+        self.assertEqual((st, e["code"]), (404, "merchant-agent-protocol.validation.unknown_route"))
         st, e, _ = req(self.port, "GET",
-                       f"/bap/actions/receipts/{uuid.uuid4()}")
-        self.assertEqual(e["code"], "bap.validation.unknown_receipt")
-        st, e, _ = req(self.port, "POST", "/bap/actions/quote",
+                       f"/merchant-agent-protocol/actions/receipts/{uuid.uuid4()}")
+        self.assertEqual(e["code"], "merchant-agent-protocol.validation.unknown_receipt")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote",
                        {"capability_id": srv.CAP_ID,
                         "parameters": {"item_id": "x"}},
                        headers={"Origin": "https://evil.example.com"})
-        self.assertEqual(e["code"], "bap.policy.cross_origin_forbidden")
-        st, e, _ = req(self.port, "POST", "/bap/actions/quote",
+        self.assertEqual(e["code"], "merchant-agent-protocol.policy.cross_origin_forbidden")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote",
                        {"capability_id": srv.CAP_ID,
                         "parameters": {"item_id": "x"}},
-                       headers={"BAP-Extensions": "com.example.thing;required"})
-        self.assertEqual(e["code"], "bap.validation.unsupported_extension")
-        st, e, _ = req(self.port, "POST", "/bap/actions/quote",
+                       headers={"Merchant-Agent-Protocol-Extensions": "com.example.thing;required"})
+        self.assertEqual(e["code"], "merchant-agent-protocol.validation.unsupported_extension")
+        st, e, _ = req(self.port, "POST", "/merchant-agent-protocol/actions/quote",
                        raw=b'{"capability_id":"x","parameters":{},"pad":"'
                            + b"a" * (300 * 1024) + b'"}')
         self.assertEqual((st, e["code"]),
-                         (413, "bap.validation.request_too_large"))
+                         (413, "merchant-agent-protocol.validation.request_too_large"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,3 +1,7 @@
+> **Rename note (2026-12-20):** this historical review predates the
+> rename to **Merchant Agent Protocol** (briefly "Counterbound", 2026-12-20/21) and uses the former name "Business Agent
+> Protocol (BAP)" as written at the time. See `docs/RENAME.md`.
+
 # Adversarial cycle 4 — track B: consistency (tier/level namespaces, event envelope, revocation timelines)
 
 Scope: cycle-1 Spec #9/#11/#15, left ranked through cycles 2–3. No push.

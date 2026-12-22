@@ -8,7 +8,7 @@ A2A core.
 
 ## 1. Summary
 
-Define an A2A extension, `https://businessagentprotocol.org/a2a/extensions/business-commitment/v0.1`
+Define an A2A extension, `https://jingyao1991.github.io/merchant-agent-protocol/a2a/extensions/business-commitment/v0.1`
 (URI-namespaced per A2A extension convention), that gives A2A tasks
 business-commitment semantics A2A deliberately does not define: a
 signed binding quote artifact, approval bound to the exact quote hash
@@ -23,7 +23,7 @@ first-party instead of treating it as an opaque chat endpoint.
 
 - A2A is the neutral, foundation-governed agent-to-agent layer (Agent
   Card, tasks, messages, artifacts, streaming, push) and the natural
-  binding for business-to-business agents, which Poppy (consumer-to-
+  binding for business-to-Merchant Agent Protocols, which Poppy (consumer-to-
   company) does not address. Publishing this binding is the hedge if
   any single front-door protocol stalls.
 - A2A auth is delegated to standard web mechanisms and left to the
@@ -50,10 +50,10 @@ unimplemented).
 
 ### 3.2 Task lifecycle mapping (implemented, `adapters/a2a/`)
 
-| BAP step | A2A shape |
+| Merchant Agent Protocol step | A2A shape |
 |---|---|
-| Quote / quote-request | `SendMessage` with structured data part `{bap:{action:"quote",capability_id,parameters}}` → task `TASK_STATE_INPUT_REQUIRED`, signed quote as artifact |
-| Approve + execute | Follow-up message on same task: `{bap:{action:"approve",user_confirmed:true,commitment_hash,approver,scope,payment_authorization,idempotency_key}}` → `TASK_STATE_COMPLETED`, signed receipt as artifact |
+| Quote / quote-request | `SendMessage` with structured data part `{merchant_agent_protocol:{action:"quote",capability_id,parameters}}` → task `TASK_STATE_INPUT_REQUIRED`, signed quote as artifact |
+| Approve + execute | Follow-up message on same task: `{merchant_agent_protocol:{action:"approve",user_confirmed:true,commitment_hash,approver,scope,payment_authorization,idempotency_key}}` → `TASK_STATE_COMPLETED`, signed receipt as artifact |
 | Search / catalog / status | Completes immediately with results artifact |
 | Cancel | `CancelTask`; post-execution requires explicit user confirmation, then signed cancellation-receipt artifact |
 | Refusal / consent error | Task stays `input-required` with taxonomy error; quote is not burned |

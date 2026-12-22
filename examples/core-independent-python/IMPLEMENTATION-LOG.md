@@ -42,7 +42,7 @@ behavior below is self-tested only, not validator-verified.
 
 1. **Unpinned error codes.** §7 pins many, but these situations have no
    named code and I invented within-taxonomy names a peer cannot predict:
-   invalid capability parameters (`bap.validation.invalid_parameters`),
+   invalid capability parameters (`merchant-agent-protocol.validation.invalid_parameters`),
    generic approval shape failures (`invalid_approval`), unknown approval
    at execute (`unknown_approval`), stale/future `approved_at` (mapped to
    `approval_expired`/`invalid_approval`), missing agent signing key

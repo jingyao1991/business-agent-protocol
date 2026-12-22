@@ -1,3 +1,7 @@
+> **Rename note (2026-12-20):** this historical review predates the
+> rename to **Merchant Agent Protocol** (briefly "Counterbound", 2026-12-20/21) and uses the former name "Business Agent
+> Protocol (BAP)" as written at the time. See `docs/RENAME.md`.
+
 # Adversarial review — cycle 4, track C (wire API + versioning + llms.txt)
 
 Date: 2026-12-20. Scope: cycle-1 remaining P1s Spec #12 (no wire API

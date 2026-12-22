@@ -40,7 +40,7 @@ zero fix iterations.
 ## Ranked gaps / ambiguities / guesses (severity = would it block or silently diverge)
 
 1. **`agent_signing_key` extension shape is undefined in the allowed docs.**
-   CORE-PROFILE §5.2 names `extensions["org.businessagentprotocol.reference"].agent_signing_key`
+   CORE-PROFILE §5.2 names `extensions["io.github.jingyao1991.merchant-agent-protocol.reference"].agent_signing_key`
    and says "validated closed", but no field list exists in CORE-PROFILE or the
    schemas (extensions are opaque `canonical_value`). Guessed
    `{key_id, algorithm, public_key}` by analogy with `signer_authority` /
@@ -53,7 +53,7 @@ zero fix iterations.
 2. **HTTPS endpoints + domain match vs localhost sandbox.** Schema forces
    `endpoints.*` to `^https://` and §3 requires `business.domain` = serving
    domain, yet the validator is run against `http://127.0.0.1:8791`. Guessed:
-   advertise `https://core-independent.example.com/bap/...` and hope the
+   advertise `https://core-independent.example.com/merchant-agent-protocol/...` and hope the
    validator rewrites origin→base-url preserving path. It worked, but neither
    CORE-PROFILE nor conformance/README states this rewriting rule, nor what
    domain a sandbox should declare. A human implementer could burn an hour here.
@@ -76,8 +76,8 @@ zero fix iterations.
    mandate/delegate refusal, invalid approval signature, malformed/non-object
    JSON, oversized body, wrong content-type, cross-origin Origin, unknown
    route, malformed approver/approval. §7's table covers the lifecycle core;
-   I invented in-category names (`bap.consent.delegated_approval_not_supported`,
-   `bap.consent.invalid_signature`, `bap.validation.malformed_json`, …).
+   I invented in-category names (`merchant-agent-protocol.consent.delegated_approval_not_supported`,
+   `merchant-agent-protocol.consent.invalid_signature`, `merchant-agent-protocol.validation.malformed_json`, …).
    Interop on these is guesswork; agents can't branch on them reliably.
 6. **Success HTTP statuses unspecified** (quote/approve/execute 200 vs 201).
    Chose 200 everywhere; validator accepted. Also unspecified: approve returns
@@ -103,7 +103,7 @@ zero fix iterations.
     omits the event-replay check that actually runs. Also its usage example
     points at the reference server, useless under isolation / for adopters
     without the repo.
-12. **`BAP-Extensions` header grammar** beyond "`;required`" undefined
+12. **`Merchant-Agent-Protocol-Extensions` header grammar** beyond "`;required`" undefined
     (separators, version syntax). Implemented a regex for `;required` → refuse.
 13. **Sandbox payment acceptance criteria** undefined: §5.4 requires a test
     instrument to succeed but not what token/method/provider values count as

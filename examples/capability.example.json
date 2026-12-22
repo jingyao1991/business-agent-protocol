@@ -75,8 +75,8 @@
     "availability_percent": 99.5
   },
   "error_codes": [
-    "bap.capacity.no_tables",
-    "bap.validation.invalid_party_size"
+    "merchant-agent-protocol.capacity.no_tables",
+    "merchant-agent-protocol.validation.invalid_party_size"
   ],
   "vertical_profiles": [
     "restaurant"

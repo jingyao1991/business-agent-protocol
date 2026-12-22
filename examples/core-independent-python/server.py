@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BAP Core Profile 0.1 business server — second independent implementation.
+"""Merchant Agent Protocol Core Profile 0.1 business server — second independent implementation.
 
 Built clean-room from spec/CORE-PROFILE.md, schemas/*.json and
 conformance/vectors/*.json only. Python standard library only; Ed25519 and
@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, unquote
 
 DOMAIN = "core-independent-python.example.com"
-BASE = f"https://{DOMAIN}/bap"
+BASE = f"https://{DOMAIN}/merchant-agent-protocol"
 CAP_ID = "sandbox.reserve_slot"
 CAP_VERSION = "1.0.0"
 PRICE_MINOR = 2500
@@ -30,7 +30,7 @@ CURRENCY = "USD"
 QUOTE_TTL = 600
 MAX_BODY = 256 * 1024
 RATE_PER_MINUTE = 300
-REF_EXT = "org.businessagentprotocol.reference"
+REF_EXT = "io.github.jingyao1991.merchant-agent-protocol.reference"
 
 # ---------------------------------------------------------------- canonical
 class CanonicalError(ValueError):
@@ -97,7 +97,7 @@ def sha256_hex(value):
 
 class DuplicateKeyError(ValueError):
     """Duplicate JSON object key in a request body (any depth)."""
-    code = "bap.validation.duplicate_keys"
+    code = "merchant-agent-protocol.validation.duplicate_keys"
     def __init__(self, key):
         super().__init__(f"duplicate JSON object key {key!r}")
         self.key = key
@@ -231,7 +231,7 @@ def parse_dt(s):
     if not isinstance(s, str): raise ValueError("not a string")
     return datetime.fromisoformat(s.replace('Z', '+00:00'))
 
-class BapError(Exception):
+class MerchantAgentProtocolError(Exception):
     def __init__(self, code, status, message, retryable=False, field_errors=None,
                  retry_after=None):
         self.code, self.status, self.message = code, status, message
@@ -246,7 +246,7 @@ class BapError(Exception):
         if self.retry_after is not None: b["retry_after_seconds"] = self.retry_after
         return b
 
-def err(code, status, msg, **kw): raise BapError(code, status, msg, **kw)
+def err(code, status, msg, **kw): raise MerchantAgentProtocolError(code, status, msg, **kw)
 
 # -------------------------------------------------------------------- state
 class State:
@@ -317,17 +317,17 @@ class State:
                         "reversibility": "time_limited",
                         "personal_data": "pseudonymous"}],
             "error_codes": [
-                "bap.validation.unknown_capability",
-                "bap.validation.invalid_parameters",
-                "bap.validation.missing_idempotency_key",
-                "bap.validation.idempotency_key_reuse",
-                "bap.validation.unknown_critical_field",
-                "bap.validation.non_canonical_number",
-                "bap.consent.commitment_hash_mismatch",
-                "bap.consent.quote_expired",
-                "bap.consent.cap_mismatch",
-                "bap.payment.payment_authorization_invalid",
-                "bap.capacity.no_capacity",
+                "merchant-agent-protocol.validation.unknown_capability",
+                "merchant-agent-protocol.validation.invalid_parameters",
+                "merchant-agent-protocol.validation.missing_idempotency_key",
+                "merchant-agent-protocol.validation.idempotency_key_reuse",
+                "merchant-agent-protocol.validation.unknown_critical_field",
+                "merchant-agent-protocol.validation.non_canonical_number",
+                "merchant-agent-protocol.consent.commitment_hash_mismatch",
+                "merchant-agent-protocol.consent.quote_expired",
+                "merchant-agent-protocol.consent.cap_mismatch",
+                "merchant-agent-protocol.payment.payment_authorization_invalid",
+                "merchant-agent-protocol.capacity.no_capacity",
             ],
             "extensions": {REF_EXT: {"example_input": {"item_id": "sandbox-slot",
                                                        "quantity": 1}}},
@@ -339,7 +339,7 @@ class State:
     def _discovery(self):
         now = now_dt()
         doc = {
-            "bap_version": "0.1", "protocol_versions": ["0.1"],
+            "merchant_agent_protocol_version": "0.1", "protocol_versions": ["0.1"],
             "business": {"legal_name": "Core Python Sandbox",
                          "display_name": "Core Python Sandbox",
                          "domain": DOMAIN},
@@ -444,10 +444,10 @@ EXT_KEY_RE = re.compile(r'^[a-z0-9-]+(\.[a-z0-9-]+)+$')
 
 def check_closed(obj, allowed, path=""):
     if not isinstance(obj, dict):
-        err("bap.validation.invalid_approval", 400, f"{path or 'object'} must be an object")
+        err("merchant-agent-protocol.validation.invalid_approval", 400, f"{path or 'object'} must be an object")
     for k in obj:
         if k not in allowed:
-            err("bap.validation.unknown_critical_field", 400,
+            err("merchant-agent-protocol.validation.unknown_critical_field", 400,
                 f"unknown critical field {path + '.' if path else ''}{k}",
                 field_errors=[{"field": f"{path}.{k}" if path else k,
                                "issue": "unknown critical field"}])
@@ -456,7 +456,7 @@ def check_money(m, path):
     check_closed(m, MONEY_FIELDS, path)
     if not isinstance(m.get("amount_minor"), int) or isinstance(m.get("amount_minor"), bool) \
             or m["amount_minor"] < 0 or not re.match(r'^[A-Z]{3}$', str(m.get("currency", ""))):
-        err("bap.validation.invalid_approval", 400, f"{path} is not valid money")
+        err("merchant-agent-protocol.validation.invalid_approval", 400, f"{path} is not valid money")
 
 def money_eq(a, b):
     return isinstance(a, dict) and isinstance(b, dict) and \
@@ -472,17 +472,17 @@ class App:
         s = self.s
         cap_id = body.get("capability_id")
         if cap_id != CAP_ID:
-            err("bap.validation.unknown_capability", 404,
+            err("merchant-agent-protocol.validation.unknown_capability", 404,
                 f"unknown capability {cap_id!r}")
         params = body.get("parameters")
         bad = find_noncanonical(params, "parameters") if params is not None else None
         if bad:
-            err("bap.validation.non_canonical_number", 400,
+            err("merchant-agent-protocol.validation.non_canonical_number", 400,
                 f"non-canonical number at {bad}",
                 field_errors=[{"field": bad, "issue": "non-canonical number"}])
         errors = validate_parameters(params, s.capability["input_schema"])
         if errors:
-            err("bap.validation.invalid_parameters", 400,
+            err("merchant-agent-protocol.validation.invalid_parameters", 400,
                 "parameters failed validation", field_errors=errors)
         params = copy.deepcopy(params)
         if isinstance(params.get("quantity"), float):
@@ -530,7 +530,7 @@ class App:
         a = body
         bad = find_noncanonical(a)
         if bad:
-            err("bap.validation.non_canonical_number", 400,
+            err("merchant-agent-protocol.validation.non_canonical_number", 400,
                 f"non-canonical number at {bad}",
                 field_errors=[{"field": bad, "issue": "non-canonical number"}])
         check_closed(a, APPROVAL_FIELDS)
@@ -554,10 +554,10 @@ class App:
         exts = a.get("extensions")
         if exts is not None:
             if not isinstance(exts, dict):
-                err("bap.validation.invalid_approval", 400, "extensions must be an object")
+                err("merchant-agent-protocol.validation.invalid_approval", 400, "extensions must be an object")
             for k in exts:
                 if not EXT_KEY_RE.match(k):
-                    err("bap.validation.unknown_critical_field", 400,
+                    err("merchant-agent-protocol.validation.unknown_critical_field", 400,
                         f"extension key {k!r} is not reverse-domain")
             if REF_EXT in exts:
                 ref = exts[REF_EXT]
@@ -567,112 +567,112 @@ class App:
                     check_closed(agent_key, {"key_id", "algorithm", "public_key", "status"},
                                  "agent_signing_key")
         if "protocol_version" in a and a["protocol_version"] != "0.1":
-            err("bap.validation.unsupported_version", 400,
+            err("merchant-agent-protocol.validation.unsupported_version", 400,
                 f"unsupported protocol_version {a['protocol_version']!r}")
         # extension-tier consent forms are refused, not half-honoured
         if "grant_id" in a or "mandate" in a or \
                 a.get("approval_method") == "delegated_mandate" or \
                 (isinstance(a.get("approver"), dict) and a["approver"].get("type") == "delegate"):
-            err("bap.consent.delegated_approval_not_supported", 403,
+            err("merchant-agent-protocol.consent.delegated_approval_not_supported", 403,
                 "grant/mandate/delegate approval is extension-tier in the Core Profile")
         signer = a.get("signer")
         if signer is not None:
             if not isinstance(signer, dict) or signer.get("authority") != "self_asserted":
-                err("bap.consent.signer_authority_unverifiable", 403,
+                err("merchant-agent-protocol.consent.signer_authority_unverifiable", 403,
                     "platform-bound signer authority cannot be resolved here")
         # required shape
         for f in ("approval_id", "quote_id", "capability_id", "business",
                   "commitment_hash", "approver", "approved_at", "expires_at",
                   "single_use", "nonce", "scope", "approval_method", "signature"):
             if f not in a:
-                err("bap.validation.invalid_approval", 400, f"missing {f}",
+                err("merchant-agent-protocol.validation.invalid_approval", 400, f"missing {f}",
                     field_errors=[{"field": f, "issue": "required"}])
         if a["single_use"] is not True:
-            err("bap.validation.invalid_approval", 400, "single_use must be true")
+            err("merchant-agent-protocol.validation.invalid_approval", 400, "single_use must be true")
         if not isinstance(a["nonce"], str) or len(a["nonce"]) < 16:
-            err("bap.validation.invalid_approval", 400, "nonce must be >= 16 chars")
+            err("merchant-agent-protocol.validation.invalid_approval", 400, "nonce must be >= 16 chars")
         try:
             uuid.UUID(str(a["approval_id"])); uuid.UUID(str(a["quote_id"]))
             approved_at, expires_at = parse_dt(a["approved_at"]), parse_dt(a["expires_at"])
         except Exception:
-            err("bap.validation.invalid_approval", 400, "bad id or timestamp")
+            err("merchant-agent-protocol.validation.invalid_approval", 400, "bad id or timestamp")
         now = now_dt()
         with s.lock:
             q = s.quotes.get(a["quote_id"])
             if q is None:
-                err("bap.validation.unknown_quote", 404, "unknown quote")
+                err("merchant-agent-protocol.validation.unknown_quote", 404, "unknown quote")
             if parse_dt(q["expires_at"]) <= now:
-                err("bap.consent.quote_expired", 410, "quote has expired")
+                err("merchant-agent-protocol.consent.quote_expired", 410, "quote has expired")
             if a["commitment_hash"] != q["commitment_hash"] or \
                     a["capability_id"] != q["capability_id"] or \
                     not isinstance(a["business"], dict) or \
                     a["business"].get("domain") != q["business"]["domain"] or \
                     ("legal_name" in a["business"] and
                      a["business"]["legal_name"] != q["business"].get("legal_name")):
-                err("bap.consent.commitment_hash_mismatch", 403,
+                err("merchant-agent-protocol.consent.commitment_hash_mismatch", 403,
                     "approval does not match the live quote commitment")
             if abs((now - approved_at).total_seconds()) > 300:
                 if approved_at < now:
-                    err("bap.consent.approval_expired", 410,
+                    err("merchant-agent-protocol.consent.approval_expired", 410,
                         "approved_at is not fresh (outside +/-5 minutes)")
-                err("bap.validation.invalid_approval", 400,
+                err("merchant-agent-protocol.validation.invalid_approval", 400,
                     "approved_at is in the future beyond tolerance")
             if expires_at <= now or expires_at > parse_dt(q["expires_at"]):
-                err("bap.consent.approval_expired", 410,
+                err("merchant-agent-protocol.consent.approval_expired", 410,
                     "approval expires_at must be in the future and <= quote expiry")
             approver = a["approver"]
             if not isinstance(approver, dict) or approver.get("type") != "user" or \
                     not approver.get("pseudonymous_id") or not approver.get("platform"):
-                err("bap.validation.invalid_approval", 400,
+                err("merchant-agent-protocol.validation.invalid_approval", 400,
                     "approver must be {type:user, pseudonymous_id, platform}")
             if q["approval_requirement"] == "strong_approval" and \
                     a["approval_method"] not in ("biometric", "passkey"):
-                err("bap.consent.strong_approval_required", 403,
+                err("merchant-agent-protocol.consent.strong_approval_required", 403,
                     "strong approval requires biometric or passkey")
             if a["approval_method"] not in ("explicit_confirmation", "biometric", "passkey"):
-                err("bap.validation.invalid_approval", 400, "unknown approval_method")
+                err("merchant-agent-protocol.validation.invalid_approval", 400, "unknown approval_method")
             scope = a["scope"]
             if not isinstance(scope, dict) or "max_amount" not in scope or \
                     "data_fields_consented" not in scope:
-                err("bap.validation.invalid_approval", 400, "scope incomplete")
+                err("merchant-agent-protocol.validation.invalid_approval", 400, "scope incomplete")
             if not money_eq(scope["max_amount"], q["payment"]["amount_cap"]):
-                err("bap.consent.cap_mismatch", 403,
+                err("merchant-agent-protocol.consent.cap_mismatch", 403,
                     "scope.max_amount must exactly equal quote amount_cap")
             declared = {d["field"] for d in q["data_required"]}
             required = {d["field"] for d in q["data_required"] if d["required"]}
             consented = scope["data_fields_consented"]
             if not isinstance(consented, list) or len(set(consented)) != len(consented):
-                err("bap.validation.invalid_approval", 400,
+                err("merchant-agent-protocol.validation.invalid_approval", 400,
                     "data_fields_consented must be a unique list")
             if not required.issubset(set(consented)):
-                err("bap.consent.required_data_not_consented", 403,
+                err("merchant-agent-protocol.consent.required_data_not_consented", 403,
                     "required data fields were not consented to")
             if not set(consented).issubset(declared):
-                err("bap.policy.data_overcollection", 403,
+                err("merchant-agent-protocol.policy.data_overcollection", 403,
                     "consented data exceeds the declared set")
             # payment binding floor
             if q["payment"]["required"]:
                 self._check_payment(a, q, now)
             elif pa is not None:
-                err("bap.payment.binding_mismatch", 403,
+                err("merchant-agent-protocol.payment.binding_mismatch", 403,
                     "payment authorization presented for a no-payment quote")
             # replay / one live approval per quote
             if a["approval_id"] in s.approvals or a["nonce"] in s.nonces:
-                err("bap.consent.approval_replay", 409,
+                err("merchant-agent-protocol.consent.approval_replay", 409,
                     "approval_id or nonce already recorded")
             prior_id = s.approval_by_quote.get(q["quote_id"])
             if prior_id and prior_id not in s.consumed:
                 prior = s.approvals[prior_id]
                 if parse_dt(prior["expires_at"]) > now:
-                    err("bap.consent.approval_already_recorded", 409,
+                    err("merchant-agent-protocol.consent.approval_already_recorded", 409,
                         "quote already has a live approval")
             if prior_id and prior_id in s.consumed:
-                err("bap.consent.approval_already_recorded", 409,
+                err("merchant-agent-protocol.consent.approval_already_recorded", 409,
                     "quote already executed under a prior approval")
             # signature vs presented agent key (identity-bearing, closed above)
             self._verify_approval_signature(a, agent_key, signer)
             if pa is not None and pa.get("authorization_id") in s.auth_ids:
-                err("bap.payment.authorization_reused", 409,
+                err("merchant-agent-protocol.payment.authorization_reused", 409,
                     "payment authorization already recorded")
             s.approvals[a["approval_id"]] = copy.deepcopy(a)
             s.approval_by_quote[q["quote_id"]] = a["approval_id"]
@@ -684,124 +684,124 @@ class App:
     def _check_payment(self, a, q, now):
         pa = a.get("payment_authorization")
         if not isinstance(pa, dict):
-            err("bap.payment.payment_authorization_invalid", 403,
+            err("merchant-agent-protocol.payment.payment_authorization_invalid", 403,
                 "payment_authorization is required for this quote")
         for f in ("authorization_id", "method", "token_reference", "amount_cap",
                   "commitment_hash", "status", "purpose", "valid_until"):
             if f not in pa:
-                err("bap.payment.payment_authorization_invalid", 403,
+                err("merchant-agent-protocol.payment.payment_authorization_invalid", 403,
                     f"payment_authorization missing {f}")
         if "grant_id" in pa or "mandate_ref" in pa:
-            err("bap.consent.delegated_approval_not_supported", 403,
+            err("merchant-agent-protocol.consent.delegated_approval_not_supported", 403,
                 "grant/mandate-backed payment is extension-tier")
         if pa["commitment_hash"] != q["commitment_hash"]:
-            err("bap.payment.binding_mismatch", 403,
+            err("merchant-agent-protocol.payment.binding_mismatch", 403,
                 "payment authorization is bound to a different commitment")
         if not money_eq(pa["amount_cap"], q["payment"]["amount_cap"]):
-            err("bap.payment.cap_mismatch", 403,
+            err("merchant-agent-protocol.payment.cap_mismatch", 403,
                 "payment amount_cap must exactly equal quote amount_cap")
         if pa["method"] not in q["payment"]["methods"]:
-            err("bap.payment.payment_authorization_invalid", 403,
+            err("merchant-agent-protocol.payment.payment_authorization_invalid", 403,
                 "payment method not among quote methods")
         if pa["status"] != "authorized":
-            err("bap.payment.payment_authorization_invalid", 403,
+            err("merchant-agent-protocol.payment.payment_authorization_invalid", 403,
                 "payment authorization status is not authorized")
         if "quote_id" in pa and pa["quote_id"] != q["quote_id"]:
-            err("bap.payment.binding_mismatch", 403, "payment quote_id mismatch")
+            err("merchant-agent-protocol.payment.binding_mismatch", 403, "payment quote_id mismatch")
         if "business" in pa and (not isinstance(pa["business"], dict) or
                 pa["business"].get("domain") != q["business"]["domain"]):
-            err("bap.payment.binding_mismatch", 403, "payment payee mismatch")
+            err("merchant-agent-protocol.payment.binding_mismatch", 403, "payment payee mismatch")
         if "payer" in pa and (not isinstance(pa["payer"], dict) or
                 pa["payer"].get("pseudonymous_id") != a["approver"].get("pseudonymous_id")):
-            err("bap.payment.binding_mismatch", 403, "payment payer mismatch")
+            err("merchant-agent-protocol.payment.binding_mismatch", 403, "payment payer mismatch")
         try:
             valid_until = parse_dt(pa["valid_until"])
         except Exception:
-            err("bap.payment.payment_authorization_invalid", 403, "bad valid_until")
+            err("merchant-agent-protocol.payment.payment_authorization_invalid", 403, "bad valid_until")
         if valid_until <= now:
-            err("bap.payment.authorization_expired", 410,
+            err("merchant-agent-protocol.payment.authorization_expired", 410,
                 "payment authorization has expired")
         if valid_until > parse_dt(a["expires_at"]) or valid_until > parse_dt(q["expires_at"]):
-            err("bap.payment.binding_mismatch", 403,
+            err("merchant-agent-protocol.payment.binding_mismatch", 403,
                 "payment valid_until exceeds approval/quote expiry")
         token = pa["token_reference"]
         if not isinstance(token, str) or not token or \
                 re.fullmatch(r'[0-9][0-9 \-]{11,}[0-9]', token):
-            err("bap.payment.payment_authorization_invalid", 403,
+            err("merchant-agent-protocol.payment.payment_authorization_invalid", 403,
                 "token_reference must be an opaque provider token, never raw credentials")
-        # Sandbox gate: this whole server is a sandbox capability, so only
-        # test instruments succeed; arbitrary opaque tokens are refused.
-        low = token.lower()
-        if "test" not in low and "sandbox" not in low and not low.startswith("tok_"):
-            err("bap.payment.payment_authorization_invalid", 403,
-                "only sandbox/test payment instruments are accepted here")
+        # Sandbox gate (CORE-PROFILE): this whole server is a sandbox
+        # capability, so only tok_test_*/tok_sandbox_* instruments succeed;
+        # arbitrary opaque tokens are refused.
+        if not re.fullmatch(r"tok_(test|sandbox)_[A-Za-z0-9_-]+", token):
+            err("merchant-agent-protocol.payment.payment_authorization_invalid", 403,
+                "test environment accepts only sandbox payment tokens (tok_test_*/tok_sandbox_*)")
 
     def _verify_approval_signature(self, a, agent_key, signer):
         sig = a.get("signature")
         if not isinstance(agent_key, dict):
-            err("bap.consent.invalid_signature", 403,
+            err("merchant-agent-protocol.consent.invalid_signature", 403,
                 "agent signing key not presented; signature cannot be verified")
         if agent_key.get("algorithm") != "Ed25519" or \
                 agent_key.get("status", "active") != "active" or \
                 not agent_key.get("key_id"):
-            err("bap.consent.invalid_signature", 403,
+            err("merchant-agent-protocol.consent.invalid_signature", 403,
                 "agent signing key must be an active Ed25519 key")
         if signer is not None:
             if signer.get("key_id") != agent_key.get("key_id") or \
                     signer.get("algorithm") != "Ed25519" or \
                     ("public_key" in signer and
                      signer["public_key"] != agent_key.get("public_key")):
-                err("bap.consent.signer_authority_unverifiable", 403,
+                err("merchant-agent-protocol.consent.signer_authority_unverifiable", 403,
                     "signer claim does not match the presented agent key")
         if not isinstance(sig, dict) or sig.get("algorithm") != "Ed25519" or \
                 sig.get("key_id") != agent_key.get("key_id"):
-            err("bap.consent.invalid_signature", 403,
+            err("merchant-agent-protocol.consent.invalid_signature", 403,
                 "signature algorithm/key_id does not match agent key")
         try:
             pub = b64u_decode_strict(agent_key["public_key"], 32)
             raw_sig = b64u_decode_strict(sig["value"], 64)
         except Exception:
-            err("bap.consent.invalid_signature", 403,
+            err("merchant-agent-protocol.consent.invalid_signature", 403,
                 "agent key or signature is not strict unpadded base64url")
         body = {k: v for k, v in a.items() if k != 'signature'}
         if not ed25519_verify(pub, canonicalize(body).encode('utf-8'), raw_sig):
-            err("bap.consent.invalid_signature", 403,
+            err("merchant-agent-protocol.consent.invalid_signature", 403,
                 "approval signature does not verify")
 
     def execute(self, body):
         s = self.s
         key = body.get("idempotency_key")
         if not isinstance(key, str) or not key:
-            err("bap.validation.missing_idempotency_key", 400,
+            err("merchant-agent-protocol.validation.missing_idempotency_key", 400,
                 "idempotency_key is required")
         payload = (body.get("quote_id"), body.get("approval_id"))
         with s.lock:
             if key in s.idempotency:
                 prior_payload, receipt = s.idempotency[key]
                 if prior_payload != payload:
-                    err("bap.validation.idempotency_key_reuse", 409,
+                    err("merchant-agent-protocol.validation.idempotency_key_reuse", 409,
                         "idempotency key reused with a different payload")
                 return copy.deepcopy(receipt)
             q = s.quotes.get(body.get("quote_id"))
             if q is None:
-                err("bap.validation.unknown_quote", 404, "unknown quote")
+                err("merchant-agent-protocol.validation.unknown_quote", 404, "unknown quote")
             a = s.approvals.get(body.get("approval_id"))
             if a is None:
-                err("bap.validation.unknown_approval", 404, "unknown approval")
+                err("merchant-agent-protocol.validation.unknown_approval", 404, "unknown approval")
             if a["quote_id"] != q["quote_id"] or \
                     a["commitment_hash"] != q["commitment_hash"]:
-                err("bap.consent.commitment_hash_mismatch", 403,
+                err("merchant-agent-protocol.consent.commitment_hash_mismatch", 403,
                     "approval is not bound to this quote")
             if a["approval_id"] in s.consumed:
-                err("bap.consent.approval_replay", 409,
+                err("merchant-agent-protocol.consent.approval_replay", 409,
                     "approval already consumed by a different idempotency key")
             now = now_dt()
             if parse_dt(q["expires_at"]) <= now:
-                err("bap.consent.quote_expired", 410, "quote has expired")
+                err("merchant-agent-protocol.consent.quote_expired", 410, "quote has expired")
             if parse_dt(a["expires_at"]) <= now:
-                err("bap.consent.approval_expired", 410, "approval has expired")
+                err("merchant-agent-protocol.consent.approval_expired", 410, "approval has expired")
             if not money_eq(a["scope"]["max_amount"], q["payment"]["amount_cap"]):
-                err("bap.consent.cap_mismatch", 403, "cap equality violated")
+                err("merchant-agent-protocol.consent.cap_mismatch", 403, "cap equality violated")
             confirmation = "PY-" + uuid.uuid4().hex[:10].upper()
             receipt = {
                 "receipt_id": str(uuid.uuid4()), "quote_id": q["quote_id"],
@@ -842,7 +842,7 @@ class App:
         with self.s.lock:
             r = self.s.receipts.get(receipt_id)
         if r is None:
-            err("bap.validation.unknown_receipt", 404, "unknown receipt")
+            err("merchant-agent-protocol.validation.unknown_receipt", 404, "unknown receipt")
         return copy.deepcopy(r)
 
 # ---------------------------------------------------------------- HTTP layer
@@ -856,7 +856,7 @@ def make_handler(app):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("BAP-Protocol-Version", "0.1")
+            self.send_header("Merchant-Agent-Protocol-Protocol-Version", "0.1")
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -876,42 +876,42 @@ def make_handler(app):
                 if len(hits) >= RATE_PER_MINUTE:
                     s.rate[self.client_address[0]] = hits
                     retry = max(1, int(60 - (now - hits[0])) + 1)
-                    err("bap.policy.rate_limited", 429, "rate limit exceeded",
+                    err("merchant-agent-protocol.policy.rate_limited", 429, "rate limit exceeded",
                         retryable=True, retry_after=retry)
                 hits.append(now)
                 s.rate[self.client_address[0]] = hits
 
         def _negotiate(self):
-            v = self.headers.get("BAP-Protocol-Version")
+            v = self.headers.get("Merchant-Agent-Protocol-Protocol-Version")
             if v is not None and v.strip() != "0.1":
-                err("bap.validation.unsupported_version", 400,
-                    f"unsupported BAP-Protocol-Version {v!r}")
-            ext = self.headers.get("BAP-Extensions")
+                err("merchant-agent-protocol.validation.unsupported_version", 400,
+                    f"unsupported Merchant-Agent-Protocol-Protocol-Version {v!r}")
+            ext = self.headers.get("Merchant-Agent-Protocol-Extensions")
             if ext:
                 for entry in ext.split(','):
                     entry = entry.strip()
                     if not entry: continue
                     parts = [p.strip() for p in entry.split(';')]
                     if "required" in parts[1:]:
-                        err("bap.validation.unsupported_extension", 400,
+                        err("merchant-agent-protocol.validation.unsupported_extension", 400,
                             f"required extension {parts[0]!r} is not supported; "
                             "supported: none")
 
         def _read_json_body(self):
             ctype = (self.headers.get("Content-Type") or "").split(';')[0].strip()
             if ctype != "application/json":
-                err("bap.validation.malformed_json", 400,
+                err("merchant-agent-protocol.validation.malformed_json", 400,
                     "Content-Type must be application/json")
             origin = self.headers.get("Origin")
             if origin:
                 host = urlparse(origin).netloc
                 if host and host != self.headers.get("Host") and host != DOMAIN:
-                    err("bap.policy.cross_origin_forbidden", 403,
+                    err("merchant-agent-protocol.policy.cross_origin_forbidden", 403,
                         "cross-origin mutating request refused")
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                err("bap.validation.malformed_json", 400, "bad Content-Length")
+                err("merchant-agent-protocol.validation.malformed_json", 400, "bad Content-Length")
             if length > MAX_BODY:
                 # drain a bounded amount so the connection stays sane
                 remaining = min(length, MAX_BODY + 65536)
@@ -919,19 +919,19 @@ def make_handler(app):
                     chunk = self.rfile.read(min(65536, remaining))
                     if not chunk: break
                     remaining -= len(chunk)
-                err("bap.validation.request_too_large", 413,
+                err("merchant-agent-protocol.validation.request_too_large", 413,
                     "request body exceeds 256 KiB")
             raw = self.rfile.read(length) if length else b""
             try:
                 body = parse_json_strict(raw.decode('utf-8'))
             except DuplicateKeyError as e:
-                err("bap.validation.duplicate_keys", 400,
+                err("merchant-agent-protocol.validation.duplicate_keys", 400,
                     f"request body contains duplicate JSON object key "
                     f"{e.key!r}; duplicate keys are rejected")
             except Exception:
-                err("bap.validation.malformed_json", 400, "malformed JSON")
+                err("merchant-agent-protocol.validation.malformed_json", 400, "malformed JSON")
             if not isinstance(body, dict):
-                err("bap.validation.malformed_json", 400,
+                err("merchant-agent-protocol.validation.malformed_json", 400,
                     "request body must be a JSON object")
             return body
 
@@ -940,21 +940,21 @@ def make_handler(app):
                 self._rate_limit()
                 self._negotiate()
                 path = urlparse(self.path).path
-                if method == "GET" and path == "/.well-known/business-agent.json":
+                if method == "GET" and path == "/.well-known/merchant-agent-protocol.json":
                     self._send(200, app.s.discovery,
                                {"Cache-Control": "public, max-age=300"})
-                elif method == "GET" and path == "/bap/capabilities":
+                elif method == "GET" and path == "/merchant-agent-protocol/capabilities":
                     self._send(200, {"capabilities": [app.s.capability]})
-                elif method == "POST" and path == "/bap/actions/quote":
+                elif method == "POST" and path == "/merchant-agent-protocol/actions/quote":
                     self._send(200, app.quote(self._read_json_body()))
-                elif method == "POST" and path == "/bap/actions/approve":
+                elif method == "POST" and path == "/merchant-agent-protocol/actions/approve":
                     self._send(200, app.approve(self._read_json_body()))
-                elif method == "POST" and path == "/bap/actions/execute":
+                elif method == "POST" and path == "/merchant-agent-protocol/actions/execute":
                     self._send(200, app.execute(self._read_json_body()))
-                elif method == "GET" and path.startswith("/bap/actions/receipts/"):
-                    rid = unquote(path[len("/bap/actions/receipts/"):])
+                elif method == "GET" and path.startswith("/merchant-agent-protocol/actions/receipts/"):
+                    rid = unquote(path[len("/merchant-agent-protocol/actions/receipts/"):])
                     if not rid or '/' in rid:
-                        err("bap.validation.unknown_route", 404, "unknown route")
+                        err("merchant-agent-protocol.validation.unknown_route", 404, "unknown route")
                     self._send(200, app.receipt(rid),
                                {"Cache-Control": "no-store",
                                 "Referrer-Policy": "no-referrer"})
@@ -962,19 +962,19 @@ def make_handler(app):
                     if method == "POST":
                         # still enforce transport floor on unknown mutating routes
                         try: self._read_json_body()
-                        except BapError as e:
-                            if e.code != "bap.validation.malformed_json" or \
+                        except MerchantAgentProtocolError as e:
+                            if e.code != "merchant-agent-protocol.validation.malformed_json" or \
                                     (self.headers.get("Content-Type") or "") \
                                     .split(';')[0].strip() == "application/json":
                                 raise
-                    err("bap.validation.unknown_route", 404, "unknown route")
-            except BapError as e:
+                    err("merchant-agent-protocol.validation.unknown_route", 404, "unknown route")
+            except MerchantAgentProtocolError as e:
                 self._fail(e)
             except BrokenPipeError:
                 pass
             except Exception:
                 try:
-                    self._fail(BapError("bap.transient.internal_error", 503,
+                    self._fail(MerchantAgentProtocolError("merchant-agent-protocol.transient.internal_error", 503,
                                         "internal error", retryable=True))
                 except Exception:
                     pass
@@ -986,9 +986,11 @@ def make_handler(app):
         def do_PATCH(self): self._dispatch("PATCH")
     return Handler
 
-def serve(port, seed=None):
+def serve(port, seed=None, host=None):
     state = State(seed)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(App(state)))
+    # Loopback by default; HOST explicitly opts into network exposure (R10).
+    bind_host = host or os.environ.get("HOST", "").strip() or "127.0.0.1"
+    server = ThreadingHTTPServer((bind_host, port), make_handler(App(state)))
     return server
 
 if __name__ == "__main__":
@@ -996,9 +998,9 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int,
                     default=int(os.environ.get("PORT", "8787")))
     args = ap.parse_args()
-    seed = bytes.fromhex(os.environ["BAP_SEED_HEX"]) \
-        if os.environ.get("BAP_SEED_HEX") else None
+    seed = bytes.fromhex(os.environ["MERCHANT_AGENT_PROTOCOL_SEED_HEX"]) \
+        if os.environ.get("MERCHANT_AGENT_PROTOCOL_SEED_HEX") else None
     srv = serve(args.port, seed)
-    print(f"listening on http://127.0.0.1:{args.port} domain={DOMAIN}",
+    print(f"listening on http://{srv.server_address[0]}:{args.port} domain={DOMAIN}",
           flush=True)
     srv.serve_forever()

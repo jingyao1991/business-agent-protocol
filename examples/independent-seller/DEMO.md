@@ -1,8 +1,8 @@
-# Demo: an independent seller, discovered and bought from via Muse + BAP
+# Demo: an independent seller, discovered and bought from via Muse + Merchant Agent Protocol
 
 **The story.** You sell your own goods and don't want a marketplace taking a
 cut or owning your customer relationship. You run your own website. Behind it
-sits *your* agent, speaking the Business Agent Protocol. A customer asks their
+sits *your* agent, speaking the Merchant Agent Protocol. A customer asks their
 personal agent (Muse): *"Find me a gift for someone who loves tea, under
 $75 — I'd rather buy from an independent seller."* Muse discovers your shop,
 searches your catalog, gets a **signed, binding quote**, shows the customer the
@@ -12,11 +12,11 @@ no marketplace.
 
 This directory demonstrates that flow end-to-end:
 
-- `server.mjs` — Maren & Oak, a fictional ceramics studio: human storefront at `/` plus BAP agent endpoints, same catalog/inventory for both (port 8791).
+- `server.mjs` — Maren & Oak, a fictional ceramics studio: human storefront at `/` plus Merchant Agent Protocol endpoints, same catalog/inventory for both (port 8791).
 - `demo.mjs` — Muse's side: discovery, search, quote, approval, execute,
   receipt verification, narrated for demonstration.
 
-> **Honest status:** BAP is Draft 0.1 with no adopters yet. This demo runs
+> **Honest status:** Merchant Agent Protocol is Draft 0.1 with no adopters yet. This demo runs
 > locally; payments are simulated (test token, no real charge); there is no
 > live Muse integration yet — `demo.mjs` *plays the role* Muse would play,
 > using the same protocol, schemas, and verification rules. What is real:
@@ -47,7 +47,7 @@ of the exact commitment hash.
 
 1. **User asks Muse** for a gift under a budget, preferring an independent
    seller. Muse needs sellers it can *transact* with, not pages to scrape.
-2. **Discovery.** Muse fetches `/.well-known/business-agent.json` from the
+2. **Discovery.** Muse fetches `/.well-known/merchant-agent-protocol.json` from the
    seller's domain and **verifies the signature** against the published
    signing key. This is the seller's identity anchor: domain + key, not a
    marketplace account. *(Screenshot: the `[MUSE] … discovery signature
@@ -89,11 +89,11 @@ a capped payment authorization.
 2. **Keys.** Generate an Ed25519 signing keypair; publish the public key in
    your signed discovery document; keep the private key in your server/KMS.
    Rotation/revocation rules: `spec/TRUST-AND-IDENTITY.md`.
-3. **Implement BAP** behind your site: discovery document, capabilities,
+3. **Implement Merchant Agent Protocol** behind your site: discovery document, capabilities,
    quote/approve/execute/receipt endpoints. Fastest path: hand
    `kit/SKILL.md` to a coding agent in your codebase, or start from
    `reference/typescript/` and the SDKs in `sdk/`. Catalog/pricing truth
-   stays in your existing system; BAP is the contract layer in front of it.
+   stays in your existing system; Merchant Agent Protocol is the contract layer in front of it.
 4. **Verify yourself** with the public conformance validator —
    `node conformance/validate.mjs https://your-shop.example --require L3`
    (L4 for full lifecycle). Claims are checked, not declared.
@@ -113,11 +113,11 @@ a capped payment authorization.
   gets sellers whose claims were machine-verified — this is the
   anti-spam answer to open registries.
 - **Direct domain:** the user names your shop, or Muse already knows it;
-  Muse fetches `/.well-known/business-agent.json` and verifies it directly.
+  Muse fetches `/.well-known/merchant-agent-protocol.json` and verifies it directly.
   The registry is a discovery aid, never a gatekeeper: direct discovery
   always works.
 - **Adapters:** if you already run PAP (Poppy) sessions or expose MCP tools,
-  BAP composes with them (`adapters/pap/`, `adapters/mcp/`) — BAP adds the
+  Merchant Agent Protocol composes with them (`adapters/pap/`, `adapters/mcp/`) — Merchant Agent Protocol adds the
   business contract (binding quote, hash-bound approval, signed receipt,
   disputes) those layers don't define.
 
@@ -132,7 +132,7 @@ re-checked per transaction, not a badge taken on faith.
   commitment hash and amount cap (`spec/PAYMENTS-AND-LIABILITY.md`).
 - **No live Muse integration yet.** `demo.mjs` is a stand-in personal
   agent implementing the client side faithfully (same canonicalization,
-  verification, and approval rules as `sdk/typescript/`). Wiring BAP
+  verification, and approval rules as `sdk/typescript/`). Wiring Merchant Agent Protocol
   discovery into Muse itself is the adoption step this protocol is
   designed to enable.
 - **Local, single seller, in-memory.** No shipping carriers, tax engine,

@@ -1,13 +1,13 @@
-// BAP Core Profile 0.1 (Draft 0.1) business server — independent implementation
+// Merchant Agent Protocol Core Profile 0.1 (Draft 0.1) business server — independent implementation
 // written from spec/CORE-PROFILE.md + schemas/ + conformance vectors only.
 // Zero dependencies, Node >= 18. In-memory state (sandbox/demo).
 import http from 'node:http';
 import crypto from 'node:crypto';
 
 const PORT = Number(process.env.PORT || 8791);
-const DOMAIN = process.env.BAP_DOMAIN || 'core-independent.example.com';
+const DOMAIN = process.env.MERCHANT_AGENT_PROTOCOL_DOMAIN || 'core-independent.example.com';
 const BASE = `https://${DOMAIN}`;
-const QUOTE_TTL_MS = Number(process.env.BAP_QUOTE_TTL_MS || 15 * 60 * 1000);
+const QUOTE_TTL_MS = Number(process.env.MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS || 15 * 60 * 1000);
 const KEY_ID = 'core-independent-key-1';
 
 // ---------- canonical JSON (CORE-PROFILE §6: JCS subset, safe integers) ----------
@@ -43,7 +43,7 @@ const sha256hex = s => crypto.createHash('sha256').update(s, 'utf8').digest('hex
 // receivers would see different signed documents). Malformed JSON
 // throws the platform SyntaxError unchanged, so it keeps the
 // malformed_json code; duplicates in well-formed JSON throw with
-// code bap.validation.duplicate_keys. Independent copy of the rule --
+// code merchant-agent-protocol.validation.duplicate_keys. Independent copy of the rule --
 // this server imports nothing from the rest of the repo.
 export function parseJsonStrict(text) {
   const value = JSON.parse(text);
@@ -63,7 +63,7 @@ export function parseJsonStrict(text) {
         if (t.keys.has(key)) {
           throw Object.assign(
             new SyntaxError(`duplicate JSON object key ${JSON.stringify(key)}`),
-            { code: 'bap.validation.duplicate_keys', key });
+            { code: 'merchant-agent-protocol.validation.duplicate_keys', key });
         }
         t.keys.add(key);
         t.expectingKey = false;
@@ -98,7 +98,7 @@ function verifyEd25519(obj, pubB64) {
 const BUSINESS = { domain: DOMAIN, legal_name: 'Core Independent Example Ltd' };
 const DATA_REQUIRED = [{ field: 'user.pseudonymous_id', purpose: 'Identify the order to the approving user pseudonymously', required: true, retention_days: 400 }];
 const SCOPE = { id: 'order.create', change: 'write', reversibility: 'time_limited', personal_data: 'pseudonymous' };
-const ERROR_CODES = ['bap.validation.unknown_capability','bap.validation.invalid_parameters','bap.validation.non_canonical_number','bap.validation.unknown_critical_field','bap.validation.unsupported_version','bap.validation.unsupported_extension','bap.validation.missing_idempotency_key','bap.validation.idempotency_key_reuse','bap.validation.unknown_quote','bap.validation.unknown_receipt','bap.consent.commitment_hash_mismatch','bap.consent.quote_expired','bap.consent.approval_expired','bap.consent.approval_replay','bap.consent.approval_already_recorded','bap.consent.strong_approval_required','bap.consent.required_data_not_consented','bap.consent.cap_mismatch','bap.consent.signer_authority_unverifiable','bap.policy.data_overcollection','bap.policy.rate_limited','bap.payment.cap_mismatch','bap.payment.binding_mismatch','bap.payment.payment_authorization_invalid','bap.payment.authorization_reused','bap.payment.authorization_expired','bap.capacity.insufficient_stock'];
+const ERROR_CODES = ['merchant-agent-protocol.validation.unknown_capability','merchant-agent-protocol.validation.invalid_parameters','merchant-agent-protocol.validation.non_canonical_number','merchant-agent-protocol.validation.unknown_critical_field','merchant-agent-protocol.validation.unsupported_version','merchant-agent-protocol.validation.unsupported_extension','merchant-agent-protocol.validation.missing_idempotency_key','merchant-agent-protocol.validation.idempotency_key_reuse','merchant-agent-protocol.validation.unknown_quote','merchant-agent-protocol.validation.unknown_receipt','merchant-agent-protocol.consent.commitment_hash_mismatch','merchant-agent-protocol.consent.quote_expired','merchant-agent-protocol.consent.approval_expired','merchant-agent-protocol.consent.approval_replay','merchant-agent-protocol.consent.approval_already_recorded','merchant-agent-protocol.consent.strong_approval_required','merchant-agent-protocol.consent.required_data_not_consented','merchant-agent-protocol.consent.cap_mismatch','merchant-agent-protocol.consent.signer_authority_unverifiable','merchant-agent-protocol.policy.data_overcollection','merchant-agent-protocol.policy.rate_limited','merchant-agent-protocol.payment.cap_mismatch','merchant-agent-protocol.payment.binding_mismatch','merchant-agent-protocol.payment.payment_authorization_invalid','merchant-agent-protocol.payment.authorization_reused','merchant-agent-protocol.payment.authorization_expired','merchant-agent-protocol.capacity.insufficient_stock'];
 const capability = {
   capability_id: 'shop.order_widget', version: '1.0.0', action_type: 'order',
   title: 'Order a widget', description: 'Order one or more fixed-price widgets (sandbox).',
@@ -116,7 +116,7 @@ const capability = {
   error_codes: ERROR_CODES,
   vertical_profiles: [], deprecated: false,
   scopes: [SCOPE],
-  extensions: { 'org.businessagentprotocol.reference': { example_input: { quantity: 1 } } },
+  extensions: { 'io.github.jingyao1991.merchant-agent-protocol.reference': { example_input: { quantity: 1 } } },
 };
 // §4 semantic projection
 const PROJECTION = ['capability_id','version','action_type','business','input_schema','output_schema','pricing','commitment','approval_requirement','data_required','idempotency','scopes','vertical_profiles','error_codes','deprecated','deprecation_date'];
@@ -126,11 +126,11 @@ capability.capability_hash = hashOf(projection);
 // ---------- discovery ----------
 const t0 = Date.now();
 const discovery = sign({
-  bap_version: '0.1', protocol_versions: ['0.1'],
+  merchant_agent_protocol_version: '0.1', protocol_versions: ['0.1'],
   business: { legal_name: BUSINESS.legal_name, display_name: 'Core Independent Example', domain: DOMAIN },
   signing_keys: [{ key_id: KEY_ID, algorithm: 'Ed25519', public_key: pubB64url, status: 'active',
     valid_from: new Date(t0 - 86400000).toISOString(), valid_until: new Date(t0 + 365 * 86400000).toISOString() }],
-  endpoints: { capabilities: `${BASE}/bap/capabilities`, actions: `${BASE}/bap/actions` },
+  endpoints: { capabilities: `${BASE}/merchant-agent-protocol/capabilities`, actions: `${BASE}/merchant-agent-protocol/actions` },
   capabilities: [{ capability_id: capability.capability_id, version: capability.version, capability_hash: capability.capability_hash }],
   supported_action_types: ['order'],
   conformance_level: 'L3', // sandbox/target declaration; see README claim rules
@@ -164,7 +164,7 @@ function err(res, status, code, message, opts = {}) {
 }
 function send(res, status, obj, headers = {}) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'BAP-Protocol-Version': '0.1', ...headers });
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Merchant-Agent-Protocol-Protocol-Version': '0.1', ...headers });
   res.end(body);
 }
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -189,25 +189,25 @@ function rateLimited(ip) {
 
 async function readBody(req, res) {
   const chunks = []; let size = 0;
-  for await (const c of req) { size += c.length; if (size > 256 * 1024) { err(res, 413, 'bap.validation.payload_too_large', 'Request body too large'); return undefined; } chunks.push(c); }
+  for await (const c of req) { size += c.length; if (size > 256 * 1024) { err(res, 413, 'merchant-agent-protocol.validation.payload_too_large', 'Request body too large'); return undefined; } chunks.push(c); }
   let parsed;
   try { parsed = parseJsonStrict(Buffer.concat(chunks).toString('utf8')); }
   catch (e) {
-    if (e?.code === 'bap.validation.duplicate_keys')
-      err(res, 400, 'bap.validation.duplicate_keys', `Body contains duplicate JSON object key ${JSON.stringify(e.key)}; duplicate keys are rejected`);
-    else err(res, 400, 'bap.validation.malformed_json', 'Body is not valid JSON');
+    if (e?.code === 'merchant-agent-protocol.validation.duplicate_keys')
+      err(res, 400, 'merchant-agent-protocol.validation.duplicate_keys', `Body contains duplicate JSON object key ${JSON.stringify(e.key)}; duplicate keys are rejected`);
+    else err(res, 400, 'merchant-agent-protocol.validation.malformed_json', 'Body is not valid JSON');
     return undefined;
   }
-  if (!isObj(parsed)) { err(res, 400, 'bap.validation.malformed_json', 'Body must be a JSON object'); return undefined; }
+  if (!isObj(parsed)) { err(res, 400, 'merchant-agent-protocol.validation.malformed_json', 'Body must be a JSON object'); return undefined; }
   const bad = findNonCanonical(parsed, '');
-  if (bad) { err(res, 400, 'bap.validation.non_canonical_number', `Non-canonical number at ${bad}`, { field_errors: [{ field: bad, issue: 'must be a safe integer' }] }); return undefined; }
+  if (bad) { err(res, 400, 'merchant-agent-protocol.validation.non_canonical_number', `Non-canonical number at ${bad}`, { field_errors: [{ field: bad, issue: 'must be a safe integer' }] }); return undefined; }
   return parsed;
 }
 
 // ---------- handlers ----------
 function handleQuote(req, res, body) {
   if (body.capability_id !== capability.capability_id)
-    return err(res, 404, 'bap.validation.unknown_capability', 'Unknown capability_id');
+    return err(res, 404, 'merchant-agent-protocol.validation.unknown_capability', 'Unknown capability_id');
   const p = body.parameters;
   const fe = [];
   if (!isObj(p)) fe.push({ field: 'parameters', issue: 'must be an object' });
@@ -216,8 +216,8 @@ function handleQuote(req, res, body) {
     if (!Number.isSafeInteger(p.quantity) || p.quantity < 1 || p.quantity > 10)
       fe.push({ field: 'parameters.quantity', issue: 'must be an integer 1..10' });
   }
-  if (fe.length) return err(res, 400, 'bap.validation.invalid_parameters', 'Invalid parameters', { field_errors: fe });
-  if (p.quantity > stock) return err(res, 409, 'bap.capacity.insufficient_stock', 'Insufficient stock', { retryable: true });
+  if (fe.length) return err(res, 400, 'merchant-agent-protocol.validation.invalid_parameters', 'Invalid parameters', { field_errors: fe });
+  if (p.quantity > stock) return err(res, 409, 'merchant-agent-protocol.capacity.insufficient_stock', 'Insufficient stock', { retryable: true });
   const issued = new Date(), expires = new Date(issued.getTime() + QUOTE_TTL_MS);
   const total = 1200 * p.quantity;
   const quote = {
@@ -247,92 +247,96 @@ function handleQuote(req, res, body) {
 function handleApprove(req, res, body) {
   const a = body;
   for (const k of Object.keys(a)) if (!APPROVAL_KEYS.has(k))
-    return err(res, 400, 'bap.validation.unknown_critical_field', `Unknown field ${k} in approval`);
+    return err(res, 400, 'merchant-agent-protocol.validation.unknown_critical_field', `Unknown field ${k} in approval`);
   if (isObj(a.extensions)) for (const k of Object.keys(a.extensions))
     if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k))
-      return err(res, 400, 'bap.validation.unknown_critical_field', `Non-namespaced extension key ${k}`);
+      return err(res, 400, 'merchant-agent-protocol.validation.unknown_critical_field', `Non-namespaced extension key ${k}`);
   if (a.protocol_version !== undefined && a.protocol_version !== '0.1')
-    return err(res, 400, 'bap.validation.unsupported_version', 'Unsupported protocol_version');
+    return err(res, 400, 'merchant-agent-protocol.validation.unsupported_version', 'Unsupported protocol_version');
   if (a.grant_id !== undefined || a.mandate !== undefined || a.approval_method === 'delegated_mandate' || a.approver?.type === 'delegate')
-    return err(res, 403, 'bap.consent.delegated_approval_not_supported', 'Grant/mandate/delegate approval is extension-tier; explicit user approval required');
+    return err(res, 403, 'merchant-agent-protocol.consent.delegated_approval_not_supported', 'Grant/mandate/delegate approval is extension-tier; explicit user approval required');
   const q = quotes.get(a.quote_id);
-  if (!q) return err(res, 404, 'bap.validation.unknown_quote', 'Unknown quote_id');
-  if (Date.parse(q.expires_at) <= Date.now()) return err(res, 410, 'bap.consent.quote_expired', 'Quote expired');
+  if (!q) return err(res, 404, 'merchant-agent-protocol.validation.unknown_quote', 'Unknown quote_id');
+  if (Date.parse(q.expires_at) <= Date.now()) return err(res, 410, 'merchant-agent-protocol.consent.quote_expired', 'Quote expired');
   if (!isObj(a.commitment_hash) || a.commitment_hash.algorithm !== 'sha-256' || a.commitment_hash.value !== q.commitment_hash.value)
-    return err(res, 403, 'bap.consent.commitment_hash_mismatch', 'commitment_hash does not match the quote');
+    return err(res, 403, 'merchant-agent-protocol.consent.commitment_hash_mismatch', 'commitment_hash does not match the quote');
   if (a.capability_id !== q.capability_id || a.business?.domain !== q.business.domain)
-    return err(res, 403, 'bap.consent.commitment_hash_mismatch', 'capability_id/business do not match the quote');
-  if (a.single_use !== true) return err(res, 403, 'bap.consent.approval_replay', 'single_use must be true');
+    return err(res, 403, 'merchant-agent-protocol.consent.commitment_hash_mismatch', 'capability_id/business do not match the quote');
+  if (a.single_use !== true) return err(res, 403, 'merchant-agent-protocol.consent.approval_replay', 'single_use must be true');
   if (typeof a.approval_id !== 'string' || typeof a.nonce !== 'string' || a.nonce.length < 16)
-    return err(res, 400, 'bap.validation.invalid_approval', 'approval_id and nonce (>=16 chars) required');
-  if (approvals.has(a.approval_id)) return err(res, 409, 'bap.consent.approval_already_recorded', 'approval_id already recorded');
-  if (seenNonces.has(a.nonce)) return err(res, 409, 'bap.consent.approval_replay', 'nonce already seen');
+    return err(res, 400, 'merchant-agent-protocol.validation.invalid_approval', 'approval_id and nonce (>=16 chars) required');
+  if (approvals.has(a.approval_id)) return err(res, 409, 'merchant-agent-protocol.consent.approval_already_recorded', 'approval_id already recorded');
+  if (seenNonces.has(a.nonce)) return err(res, 409, 'merchant-agent-protocol.consent.approval_replay', 'nonce already seen');
   const approvedAt = Date.parse(a.approved_at), expiresAt = Date.parse(a.expires_at);
   if (!approvedAt || Math.abs(Date.now() - approvedAt) > 5 * 60 * 1000)
-    return err(res, 403, 'bap.consent.approval_expired', 'approved_at outside ±5 minute tolerance');
-  if (!expiresAt || expiresAt <= Date.now()) return err(res, 410, 'bap.consent.approval_expired', 'Approval expired');
-  if (expiresAt > Date.parse(q.expires_at)) return err(res, 403, 'bap.consent.approval_expired', 'Approval expires after quote');
+    return err(res, 403, 'merchant-agent-protocol.consent.approval_expired', 'approved_at outside ±5 minute tolerance');
+  if (!expiresAt || expiresAt <= Date.now()) return err(res, 410, 'merchant-agent-protocol.consent.approval_expired', 'Approval expired');
+  if (expiresAt > Date.parse(q.expires_at)) return err(res, 403, 'merchant-agent-protocol.consent.approval_expired', 'Approval expires after quote');
   if (!isObj(a.approver) || a.approver.type !== 'user' || !a.approver.pseudonymous_id || !a.approver.platform ||
       Object.keys(a.approver).some(k => !['type','pseudonymous_id','platform'].includes(k)))
-    return err(res, 403, 'bap.consent.invalid_approver', 'approver must be {type:"user",pseudonymous_id,platform}');
+    return err(res, 403, 'merchant-agent-protocol.consent.invalid_approver', 'approver must be {type:"user",pseudonymous_id,platform}');
   if (!['explicit_confirmation','biometric','passkey'].includes(a.approval_method))
-    return err(res, 403, 'bap.consent.strong_approval_required', 'Unsupported approval_method');
+    return err(res, 403, 'merchant-agent-protocol.consent.strong_approval_required', 'Unsupported approval_method');
   if (q.approval_requirement === 'strong_approval' && !['biometric','passkey'].includes(a.approval_method))
-    return err(res, 403, 'bap.consent.strong_approval_required', 'Strong approval required');
+    return err(res, 403, 'merchant-agent-protocol.consent.strong_approval_required', 'Strong approval required');
   if (!moneyEq(a.scope?.max_amount, q.payment.amount_cap))
-    return err(res, 403, 'bap.consent.cap_mismatch', 'scope.max_amount must exactly equal quote payment.amount_cap');
+    return err(res, 403, 'merchant-agent-protocol.consent.cap_mismatch', 'scope.max_amount must exactly equal quote payment.amount_cap');
   const consented = a.scope?.data_fields_consented;
-  if (!Array.isArray(consented)) return err(res, 400, 'bap.validation.invalid_approval', 'scope.data_fields_consented required');
+  if (!Array.isArray(consented)) return err(res, 400, 'merchant-agent-protocol.validation.invalid_approval', 'scope.data_fields_consented required');
   const declared = new Set(q.data_required.map(d => d.field));
   for (const d of q.data_required) if (d.required && !consented.includes(d.field))
-    return err(res, 403, 'bap.consent.required_data_not_consented', `Required field ${d.field} not consented`);
+    return err(res, 403, 'merchant-agent-protocol.consent.required_data_not_consented', `Required field ${d.field} not consented`);
   for (const f of consented) if (!declared.has(f))
-    return err(res, 403, 'bap.policy.data_overcollection', `Consented field ${f} beyond declared data_required`);
+    return err(res, 403, 'merchant-agent-protocol.policy.data_overcollection', `Consented field ${f} beyond declared data_required`);
   // one live approval per quote (re-approval allowed once prior approval expired)
   for (const prev of approvals.values())
     if (prev.quote_id === q.quote_id && !prev._consumed && Date.parse(prev.expires_at) > Date.now())
-      return err(res, 409, 'bap.consent.approval_already_recorded', 'Quote already has a live approval');
+      return err(res, 409, 'merchant-agent-protocol.consent.approval_already_recorded', 'Quote already has a live approval');
   // payment binding floor (§5.4)
   if (q.payment.required) {
     const pa = a.payment_authorization;
-    if (!isObj(pa)) return err(res, 403, 'bap.payment.payment_authorization_invalid', 'payment_authorization required');
+    if (!isObj(pa)) return err(res, 403, 'merchant-agent-protocol.payment.payment_authorization_invalid', 'payment_authorization required');
     if (pa.commitment_hash?.value !== q.commitment_hash.value || pa.commitment_hash?.algorithm !== 'sha-256')
-      return err(res, 403, 'bap.payment.binding_mismatch', 'payment_authorization not bound to commitment_hash');
+      return err(res, 403, 'merchant-agent-protocol.payment.binding_mismatch', 'payment_authorization not bound to commitment_hash');
     if (!moneyEq(pa.amount_cap, q.payment.amount_cap))
-      return err(res, 403, 'bap.payment.cap_mismatch', 'payment_authorization amount_cap must exactly equal quote cap');
+      return err(res, 403, 'merchant-agent-protocol.payment.cap_mismatch', 'payment_authorization amount_cap must exactly equal quote cap');
     if (!q.payment.methods.includes(pa.method))
-      return err(res, 403, 'bap.payment.payment_authorization_invalid', 'method not among quote payment.methods');
+      return err(res, 403, 'merchant-agent-protocol.payment.payment_authorization_invalid', 'method not among quote payment.methods');
     if (!pa.valid_until || Date.parse(pa.valid_until) > expiresAt || Date.parse(pa.valid_until) > Date.parse(q.expires_at))
-      return err(res, 403, 'bap.payment.authorization_expired', 'valid_until must be <= approval and quote expiry');
+      return err(res, 403, 'merchant-agent-protocol.payment.authorization_expired', 'valid_until must be <= approval and quote expiry');
     if (Date.parse(pa.valid_until) <= Date.now())
-      return err(res, 403, 'bap.payment.authorization_expired', 'payment_authorization expired');
+      return err(res, 403, 'merchant-agent-protocol.payment.authorization_expired', 'payment_authorization expired');
     if (pa.quote_id !== undefined && pa.quote_id !== q.quote_id)
-      return err(res, 403, 'bap.payment.binding_mismatch', 'payment_authorization quote_id mismatch');
+      return err(res, 403, 'merchant-agent-protocol.payment.binding_mismatch', 'payment_authorization quote_id mismatch');
     if (pa.business !== undefined && pa.business?.domain !== q.business.domain)
-      return err(res, 403, 'bap.payment.binding_mismatch', 'payment_authorization payee mismatch');
+      return err(res, 403, 'merchant-agent-protocol.payment.binding_mismatch', 'payment_authorization payee mismatch');
     if (pa.payer !== undefined && pa.payer?.pseudonymous_id !== a.approver.pseudonymous_id)
-      return err(res, 403, 'bap.payment.binding_mismatch', 'payment_authorization payer mismatch');
+      return err(res, 403, 'merchant-agent-protocol.payment.binding_mismatch', 'payment_authorization payer mismatch');
     if (pa.grant_id !== undefined || pa.mandate_ref !== undefined)
-      return err(res, 403, 'bap.payment.binding_mismatch', 'Grant/mandate-backed authorization is extension-tier');
+      return err(res, 403, 'merchant-agent-protocol.payment.binding_mismatch', 'Grant/mandate-backed authorization is extension-tier');
     if (typeof pa.token_reference !== 'string' || !pa.token_reference || /^[0-9 -]{13,25}$/.test(pa.token_reference))
-      return err(res, 403, 'bap.payment.payment_authorization_invalid', 'token_reference must be an opaque provider token, never a raw credential');
+      return err(res, 403, 'merchant-agent-protocol.payment.payment_authorization_invalid', 'token_reference must be an opaque provider token, never a raw credential');
+    // Sandbox gate (CORE-PROFILE): this server is a test build, so only
+    // tok_test_*/tok_sandbox_* instruments succeed.
+    if (!/^tok_(test|sandbox)_[A-Za-z0-9_-]+$/.test(pa.token_reference))
+      return err(res, 403, 'merchant-agent-protocol.payment.payment_authorization_invalid', 'test environment accepts only sandbox payment tokens (tok_test_*/tok_sandbox_*)');
     if (!pa.authorization_id || usedAuthIds.has(pa.authorization_id))
-      return err(res, 409, 'bap.payment.authorization_reused', 'payment_authorization already used');
+      return err(res, 409, 'merchant-agent-protocol.payment.authorization_reused', 'payment_authorization already used');
   }
   // signer authority floor
-  const ext = a.extensions?.['org.businessagentprotocol.reference']?.agent_signing_key;
+  const ext = a.extensions?.['io.github.jingyao1991.merchant-agent-protocol.reference']?.agent_signing_key;
   if (a.signer !== undefined) {
     if (a.signer?.authority !== 'self_asserted')
-      return err(res, 403, 'bap.consent.signer_authority_unverifiable', 'Platform-bound signer authority is extension-tier and cannot be resolved here');
+      return err(res, 403, 'merchant-agent-protocol.consent.signer_authority_unverifiable', 'Platform-bound signer authority is extension-tier and cannot be resolved here');
     if (a.signer.public_key && ext?.public_key && a.signer.public_key !== ext.public_key)
-      return err(res, 403, 'bap.consent.signer_authority_unverifiable', 'signer public_key does not match presented agent key');
+      return err(res, 403, 'merchant-agent-protocol.consent.signer_authority_unverifiable', 'signer public_key does not match presented agent key');
   }
   if (!isObj(ext) || typeof ext.public_key !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(ext.public_key) ||
       (ext.algorithm !== undefined && ext.algorithm !== 'Ed25519') ||
       (ext.key_id !== undefined && a.signature?.key_id !== undefined && ext.key_id !== a.signature.key_id))
-    return err(res, 403, 'bap.consent.signer_authority_unverifiable', 'Agent signing key extension missing or malformed');
+    return err(res, 403, 'merchant-agent-protocol.consent.signer_authority_unverifiable', 'Agent signing key extension missing or malformed');
   if (!verifyEd25519(a, ext.public_key))
-    return err(res, 403, 'bap.consent.invalid_signature', 'Approval signature does not verify');
+    return err(res, 403, 'merchant-agent-protocol.consent.invalid_signature', 'Approval signature does not verify');
   const record = { ...a, _consumed: false };
   approvals.set(a.approval_id, record);
   seenNonces.add(a.nonce);
@@ -342,25 +346,25 @@ function handleApprove(req, res, body) {
 
 function handleExecute(req, res, body) {
   if (!body.idempotency_key || typeof body.idempotency_key !== 'string')
-    return err(res, 400, 'bap.validation.missing_idempotency_key', 'idempotency_key is required');
+    return err(res, 400, 'merchant-agent-protocol.validation.missing_idempotency_key', 'idempotency_key is required');
   const payloadKey = canonicalize({ quote_id: body.quote_id ?? null, approval_id: body.approval_id ?? null });
   const prior = idempotency.get(body.idempotency_key);
   if (prior) {
     if (prior.payloadKey !== payloadKey)
-      return err(res, 409, 'bap.validation.idempotency_key_reuse', 'Idempotency key reused with a different payload');
+      return err(res, 409, 'merchant-agent-protocol.validation.idempotency_key_reuse', 'Idempotency key reused with a different payload');
     return send(res, 200, prior.receipt);
   }
   const q = quotes.get(body.quote_id);
-  if (!q) return err(res, 404, 'bap.validation.unknown_quote', 'Unknown quote_id');
+  if (!q) return err(res, 404, 'merchant-agent-protocol.validation.unknown_quote', 'Unknown quote_id');
   const a = approvals.get(body.approval_id);
   if (!a || a.quote_id !== q.quote_id)
-    return err(res, 403, 'bap.consent.commitment_hash_mismatch', 'Approval does not belong to this quote');
-  if (a._consumed) return err(res, 409, 'bap.consent.approval_replay', 'Approval already consumed by a different idempotency key');
-  if (Date.parse(q.expires_at) <= Date.now()) return err(res, 410, 'bap.consent.quote_expired', 'Quote expired');
-  if (Date.parse(a.expires_at) <= Date.now()) return err(res, 410, 'bap.consent.approval_expired', 'Approval expired');
+    return err(res, 403, 'merchant-agent-protocol.consent.commitment_hash_mismatch', 'Approval does not belong to this quote');
+  if (a._consumed) return err(res, 409, 'merchant-agent-protocol.consent.approval_replay', 'Approval already consumed by a different idempotency key');
+  if (Date.parse(q.expires_at) <= Date.now()) return err(res, 410, 'merchant-agent-protocol.consent.quote_expired', 'Quote expired');
+  if (Date.parse(a.expires_at) <= Date.now()) return err(res, 410, 'merchant-agent-protocol.consent.approval_expired', 'Approval expired');
   if (a.commitment_hash.value !== q.commitment_hash.value || !moneyEq(a.scope.max_amount, q.payment.amount_cap))
-    return err(res, 403, 'bap.consent.cap_mismatch', 'Approval no longer binds this quote');
-  if (q.parameters.quantity > stock) return err(res, 409, 'bap.capacity.insufficient_stock', 'Insufficient stock', { retryable: true });
+    return err(res, 403, 'merchant-agent-protocol.consent.cap_mismatch', 'Approval no longer binds this quote');
+  if (q.parameters.quantity > stock) return err(res, 409, 'merchant-agent-protocol.capacity.insufficient_stock', 'Insufficient stock', { retryable: true });
   // write-ahead idempotency record before side effects (synchronous => atomic here)
   a._consumed = true;
   stock -= q.parameters.quantity;
@@ -388,38 +392,39 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
     if (rateLimited(req.socket.remoteAddress || '?'))
-      return err(res, 429, 'bap.policy.rate_limited', 'Rate limited', { retryable: true, retry_after_seconds: 60, headers: { 'Retry-After': '60' } });
-    const pv = req.headers['bap-protocol-version'];
-    if (pv && pv !== '0.1') return err(res, 400, 'bap.validation.unsupported_version', `Unsupported BAP-Protocol-Version ${pv}`);
-    const extHdr = req.headers['bap-extensions'];
+      return err(res, 429, 'merchant-agent-protocol.policy.rate_limited', 'Rate limited', { retryable: true, retry_after_seconds: 60, headers: { 'Retry-After': '60' } });
+    const pv = req.headers['merchant-agent-protocol-protocol-version'];
+    if (pv && pv !== '0.1') return err(res, 400, 'merchant-agent-protocol.validation.unsupported_version', `Unsupported Merchant-Agent-Protocol-Protocol-Version ${pv}`);
+    const extHdr = req.headers['merchant-agent-protocol-extensions'];
     if (extHdr && /;required/.test(extHdr))
-      return err(res, 400, 'bap.validation.unsupported_extension', 'Required extension not supported; supported: none');
-    if (req.method === 'GET' && path === '/.well-known/business-agent.json')
+      return err(res, 400, 'merchant-agent-protocol.validation.unsupported_extension', 'Required extension not supported; supported: none');
+    if (req.method === 'GET' && path === '/.well-known/merchant-agent-protocol.json')
       return send(res, 200, discovery, { 'Cache-Control': 'public, max-age=3600' });
-    if (req.method === 'GET' && path === '/bap/capabilities')
+    if (req.method === 'GET' && path === '/merchant-agent-protocol/capabilities')
       return send(res, 200, { capabilities: [capability] });
-    if (req.method === 'GET' && path.startsWith('/bap/actions/receipts/')) {
-      const r = receipts.get(decodeURIComponent(path.slice('/bap/actions/receipts/'.length)));
-      if (!r) return err(res, 404, 'bap.validation.unknown_receipt', 'Unknown receipt_id');
+    if (req.method === 'GET' && path.startsWith('/merchant-agent-protocol/actions/receipts/')) {
+      const r = receipts.get(decodeURIComponent(path.slice('/merchant-agent-protocol/actions/receipts/'.length)));
+      if (!r) return err(res, 404, 'merchant-agent-protocol.validation.unknown_receipt', 'Unknown receipt_id');
       return send(res, 200, r, { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
     }
-    if (req.method === 'POST' && ['/bap/actions/quote','/bap/actions/approve','/bap/actions/execute'].includes(path)) {
+    if (req.method === 'POST' && ['/merchant-agent-protocol/actions/quote','/merchant-agent-protocol/actions/approve','/merchant-agent-protocol/actions/execute'].includes(path)) {
       if (!(req.headers['content-type'] || '').startsWith('application/json'))
-        return err(res, 400, 'bap.validation.invalid_content_type', 'Content-Type must be application/json');
+        return err(res, 400, 'merchant-agent-protocol.validation.invalid_content_type', 'Content-Type must be application/json');
       const origin = req.headers.origin;
-      if (origin) { try { if (new URL(origin).host !== req.headers.host) return err(res, 403, 'bap.policy.origin_rejected', 'Cross-origin request rejected'); } catch { return err(res, 403, 'bap.policy.origin_rejected', 'Cross-origin request rejected'); } }
+      if (origin) { try { if (new URL(origin).host !== req.headers.host) return err(res, 403, 'merchant-agent-protocol.policy.origin_rejected', 'Cross-origin request rejected'); } catch { return err(res, 403, 'merchant-agent-protocol.policy.origin_rejected', 'Cross-origin request rejected'); } }
       const body = await readBody(req, res);
       if (body === undefined) return;
       if (path.endsWith('/quote')) return handleQuote(req, res, body);
       if (path.endsWith('/approve')) return handleApprove(req, res, body);
       return handleExecute(req, res, body);
     }
-    return err(res, 404, 'bap.validation.unknown_route', 'Unknown route');
+    return err(res, 404, 'merchant-agent-protocol.validation.unknown_route', 'Unknown route');
   } catch (e) {
-    return err(res, 503, 'bap.transient.internal_error', 'Internal error', { retryable: true });
+    return err(res, 503, 'merchant-agent-protocol.transient.internal_error', 'Internal error', { retryable: true });
   }
 });
 if (import.meta.url === `file://${process.argv[1]}`) {
-  server.listen(PORT, () => console.log(`core-independent BAP server on http://127.0.0.1:${PORT} domain=${DOMAIN}`));
+  const HOST = process.env.HOST?.trim() || '127.0.0.1'; // loopback unless HOST opts in (R10)
+  server.listen(PORT, HOST, () => console.log(`core-independent Merchant Agent Protocol server on http://${HOST}:${PORT} domain=${DOMAIN}`));
 }
 export { server };

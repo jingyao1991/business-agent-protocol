@@ -35,7 +35,7 @@
     "authorization_id": "auth_5b4a3c2d",
     "method": "card_wallet",
     "provider": "example-wallet",
-    "token_reference": "tok_opaque_reference_only",
+    "token_reference": "tok_test_opaque_reference_only",
     "amount_cap": {
       "amount_minor": 2000,
       "currency": "USD"

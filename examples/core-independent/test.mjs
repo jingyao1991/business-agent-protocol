@@ -28,7 +28,7 @@ const srv = spawn(process.execPath, [new URL('./server.mjs', import.meta.url).pa
   { env: { ...process.env, PORT: String(PORT) }, stdio: 'ignore' });
 const B = `http://127.0.0.1:${PORT}`;
 const j = async (method, path, body) => {
-  const r = await fetch(B + path, { method, headers: { 'Content-Type': 'application/json', 'BAP-Protocol-Version': '0.1' },
+  const r = await fetch(B + path, { method, headers: { 'Content-Type': 'application/json', 'Merchant-Agent-Protocol-Protocol-Version': '0.1' },
     body: body === undefined ? undefined : JSON.stringify(body) });
   return { status: r.status, headers: r.headers, body: await r.json() };
 };
@@ -38,30 +38,30 @@ const verify = (obj, pubB64) => {
   return crypto.verify(null, Buffer.from(canonicalize(rest), 'utf8'), key, Buffer.from(signature.value, 'base64url'));
 };
 try {
-  for (let i = 0; i < 50; i++) { try { await fetch(B + '/.well-known/business-agent.json'); break; } catch { await new Promise(r => setTimeout(r, 100)); } }
-  const disc = await j('GET', '/.well-known/business-agent.json');
+  for (let i = 0; i < 50; i++) { try { await fetch(B + '/.well-known/merchant-agent-protocol.json'); break; } catch { await new Promise(r => setTimeout(r, 100)); } }
+  const disc = await j('GET', '/.well-known/merchant-agent-protocol.json');
   check('discovery 200 + signed', disc.status === 200 && verify(disc.body, disc.body.signing_keys[0].public_key));
-  const caps = await j('GET', '/bap/capabilities');
+  const caps = await j('GET', '/merchant-agent-protocol/capabilities');
   const cap = caps.body.capabilities[0];
   check('capability hash matches discovery', cap.capability_hash.value === disc.body.capabilities[0].capability_hash.value);
-  const quote = await j('POST', '/bap/actions/quote', { capability_id: cap.capability_id, parameters: { quantity: 2 } });
+  const quote = await j('POST', '/merchant-agent-protocol/actions/quote', { capability_id: cap.capability_id, parameters: { quantity: 2 } });
   check('quote signed, price 2400', quote.status === 200 && quote.body.price.amount_minor === 2400 && verify(quote.body, disc.body.signing_keys[0].public_key));
   const { signature, commitment_hash, ...qrest } = quote.body;
   check('commitment_hash recomputes', crypto.createHash('sha256').update(canonicalize(qrest), 'utf8').digest('hex') === commitment_hash.value);
-  const badParam = await j('POST', '/bap/actions/quote', { capability_id: cap.capability_id, parameters: { quantity: 1, evil: 1 } });
+  const badParam = await j('POST', '/merchant-agent-protocol/actions/quote', { capability_id: cap.capability_id, parameters: { quantity: 1, evil: 1 } });
   check('unknown parameter rejected w/ field_errors', badParam.status === 400 && !!badParam.body.field_errors);
   const rawPost = async (raw) => {
-    const r = await fetch(B + '/bap/actions/quote', { method: 'POST',
+    const r = await fetch(B + '/merchant-agent-protocol/actions/quote', { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: raw });
     return { status: r.status, body: await r.json() };
   };
   const dupKeys = await rawPost('{"capability_id":"x","parameters":{"quantity":1,"quantity":2}}');
   check('duplicate keys (nested) -> 400 duplicate_keys, not retryable',
-    dupKeys.status === 400 && dupKeys.body.code === 'bap.validation.duplicate_keys' &&
+    dupKeys.status === 400 && dupKeys.body.code === 'merchant-agent-protocol.validation.duplicate_keys' &&
     dupKeys.body.category === 'validation' && dupKeys.body.retryable === false);
   const malformed = await rawPost('{nope');
   check('malformed JSON keeps malformed_json',
-    malformed.status === 400 && malformed.body.code === 'bap.validation.malformed_json');
+    malformed.status === 400 && malformed.body.code === 'merchant-agent-protocol.validation.malformed_json');
 
   // agent key + approval builder
   const agent = crypto.generateKeyPairSync('ed25519');
@@ -81,32 +81,32 @@ try {
         commitment_hash: { algorithm: 'sha-256', value: hashValue }, status: 'authorized',
         purpose: 'full_payment', valid_until: quote.body.expires_at },
       protocol_version: '0.1',
-      extensions: { 'org.businessagentprotocol.reference': { agent_signing_key: { key_id: 'agent-key-1', algorithm: 'Ed25519', public_key: agentPub } } },
+      extensions: { 'io.github.jingyao1991.merchant-agent-protocol.reference': { agent_signing_key: { key_id: 'agent-key-1', algorithm: 'Ed25519', public_key: agentPub } } },
       ...extra,
     };
     const value = crypto.sign(null, Buffer.from(canonicalize(a), 'utf8'), agent.privateKey).toString('base64url');
     return { ...a, signature: { algorithm: 'Ed25519', key_id: 'agent-key-1', value, signed_at: new Date().toISOString() } };
   };
-  const wrong = await j('POST', '/bap/actions/approve', mkApproval('0'.repeat(64)));
-  check('wrong-hash approval rejected bap.consent.*', wrong.status >= 400 && wrong.body.code.startsWith('bap.consent.'));
+  const wrong = await j('POST', '/merchant-agent-protocol/actions/approve', mkApproval('0'.repeat(64)));
+  check('wrong-hash approval rejected merchant-agent-protocol.consent.*', wrong.status >= 400 && wrong.body.code.startsWith('merchant-agent-protocol.consent.'));
   const approval = mkApproval(quote.body.commitment_hash.value);
-  const appr = await j('POST', '/bap/actions/approve', approval);
+  const appr = await j('POST', '/merchant-agent-protocol/actions/approve', approval);
   check('approval accepted, signature intact', appr.status === 200 && appr.body.signature.value === approval.signature.value);
-  const replay = await j('POST', '/bap/actions/approve', approval);
-  check('approval replay rejected', replay.status === 409 && replay.body.code.startsWith('bap.consent.'));
-  const noKey = await j('POST', '/bap/actions/execute', { quote_id: quote.body.quote_id, approval_id: approval.approval_id });
-  check('execute without idempotency key rejected', noKey.status === 400 && noKey.body.code === 'bap.validation.missing_idempotency_key');
-  const exec = await j('POST', '/bap/actions/execute', { quote_id: quote.body.quote_id, approval_id: approval.approval_id, idempotency_key: 'test-key-1' });
+  const replay = await j('POST', '/merchant-agent-protocol/actions/approve', approval);
+  check('approval replay rejected', replay.status === 409 && replay.body.code.startsWith('merchant-agent-protocol.consent.'));
+  const noKey = await j('POST', '/merchant-agent-protocol/actions/execute', { quote_id: quote.body.quote_id, approval_id: approval.approval_id });
+  check('execute without idempotency key rejected', noKey.status === 400 && noKey.body.code === 'merchant-agent-protocol.validation.missing_idempotency_key');
+  const exec = await j('POST', '/merchant-agent-protocol/actions/execute', { quote_id: quote.body.quote_id, approval_id: approval.approval_id, idempotency_key: 'test-key-1' });
   check('execute receipt signed, charged=price', exec.status === 200 && exec.body.amount_charged.amount_minor === 2400 && verify(exec.body, disc.body.signing_keys[0].public_key));
-  const exec2 = await j('POST', '/bap/actions/execute', { quote_id: quote.body.quote_id, approval_id: approval.approval_id, idempotency_key: 'test-key-1' });
+  const exec2 = await j('POST', '/merchant-agent-protocol/actions/execute', { quote_id: quote.body.quote_id, approval_id: approval.approval_id, idempotency_key: 'test-key-1' });
   check('idempotent replay same receipt', exec2.status === 200 && exec2.body.receipt_id === exec.body.receipt_id);
-  const reuse = await j('POST', '/bap/actions/execute', { quote_id: quote.body.quote_id, approval_id: crypto.randomUUID(), idempotency_key: 'test-key-1' });
-  check('key reuse different payload 409', reuse.status === 409 && reuse.body.code === 'bap.validation.idempotency_key_reuse');
-  const got = await j('GET', `/bap/actions/receipts/${exec.body.receipt_id}`);
+  const reuse = await j('POST', '/merchant-agent-protocol/actions/execute', { quote_id: quote.body.quote_id, approval_id: crypto.randomUUID(), idempotency_key: 'test-key-1' });
+  check('key reuse different payload 409', reuse.status === 409 && reuse.body.code === 'merchant-agent-protocol.validation.idempotency_key_reuse');
+  const got = await j('GET', `/merchant-agent-protocol/actions/receipts/${exec.body.receipt_id}`);
   check('receipt read no-store', got.status === 200 && (got.headers.get('cache-control') || '').includes('no-store'));
   const crit = mkApproval(quote.body.commitment_hash.value, { surprise_fee: 5 });
-  const critRes = await j('POST', '/bap/actions/approve', crit);
-  check('unknown critical field refused', critRes.status === 400 && critRes.body.code === 'bap.validation.unknown_critical_field');
+  const critRes = await j('POST', '/merchant-agent-protocol/actions/approve', crit);
+  check('unknown critical field refused', critRes.status === 400 && critRes.body.code === 'merchant-agent-protocol.validation.unknown_critical_field');
 } finally { srv.kill(); }
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

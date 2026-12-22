@@ -1,11 +1,11 @@
-# Maren & Oak — an independent seller on the Business Agent Protocol
+# Maren & Oak — an independent seller on the Merchant Agent Protocol
 
-A real, runnable example of the thing BAP exists for:
+A real, runnable example of the thing Merchant Agent Protocol exists for:
 
 > Maren makes handmade ceramics. She does **not** want to sell on Amazon —
 > no marketplace cut, no race-to-the-bottom listing, no renting her own
 > customers back. She has her own website. Behind that website sits her
-> **business agent**: software that speaks for the shop. When a customer
+> **Merchant Agent Protocol**: software that speaks for the shop. When a customer
 > tells their personal agent (e.g. Muse) *"find me a handmade stoneware mug
 > under $50"*, Muse can discover Maren & Oak directly, search her live
 > inventory, get a signed binding quote, show the customer the exact total,
@@ -19,22 +19,22 @@ and one inventory**:
 | Audience | Surface | What they get |
 |---|---|---|
 | Humans | `GET /` ([`storefront.html`](storefront.html)) | The shop window: products, prices, live availability |
-| Personal agents | `GET /.well-known/business-agent.json` | Signed discovery: identity, keys, endpoints, policies |
-| Personal agents | `GET /bap/capabilities` | Typed capabilities with input/output schemas |
-| Personal agents | `POST /bap/actions/search` | `product.search` — live catalog search, no identity required |
-| Personal agents | `POST /bap/actions/quote` | `product.order` — signed binding quote, inventory held |
-| Personal agents | `POST /bap/actions/approve` | User approval bound to the quote's commitment hash |
-| Personal agents | `POST /bap/actions/execute` | Idempotent order placement, signed receipt |
-| Personal agents | `GET /bap/actions/status/:receiptId` | Fulfillment status + signed lifecycle events + `last_sequence` |
-| Personal agents | `GET /bap/events?subject=receipt:<id>` | Event replay (EVENTS §8): `GET /bap/events?subject=receipt:<id>&after_sequence=N`, `?subject=grant:<id>` (grant management token, or events-token auth), or `?since=<RFC3339>` (cross-subject, includes grant lifecycle events), cursor pagination, 30-day retention (`policies.event_retention_days`) with explicit gap reporting and dedup guidance. Set `BAP_EVENTS_TOKEN` to require bearer + `events.read` scope; without it, receipt replay uses the receipt-ID capability and cross-subject `since` fails closed. |
-| Personal agents | `POST /bap/events/subscriptions` | PA event subscription (EVENTS §4): signed registration (agent key, `events.read` scope, optional `grant_id` binding), endpoint ownership challenge, then signed lifecycle webhooks with retry/backoff, 429/Retry-After, dead-lettering and restart resume. `GET` lists, `POST …/:id/renew` extends (re-challenge after expiry, bound grant re-checked), `DELETE …/:id` removes — management via the bearer token returned once at registration. Advertised as `endpoints.webhooks` in discovery. |
-| Personal agents | `POST /bap/grants` | Scoped grant: signed issuance (agent key, like a subscription) of standing consent — scopes (`orders.read/create/cancel`, `messages.send`, `events.read`, `receipts.read`, `payments.authorize`), optional capability restriction, data fields, spending cap (required with `payments.authorize`), purpose, expiry (default 30 days, max 90). Returns the business-signed grant document (with live spent/reserved/remaining usage) plus a management token shown once. `GET /bap/grants?grantor_id=&platform=` lists a grantor's grants with any of their management tokens; `GET /bap/grants/:id/audit` returns the audit trail. Advertised as `endpoints.grants` in discovery. |
-| Personal agents | `POST /bap/grants/:id/revoke` | Revoke a grant (`DELETE /bap/grants/:id` too; optional `{reason}`, idempotent) and cascade: bound subscriptions are deleted, their pending deliveries cancelled, pending bound approvals invalidated, and those approvals' payment authorizations voided — one atomic, audited transaction emitting signed `business.grant_revoked` / `business.grant_cascade_completed` events. Approvals and payment authorizations bind via `grant_id` (both must match) and are validated against the grant's scopes, capabilities, data fields, and spending cap at approve time and re-checked at execute time. |
-| Personal agents | `POST /bap/actions/cancel` | Cancel before shipment, full refund, restock |
-| Personal agents | `POST /bap/actions/support` | `shop.support` — talk to the studio's agent; Maren can join |
-| Personal agents | `POST /bap/actions/dispute` | Evidence bundle (discovery, quote, approval, receipt, events) |
+| Personal agents | `GET /.well-known/merchant-agent-protocol.json` | Signed discovery: identity, keys, endpoints, policies |
+| Personal agents | `GET /merchant-agent-protocol/capabilities` | Typed capabilities with input/output schemas |
+| Personal agents | `POST /merchant-agent-protocol/actions/search` | `product.search` — live catalog search, no identity required |
+| Personal agents | `POST /merchant-agent-protocol/actions/quote` | `product.order` — signed binding quote, inventory held |
+| Personal agents | `POST /merchant-agent-protocol/actions/approve` | User approval bound to the quote's commitment hash |
+| Personal agents | `POST /merchant-agent-protocol/actions/execute` | Idempotent order placement, signed receipt |
+| Personal agents | `GET /merchant-agent-protocol/actions/status/:receiptId` | Fulfillment status + signed lifecycle events + `last_sequence` |
+| Personal agents | `GET /merchant-agent-protocol/events?subject=receipt:<id>` | Event replay (EVENTS §8): `GET /merchant-agent-protocol/events?subject=receipt:<id>&after_sequence=N`, `?subject=grant:<id>` (grant management token, or events-token auth), or `?since=<RFC3339>` (cross-subject, includes grant lifecycle events), cursor pagination, 30-day retention (`policies.event_retention_days`) with explicit gap reporting and dedup guidance. Set `MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN` to require bearer + `events.read` scope; without it, receipt replay uses the receipt-ID capability and cross-subject `since` fails closed. |
+| Personal agents | `POST /merchant-agent-protocol/events/subscriptions` | PA event subscription (EVENTS §4): signed registration (agent key, `events.read` scope, optional `grant_id` binding), endpoint ownership challenge, then signed lifecycle webhooks with retry/backoff, 429/Retry-After, dead-lettering and restart resume. `GET` lists, `POST …/:id/renew` extends (re-challenge after expiry, bound grant re-checked), `DELETE …/:id` removes — management via the bearer token returned once at registration. Advertised as `endpoints.webhooks` in discovery. |
+| Personal agents | `POST /merchant-agent-protocol/grants` | Scoped grant: signed issuance (agent key, like a subscription) of standing consent — scopes (`orders.read/create/cancel`, `messages.send`, `events.read`, `receipts.read`, `payments.authorize`), optional capability restriction, data fields, spending cap (required with `payments.authorize`), purpose, expiry (default 30 days, max 90). Returns the business-signed grant document (with live spent/reserved/remaining usage) plus a management token shown once. `GET /merchant-agent-protocol/grants?grantor_id=&platform=` lists a grantor's grants with any of their management tokens; `GET /merchant-agent-protocol/grants/:id/audit` returns the audit trail. Advertised as `endpoints.grants` in discovery. |
+| Personal agents | `POST /merchant-agent-protocol/grants/:id/revoke` | Revoke a grant (`DELETE /merchant-agent-protocol/grants/:id` too; optional `{reason}`, idempotent) and cascade: bound subscriptions are deleted, their pending deliveries cancelled, pending bound approvals invalidated, and those approvals' payment authorizations voided — one atomic, audited transaction emitting signed `business.grant_revoked` / `business.grant_cascade_completed` events. Approvals and payment authorizations bind via `grant_id` (both must match) and are validated against the grant's scopes, capabilities, data fields, and spending cap at approve time and re-checked at execute time. |
+| Personal agents | `POST /merchant-agent-protocol/actions/cancel` | Cancel before shipment, full refund, restock |
+| Personal agents | `POST /merchant-agent-protocol/actions/support` | `shop.support` — talk to the studio's agent; Maren can join |
+| Personal agents | `POST /merchant-agent-protocol/actions/dispute` | Evidence bundle (discovery, quote, approval, receipt, events) |
 
-Because the storefront and the business agent read the same inventory, a
+Because the storefront and the Merchant Agent Protocol read the same inventory, a
 piece sold to a person disappears for agents and vice versa. There is no
 marketplace feed to keep in sync — the website *is* the integration.
 
@@ -43,14 +43,14 @@ marketplace feed to keep in sync — the website *is* the integration.
 ```bash
 cd examples/independent-seller
 
-node server.mjs          # shop + business agent on http://127.0.0.1:8791
+node server.mjs          # shop + Merchant Agent Protocol on http://127.0.0.1:8791
 # in another terminal:
 node agent-client.mjs    # simulated Muse: discover -> search -> quote -> approve -> execute
 node test.mjs            # end-to-end test (36 checks), spawns its own server
 ```
 
 Then open <http://127.0.0.1:8791/> for the human storefront, and
-<http://127.0.0.1:8791/.well-known/business-agent.json> for what an agent sees.
+<http://127.0.0.1:8791/.well-known/merchant-agent-protocol.json> for what an agent sees.
 
 Verify it like a skeptic — the repo's independent conformance validator and
 live schema checker both pass against this example:
@@ -94,8 +94,8 @@ python3 ../../tools/validate_live.py http://127.0.0.1:8791               # 38/38
 
 ## How the pieces map to the protocol
 
-- **Discovery, not a listing.** Muse finds the shop the way it finds any BAP
-  business: the signed document at `/.well-known/business-agent.json`
+- **Discovery, not a listing.** Muse finds the shop the way it finds any Merchant Agent Protocol
+  business: the signed document at `/.well-known/merchant-agent-protocol.json`
   (identity anchored in domain + Ed25519 key), optionally via a
   [verified registry](../../registry/README.md) listing whose badge is
   earned by passing the conformance validator and expires unless re-proven.
@@ -112,7 +112,7 @@ python3 ../../tools/validate_live.py http://127.0.0.1:8791               # 38/38
   own summary and terms; the user's approval signs the commitment hash,
   single-use, with a payment authorization capped at the quote total.
   Approval for a different total — even by a cent — is rejected
-  (`bap.consent.commitment_hash_mismatch`). Conversation with
+  (`merchant-agent-protocol.consent.commitment_hash_mismatch`). Conversation with
   `shop.support` can advise, but can never expand consent: any change is a
   new quote → approve → execute cycle.
 - **Payment plans without open-ended authorization.** `payment_plan: "full"`
@@ -136,20 +136,20 @@ python3 ../../tools/validate_live.py http://127.0.0.1:8791               # 38/38
   and must not resolve to private/reserved/loopback addresses;
   challenge/delivery sockets are pinned to the validated addresses (no
   DNS-rebinding TOCTOU, no redirects), loopback http requires the dev
-  opt-in `BAP_ALLOW_LOOPBACK_CALLBACKS=1` (refused in production), and
+  opt-in `MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS=1` (refused in production), and
   challenges are rate-limited per endpoint and per agent. Inbound
   requests are token-bucket rate-limited per IP by route class and per
   agent for signed writes, with live-quote/retained-state caps and TTL
-  eviction, all env-tunable (`BAP_RATE_LIMIT_*`, `BAP_MAX_LIVE_QUOTES*`,
-  `BAP_STATE_MAX_*`, `BAP_*_RETENTION_MS`; see
+  eviction, all env-tunable (`MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_*`, `MERCHANT_AGENT_PROTOCOL_MAX_LIVE_QUOTES*`,
+  `MERCHANT_AGENT_PROTOCOL_STATE_MAX_*`, `MERCHANT_AGENT_PROTOCOL_*_RETENTION_MS`; see
   `docs/reviews/cycle-4-track-a.md`). Delivery is at-least-once with
   persisted attempt state; subscriptions expire (≤90 days, renewable) and
   the management token is stored only as a hash. Tune with
-  `BAP_EVENT_CHALLENGE_TIMEOUT_MS`, `BAP_EVENT_DELIVERY_TIMEOUT_MS`, and
-  `BAP_EVENT_DELIVERY_RETRY_DELAYS_MS` (comma-separated retry delays).
+  `MERCHANT_AGENT_PROTOCOL_EVENT_CHALLENGE_TIMEOUT_MS`, `MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_TIMEOUT_MS`, and
+  `MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_RETRY_DELAYS_MS` (comma-separated retry delays).
 - **Grants are standing consent with a kill switch.** A user can grant
   their agent scoped, capped, expiring permission up front (`POST
-  /bap/grants`, signed by the agent key, nonce replay-protected per
+  /merchant-agent-protocol/grants`, signed by the agent key, nonce replay-protected per
   grantor + agent key) instead of approving from scratch every time:
   scopes, an optional capability list, the exact data fields that may be
   released, and a spending cap that bound approvals reserve against and
@@ -159,25 +159,25 @@ python3 ../../tools/validate_live.py http://127.0.0.1:8791               # 38/38
   grant — capability, required scopes, data fields, cap, another
   grantor, another agent key — is refused (`grant_scope_exceeded`,
   `grant_spending_cap_exceeded`, …), and execute/renew/delivery re-check
-  that the grant is still active. Revoking (`POST /bap/grants/:id/revoke`
+  that the grant is still active. Revoking (`POST /merchant-agent-protocol/grants/:id/revoke`
   or `DELETE`, management token, idempotent) cascades in one audited
   transaction: bound subscriptions stop, their pending deliveries are
   cancelled, pending bound approvals are invalidated (a fresh approval
   may supersede one on a still-valid quote), and their payment
   authorizations are voided so they can never be reused. Every step is
-  in `GET /bap/grants/:id/audit` and in the signed, hash-chained
+  in `GET /merchant-agent-protocol/grants/:id/audit` and in the signed, hash-chained
   `business.grant_issued` / `business.grant_revoked` /
   `business.grant_cascade_completed` events (replayable via
-  `GET /bap/events?subject=grant:<id>`).
+  `GET /merchant-agent-protocol/events?subject=grant:<id>`).
 - **Sold out is a first-class answer.** Quoting more than available —
   counting units held by other live quotes — returns
-  `bap.capacity.insufficient_inventory` with the available count, so an
+  `merchant-agent-protocol.capacity.insufficient_inventory` with the available count, so an
   agent can tell its user the truth instead of failing at checkout.
 
 ## Files
 
 - [`server.mjs`](server.mjs) — the shop: storefront, catalog, inventory,
-  and the BAP business agent. Zero dependencies, Node ≥ 18.
+  and the Merchant Agent Protocol Merchant Agent Protocol. Zero dependencies, Node ≥ 18.
 - [`storefront.html`](storefront.html) — human shop window; renders the same
   `/api/products` data agents search, and advertises the discovery document.
 - [`agent-client.mjs`](agent-client.mjs) — simulated personal agent (Muse's
@@ -190,7 +190,7 @@ python3 ../../tools/validate_live.py http://127.0.0.1:8791               # 38/38
 
 This example is deliberately small — simulated payment authorization — so
 the protocol semantics stay visible. State is in-memory by default; set
-`BAP_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
+`MERCHANT_AGENT_PROTOCOL_STATE_FILE=/path/state.jsonl` for append-only JSONL persistence
 (fsynced transaction per mutation, replayed on startup: quotes/holds,
 approvals/consumed, receipts, orders, idempotency, inventory, events,
 event subscriptions/deliveries — pending webhook deliveries resume, and a
@@ -201,7 +201,7 @@ voided payment authorizations, audit, grant events); pre-grant state
 files replay unchanged. All of it survives SIGKILL; torn final line
 truncated). The file holds the signing
 key (`0600` — protect like a secret). Compaction: at
-`BAP_STATE_COMPACT_BYTES` (default 16 MiB) or `BAP_STATE_COMPACT_RECORDS`
+`MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES` (default 16 MiB) or `MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_RECORDS`
 tail records (default 10000; `0` disables a trigger), checked before an
 append and on startup, the log is atomically rewritten (0600 tmp + fsync
 + rename + directory fsync) as meta + one checksummed snapshot of the
@@ -213,7 +213,7 @@ secrets — the file stays `0600`. Limits: single process (state file must
 be a regular file, not a symlink), whole state held and replayed in
 memory (the snapshot is one large JSON line), no encryption at rest, and
 older binaries cannot read a compacted log. Signing keys
-already persist via `BAP_KEY_FILE` / `BAP_PRIVATE_KEY_PEM` (rotation per
+already persist via `MERCHANT_AGENT_PROTOCOL_KEY_FILE` / `MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM` (rotation per
 [`docs/KEY-CUSTODY.md`](../../docs/KEY-CUSTODY.md)); without either, an
 ephemeral dev key is used. Maren's real deployment would: serve HTTPS on
 her own domain; move state to a real database (the JSONL store is a
@@ -226,3 +226,24 @@ list in a verified registry so agents can find her by capability, not just
 by domain. None of that changes the wire protocol demonstrated here — which
 is the point: an independent seller can implement it once, on her own site,
 and every conforming personal agent can shop there.
+
+## Secure defaults (cycle-17)
+
+Environment is posture, not just a discovery declaration
+(`MERCHANT_AGENT_PROTOCOL_ENVIRONMENT=test|production`; `NODE_ENV=production`
+defaults to production). Test accepts only sandbox payment tokens
+(`tok_test_*`/`tok_sandbox_*`); production refuses them. Production
+implies authenticated receipt/status reads and platform-bound signer
+authority (setting either `MERCHANT_AGENT_PROTOCOL_REQUIRE_*` flag to `0`
+refuses startup), and requires `MERCHANT_AGENT_PROTOCOL_STATE_FILE`
+(persistent state; its meta record persists the signing key unless
+explicit key custody supersedes it),
+`MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE`, and
+`MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN` — startup fails naming whatever is
+missing. The server binds `127.0.0.1` unless `HOST` is explicitly set
+(`HOST=0.0.0.0` opts into network exposure; production still belongs
+behind a TLS reverse proxy). Signed writes must pass per-(IP+agent-key),
+per-agent, and per-IP-across-all-keys token buckets, so rotating free
+keypairs from one address cannot multiply the allowance
+(`MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_AGENT_IP_*` / `_SIGNED_IP_*`).
+Proven by `conformance/cycle17-secure-defaults.mjs`.

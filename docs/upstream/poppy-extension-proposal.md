@@ -9,7 +9,7 @@ schemas can become the reference rather than a fork). Poppy 1.0 frozen
 ## 1. Summary
 
 Define a domain-namespaced Poppy extension,
-`businessagentprotocol.org/appointments` (name per Poppy's extension
+`jingyao1991.github.io/merchant-agent-protocol/appointments` (name per Poppy's extension
 rules: non-reserved names are prefixed by a domain the proposer
 controls), carrying typed service-business semantics Poppy deliberately
 leaves open: service catalog, availability, booking create/change/
@@ -39,15 +39,15 @@ today (must-ignore).
 ## 3. What the extension defines
 
 Advertised in `poppy.json` under `extensions`, alongside the existing
-`businessagentprotocol.org/bap` cross-advertisement
+`jingyao1991.github.io/merchant-agent-protocol` cross-advertisement
 (`adapters/pap/poppy.example.json` in this repo):
 
 ```json
 "extensions": {
-  "businessagentprotocol.org/appointments": [{
+  "jingyao1991.github.io/merchant-agent-protocol/appointments": [{
     "version": "0.1",
     "profile": "appointments",
-    "capabilities_url": "https://<domain>/.well-known/business-agent.json",
+    "capabilities_url": "https://<domain>/.well-known/merchant-agent-protocol.json",
     "required": false
   }]
 }
@@ -98,7 +98,7 @@ price/consent/safety-bearing ones (`spec/MUST-IGNORE-AND-VERSIONING.md`):
 
 - Capability / quote / approval / receipt / lifecycle-event / error /
   dispute-evidence: `schemas/*.schema.json`
-  (`$id` under `https://businessagentprotocol.org/schemas/0.1/`)
+  (`$id` under `https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/`)
 - Appointments profile + worked examples (8 capabilities, binding
   reserve quote with deposit/late-cancel/no-show, recomputable
   commitment hash): `profiles/appointments/README.md`,
@@ -141,7 +141,7 @@ price/consent/safety-bearing ones (`spec/MUST-IGNORE-AND-VERSIONING.md`):
 3. Is a vertical-profile registry (appointments first) in scope for the
    Poppy extension process, or should profiles live with proposers and
    only be cross-advertised?
-4. Naming: `businessagentprotocol.org/appointments` vs a shorter
+4. Naming: `jingyao1991.github.io/merchant-agent-protocol/appointments` vs a shorter
    registered name if the process prefers.
 
 ## 7. Evidence offered

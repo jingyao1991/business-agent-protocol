@@ -1,4 +1,4 @@
-// Simulated personal agent (think: Muse) buying from Maren & Oak over BAP.
+// Simulated personal agent (think: Muse) buying from Maren & Oak over Merchant Agent Protocol.
 // This is the other side of the demonstration: no connector, no scraping,
 // no browser automation — discover, search, quote, approve, execute.
 //
@@ -8,6 +8,7 @@
 // exact total and terms from the signed quote and approves the commitment
 // hash. Nothing is ordered before that approval exists.
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { parseJsonStrict } from "../../identity/strict-json.mjs";
 
 const base = (process.argv[2] ?? "http://127.0.0.1:8791").replace(/\/$/, "");
 const query = process.argv[3] ?? "mug";
@@ -54,7 +55,9 @@ async function call(method, path, body) {
     headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const json = await res.json();
+  // Strict: duplicate keys in a business document reject before any
+  // signature check reads it (KNOWN-ISSUES #9).
+  const json = parseJsonStrict(await res.text());
   if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}: ${JSON.stringify(json)}`);
   return json;
 }
@@ -66,7 +69,7 @@ function assert(cond, message) {
 
 async function main() {
   console.log(`1. Discover the seller (no connector, no marketplace listing)`);
-  const discovery = await call("GET", "/.well-known/business-agent.json");
+  const discovery = await call("GET", "/.well-known/merchant-agent-protocol.json");
   const businessKey = discovery.signing_keys.find((k) => k.status === "active").public_key;
   assert(verifyDoc(discovery, businessKey), `signed discovery verifies — ${discovery.business.display_name} (${discovery.business.domain}), conformance ${discovery.conformance_level}`);
   const actionsPath = new URL(discovery.endpoints.actions).pathname.replace(/\/$/, "");
@@ -134,12 +137,12 @@ async function main() {
       valid_until: quote.expires_at,
       method: "card_wallet",
       provider: "demo-wallet",
-      token_reference: "tok_demo_test_only",
+      token_reference: "tok_test_demo_only",
       amount_cap: cap,
       commitment_hash: quote.commitment_hash,
       status: "authorized",
     },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   const approval = {
     ...approvalUnsigned,

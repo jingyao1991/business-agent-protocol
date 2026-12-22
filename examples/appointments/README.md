@@ -2,7 +2,7 @@
 
 A runnable reference implementation of the
 [appointments profile](../../profiles/appointments/README.md) on the
-Business Agent Protocol: a studio that sells time (haircut, consultation,
+Merchant Agent Protocol: a studio that sells time (haircut, consultation,
 massage, custom event styling) and lets a personal agent discover it,
 search real slot inventory, get a signed binding quote, and — only after
 the user approves that exact deal — book, reschedule, or cancel. No
@@ -17,7 +17,7 @@ execute, signed lifecycle events + replay, ownership proofs).
 
 ```bash
 cd examples/appointments
-node server.mjs     # studio + business agent on http://127.0.0.1:8793
+node server.mjs     # studio + Merchant Agent Protocol on http://127.0.0.1:8793
 node test.mjs       # end-to-end test (54 checks), spawns its own servers
 ```
 
@@ -40,25 +40,25 @@ the appointment — is exercised end-to-end in `test.mjs`.
 
 | Capability | Route | Approval | Notes |
 |---|---|---|---|
-| `appointment.list_services` | `POST /bap/actions/search` | none | Public catalog; custom styling declares `bookable_online: false` + alternatives |
-| `appointment.search_availability` | `POST /bap/actions/search` | none | Indicative slots (studio hours, America/Los_Angeles); holds nothing, binds no price, needs no user data |
-| `appointment.reserve` | `POST /bap/actions/quote` | user | Signed quote **holds the provider slot** until expiry (300s default, 900s profile cap) |
-| `appointment.reschedule` | `POST /bap/actions/quote` | user | New quote cycle; new slot held, original released only on execute — abandonment leaves the booking intact; same `booking_reference` |
-| `appointment.cancel` | `POST /bap/actions/quote` | user | Quote states exact refund/fee before approval; already-cancelled returns the original cancellation receipt |
-| `appointment.status` | `POST /bap/actions/invoke` | none (authenticated) | Signed ownership proof (same approver/agent key as the booking); status + signed lifecycle events |
-| `appointment.request_quote` | `POST /bap/actions/quote` | user | `quote_issued` (binding quote, slot held), `pending_review` + `respond_by` for custom/intake work, or `refused` + alternatives |
-| `appointment.request_handoff` | `POST /bap/actions/invoke` | none | Ticket, disclosed `ai_agent` participant, realistic next-business-day callback window |
+| `appointment.list_services` | `POST /merchant-agent-protocol/actions/search` | none | Public catalog; custom styling declares `bookable_online: false` + alternatives |
+| `appointment.search_availability` | `POST /merchant-agent-protocol/actions/search` | none | Indicative slots (studio hours, America/Los_Angeles); holds nothing, binds no price, needs no user data |
+| `appointment.reserve` | `POST /merchant-agent-protocol/actions/quote` | user | Signed quote **holds the provider slot** until expiry (300s default, 900s profile cap) |
+| `appointment.reschedule` | `POST /merchant-agent-protocol/actions/quote` | user | New quote cycle; new slot held, original released only on execute — abandonment leaves the booking intact; same `booking_reference` |
+| `appointment.cancel` | `POST /merchant-agent-protocol/actions/quote` | user | Quote states exact refund/fee before approval; already-cancelled returns the original cancellation receipt |
+| `appointment.status` | `POST /merchant-agent-protocol/actions/invoke` | none (authenticated) | Signed ownership proof (same approver/agent key as the booking); status + signed lifecycle events |
+| `appointment.request_quote` | `POST /merchant-agent-protocol/actions/quote` | user | `quote_issued` (binding quote, slot held), `pending_review` + `respond_by` for custom/intake work, or `refused` + alternatives |
+| `appointment.request_handoff` | `POST /merchant-agent-protocol/actions/invoke` | none | Ticket, disclosed `ai_agent` participant, realistic next-business-day callback window |
 
 Committing capabilities all follow the core lifecycle:
 **Quote → Approve (exact `commitment_hash`) → Execute (idempotent) →
 signed Receipt**. Core endpoints sit alongside: signed discovery at
-`/.well-known/business-agent.json` (declares `vertical_profiles:
-["appointments"]`, capability hashes), `GET /bap/capabilities`,
-`GET /bap/openapi.json` (shared manifest-compiler builder; capability
-operations dispatch at `POST /bap/capabilities/<id>`),
-`POST /bap/actions/approve|execute|cancel|dispute`,
-`GET /bap/actions/receipts/:id`, `GET /bap/actions/status/:receiptId`,
-and event replay at `GET /bap/events?subject=receipt:<id>` (or
+`/.well-known/merchant-agent-protocol.json` (declares `vertical_profiles:
+["appointments"]`, capability hashes), `GET /merchant-agent-protocol/capabilities`,
+`GET /merchant-agent-protocol/openapi.json` (shared manifest-compiler builder; capability
+operations dispatch at `POST /merchant-agent-protocol/capabilities/<id>`),
+`POST /merchant-agent-protocol/actions/approve|execute|cancel|dispute`,
+`GET /merchant-agent-protocol/actions/receipts/:id`, `GET /merchant-agent-protocol/actions/status/:receiptId`,
+and event replay at `GET /merchant-agent-protocol/events?subject=receipt:<id>` (or
 `subject=quote:<id>` for `quote.expired`).
 
 ## Money: deposit, fees, and the worst case
@@ -84,7 +84,7 @@ equal** `amount_cap` (cap equality), the authorization purpose must match
 the timing (`deposit` vs `full_payment`), and one authorization funds one
 commitment. Terms appear in prose (`terms.summary` /
 `terms.cancellation_policy`) **and** in the machine-readable
-`extensions["org.businessagentprotocol.appointments"]` block (service,
+`extensions["io.github.jingyao1991.merchant-agent-protocol.appointments"]` block (service,
 deposit, balance, late-cancel, no-show, check-in, worst case), per
 profile §4. `payment_plan: "full"` captures the whole price on execute
 instead of a deposit; the cap and fee rules are unchanged.
@@ -93,7 +93,7 @@ instead of a deposit; the cap and fee rules are unchanged.
 
 A provider slot is occupied by confirmed bookings **and** live quote
 holds; either blocks a second quote with
-`bap.capacity.slot_unavailable` — never a silent substitution of time,
+`merchant-agent-protocol.capacity.slot_unavailable` — never a silent substitution of time,
 provider, or service. Holds lapse with the quote (`quote.expired` is
 emitted exactly once and is replayable). Quote creation accepts an
 optional top-level `idempotency_key`: same key + same payload returns
@@ -107,8 +107,8 @@ This is a reference example, not a production booking system:
 
 - **In-memory state.** Restart loses quotes/bookings/receipts. The
   seller example shows the JSONL persistence pattern to copy.
-- **Signing key** is ephemeral unless `BAP_KEY_FILE` or
-  `BAP_PRIVATE_KEY_PEM` (+ `BAP_KEY_ID`) is set — see
+- **Signing key** is ephemeral unless `MERCHANT_AGENT_PROTOCOL_KEY_FILE` or
+  `MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM` (+ `MERCHANT_AGENT_PROTOCOL_KEY_ID`) is set — see
   [`docs/KEY-CUSTODY.md`](../../docs/KEY-CUSTODY.md).
 - **Payments are simulated**: token references only, no rail. Capture /
   refund amounts are computed and recorded on receipts and events.
@@ -122,3 +122,20 @@ This is a reference example, not a production booking system:
 - Copying this directory standalone also means copying
   `tools/compile_manifest.mjs` (the OpenAPI builder import) and adjusting
   the path. Serve behind HTTPS on the business domain in production.
+
+## Secure defaults (cycle-17)
+
+This example **refuses production**: it has in-memory state, no
+authenticated receipt/status reads, and no signer-authority resolution,
+so `MERCHANT_AGENT_PROTOCOL_ENVIRONMENT=production` (or
+`NODE_ENV=production`, which defaults to it) fails startup naming those
+gaps instead of declaring a posture it cannot honour. Use the reference,
+seller, or gateway server for production posture. In test (the only
+environment served) only sandbox payment tokens
+(`tok_test_*`/`tok_sandbox_*`) are accepted, the server binds `127.0.0.1`
+unless `HOST` is explicitly set (`HOST=0.0.0.0` opts into network
+exposure), and the declared rate limits are enforced: per-IP buckets by
+route class plus per-(IP+agent-key), per-agent, and
+per-IP-across-all-keys signed-write buckets
+(`MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_*`). Proven by
+`conformance/cycle17-secure-defaults.mjs`.

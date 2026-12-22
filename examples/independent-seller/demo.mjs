@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Independent-seller demo: Muse (personal agent) buys from a seller's own
-// website/agent over the Business Agent Protocol — no marketplace, no scraping.
+// website/agent over the Merchant Agent Protocol — no marketplace, no scraping.
 //
 //   node server.mjs                 # seller agent (separate track), e.g. :8791
 //   node demo.mjs http://127.0.0.1:8791 --yes
@@ -8,12 +8,12 @@
 //
 // Zero dependencies. Canonicalization/signing follow spec/CANONICALIZATION.md
 // and the reference implementation's wire shapes (schemas/ are normative).
-// Assumption (seller server built in parallel): BAP endpoints as in the
-// reference server — GET /.well-known/business-agent.json, capabilities and
+// Assumption (seller server built in parallel): Merchant Agent Protocol endpoints as in the
+// reference server — GET /.well-known/merchant-agent-protocol.json, capabilities and
 // actions endpoints from discovery, POST {actions}/quote|approve|execute,
 // GET {actions}/receipts/:id and /status/:id. Product search is attempted
 // adaptively (search capability via actions/search or actions/quote, then
-// GET /bap/products); if none exists the demo quotes the order capability's
+// GET /merchant-agent-protocol/products); if none exists the demo quotes the order capability's
 // example_input and says so.
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 import { createInterface } from "node:readline/promises";
@@ -29,7 +29,7 @@ const query = opt("query", "a gift for someone who loves tea");
 const budgetMinor = Math.round(Number(opt("budget", "75")) * 100);
 const autoApprove = argv.includes("--yes") || process.env.DEMO_AUTO_APPROVE === "1";
 
-// ---------- BAP crypto (spec/CANONICALIZATION.md) ----------
+// ---------- Merchant Agent Protocol crypto (spec/CANONICALIZATION.md) ----------
 function canonical(value) {
   if (value === null) return "null";
   if (typeof value === "number") {
@@ -131,17 +131,17 @@ async function main() {
   // 1. Discover: in production Muse finds the seller via the verified
   //    registry (search by capability) or a domain the user names, then
   //    fetches the signed discovery document. Here: direct domain.
-  say("MUSE", `Looking for independent sellers that speak BAP… checking ${base}/.well-known/business-agent.json`);
-  const discovery = await call("GET", "/.well-known/business-agent.json");
+  say("MUSE", `Looking for independent sellers that speak Merchant Agent Protocol… checking ${base}/.well-known/merchant-agent-protocol.json`);
+  const discovery = await call("GET", "/.well-known/merchant-agent-protocol.json");
   const business = discovery.business ?? {};
   const signingKeys = (discovery.signing_keys ?? []).filter((k) => k.status !== "revoked");
   assert(signingKeys.length > 0, "discovery publishes signing keys");
   const sellerKey = signingKeys[0].public_key;
   assert(verifyDoc(discovery, sellerKey), `discovery signature verifies — this really is ${business.display_name ?? business.legal_name ?? business.domain}`);
-  detail(`Seller: ${business.display_name ?? business.legal_name} (${business.domain}), BAP ${discovery.bap_version}, conformance ${discovery.conformance_level ?? "undeclared"}`);
+  detail(`Seller: ${business.display_name ?? business.legal_name} (${business.domain}), Merchant Agent Protocol ${discovery.merchant_agent_protocol_version}, conformance ${discovery.conformance_level ?? "undeclared"}`);
   const endpoints = discovery.endpoints ?? {};
-  const capabilitiesPath = new URL(endpoints.capabilities ?? `${base}/bap/capabilities`).pathname;
-  const actionsPath = new URL(endpoints.actions ?? `${base}/bap/actions`).pathname.replace(/\/$/, "");
+  const capabilitiesPath = new URL(endpoints.capabilities ?? `${base}/merchant-agent-protocol/capabilities`).pathname;
+  const actionsPath = new URL(endpoints.actions ?? `${base}/merchant-agent-protocol/actions`).pathname.replace(/\/$/, "");
 
   // 2. Capabilities: typed actions, not web pages to scrape.
   const capPayload = await call("GET", capabilitiesPath);
@@ -167,7 +167,7 @@ async function main() {
       call("POST", `${actionsPath}/search`,
         { capability_id: searchCap.capability_id, parameters: { query: q, max_price_minor: budgetMinor, in_stock_only: true } },
         { optional: true }));
-    attempts.push(() => call("GET", `/bap/products?q=${encodeURIComponent(query)}&max_price_minor=${budgetMinor}`, undefined, { optional: true }));
+    attempts.push(() => call("GET", `/merchant-agent-protocol/products?q=${encodeURIComponent(query)}&max_price_minor=${budgetMinor}`, undefined, { optional: true }));
     for (const attempt of attempts) {
       const payload = await attempt();
       const products = normalizeProducts(payload);
@@ -248,13 +248,13 @@ async function main() {
       valid_until: quote.expires_at,
       method: "card_wallet",
       provider: "demo-test-wallet",
-      token_reference: "tok_demo_test_only",
+      token_reference: "tok_test_demo_only",
       amount_cap: cap,
       commitment_hash: quote.commitment_hash,
       status: "authorized",
     },
     extensions: {
-      "org.businessagentprotocol.reference": {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": {
         agent_signing_key: { key_id: "muse-demo-agent-1", algorithm: "Ed25519", public_key: agentPublicKey, status: "active" },
       },
     },
