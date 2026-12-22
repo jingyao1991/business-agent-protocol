@@ -25,12 +25,12 @@
 //
 // Honesty, up front: these are fictional businesses with in-memory
 // state, ephemeral signing keys, and simulated payments. No real
-// money moves, nothing persists, and BAP Draft 0.1 has zero adopters.
+// money moves, nothing persists, and Merchant Agent Protocol Draft 0.1 has zero adopters.
 // The sandbox proves the contract layer end to end on your machine;
 // it is not a hosted service and not production. See docs/SANDBOX.md.
 //
-// Child environment is scrubbed of BAP_STATE_FILE / BAP_KEY_FILE /
-// BAP_PRIVATE_KEY_PEM / BAP_EVENTS_TOKEN so a shell that happens to
+// Child environment is scrubbed of MERCHANT_AGENT_PROTOCOL_STATE_FILE / MERCHANT_AGENT_PROTOCOL_KEY_FILE /
+// MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM / MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN so a shell that happens to
 // export them cannot silently persist sandbox state or load a real
 // key into a throwaway business. Restart = clean slate, by design.
 //
@@ -64,7 +64,7 @@ export const BUSINESSES = [
     portOffset: 4,
     humanUrl: "/",
     humanLabel: "human storefront",
-    note: "human storefront and business agent share one inventory",
+    note: "human storefront and Merchant Agent Protocol share one inventory",
   },
   {
     id: "appointments",
@@ -80,7 +80,7 @@ export const BUSINESSES = [
 
 export const DEFAULT_PORT_BASE = 8787;
 
-const HELP = `sandbox — local BAP design-partner sandbox (Draft 0.1, simulated)
+const HELP = `sandbox — local Merchant Agent Protocol design-partner sandbox (Draft 0.1, simulated)
 
   node tools/sandbox.mjs [--ephemeral] [--port-base N]
                          [--only reference,seller,appointments] [--json]
@@ -135,8 +135,8 @@ function childEnv(port) {
   const env = { ...process.env, PORT: String(port) };
   // A sandbox must never inherit persistence or real keys from the
   // operator's shell; see header. Everything else passes through.
-  for (const name of ["BAP_STATE_FILE", "BAP_KEY_FILE", "BAP_PRIVATE_KEY_PEM",
-    "BAP_KEY_ID", "BAP_EVENTS_TOKEN", "BAP_TRUSTED_PLATFORMS_FILE"]) {
+  for (const name of ["MERCHANT_AGENT_PROTOCOL_STATE_FILE", "MERCHANT_AGENT_PROTOCOL_KEY_FILE", "MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM",
+    "MERCHANT_AGENT_PROTOCOL_KEY_ID", "MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN", "MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE"]) {
     delete env[name];
   }
   return env;
@@ -213,13 +213,13 @@ function describe(records) {
       name: r.business.name,
       vertical: r.business.vertical,
       baseUrl,
-      discoveryUrl: `${baseUrl}/.well-known/business-agent.json`,
+      discoveryUrl: `${baseUrl}/.well-known/merchant-agent-protocol.json`,
       humanUrl: r.business.humanUrl ? `${baseUrl}${r.business.humanUrl}` : null,
       humanLabel: r.business.humanLabel ?? null,
       commands: {
-        discover: `node tools/bap.mjs discover ${baseUrl}`,
-        capabilities: `node tools/bap.mjs capabilities ${baseUrl}`,
-        dryRun: `node tools/bap.mjs dry-run ${baseUrl}`,
+        discover: `node tools/merchant-agent-protocol.mjs discover ${baseUrl}`,
+        capabilities: `node tools/merchant-agent-protocol.mjs capabilities ${baseUrl}`,
+        dryRun: `node tools/merchant-agent-protocol.mjs dry-run ${baseUrl}`,
         validate: `node conformance/validate.mjs ${baseUrl} --require L4`,
       },
     };
@@ -229,7 +229,7 @@ function describe(records) {
 function printBanner(businesses, startedMs) {
   const lines = [
     "",
-    "BAP design-partner sandbox — Draft 0.1, zero adopters, simulated payments.",
+    "Merchant Agent Protocol design-partner sandbox — Draft 0.1, zero adopters, simulated payments.",
     "Fictional businesses, in-memory state, ephemeral keys: no real money",
     "moves and nothing survives a restart. Ctrl-C stops everything.",
     "",
@@ -291,7 +291,7 @@ async function main() {
   const businesses = describe(records);
   if (options.json) {
     console.log(JSON.stringify({
-      sandbox: "business-agent-protocol",
+      sandbox: "merchant-agent-protocol",
       draft: "0.1",
       simulated: true,
       businesses,

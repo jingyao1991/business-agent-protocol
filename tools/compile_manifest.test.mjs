@@ -20,10 +20,10 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
   const out = compileManifest(manifest);
   check(`${label}: emits exactly the six bindings`, () =>
     assert.deepEqual(Object.keys(out).sort(),
-      ["agent-card.json", "business-agent.json", "mcp-tools.json", "openapi.json", "poppy.json", "ucp-profile.json"]));
-  check(`${label}: BAP discovery shape`, () => {
-    const d = out["business-agent.json"];
-    assert.equal(d.bap_version, "0.1");
+      ["agent-card.json", "mcp-tools.json", "merchant-agent-protocol.json", "openapi.json", "poppy.json", "ucp-profile.json"]));
+  check(`${label}: Merchant Agent Protocol discovery shape`, () => {
+    const d = out["merchant-agent-protocol.json"];
+    assert.equal(d.merchant_agent_protocol_version, "0.1");
     assert.equal(d.business.domain, manifest.business.domain);
     assert.ok(d.signing_keys.some((k) => k.status === "active"));
     assert.ok(d.endpoints.capabilities.startsWith("https://"));
@@ -31,7 +31,7 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
     assert.match(d.signature.value, /UNSIGNED/); // examples carry no real signature
     // Cycle 4: signed discovery binds capability semantics hashes, and the
     // openapi endpoint it advertises is the document the compiler emits.
-    assert.equal(d.endpoints.openapi, `https://${manifest.business.domain}/bap/openapi.json`);
+    assert.equal(d.endpoints.openapi, `https://${manifest.business.domain}/merchant-agent-protocol/openapi.json`);
     assert.deepEqual(d.capabilities.map((c) => c.capability_id),
       manifest.capabilities.map((c) => c.capability_id).sort());
     for (const listed of d.capabilities) {
@@ -41,12 +41,12 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
         { domain: manifest.business.domain, legal_name: manifest.business.legal_name }));
     }
   });
-  check(`${label}: poppy.json carries BAP extension, identity anchors match`, () => {
+  check(`${label}: poppy.json carries Merchant Agent Protocol extension, identity anchors match`, () => {
     const p = out["poppy.json"];
     assert.equal(p.protocol_version, "1.0");
     assert.equal(p.organization.domain, manifest.business.domain);
-    const ext = p.extensions["businessagentprotocol.org/bap"][0];
-    assert.equal(ext.discovery_url, `https://${manifest.business.domain}/.well-known/business-agent.json`);
+    const ext = p.extensions["jingyao1991.github.io/merchant-agent-protocol"][0];
+    assert.equal(ext.discovery_url, `https://${manifest.business.domain}/.well-known/merchant-agent-protocol.json`);
     assert.equal(ext.approval.binding, "commitment_hash");
     assert.deepEqual(ext.capabilities, manifest.capabilities.map((c) => c.capability_id).sort());
   });
@@ -87,7 +87,7 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
     assert.equal(card.skills.length, manifest.capabilities.length);
     for (const s of card.skills) {
       assert.ok(s.id && s.name && s.description);
-      assert.ok(s.metadata["org.businessagentprotocol"].approval_requirement);
+      assert.ok(s.metadata["io.github.jingyao1991.merchant-agent-protocol"].approval_requirement);
     }
   });
   check(`${label}: MCP tools mirror capabilities with schemas + annotations`, () => {
@@ -96,7 +96,7 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
     for (const t of tools) {
       assert.match(t.name, /^[a-z][a-z0-9_]*$/);
       assert.equal(t.inputSchema.type, "object");
-      assert.ok(t._meta["org.businessagentprotocol"].capability_id);
+      assert.ok(t._meta["io.github.jingyao1991.merchant-agent-protocol"].capability_id);
     }
   });
   check(`${label}: OpenAPI 3.1 wire API — core lifecycle + capability operations, approval never dropped`, () => {
@@ -106,53 +106,53 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
     assert.equal(api.servers[0].url, `https://${manifest.business.domain}`);
     // Core lifecycle paths exactly as the reference servers route them.
     const core = {
-      "/.well-known/business-agent.json": ["get"],
-      "/bap/capabilities": ["get"],
-      "/bap/actions/quote": ["post"],
-      "/bap/actions/approve": ["post"],
-      "/bap/actions/execute": ["post"],
-      "/bap/actions/receipts/{receipt_id}": ["get"],
-      "/bap/actions/status/{receipt_id}": ["get"],
-      "/bap/actions/cancel": ["post"],
-      "/bap/actions/dispute": ["post"],
-      "/bap/events": ["get"],
-      "/bap/events/subscriptions": ["post", "get"],
-      "/bap/events/subscriptions/{subscription_id}/renew": ["post"],
-      "/bap/events/subscriptions/{subscription_id}": ["delete"],
-      "/bap/grants": ["post", "get"],
-      "/bap/grants/{grant_id}/audit": ["get"],
-      "/bap/grants/{grant_id}/revoke": ["post"],
-      "/bap/grants/{grant_id}": ["delete"],
+      "/.well-known/merchant-agent-protocol.json": ["get"],
+      "/merchant-agent-protocol/capabilities": ["get"],
+      "/merchant-agent-protocol/actions/quote": ["post"],
+      "/merchant-agent-protocol/actions/approve": ["post"],
+      "/merchant-agent-protocol/actions/execute": ["post"],
+      "/merchant-agent-protocol/actions/receipts/{receipt_id}": ["get"],
+      "/merchant-agent-protocol/actions/status/{receipt_id}": ["get"],
+      "/merchant-agent-protocol/actions/cancel": ["post"],
+      "/merchant-agent-protocol/actions/dispute": ["post"],
+      "/merchant-agent-protocol/events": ["get"],
+      "/merchant-agent-protocol/events/subscriptions": ["post", "get"],
+      "/merchant-agent-protocol/events/subscriptions/{subscription_id}/renew": ["post"],
+      "/merchant-agent-protocol/events/subscriptions/{subscription_id}": ["delete"],
+      "/merchant-agent-protocol/grants": ["post", "get"],
+      "/merchant-agent-protocol/grants/{grant_id}/audit": ["get"],
+      "/merchant-agent-protocol/grants/{grant_id}/revoke": ["post"],
+      "/merchant-agent-protocol/grants/{grant_id}": ["delete"],
     };
     for (const [path, methods] of Object.entries(core))
       for (const method of methods)
         assert.ok(api.paths[path]?.[method]?.operationId, `${method} ${path}`);
-    // Schema refs point at the canonical BAP schemas, not inlined copies.
+    // Schema refs point at the canonical Merchant Agent Protocol schemas, not inlined copies.
     for (const name of ["Discovery", "Capability", "Quote", "Approval", "Receipt", "Grant", "LifecycleEvent", "Error"])
       assert.match(api.components.schemas[name].$ref,
-        /^https:\/\/businessagentprotocol\.org\/schemas\/0\.1\//, name);
+        /^https:\/\/jingyao1991\.github\.io\/merchant-agent-protocol\/schemas\/0\.1\//, name);
     // Error taxonomy is part of the wire contract.
-    const taxonomy = api.info["x-bap-error-taxonomy"];
+    const taxonomy = api.info["x-merchant-agent-protocol-error-taxonomy"];
     assert.deepEqual(taxonomy.categories,
       ["validation", "consent", "payment", "capacity", "policy", "transient", "business_fault", "agent_fault"]);
     assert.ok(api.components.responses.Error403.content["application/json"].schema.$ref.endsWith("#/components/schemas/Error"));
-    for (const path of ["/bap/actions/quote", "/bap/actions/approve", "/bap/actions/execute"])
+    for (const path of ["/merchant-agent-protocol/actions/quote", "/merchant-agent-protocol/actions/approve", "/merchant-agent-protocol/actions/execute"])
       assert.ok(api.paths[path].post.responses["403"], `${path} documents taxonomy errors`);
     // Approval semantics at the document level.
-    const semantics = api.info["x-bap-approval-semantics"];
+    const semantics = api.info["x-merchant-agent-protocol-approval-semantics"];
     assert.equal(semantics.binding, "commitment_hash");
     assert.equal(semantics.execute_without_approval, false);
     assert.deepEqual(semantics.strong_approval_methods, ["biometric", "passkey"]);
     // One operation per capability, input/output schemas carried, semantics
-    // in x-bap + description. Transactable ops return a Quote (not an
+    // in x-merchant-agent-protocol + description. Transactable ops return a Quote (not an
     // execution); none ops return their output schema and cannot commit.
     for (const cap of manifest.capabilities) {
-      const op = api.paths[`/bap/capabilities/${cap.capability_id}`]?.post;
+      const op = api.paths[`/merchant-agent-protocol/capabilities/${cap.capability_id}`]?.post;
       assert.ok(op, `capability operation ${cap.capability_id}`);
-      assert.equal(op["x-bap"].approval_requirement, cap.approval_requirement);
-      assert.equal(op["x-bap"].binding_quote, cap.commitment.binding_quote);
-      assert.deepEqual(op["x-bap"].capability_hash,
-        out["business-agent.json"].capabilities.find((c) => c.capability_id === cap.capability_id).capability_hash);
+      assert.equal(op["x-merchant-agent-protocol"].approval_requirement, cap.approval_requirement);
+      assert.equal(op["x-merchant-agent-protocol"].binding_quote, cap.commitment.binding_quote);
+      assert.deepEqual(op["x-merchant-agent-protocol"].capability_hash,
+        out["merchant-agent-protocol.json"].capabilities.find((c) => c.capability_id === cap.capability_id).capability_hash);
       assert.match(op.description, /approval_requirement:/);
       const inputRef = op.requestBody.content["application/json"].schema.properties.parameters.$ref;
       const inputSchema = api.components.schemas[inputRef.split("/").pop()];
@@ -161,12 +161,12 @@ for (const [label, manifest] of [["maren-and-oak", maren], ["northwind-appointme
       if (cap.approval_requirement === "none") {
         assert.match(op.description, /cannot commit/);
         assert.deepEqual(api.components.schemas[okSchema.split("/").pop()], cap.output_schema);
-        assert.deepEqual(op["x-bap"].next_steps, []);
+        assert.deepEqual(op["x-merchant-agent-protocol"].next_steps, []);
       } else {
         assert.equal(okSchema, "#/components/schemas/Quote");
         assert.match(op.description, /NOT an execution/);
-        assert.deepEqual(op["x-bap"].next_steps,
-          ["POST /bap/actions/approve", "POST /bap/actions/execute"]);
+        assert.deepEqual(op["x-merchant-agent-protocol"].next_steps,
+          ["POST /merchant-agent-protocol/actions/approve", "POST /merchant-agent-protocol/actions/execute"]);
       }
     }
     // Generic quote request discriminates transactable capabilities.
@@ -272,10 +272,10 @@ check("validation rejects private keys, duplicate ids, missing active key", () =
   assert.ok(validateManifest(noActive).some((e) => e.includes("active")));
 });
 check("CLI writes six files and --check writes none", () => {
-  const dir = mkdtempSync(join(tmpdir(), "bap-manifest-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-manifest-"));
   execFileSync("node", [join(root, "tools/compile_manifest.mjs"),
     join(root, "examples/manifest/maren-and-oak.manifest.json"), "--out", dir], { stdio: "pipe" });
-  for (const name of ["business-agent.json", "poppy.json", "agent-card.json", "mcp-tools.json", "openapi.json", "ucp-profile.json"])
+  for (const name of ["merchant-agent-protocol.json", "poppy.json", "agent-card.json", "mcp-tools.json", "openapi.json", "ucp-profile.json"])
     assert.ok(JSON.parse(readFileSync(join(dir, name), "utf8")), name);
   const badPath = join(dir, "bad.json");
   writeFileSync(badPath, JSON.stringify({ manifest_version: "0.1" }));
@@ -287,7 +287,7 @@ check("pricing.fixed_amount compiles (capability schema) and is hash-bound; bad 
   const cap = m.capabilities.find((c) => c.capability_id === "product.order");
   cap.pricing = { model: "fixed", currency: "USD", fixed_amount: { amount_minor: 1200, currency: "USD" } };
   const out = compileManifest(m);
-  const listed = out["business-agent.json"].capabilities.find((c) => c.capability_id === "product.order");
+  const listed = out["merchant-agent-protocol.json"].capabilities.find((c) => c.capability_id === "product.order");
   assert.deepEqual(listed.capability_hash, capabilityHash(cap,
     { domain: m.business.domain, legal_name: m.business.legal_name }));
   const changed = structuredClone(cap);
@@ -311,14 +311,14 @@ check("discovery declarations pass through; scopes_supported derives from capabi
   m.conversation_policy = { ai_disclosure_required: true, human_handoff_available: true };
   m.extensions_supported = [];
   m.capabilities[0].scopes = [{ id: "appointment.read", change: "read", reversibility: "fully_reversible", personal_data: "none" }];
-  const d = compileManifest(m)["business-agent.json"];
+  const d = compileManifest(m)["merchant-agent-protocol.json"];
   assert.deepEqual(d.graceful_gaps, m.graceful_gaps);
   assert.deepEqual(d.conversation_policy, m.conversation_policy);
   assert.deepEqual(d.extensions_supported, []);
   assert.deepEqual(d.scopes_supported, m.capabilities[0].scopes);
   // Explicit top-level scopes_supported wins over derivation.
   m.scopes_supported = [{ id: "appointment.book", change: "write", reversibility: "time_limited", personal_data: "pseudonymous" }];
-  assert.deepEqual(compileManifest(m)["business-agent.json"].scopes_supported, m.scopes_supported);
+  assert.deepEqual(compileManifest(m)["merchant-agent-protocol.json"].scopes_supported, m.scopes_supported);
   // Malformed declarations are errors, not silently dropped.
   const bad = structuredClone(m);
   bad.graceful_gaps = { unsupported: [{ action: "cancel" }] };
@@ -336,7 +336,7 @@ check("passthrough declarations cannot smuggle consent/private fields (cycle-14)
     { id: "appointment.book", change: "read", reversibility: "fully_reversible", personal_data: "none", private_key_pem: "x" },
     { id: "appointment.book", change: "destructive", reversibility: "irreversible", personal_data: "sensitive" }];
   bad.conversation_policy = { ai_disclosure_required: true, human_handoff_available: true, auto_approve: true };
-  bad.extensions_supported = [{ id: "payments.live", version: "9", private_key_pem: "x" }, "bap.mandates", 42];
+  bad.extensions_supported = [{ id: "payments.live", version: "9", private_key_pem: "x" }, "merchant-agent-protocol.mandates", 42];
   const errs = validateManifest(bad).join("\n");
   for (const needle of ["graceful_gaps: unknown field private_key_pem", "alternative scheme",
       "feedback_endpoint must be https", "unknown scope field private_key_pem",
@@ -353,6 +353,26 @@ check("passthrough declarations cannot smuggle consent/private fields (cycle-14)
   const bad3 = structuredClone(north);
   bad3.capabilities[0].scopes = [{ change: "read" }];
   assert.ok(validateManifest(bad3).some((e) => e.includes("capabilities[0].scopes[0]")));
+});
+
+
+// environment (test-mode gate): declared value copied into signed
+// discovery, absent stays absent (fail-safe not-test), invalid rejected.
+check("environment:test in manifest is copied into discovery", () => {
+  const m = structuredClone(maren); m.environment = "test";
+  assert.equal(compileManifest(m)["merchant-agent-protocol.json"].environment, "test");
+});
+check("environment:production in manifest is copied into discovery", () => {
+  const m = structuredClone(maren); m.environment = "production";
+  assert.equal(compileManifest(m)["merchant-agent-protocol.json"].environment, "production");
+});
+check("absent environment stays absent (never fabricated)", () => {
+  assert.equal("environment" in compileManifest(maren)["merchant-agent-protocol.json"], false);
+});
+check("invalid environment is rejected, not dropped", () => {
+  const m = structuredClone(maren); m.environment = "staging";
+  assert.ok(validateManifest(m).some((e) => /environment/.test(e)));
+  assert.throws(() => compileManifest(m), /environment/);
 });
 
 console.log(`\nAll ${passed} manifest compiler checks passed.`);

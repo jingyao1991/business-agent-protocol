@@ -15,7 +15,7 @@ import { createServer } from "node:net";
 import { promisify } from "node:util";
 import { parseArgs, planBusinesses, BUSINESSES } from "./sandbox.mjs";
 import {
-  BapClient, approvalPreview, simulatedPaymentAuthorization,
+  MerchantAgentProtocolClient, approvalPreview, simulatedPaymentAuthorization,
 } from "../sdk/typescript/src/index.ts";
 
 const run = promisify(execFile);
@@ -74,7 +74,7 @@ check("ephemeral ports are distinct loopback URLs",
   new Set(ready.businesses.map((b) => b.baseUrl)).size === 3 &&
   ready.businesses.every((b) => /^http:\/\/127\.0\.0\.1:\d+$/.test(b.baseUrl)));
 check("ready-line carries inspector + validate commands per business",
-  ready.businesses.every((b) => b.commands.dryRun.includes("tools/bap.mjs dry-run") &&
+  ready.businesses.every((b) => b.commands.dryRun.includes("tools/merchant-agent-protocol.mjs dry-run") &&
     b.commands.validate.includes("--require L4")));
 
 try {
@@ -87,7 +87,7 @@ try {
   t0 = Date.now();
   for (const [id, capability] of [["seller", "product.order"], ["appointments", "appointment.reserve"]]) {
     const { stdout } = await run(process.execPath,
-      ["tools/bap.mjs", "dry-run", byId[id].baseUrl, "--json"]);
+      ["tools/merchant-agent-protocol.mjs", "dry-run", byId[id].baseUrl, "--json"]);
     const dry = JSON.parse(stdout);
     check(`${id}: inspector dry-run approves/executes nothing`,
       dry.approved === false && dry.executed === false);
@@ -120,7 +120,7 @@ try {
         starts_at: new Date(Date.now() + 21 * 86400_000).toISOString() }],
   ];
   for (const [id, capabilityId, parameters] of flows) {
-    const client = new BapClient({ baseUrl: byId[id].baseUrl });
+    const client = new MerchantAgentProtocolClient({ baseUrl: byId[id].baseUrl });
     const discovery = await client.discover();
     check(`${id}: signed discovery verifies (${discovery.business.legal_name})`,
       Boolean(discovery.business.domain));

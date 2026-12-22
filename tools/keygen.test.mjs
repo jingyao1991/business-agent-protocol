@@ -27,7 +27,7 @@ check("publicEntry never carries private material", () => {
   assert.equal(pub.use, "discovery");
 });
 check("CLI: writes 0600 key file, updates manifest public half, refuses overwrite", () => {
-  const dir = mkdtempSync(join(tmpdir(), "bap-keygen-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-keygen-"));
   const keysPath = join(dir, "keys.json"), manifestPath = join(dir, "manifest.json");
   writeFileSync(manifestPath, JSON.stringify({ signing_keys: [] }));
   execFileSync("node", [join(root, "tools/keygen.mjs"),
@@ -42,14 +42,14 @@ check("CLI: writes 0600 key file, updates manifest public half, refuses overwrit
     "--key-id", "acme-2026-02", "--out", keysPath], { stdio: "pipe" }), /already exists|Command failed/);
 });
 check("CLI: dangling symlink --out refused, target not created (cycle-14)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "bap-keygen-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-keygen-"));
   symlinkSync(join(dir, "victim.txt"), join(dir, "keys.json"));
   assert.throws(() => execFileSync("node", [join(root, "tools/keygen.mjs"),
     "--key-id", "acme-2026-01", "--out", join(dir, "keys.json")], { stdio: "pipe" }));
   assert.equal(existsSync(join(dir, "victim.txt")), false);
 });
 check("CLI: flag-as-value and bad key-id are usage errors; same out/manifest refused", () => {
-  const dir = mkdtempSync(join(tmpdir(), "bap-keygen-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-keygen-"));
   for (const args of [
     ["--key-id", "--out", join(dir, "k.json")],
     ["--key-id", "bad id!", "--out", join(dir, "k.json")],
@@ -59,7 +59,7 @@ check("CLI: flag-as-value and bad key-id are usage errors; same out/manifest ref
   assert.equal(existsSync(join(dir, "k.json")), false);
 });
 check("CLI: replacing a published key_id refused (rotation, not keygen)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "bap-keygen-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-keygen-"));
   const manifestPath = join(dir, "manifest.json");
   writeFileSync(manifestPath, JSON.stringify({ signing_keys: [{ key_id: "acme-2026-01", status: "active" }] }));
   assert.throws(() => execFileSync("node", [join(root, "tools/keygen.mjs"),

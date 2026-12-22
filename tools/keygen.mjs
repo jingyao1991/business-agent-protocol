@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// bap keygen — first signing key for a new business (Draft 0.1).
+// merchant-agent-protocol keygen — first signing key for a new business (Draft 0.1).
 //
-//   node tools/keygen.mjs --key-id brightnest-2026-01 --out ~/.bap-keys/brightnest.json
+//   node tools/keygen.mjs --key-id brightnest-2026-01 --out ~/.merchant-agent-protocol-keys/brightnest.json
 //   node tools/keygen.mjs --key-id brightnest-2026-01 --out keys.json --manifest manifest.json
 //   --replace   explicitly replace a published key_id in the manifest
 //               (e.g. a template's example key); without it keygen

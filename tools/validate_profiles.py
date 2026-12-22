@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate Business Agent Protocol vertical-profile examples.
+"""Validate Merchant Agent Protocol vertical-profile examples.
 
 For every profiles/<name>/ directory:
   - capabilities.example.json (array) — each item validated against
@@ -30,7 +30,7 @@ from validate_schemas import load_json, make_validator  # noqa: E402
 
 
 def canonical(value):
-    """BAP canonical JSON subset (spec/CANONICALIZATION.md): keys sorted
+    """Merchant Agent Protocol canonical JSON subset (spec/CANONICALIZATION.md): keys sorted
     recursively, no whitespace. Signed objects carry integers only."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False)

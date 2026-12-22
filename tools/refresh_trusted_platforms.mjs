@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Refresh a pinned trusted-platforms snapshot (BAP_TRUSTED_PLATFORMS_FILE)
+// Refresh a pinned trusted-platforms snapshot (MERCHANT_AGENT_PROTOCOL_TRUSTED_PLATFORMS_FILE)
 // from live CIMD / Web Bot Auth resolution (identity/resolver.mjs).
 //
 //   node tools/refresh_trusted_platforms.mjs --out trusted.json \

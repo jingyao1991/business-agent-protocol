@@ -43,7 +43,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "sdk/python/src"))
 
-from business_agent_protocol import BapClient, canonical_json, commitment_hash  # noqa: E402
+from merchant_agent_protocol import MerchantAgentProtocolClient, canonical_json, commitment_hash  # noqa: E402
 
 RESULTS = []  # (cell, ok, detail)
 
@@ -116,7 +116,7 @@ def reference_params():
 
 
 def python_lifecycle(base, capability_id, parameters):
-    client = BapClient(base)
+    client = MerchantAgentProtocolClient(base)
     discovery = client.discover()
     caps = [c["capability_id"] for c in client.capabilities()]
     assert capability_id in caps, f"{capability_id} not in {caps}"
@@ -126,7 +126,7 @@ def python_lifecycle(base, capability_id, parameters):
         quote, commitment_hash=quote["commitment_hash"], purpose="interop test",
         payment_authorization={
             "authorization_id": f"auth_{uuid.uuid4()}", "method": "card_wallet",
-            "provider": "interop-test", "token_reference": "tok_interop_test_only",
+            "provider": "interop-test", "token_reference": "tok_test_interop_only",
         },
     )
     key = f"exec_{uuid.uuid4()}"
@@ -142,9 +142,9 @@ def python_lifecycle(base, capability_id, parameters):
 
 
 TS_DRIVER = """
-import { BapClient } from "__SDK__";
+import { MerchantAgentProtocolClient } from "__SDK__";
 const [base, capabilityId, paramsJson] = process.argv.slice(2);
-const client = new BapClient({ baseUrl: base });
+const client = new MerchantAgentProtocolClient({ baseUrl: base });
 const discovery = await client.discover();
 const caps = (await client.capabilities()).map((c) => c.capability_id);
 if (!caps.includes(capabilityId)) throw new Error(capabilityId + " not in " + caps);
@@ -160,7 +160,7 @@ const approval = await client.approve({
   approver: { type: "user", pseudonymous_id: "user_interop", platform: "interop-test" },
   purpose: "interop test",
   paymentAuthorization: { authorization_id: "auth_" + Date.now(), method: "card_wallet",
-    provider: "interop-test", token_reference: "tok_interop_test_only",
+    provider: "interop-test", token_reference: "tok_test_interop_only",
     amount_cap: quote.payment.amount_cap, status: "authorized" },
 });
 const key = "exec_" + Date.now() + "_" + Math.random();
@@ -197,7 +197,7 @@ class McpClient:
     def __init__(self, base):
         self.proc = subprocess.Popen(
             ["node", str(REPO / "adapters/mcp/server.mjs")],
-            env={**os.environ, "BAP_BASE_URL": base},
+            env={**os.environ, "MERCHANT_AGENT_PROTOCOL_BASE_URL": base},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
         self.next_id = 1
@@ -242,15 +242,15 @@ def mcp_lifecycle(base):
         mcp.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                    "clientInfo": {"name": "interop-test", "version": "0.1.0"}})
         mcp.notify("notifications/initialized")
-        discovery, err = mcp.tool("bap_discover")
+        discovery, err = mcp.tool("merchant_agent_protocol_discover")
         assert not err and "Maren" in discovery["business"]["legal_name"], discovery
-        caps, err = mcp.tool("bap_list_capabilities")
+        caps, err = mcp.tool("merchant_agent_protocol_list_capabilities")
         assert not err and any(c["capability_id"] == "product.order" for c in caps["capabilities"])
-        quote, err = mcp.tool("bap_quote", {"capability_id": "product.order",
+        quote, err = mcp.tool("merchant_agent_protocol_quote", {"capability_id": "product.order",
                                             "parameters": SELLER_PARAMS})
         assert not err and quote["commitment_hash"] == commitment_hash(quote), quote
         # Never-auto-approve guardrails must hold against this server too.
-        _, err = mcp.tool("bap_approve", {
+        _, err = mcp.tool("merchant_agent_protocol_approve", {
             "quote_id": quote["quote_id"], "capability_id": "product.order",
             "commitment_hash": quote["commitment_hash"],
             "approver": {"type": "user", "pseudonymous_id": "user_interop",
@@ -260,7 +260,7 @@ def mcp_lifecycle(base):
             "expires_at": quote["expires_at"],  # no user_confirmed
         })
         assert err, "approval without user_confirmed was not refused"
-        approval, err = mcp.tool("bap_approve", {
+        approval, err = mcp.tool("merchant_agent_protocol_approve", {
             "quote_id": quote["quote_id"], "capability_id": "product.order",
             "commitment_hash": quote["commitment_hash"],
             "approver": {"type": "user", "pseudonymous_id": "user_interop",
@@ -271,23 +271,23 @@ def mcp_lifecycle(base):
             "expires_at": quote["expires_at"], "user_confirmed": True,
             "payment_authorization": {
                 "authorization_id": f"auth_{uuid.uuid4()}", "method": "card_wallet",
-                "provider": "interop-test", "token_reference": "tok_interop_test_only",
+                "provider": "interop-test", "token_reference": "tok_test_interop_only",
                 "amount_cap": quote["payment"]["amount_cap"], "commitment_hash": quote["commitment_hash"],
                 "status": "authorized"},
         })
         assert not err and approval["single_use"] is True, approval
         key = f"exec_{uuid.uuid4()}"
-        receipt, err = mcp.tool("bap_execute", {"quote_id": quote["quote_id"],
+        receipt, err = mcp.tool("merchant_agent_protocol_execute", {"quote_id": quote["quote_id"],
                                                 "approval_id": approval["approval_id"],
                                                 "idempotency_key": key})
         assert not err and receipt["status"] == "completed", receipt
-        replay, _ = mcp.tool("bap_execute", {"quote_id": quote["quote_id"],
+        replay, _ = mcp.tool("merchant_agent_protocol_execute", {"quote_id": quote["quote_id"],
                                              "approval_id": approval["approval_id"],
                                              "idempotency_key": key})
         assert replay["receipt_id"] == receipt["receipt_id"]
-        status, _ = mcp.tool("bap_status", {"receipt_id": receipt["receipt_id"]})
+        status, _ = mcp.tool("merchant_agent_protocol_status", {"receipt_id": receipt["receipt_id"]})
         assert status["status"] == "completed" and status["lifecycle_events"]
-        cancellation, err = mcp.tool("bap_cancel", {"receipt_id": receipt["receipt_id"],
+        cancellation, err = mcp.tool("merchant_agent_protocol_cancel", {"receipt_id": receipt["receipt_id"],
                                                     "user_confirmed": True})
         assert not err and cancellation["status"] == "cancelled"
         return f"order receipt {receipt['receipt_id'][:8]} via MCP tools"

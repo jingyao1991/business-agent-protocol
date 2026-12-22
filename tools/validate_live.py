@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate a live Business Agent Protocol server against the normative schemas.
+"""Validate a live Merchant Agent Protocol server against the normative schemas.
 
 Runs the full lifecycle against a running business server and validates
 every response object against schemas/*.schema.json (discovery, capability,
@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # safe-integer-only, lone-surrogate rejection. Proven byte-identical to the
 # Node implementations by tools/interop_test.py.
 sys.path.insert(0, str(ROOT / "sdk/python/src"))
-from business_agent_protocol.canonical import canonicalize as _canonicalize  # noqa: E402
+from merchant_agent_protocol.canonical import canonicalize as _canonicalize, parse_json_strict  # noqa: E402
 
 
 def canonical(value) -> bytes:
@@ -242,9 +242,11 @@ def main():
             headers={"content-type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=10) as res:
-                return res.status, json.loads(res.read())
+                # Strict: duplicate keys reject before schema/signature
+                # checks read the document (KNOWN-ISSUES #9).
+                return res.status, parse_json_strict(res.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
-            return err.code, json.loads(err.read())
+            return err.code, parse_json_strict(err.read().decode("utf-8"))
 
     # Canonicalization test vector (spec/CANONICALIZATION.md section 3).
     vector = {"quote_id": "11111111-1111-4111-8111-111111111111",
@@ -258,7 +260,7 @@ def main():
           "0e1e89e485cab9c2e2312054c4b6a3c20e9ae8f48a512c754cdeb3f6249047d8")
 
     # Discovery
-    status, discovery = call("GET", "/.well-known/business-agent.json")
+    status, discovery = call("GET", "/.well-known/merchant-agent-protocol.json")
     check("discovery served", status == 200, f"HTTP {status}")
     check_schema("discovery document", "discovery", discovery)
     signing_key = discovery["signing_keys"][0]
@@ -274,7 +276,7 @@ def main():
     check_schema("capability", "capability", capability)
 
     # Quote
-    example = capability["extensions"]["org.businessagentprotocol.reference"]["example_input"]
+    example = capability["extensions"]["io.github.jingyao1991.merchant-agent-protocol.reference"]["example_input"]
     parameters = {**example}
     if "starts_at" in parameters:
         # Only appointment-style capabilities take starts_at; sending
@@ -327,12 +329,12 @@ def main():
             "valid_until": quote["expires_at"],
             "method": "card_wallet",
             "provider": "validate-live",
-            "token_reference": "tok_validate_live_only",
+            "token_reference": "tok_test_validate_live_only",
             "amount_cap": cap,
             "commitment_hash": quote["commitment_hash"],
             "status": "authorized",
         },
-        "extensions": {"org.businessagentprotocol.reference": {"agent_signing_key": {
+        "extensions": {"io.github.jingyao1991.merchant-agent-protocol.reference": {"agent_signing_key": {
             "key_id": "validate-live-1", "algorithm": "Ed25519",
             "public_key": b64url(agent_public), "status": "active"}}},
     }, "validate-live-1", agent_secret)
@@ -382,7 +384,7 @@ def main():
             "nonce": f"nonce-{uuid.uuid4()}",
             "requested_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             **extra,
-            "extensions": {"org.businessagentprotocol.reference": {"agent_signing_key": {
+            "extensions": {"io.github.jingyao1991.merchant-agent-protocol.reference": {"agent_signing_key": {
                 "key_id": "validate-live-1", "algorithm": "Ed25519",
                 "public_key": b64url(agent_public), "status": "active"}}},
         }, "validate-live-1", agent_secret)

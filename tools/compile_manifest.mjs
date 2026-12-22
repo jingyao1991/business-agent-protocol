@@ -4,12 +4,12 @@
 //   node tools/compile_manifest.mjs <manifest.json> --out <dir> [--check]
 //
 // Emits (deterministically: sorted keys, sorted capabilities, no wall clock):
-//   business-agent.json  BAP discovery document (/.well-known/business-agent.json)
-//   poppy.json           PAP 1.0 discovery with the BAP extension (adapters/pap)
+//   merchant-agent-protocol.json  Merchant Agent Protocol discovery document (/.well-known/merchant-agent-protocol.json)
+//   poppy.json           PAP 1.0 discovery with the Merchant Agent Protocol extension (adapters/pap)
 //   agent-card.json      A2A agent card (/.well-known/agent-card.json)
 //   mcp-tools.json       MCP tool list ({tools:[...]}, tools/list result shape)
 //   openapi.json         OpenAPI 3.1 wire API (core lifecycle + one operation
-//                        per capability; approval semantics in x-bap-* and
+//                        per capability; approval semantics in x-merchant-agent-protocol-* and
 //                        descriptions, never dropped)
 //   ucp-profile.json     UCP profile stub (/.well-known/ucp) — stub, see docs/MANIFEST.md
 //
@@ -330,9 +330,9 @@ export function capabilityHash(capability, businessRef) {
 // operation per capability. Approval semantics are never dropped: every
 // transactable capability operation states that it returns a signed quote
 // (not an execution), carries approval_requirement/binding_quote/
-// capability_hash in x-bap, and points at approve -> execute. A capability
+// capability_hash in x-merchant-agent-protocol, and points at approve -> execute. A capability
 // operation must never be implemented as a silent commit.
-const SCHEMA_BASE = "https://businessagentprotocol.org/schemas/0.1";
+const SCHEMA_BASE = "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1";
 const ERROR_CATEGORIES = ["validation", "consent", "payment", "capacity",
   "policy", "transient", "business_fault", "agent_fault"];
 const componentName = (capabilityId) =>
@@ -348,7 +348,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
     ? "approval_requirement: none — free, non-binding, read/support only; this operation cannot commit the user, charge, or reserve."
     : `approval_requirement: ${c.approval_requirement}${c.approval_requirement === "strong_approval" ? " (approval_method must be biometric or passkey)" : ""}; ` +
       `binding_quote: ${c.commitment.binding_quote}. Returns a signed quote, NOT an execution: the user must approve the exact commitment_hash ` +
-      "(POST /bap/actions/approve) and execution is a separate idempotent step (POST /bap/actions/execute). " +
+      "(POST /merchant-agent-protocol/actions/approve) and execution is a separate idempotent step (POST /merchant-agent-protocol/actions/execute). " +
       "Never treat a 200 from this operation as consent or as a completed transaction.";
   const capMeta = (c) => ({
     capability_id: c.capability_id, version: c.version, action_type: c.action_type,
@@ -360,7 +360,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
     data_required: (c.data_required ?? []).map((d) => d.field),
     error_codes: c.error_codes ?? [],
     next_steps: c.approval_requirement === "none" ? []
-      : ["POST /bap/actions/approve", "POST /bap/actions/execute"],
+      : ["POST /merchant-agent-protocol/actions/approve", "POST /merchant-agent-protocol/actions/execute"],
   });
 
   const schemas = {
@@ -397,13 +397,13 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
           parameters: ref(`${componentName(c.capability_id)}Input`),
           protocol_version: { type: "string", enum: ["0.1"] },
         },
-        "x-bap": capMeta(c),
+        "x-merchant-agent-protocol": capMeta(c),
       })),
     },
     ExecuteRequest: {
       type: "object", additionalProperties: false,
       required: ["quote_id", "approval_id", "idempotency_key"],
-      description: "Idempotent execution of an approved quote. Same idempotency_key + same payload returns the original receipt; same key + different payload is bap.validation.idempotency_key_reuse (409). Approval is single-use and bound to commitment_hash; payment cap must exactly equal the quote cap.",
+      description: "Idempotent execution of an approved quote. Same idempotency_key + same payload returns the original receipt; same key + different payload is merchant-agent-protocol.validation.idempotency_key_reuse (409). Approval is single-use and bound to commitment_hash; payment cap must exactly equal the quote cap.",
       properties: {
         quote_id: { type: "string", format: "uuid" },
         approval_id: { type: "string", format: "uuid" },
@@ -544,20 +544,20 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
   }
 
   const paths = {
-    "/.well-known/business-agent.json": { get: {
+    "/.well-known/merchant-agent-protocol.json": { get: {
       operationId: "getDiscovery", tags: ["discovery"],
       summary: "Signed discovery document",
       description: "Identity, signing keys, endpoints, policies, and capabilities[] with capability_hash for every capability. Verify the signature against signing_keys before trusting any endpoint or hash in it.",
       responses: { "200": { description: "Signed discovery", content: json(ref("Discovery")) },
         ...errorResponses([404, 500]) },
     } },
-    "/bap/capabilities": { get: {
+    "/merchant-agent-protocol/capabilities": { get: {
       operationId: "listCapabilities", tags: ["discovery"],
       summary: "Typed capabilities with input/output schemas and approval semantics",
       responses: { "200": { description: "Capabilities", content: json(ref("CapabilitiesResponse")) },
         ...errorResponses([500]) },
     } },
-    "/bap/actions/quote": { post: {
+    "/merchant-agent-protocol/actions/quote": { post: {
       operationId: "requestQuote", tags: ["lifecycle"],
       summary: "Request a signed, binding quote",
       description: "Returns a signed Quote carrying protocol_version, capability_version, and capability_hash (bound by commitment_hash). A quote is a commitment offer, not consent and not an execution. approval_requirement none quotes are free/non-binding and cannot be approved or executed.",
@@ -565,7 +565,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
       responses: { "200": { description: "Signed binding quote", content: json(ref("Quote")) },
         ...errorResponses([400, 403, 404, 409, 422, 429, 500]) },
     } },
-    "/bap/actions/approve": { post: {
+    "/merchant-agent-protocol/actions/approve": { post: {
       operationId: "approveQuote", tags: ["lifecycle"],
       summary: "Record user approval bound to the exact commitment_hash",
       description: "Body is the signed Approval document. Approval is single-use, scoped (capability, data fields, max_amount exactly equal to the quote payment cap, expiry), and cannot be reused for a different payload. strong_approval quotes require approval_method biometric or passkey. A rejected approval does not burn the quote.",
@@ -573,7 +573,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
       responses: { "200": { description: "Recorded approval, returned as signed", content: json(ref("Approval")) },
         ...errorResponses([400, 403, 404, 409, 410, 422, 500]) },
     } },
-    "/bap/actions/execute": { post: {
+    "/merchant-agent-protocol/actions/execute": { post: {
       operationId: "executeQuote", tags: ["lifecycle"],
       summary: "Execute an approved quote idempotently; returns the signed receipt",
       description: "There is no execute-without-approval path. Unknown outcome is a first-class state: query status rather than retrying blindly with a new key.",
@@ -584,16 +584,16 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         ...errorResponses([400, 403, 404, 409, 410, 422, 429, 500]),
       },
     } },
-    "/bap/actions/receipts/{receipt_id}": { get: {
+    "/merchant-agent-protocol/actions/receipts/{receipt_id}": { get: {
       operationId: "getReceipt", tags: ["lifecycle"],
       summary: "Signed receipt by id",
-      description: "receipt_id is an identifier, not a capability. Responses are no-store/no-referrer; businesses may require authenticated reads (BAP-Read-* signed headers, advertised in discovery policies.authenticated_reads).",
+      description: "receipt_id is an identifier, not a capability. Responses are no-store/no-referrer; businesses may require authenticated reads (Merchant-Agent-Protocol-Read-* signed headers, advertised in discovery policies.authenticated_reads).",
       parameters: [{ $ref: "#/components/parameters/ReceiptId" },
         { $ref: "#/components/parameters/ReadSignature" }],
       responses: { "200": { description: "Signed receipt", content: json(ref("Receipt")) },
         ...errorResponses([401, 403, 404, 500]) },
     } },
-    "/bap/actions/status/{receipt_id}": { get: {
+    "/merchant-agent-protocol/actions/status/{receipt_id}": { get: {
       operationId: "getStatus", tags: ["lifecycle"],
       summary: "Follow-up status and signed lifecycle events for a receipt",
       parameters: [{ $ref: "#/components/parameters/ReceiptId" },
@@ -601,7 +601,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
       responses: { "200": { description: "Status + events", content: json(ref("StatusResponse")) },
         ...errorResponses([401, 403, 404, 500]) },
     } },
-    "/bap/actions/cancel": { post: {
+    "/merchant-agent-protocol/actions/cancel": { post: {
       operationId: "cancelReceipt", tags: ["lifecycle"],
       summary: "Idempotent cancellation with signed ownership request",
       description: "Returns a signed cancellation receipt. Cancelling a cancellation receipt is refused; cancel the original.",
@@ -612,14 +612,14 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         ...errorResponses([400, 403, 404, 409, 500]),
       },
     } },
-    "/bap/actions/dispute": { post: {
+    "/merchant-agent-protocol/actions/dispute": { post: {
       operationId: "disputeReceipt", tags: ["lifecycle"],
       summary: "Open a dispute; returns the signed evidence bundle",
       requestBody: { required: true, content: json(ref("ReceiptOwnershipRequest")) },
       responses: { "201": { description: "Dispute evidence bundle", content: json(ref("DisputeEvidence")) },
         ...errorResponses([400, 403, 404, 409, 500]) },
     } },
-    "/bap/events": { get: {
+    "/merchant-agent-protocol/events": { get: {
       operationId: "replayEvents", tags: ["events"],
       summary: "Replay signed lifecycle events (subject-scoped or since)",
       description: "Cross-subject since replay requires bearer auth with the events.read scope; subject-scoped replay follows the business's advertised policy. Events are hash-chained per subject.",
@@ -633,7 +633,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
       responses: { "200": { description: "Event page", content: json(ref("EventReplayResponse")) },
         ...errorResponses([400, 401, 403, 404, 500]) },
     } },
-    "/bap/events/subscriptions": {
+    "/merchant-agent-protocol/events/subscriptions": {
       post: {
         operationId: "createSubscription", tags: ["events"],
         summary: "Register a signed event subscription (endpoint challenge before activation)",
@@ -655,7 +655,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
           ...errorResponses([400, 401, 403, 500]) },
       },
     },
-    "/bap/events/subscriptions/{subscription_id}/renew": { post: {
+    "/merchant-agent-protocol/events/subscriptions/{subscription_id}/renew": { post: {
       operationId: "renewSubscription", tags: ["events"],
       summary: "Renew a subscription (re-challenge; management-token bearer)",
       security: [{ bearerAuth: [] }],
@@ -665,7 +665,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
       responses: { "200": { description: "Renewed subscription", content: json(ref("Subscription")) },
         ...errorResponses([400, 401, 403, 404, 422, 500]) },
     } },
-    "/bap/events/subscriptions/{subscription_id}": { delete: {
+    "/merchant-agent-protocol/events/subscriptions/{subscription_id}": { delete: {
       operationId: "deleteSubscription", tags: ["events"],
       summary: "Delete a subscription (management-token bearer)",
       security: [{ bearerAuth: [] }],
@@ -675,7 +675,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         properties: { subscription_id: { type: "string" }, status: { const: "deleted" } } }) },
         ...errorResponses([401, 403, 404, 500]) },
     } },
-    "/bap/grants": {
+    "/merchant-agent-protocol/grants": {
       post: {
         operationId: "issueGrant", tags: ["grants"],
         summary: "Issue a scoped, expiring standing grant with consent proof",
@@ -697,7 +697,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
           ...errorResponses([400, 401, 403, 500]) },
       },
     },
-    "/bap/grants/{grant_id}/audit": { get: {
+    "/merchant-agent-protocol/grants/{grant_id}/audit": { get: {
       operationId: "getGrantAudit", tags: ["grants"],
       summary: "Grant audit log (management-token bearer)",
       security: [{ bearerAuth: [] }],
@@ -707,7 +707,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         properties: { grant_id: { type: "string" }, audit: { type: "array", items: { type: "object" } } } }) },
         ...errorResponses([401, 403, 404, 500]) },
     } },
-    "/bap/grants/{grant_id}/revoke": { post: {
+    "/merchant-agent-protocol/grants/{grant_id}/revoke": { post: {
       operationId: "revokeGrant", tags: ["grants"],
       summary: "Revoke a grant and run the revocation cascade (management-token bearer)",
       description: "Cascade stops bound subscriptions, invalidates pending approvals, voids uncaptured payment authorizations, and records signed events + audit entries. Idempotent: replay returns the recorded cascade.",
@@ -721,7 +721,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
           audit: { type: "array", items: { type: "object" } } } }) },
         ...errorResponses([400, 401, 403, 404, 500]) },
     } },
-    "/bap/grants/{grant_id}": { delete: {
+    "/merchant-agent-protocol/grants/{grant_id}": { delete: {
       operationId: "deleteGrant", tags: ["grants"],
       summary: "Revoke a grant (DELETE form of /revoke; management-token bearer)",
       security: [{ bearerAuth: [] }],
@@ -738,13 +738,13 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
   // capabilities invoke directly and return their output schema.
   for (const c of caps) {
     const transactable = c.approval_requirement !== "none";
-    paths[`/bap/capabilities/${c.capability_id}`] = { post: {
+    paths[`/merchant-agent-protocol/capabilities/${c.capability_id}`] = { post: {
       operationId: `${transactable ? "quote" : "invoke"}_${c.capability_id.replace(/[^a-zA-Z0-9]+/g, "_")}`,
       tags: ["capabilities", c.action_type],
       summary: c.title,
       description: `${c.description ?? c.title}\n\n${approvalNote(c)}`,
       deprecated: c.deprecated === true,
-      "x-bap": capMeta(c),
+      "x-merchant-agent-protocol": capMeta(c),
       requestBody: { required: true, content: json({
         type: "object", additionalProperties: false, required: ["parameters"],
         properties: {
@@ -764,7 +764,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
   return {
     openapi: "3.1.0",
     info: {
-      title: `${displayName} — Business Agent Protocol API`,
+      title: `${displayName} — Merchant Agent Protocol API`,
       version: "0.1",
       description:
         "Wire API generated from the capability manifest (one manifest, many bindings). " +
@@ -772,8 +772,8 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         "with signed lifecycle events, subscriptions, and standing grants. Approval semantics are part of the wire contract: " +
         "no operation in this document commits the user without approval of the exact commitment_hash, and approval_requirement " +
         "none is only for free non-binding search/support. Signed instances carry protocol_version; quotes and discovery bind " +
-        "capability_hash. Errors use the BAP taxonomy (see x-bap-error-taxonomy), never bare HTTP status alone.",
-      "x-bap-approval-semantics": {
+        "capability_hash. Errors use the Merchant Agent Protocol taxonomy (see x-merchant-agent-protocol-error-taxonomy), never bare HTTP status alone.",
+      "x-merchant-agent-protocol-approval-semantics": {
         binding: "commitment_hash",
         approval_single_use: true,
         execute_without_approval: false,
@@ -781,16 +781,16 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         cap_rule: "quote payment.amount_cap == approval scope.max_amount == payment authorization amount_cap, exactly, same currency",
         none_rule: "approval_requirement none only for free, non-binding search/support with no required raw personal data; such quotes cannot be approved or executed",
       },
-      "x-bap-error-taxonomy": {
-        code_pattern: "^bap\\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault)\\.[a-z_]+$",
+      "x-merchant-agent-protocol-error-taxonomy": {
+        code_pattern: "^merchant-agent-protocol\\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault)\\.[a-z_]+$",
         categories: ERROR_CATEGORIES,
         retryable_categories: ["transient", "capacity"],
         description: "Every error body matches schemas/error.schema.json: {code, category, message, retryable, occurred_at, http_status?, field_errors?, correlation_id?}. Unknown codes within a known category must be treated as that category, not crashed on (must-ignore).",
       },
-      "x-bap-capabilities": caps.map(capMeta),
+      "x-merchant-agent-protocol-capabilities": caps.map(capMeta),
     },
-    servers: [{ url: base, description: `${displayName} BAP endpoints` }],
-    externalDocs: { description: "Signed BAP discovery document", url: `${base}/.well-known/business-agent.json` },
+    servers: [{ url: base, description: `${displayName} Merchant Agent Protocol endpoints` }],
+    externalDocs: { description: "Signed Merchant Agent Protocol discovery document", url: `${base}/.well-known/merchant-agent-protocol.json` },
     tags: [
       { name: "discovery" }, { name: "lifecycle" }, { name: "capabilities" },
       { name: "events" }, { name: "grants" },
@@ -804,19 +804,19 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
       parameters: {
         ReceiptId: { name: "receipt_id", in: "path", required: true,
           schema: { type: "string", format: "uuid" } },
-        ReadSignature: { name: "BAP-Read-Signature", in: "header", required: false,
-          description: "Authenticated reads (when discovery policies.authenticated_reads): signature by the approval agent key over canonical {action, receipt_id, requester, nonce, requested_at}, with BAP-Read-* companion headers. receipt_id alone is not a capability.",
+        ReadSignature: { name: "Merchant-Agent-Protocol-Read-Signature", in: "header", required: false,
+          description: "Authenticated reads (when discovery policies.authenticated_reads): signature by the approval agent key over canonical {action, receipt_id, requester, nonce, requested_at}, with Merchant-Agent-Protocol-Read-* companion headers. receipt_id alone is not a capability.",
           schema: { type: "string" } },
-        ProtocolVersion: { name: "BAP-Protocol-Version", in: "header", required: false,
-          description: "Negotiated protocol version; servers echo it on every response. No mutual version -> bap.validation.unsupported_version.",
+        ProtocolVersion: { name: "Merchant-Agent-Protocol-Protocol-Version", in: "header", required: false,
+          description: "Negotiated protocol version; servers echo it on every response. No mutual version -> merchant-agent-protocol.validation.unsupported_version.",
           schema: { type: "string", enum: ["0.1"] } },
-        Extensions: { name: "BAP-Extensions", in: "header", required: false,
-          description: "Extension negotiation: unknown optional extensions are ignored; unknown required (;required) extensions are refused bap.validation.unsupported_extension, never silently downgraded.",
+        Extensions: { name: "Merchant-Agent-Protocol-Extensions", in: "header", required: false,
+          description: "Extension negotiation: unknown optional extensions are ignored; unknown required (;required) extensions are refused merchant-agent-protocol.validation.unsupported_extension, never silently downgraded.",
           schema: { type: "string" } },
       },
       responses: Object.fromEntries([400, 401, 403, 404, 409, 410, 422, 429, 500].map((s) => [
         `Error${s}`, {
-          description: `BAP taxonomy error (HTTP ${s}); body code is bap.<category>.<name>`,
+          description: `Merchant Agent Protocol taxonomy error (HTTP ${s}); body code is merchant-agent-protocol.<category>.<name>`,
           content: json(ref("Error")),
         },
       ])),
@@ -831,13 +831,13 @@ export function compileManifest(m) {
   const domain = m.business.domain;
   const base = (m.base_url ?? `https://${domain}`).replace(/\/$/, "");
   const ep = {
-    capabilities: `${base}/bap/capabilities`, actions: `${base}/bap/actions`,
-    connect: `${base}/bap/connect`, conversation: `${base}/bap/conversation`,
-    webhooks: `${base}/bap/webhooks`, keys: `${base}/.well-known/business-agent-keys.json`,
-    agent: `${base}/agent`, mcp: `${base}/mcp`, openapi: `${base}/bap/openapi.json`,
+    capabilities: `${base}/merchant-agent-protocol/capabilities`, actions: `${base}/merchant-agent-protocol/actions`,
+    connect: `${base}/merchant-agent-protocol/connect`, conversation: `${base}/merchant-agent-protocol/conversation`,
+    webhooks: `${base}/merchant-agent-protocol/webhooks`, keys: `${base}/.well-known/merchant-agent-protocol-keys.json`,
+    agent: `${base}/agent`, mcp: `${base}/mcp`, openapi: `${base}/merchant-agent-protocol/openapi.json`,
     oauth_issuer: `${base}/oauth`, tasks: `${base}/poppy/tasks`,
     browser_session: `${base}/poppy/browser-session`,
-    events: `${base}/bap/events`, grants: `${base}/bap/grants`,
+    events: `${base}/merchant-agent-protocol/events`, grants: `${base}/merchant-agent-protocol/grants`,
     ...pick(m.endpoints ?? {}, ["capabilities","actions","connect","conversation","webhooks","keys","agent","mcp","openapi","oauth_issuer","tasks","browser_session","events","grants"]),
   };
   const caps = [...m.capabilities].sort((a, b) => a.capability_id.localeCompare(b.capability_id));
@@ -851,9 +851,9 @@ export function compileManifest(m) {
   // every quote the business issues for that capability (cycle 4).
   const capHashes = new Map(caps.map((c) => [c.capability_id, capabilityHash(c, businessRef)]));
 
-  // BAP discovery: only schema-known fields survive (must-ignore the rest).
+  // Merchant Agent Protocol discovery: only schema-known fields survive (must-ignore the rest).
   const businessAgent = {
-    bap_version: "0.1", protocol_versions: ["0.1"],
+    merchant_agent_protocol_version: "0.1", protocol_versions: ["0.1"],
     ...(m.environment ? { environment: m.environment } : {}),
     business: pick(m.business, ["legal_name","display_name","domain","identifiers","service_areas"]),
     signing_keys: m.signing_keys.map((k) => pick(k, ["key_id","algorithm","public_key","use","status","valid_from","valid_until","revoked_at","revocation_reason"])),
@@ -901,10 +901,10 @@ export function compileManifest(m) {
       value: "UNSIGNED-compile-then-sign-before-publishing", signed_at: m.updated_at,
     },
     extensions: {
-      "org.businessagentprotocol.manifest": {
+      "io.github.jingyao1991.merchant-agent-protocol.manifest": {
         compiled_from: "capability-manifest/0.1",
         capabilities: caps.map((c) => c.capability_id),
-        bindings: ["bap","pap","a2a","mcp","openapi","ucp"],
+        bindings: ["merchant-agent-protocol","pap","a2a","mcp","openapi","ucp"],
       },
       ...(isObj(m.extensions) ? m.extensions : {}),
     },
@@ -924,11 +924,11 @@ export function compileManifest(m) {
     organization: { name: displayName, domain, ...(m.business.logo_uri ? { logo_uri: m.business.logo_uri } : {}) },
     agent: { protocols: [{
       type: "poppy", endpoint: ep.agent,
-      description: m.business.description ?? `${displayName} business agent: ${caps.map((c) => c.title).join("; ")}`,
+      description: m.business.description ?? `${displayName} Merchant Agent Protocol: ${caps.map((c) => c.title).join("; ")}`,
     }] },
     apis: [
-      { type: "openapi", url: ep.openapi, description: `${displayName} structured actions (BAP capabilities) as OpenAPI` },
-      { type: "mcp", url: ep.mcp, description: `${displayName} structured actions (BAP capabilities) as MCP tools` },
+      { type: "openapi", url: ep.openapi, description: `${displayName} structured actions (Merchant Agent Protocol capabilities) as OpenAPI` },
+      { type: "mcp", url: ep.mcp, description: `${displayName} structured actions (Merchant Agent Protocol capabilities) as MCP tools` },
     ],
     auth: {
       issuer: ep.oauth_issuer,
@@ -951,11 +951,11 @@ export function compileManifest(m) {
     web: { browser_session_endpoint: ep.browser_session },
     extensions: {
       operations: [{ version: "3" }],
-      "businessagentprotocol.org/bap": [{
+      "jingyao1991.github.io/merchant-agent-protocol": [{
         version: "1",
-        endpoint: `${base}/.well-known/business-agent.json`,
-        bap_versions: ["0.1"],
-        discovery_url: `${base}/.well-known/business-agent.json`,
+        endpoint: `${base}/.well-known/merchant-agent-protocol.json`,
+        merchant_agent_protocol_versions: ["0.1"],
+        discovery_url: `${base}/.well-known/merchant-agent-protocol.json`,
         endpoints: { capabilities: ep.capabilities, actions: ep.actions },
         capabilities: caps.map((c) => c.capability_id),
         supported_action_types: actionTypes,
@@ -976,7 +976,7 @@ export function compileManifest(m) {
   const agentCard = {
     protocolVersion: "0.3.0",
     name: displayName,
-    description: m.business.description ?? `${displayName} business agent`,
+    description: m.business.description ?? `${displayName} Merchant Agent Protocol`,
     url: ep.agent,
     version: "0.1.0",
     provider: { organization: m.business.legal_name, url: base },
@@ -994,13 +994,13 @@ export function compileManifest(m) {
       ...(Array.isArray(c.examples) && c.examples.length ? { examples: c.examples } : {}),
       inputModes: ["application/json"], outputModes: ["application/json"],
       metadata: {
-        "org.businessagentprotocol": {
+        "io.github.jingyao1991.merchant-agent-protocol": {
           action_type: c.action_type, version: c.version,
           binding_quote: c.commitment.binding_quote,
           approval_requirement: c.approval_requirement,
           approval_binding: "commitment_hash",
           capability_hash: capHashes.get(c.capability_id),
-          discovery_url: `${base}/.well-known/business-agent.json`,
+          discovery_url: `${base}/.well-known/merchant-agent-protocol.json`,
         },
       },
     })),
@@ -1014,12 +1014,12 @@ export function compileManifest(m) {
   // MCP tool list. Tool names are namespaced; annotations are hints only —
   // approval_requirement is carried in the description + _meta, because an
   // MCP host must still gate transactable tools behind real user approval.
-  const prefix = bindings.mcp?.tool_name_prefix ?? "bap";
+  const prefix = bindings.mcp?.tool_name_prefix ?? "merchant_agent_protocol";
   const mcpTools = {
     tools: caps.map((c) => ({
       name: `${prefix}_${c.capability_id.replace(/[.-]/g, "_")}`,
       title: c.title,
-      description: `${c.description ?? c.title} [BAP ${c.action_type}; approval: ${c.approval_requirement}` +
+      description: `${c.description ?? c.title} [Merchant Agent Protocol ${c.action_type}; approval: ${c.approval_requirement}` +
         `${c.commitment.binding_quote ? "; binding quote, approval binds to commitment_hash" : ""}]`,
       inputSchema: c.input_schema,
       outputSchema: c.output_schema,
@@ -1029,7 +1029,7 @@ export function compileManifest(m) {
         idempotentHint: c.idempotency.required === true,
         openWorldHint: true,
       },
-      _meta: { "org.businessagentprotocol": {
+      _meta: { "io.github.jingyao1991.merchant-agent-protocol": {
         capability_id: c.capability_id, version: c.version, action_type: c.action_type,
         capability_hash: capHashes.get(c.capability_id),
         approval_requirement: c.approval_requirement, binding_quote: c.commitment.binding_quote,
@@ -1039,13 +1039,13 @@ export function compileManifest(m) {
   };
 
   // UCP profile stub: advertises the business + checkout handoff and points
-  // back at BAP for lifecycle. Deliberately a stub — UCP checkout semantics
-  // are UCP's to define; BAP does not fork them (docs/MANIFEST.md).
+  // back at Merchant Agent Protocol for lifecycle. Deliberately a stub — UCP checkout semantics
+  // are UCP's to define; Merchant Agent Protocol does not fork them (docs/MANIFEST.md).
   const transactable = caps.filter((c) => ["order","pay","reserve"].includes(c.action_type));
   const ucpEnabled = bindings.ucp?.enabled ?? transactable.length > 0;
   const currencies = uniqSorted(bindings.ucp?.currencies ?? caps.map((c) => c.pricing.currency).filter(Boolean));
   const ucpProfile = {
-    _comment: "UCP profile STUB generated from a BAP capability manifest. Verify field names against the current UCP spec before publishing; checkout remains UCP/ACP's system of record, BAP carries quote/approval/receipt lifecycle. Remove _comment in production.",
+    _comment: "UCP profile STUB generated from a Merchant Agent Protocol capability manifest. Verify field names against the current UCP spec before publishing; checkout remains UCP/ACP's system of record, Merchant Agent Protocol carries quote/approval/receipt lifecycle. Remove _comment in production.",
     ucp: {
       version: "2026-08-25",
       services: ucpEnabled ? {
@@ -1060,8 +1060,8 @@ export function compileManifest(m) {
     business: { name: displayName, legal_name: m.business.legal_name, domain, url: base },
     currencies,
     extensions: {
-      "org.businessagentprotocol": {
-        discovery_url: `${base}/.well-known/business-agent.json`,
+      "io.github.jingyao1991.merchant-agent-protocol": {
+        discovery_url: `${base}/.well-known/merchant-agent-protocol.json`,
         conformance_level: m.conformance_level,
         lifecycle: "quote-approve-execute-receipt",
         capabilities: caps.map((c) => c.capability_id),
@@ -1072,7 +1072,7 @@ export function compileManifest(m) {
   const openapi = buildOpenApi(m, caps, { base, ep, displayName, capHashes });
 
   return {
-    "business-agent.json": businessAgent,
+    "merchant-agent-protocol.json": businessAgent,
     "openapi.json": openapi,
     "poppy.json": poppy,
     "agent-card.json": agentCard,
@@ -1101,7 +1101,7 @@ function main(argv) {
   }
   console.log(`${rest.includes("--check") ? "would write" : "wrote"} ${Object.keys(outputs).length} bindings to ${outDir}: ${Object.keys(outputs).join(", ")}`);
   if (!manifest.discovery_signature)
-    console.log("note: business-agent.json carries an UNSIGNED placeholder signature — sign it with the active key before publishing.");
+    console.log("note: merchant-agent-protocol.json carries an UNSIGNED placeholder signature — sign it with the active key before publishing.");
   return 0;
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate Business Agent Protocol schemas and examples.
+"""Validate Merchant Agent Protocol schemas and examples.
 
 Checks that every schema in schemas/ is a valid JSON Schema draft 2020-12
 document, then validates every examples/<name>.example.json against

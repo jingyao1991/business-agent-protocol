@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// BAP signing-key rotation / revocation for key files (docs/KEY-CUSTODY.md).
+// Merchant Agent Protocol signing-key rotation / revocation for key files (docs/KEY-CUSTODY.md).
 //
-//   node tools/rotate_key.mjs --file ~/.bap-keys/business.json --new-key-id acme-2026-2
-//   node tools/rotate_key.mjs --file ~/.bap-keys/business.json --revoke acme-2026-1 --reason compromise
-//   node tools/rotate_key.mjs --file ~/.bap-keys/gateway.json --tenant acme.example.com --new-key-id acme-gateway-2
+//   node tools/rotate_key.mjs --file ~/.merchant-agent-protocol-keys/business.json --new-key-id acme-2026-2
+//   node tools/rotate_key.mjs --file ~/.merchant-agent-protocol-keys/business.json --revoke acme-2026-1 --reason compromise
+//   node tools/rotate_key.mjs --file ~/.merchant-agent-protocol-keys/gateway.json --tenant acme.example.com --new-key-id acme-gateway-2
 //
 // Rotation: old active -> retiring (valid_until=now, public key retained so
 // old receipts still verify), fresh key -> active. Revocation: key ->
