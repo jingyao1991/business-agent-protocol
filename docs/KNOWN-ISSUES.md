@@ -84,19 +84,26 @@ C = live money / real users, D = 1.0.
   (F1–F7 fixed, residuals ranked there). Gate A still NOT passed:
   claims audit + hygiene decision + final-head CI remain.
 
-- **2026-12-22 — Cycle-17 track A: R2 SSRF guard + R4 quote gating**
-  (security-review residuals): shared `identity/guarded-fetch.mjs`
-  (mock-DNS private/mixed/rebinding + pinned-transport tests 35/35),
-  validator independent copy + quote probes gated with the mutating
-  set (validate.test 42/42; production = 19/31 SKIPPED, zero quote
-  requests, `quote_probes`/`ssrf_guard` in report and badge), registry
-  fetches pinned with bare-origin/port-443 `base_url` (registry
-  100/100). Spec: DISCOVERY-AND-VERIFICATION §7. Draft addendum:
-  `docs/SECURITY-REVIEW-2026-12-20.md` §7. Residuals: no live
+- **2026-12-22 — Cycle 17: R2 SSRF guard + R4 quote gating + secure
+  defaults** (security-review residuals R2–R4/R6–R8/R10): shared
+  `identity/guarded-fetch.mjs` (mock-DNS private/mixed/rebinding +
+  pinned-transport tests 38/38), validator independent copy + quote
+  probes gated with the mutating set (validate.test 43/43; production
+  = 19/31 SKIPPED, zero quote requests, `quote_probes`/`ssrf_guard`
+  in report and badge), registry fetches pinned with
+  bare-origin/port-443 `base_url`, sandbox-token-by-environment,
+  production auth/persistence refusal, Sybil buckets
+  (cycle17-secure-defaults 56/56; registry 113/113). Integration
+  review (`docs/reviews/cycle-17.md`) fixed: local-use NAT64
+  (64:ff9b:1::/48) SSRF embedding bypass, `NODE_ENV=prod`/case
+  variants failing open into test posture, spoofed X-Forwarded-For
+  prefixes minting rate buckets, registry badge/report environment
+  mismatch, and corrupt registry state loading as verified-forever.
+  Spec: DISCOVERY-AND-VERIFICATION §7; addendum
+  `docs/SECURITY-REVIEW-2026-12-20.md` §7–§8. Residuals: no live
   deployment/real-domain evidence, upstream DNS spoofing out of scope
-  (TLS cert vs domain remains the identity check), CI wiring for the
-  new guarded-fetch test pending, quote flooding by arbitrary agents
-  remains issue #14. Gates unchanged.
+  (TLS cert vs domain remains the identity check), quote flooding by
+  arbitrary agents remains issue #14. Gates unchanged.
 
 ## What "resolved" means here
 

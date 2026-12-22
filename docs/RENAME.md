@@ -99,12 +99,9 @@ business contracts with a customer's agent."
 
 ## Still Jing's steps (not done by this rename)
 
-1. Rename the GitHub repo `jingyao1991/counterbound` →
-   `jingyao1991/merchant-agent-protocol` (it was renamed to
-   `counterbound` on 2026-12-21 before this decision; in-tree URLs
-   already point at the new name, so links break until renamed).
+1. ~~Rename the GitHub repo~~ Done 2026-12-21: `jingyao1991/merchant-agent-protocol` loads.
 2. Create npm org `merchant-agent-protocol` + PyPI/TestPyPI accounts,
    re-check availability, then publish per docs/PUBLISHING.md.
-3. Approve soft post / reviewer batch only after 1–2.
+3. Approve soft post / reviewer batch only after publish + public-head CI green.
 4. Domain registration skipped for now per Jing; revisit before
    public launch if a final namespace is wanted.

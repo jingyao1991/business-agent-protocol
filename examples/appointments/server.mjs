@@ -53,6 +53,7 @@ import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { dirname, resolve } from "node:path";
+import { isIP } from "node:net";
 // Same shared OpenAPI builder the seller example uses, generated from this
 // server's actual capabilities() so x-merchant-agent-protocol capability_hash values match
 // signed discovery. Copying this directory standalone means copying
@@ -77,7 +78,7 @@ const PORT = Number(process.env.PORT ?? 8793);
 const MERCHANT_AGENT_PROTOCOL_ENVIRONMENT = (() => {
   const raw = process.env.MERCHANT_AGENT_PROTOCOL_ENVIRONMENT;
   if (raw === undefined || raw === "") {
-    return process.env.NODE_ENV === "production" ? "production" : "test";
+    return ["production", "prod"].includes(String(process.env.NODE_ENV ?? "").trim().toLowerCase()) ? "production" : "test";
   }
   if (raw !== "test" && raw !== "production") {
     throw new Error(`MERCHANT_AGENT_PROTOCOL_ENVIRONMENT must be "test" or "production", got ${JSON.stringify(raw)}`);
@@ -590,8 +591,8 @@ const agentIpLimiter = createTokenBucketLimiter(RATE_LIMITS.agent_ip);
 const signedIpLimiter = createTokenBucketLimiter(RATE_LIMITS.signed_ip);
 function clientIp(req) {
   if (RATE_TRUST_PROXY) {
-    const first = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
-    if (/^[0-9.]+$/.test(first) || first.includes(":")) return first;
+    const first = String(req.headers["x-forwarded-for"] ?? "").split(",").at(-1).trim();
+    if (isIP(first)) return first;
   }
   const remote = req.socket.remoteAddress ?? "unknown";
   return remote.startsWith("::ffff:") ? remote.slice(7) : remote;

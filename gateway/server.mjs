@@ -170,10 +170,10 @@ const DOMAIN_MOCK_ENABLED = envFlag("GATEWAY_DOMAIN_VERIFICATION_MOCK");
 const DOMAIN_MOCK_FILE = process.env.GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE
   ? resolve(process.env.GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE)
   : null;
-if (process.env.NODE_ENV === "production" && DEV_MODE) {
+if (["production", "prod"].includes(String(process.env.NODE_ENV ?? "").trim().toLowerCase()) && DEV_MODE) {
   throw new Error("GATEWAY_DEV_MODE must not be enabled when NODE_ENV=production");
 }
-if (process.env.NODE_ENV === "production" && DOMAIN_MOCK_ENABLED) {
+if (["production", "prod"].includes(String(process.env.NODE_ENV ?? "").trim().toLowerCase()) && DOMAIN_MOCK_ENABLED) {
   throw new Error("GATEWAY_DOMAIN_VERIFICATION_MOCK must not be enabled when NODE_ENV=production");
 }
 if (DOMAIN_MOCK_ENABLED && !DOMAIN_MOCK_FILE) {
@@ -197,7 +197,7 @@ const QUOTE_TTL_MS = Math.max(1, Number(process.env.MERCHANT_AGENT_PROTOCOL_QUOT
 const MERCHANT_AGENT_PROTOCOL_ENVIRONMENT = (() => {
   const raw = process.env.MERCHANT_AGENT_PROTOCOL_ENVIRONMENT;
   if (raw === undefined || raw === "") {
-    return process.env.NODE_ENV === "production" ? "production" : "test";
+    return ["production", "prod"].includes(String(process.env.NODE_ENV ?? "").trim().toLowerCase()) ? "production" : "test";
   }
   if (raw !== "test" && raw !== "production") {
     throw new Error(`MERCHANT_AGENT_PROTOCOL_ENVIRONMENT must be "test" or "production", got ${JSON.stringify(raw)}`);
@@ -338,7 +338,7 @@ const OUTBOUND_DNS_MOCK_ENABLED = envFlag("GATEWAY_OUTBOUND_DNS_MOCK");
 const OUTBOUND_DNS_MOCK_FILE = process.env.GATEWAY_OUTBOUND_DNS_MOCK_FILE
   ? resolve(process.env.GATEWAY_OUTBOUND_DNS_MOCK_FILE)
   : null;
-if ((process.env.NODE_ENV === "production" || IS_PRODUCTION) && OUTBOUND_DNS_MOCK_ENABLED) {
+if ((["production", "prod"].includes(String(process.env.NODE_ENV ?? "").trim().toLowerCase()) || IS_PRODUCTION) && OUTBOUND_DNS_MOCK_ENABLED) {
   throw new Error("GATEWAY_OUTBOUND_DNS_MOCK must not be enabled when NODE_ENV=production");
 }
 if (OUTBOUND_DNS_MOCK_ENABLED && !OUTBOUND_DNS_MOCK_FILE) {
@@ -2118,7 +2118,7 @@ const invalidManagementToken = (res) => fail(res, 403, "policy", "invalid_manage
 // after registration is blocked without ever connecting to it.
 const SUBSCRIPTION_NON_PUBLIC_SUFFIXES = [".local", ".home.arpa", ".internal", ".intranet", ".corp", ".lan"];
 const ALLOW_LOOPBACK_CALLBACKS = DEV_MODE || process.env.MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS === "1";
-if ((process.env.NODE_ENV === "production" || IS_PRODUCTION) &&
+if ((["production", "prod"].includes(String(process.env.NODE_ENV ?? "").trim().toLowerCase()) || IS_PRODUCTION) &&
     process.env.MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS === "1") {
   throw new Error("MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS must not be enabled when NODE_ENV=production");
 }
@@ -4157,7 +4157,9 @@ class RequestError extends Error {
 // too (keys are attacker-chosen): full/idle buckets evict, and a new key
 // at bucket capacity fails closed with 429 rather than allocating.
 // X-Forwarded-For is honoured only with MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_TRUST_PROXY=1
-// (behind a proxy that overwrites it); otherwise it is spoofable and the
+// (behind exactly one proxy that overwrites or appends it — the
+// LAST entry is the proxy-observed address; earlier entries are
+// client-spoofable and never trusted); otherwise it is spoofable and the
 // socket address is the bucket key.
 const rateConfig = (name, limit, burst) => ({
   limit: Math.max(1, envInt(`MERCHANT_AGENT_PROTOCOL_RATE_LIMIT_${name}_PER_MINUTE`, limit, 1)),
@@ -4198,7 +4200,7 @@ const ALL_LIMITERS = [...Object.values(inboundLimiters), agentLimiter,
 
 function clientIp(req) {
   if (RATE_TRUST_PROXY) {
-    const first = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
+    const first = String(req.headers["x-forwarded-for"] ?? "").split(",").at(-1).trim();
     if (isIP(first)) return first;
   }
   const remote = req.socket.remoteAddress ?? "unknown";

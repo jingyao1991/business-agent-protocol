@@ -102,12 +102,14 @@ console.log("SSRF guard (mock DNS)");
   check("isPublicIp classification matches identity/resolver policy",
     validatorIsPublicIp(PUBLIC) && !validatorIsPublicIp("10.0.0.5") &&
     !validatorIsPublicIp("169.254.169.254") && !validatorIsPublicIp("::ffff:127.0.0.1") &&
-    !validatorIsPublicIp("100.64.0.1") && validatorIsPublicIp("2606:4700:4700::1111"));
+    !validatorIsPublicIp("100.64.0.1") && validatorIsPublicIp("2606:4700:4700::1111") &&
+    !validatorIsPublicIp("64:ff9b:1:a9fe:a9fe::808:808"));
   for (const [name, answers] of [
     ["private DNS answer refused before connecting", ["10.0.0.5"]],
     ["mixed public+private answers poison the set", [PUBLIC, "192.168.0.9"]],
     ["metadata DNS answer refused", ["169.254.169.254"]],
     ["IPv4-mapped private DNS answer refused", ["::ffff:127.0.0.1"]],
+    ["local-use NAT64 metadata-embedding DNS answer refused", ["64:ff9b:1:a9fe:a9fe::808:808"]],
   ]) {
     const capture = [];
     const caller = validatorGuardedCaller({

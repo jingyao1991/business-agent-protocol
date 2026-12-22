@@ -313,3 +313,26 @@ and Gates A–D are unchanged. Evidence is same-author tests only.
 - KNOWN-ISSUES #7 mechanism is now complete in-repo (test-mode gate
   incl. quotes + SSRF guard); the issue stays open on honesty-based
   `environment` declaration and unimplemented attestation tiers.
+
+## 8. Cycle-17 integration addendum (2026-12-22)
+
+Same-author integration review of tracks A–C (`docs/reviews/cycle-17.md`);
+nothing contacted/published/probed externally; Gates A–D unchanged.
+Findings fixed with tests: local-use NAT64 `64:ff9b:1::/48` embedding
+bypass in the resolver/validator `isPublicIp` (tail-judging waved
+through metadata/loopback embeddings; now refused outright);
+`NODE_ENV=prod`/case/whitespace variants failing open into test
+posture (normalized in all servers + registry); spoofed
+X-Forwarded-For prefixes minting fresh rate buckets under
+`TRUST_PROXY` (last, proxy-observed entry now trusted); registry
+badging a validator report whose business_domain/environment/
+ssrf_guard disagreed with the registry's own discovery fetch
+(content-flip between fetches; now `validator_report_mismatch`);
+corrupt registry state listings (missing level/expiry/badge) loading
+as verified-forever via NaN expiry (fail-closed at load, NaN-safe
+status); guarded-fetch/validator deadline now genuinely shared
+across DNS + transport. Evidence: guarded-fetch 38/38,
+validate.test 43/43, registry 113/113, cycle17-secure-defaults 56/56,
+plus resolver/gateway/seller/appointments/adversarial regressions.
+Residuals stand: no live deployment or external review, honesty-based
+`environment`, quote flooding (#14), single-process registry state.

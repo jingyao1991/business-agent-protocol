@@ -50,10 +50,10 @@ drill exists), registry listing fraud (verified-only badges, seeds
 structurally non-verified).
 
 Out of scope / known weak: live identity (self-asserted keys, pinned
-platform snapshot; live CIMD/Web Bot Auth unbuilt), real payment
+platform snapshot; live CIMD/Web Bot Auth resolver built loop 13, unproven against real documents), real payment
 rails (simulated), legal liability (unreviewed by counsel),
-single-process reference state, DNS-rebinding TOCTOU on CIMD fetch.
-Full list: `docs/KNOWN-ISSUES.md` (20 ranked issues, gates A–D all
+single-process reference state, identity/registry/validator fetches use validated-IP pinning; no live deployment evidence.
+Full list: `docs/KNOWN-ISSUES.md` (ranked issues, gates A–D all
 NOT passed).
 
 ## Review paths
@@ -71,7 +71,7 @@ NOT passed).
 3. Attack it: tamper a quote after approval, replay an approval,
    inflate a cap, cross-origin endpoint — expect refusal.
 4. Run validator against a reference server; read one adversarial
-   cycle (`docs/reviews/cycle-11.md` latest).
+   cycle (`docs/reviews/cycle-17.md` latest).
 
 ### Weekend path (independent implementation)
 Implement Core Profile L3 from spec+schemas+vectors only, no
