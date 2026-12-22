@@ -1,5 +1,5 @@
 {
-  "name": "BAP canonicalization vectors",
+  "name": "Merchant Agent Protocol canonicalization vectors",
   "version": "0.1",
   "date": "2026-12-20",
   "spec": "spec/CANONICALIZATION.md section 1 (RFC 8785 JCS subset: safe integers only, UTF-16 code-unit key sort, minimal escaping, no lone surrogates)",
@@ -622,7 +622,7 @@
       "name": "reject-duplicate-keys",
       "input_json": "{\"a\":1,\"a\":2}",
       "error": true,
-      "note": "Canonical form is defined on the parsed value, so duplicate keys must reject at parse time, before canonicalization: platform parsers keep the last duplicate, and a first-wins receiver would see a different document (parser divergence). Producers MUST NOT emit duplicate keys; receivers reject them at any depth with bap.validation.duplicate_keys (400, not retryable). Flipped from the former last-wins pin (docs/KNOWN-ISSUES.md #9)."
+      "note": "Canonical form is defined on the parsed value, so duplicate keys must reject at parse time, before canonicalization: platform parsers keep the last duplicate, and a first-wins receiver would see a different document (parser divergence). Producers MUST NOT emit duplicate keys; receivers reject them at any depth with merchant-agent-protocol.validation.duplicate_keys (400, not retryable). Flipped from the former last-wins pin (docs/KNOWN-ISSUES.md #9)."
     }
   ]
 }

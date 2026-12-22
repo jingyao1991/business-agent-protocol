@@ -1,3 +1,7 @@
+> **Rename note (2026-12-20):** this historical review predates the
+> rename to **Merchant Agent Protocol** (briefly "Counterbound", 2026-12-20/21) and uses the former name "Business Agent
+> Protocol (BAP)" as written at the time. See `docs/RENAME.md`.
+
 # Security Review — 2026-12-20 (validator test-mode + threat-model-vs-code pass)
 
 Status: Draft 0.1, **zero adopters, zero unaffiliated independent
@@ -261,3 +265,51 @@ decisions above.
   verification across reference/seller/appointments/gateway/PAP/kit
   (61/61); signing remains Ed25519.
 Residuals R2–R4, R6–R10 and KNOWN-ISSUES #4/#5 stand. Gates unchanged.
+
+## 7. Cycle-17 track-A addendum (DRAFT notes, 2026-12-22 — R2/R4)
+
+Draft maintainer notes, not a re-review: R2 and R4 were implemented
+in-repo; nothing was contacted/published, no real endpoint was probed,
+and Gates A–D are unchanged. Evidence is same-author tests only.
+
+- **R2 registry/validator SSRF: addressed in-repo.** New shared
+  `identity/guarded-fetch.mjs` (reusing the resolver's `isPublicIp`
+  classification and the gateway/outbound pinning pattern): registry
+  discovery/capabilities fetches resolve DNS themselves, refuse if any
+  answer is non-public, and pin the connection to the validated
+  addresses (SNI/cert vs submitted domain, no pooling, redirects
+  refused, caps), re-validating per fetch. The validator carries an
+  independent copy (single self-contained file): non-loopback bases
+  must be https:443 with all-public DNS answers; loopback bases must
+  resolve only to loopback; `--allow-private-addresses` is the explicit
+  operator opt-in for staging/LAN targets they named (loud, recorded
+  as `ssrf_guard: "private-operator"`; registries never pass it).
+  Registry `base_url` is now a bare `https://<domain>` origin on port
+  443 (non-443 port/path/query refused before any fetch). Tests:
+  `identity/guarded-fetch.test.mjs` 35/35 (mock-DNS private/mixed/
+  metadata/mapped/CGNAT, rebinding across calls, real pinned transport
+  to an unresolvable name), `conformance/validate.test.mjs` 42/42
+  (mock-DNS guard matrix + CLI private-literal/http/port refusals),
+  `registry/test.mjs` 100/100 (mock-DNS submit refusals with transport
+  never called, pinned public fetch, rebinding on capabilities fetch).
+  Residuals: no live deployment or real-domain evidence; DNS itself
+  (resolver spoofing upstream of the registry) is out of scope — TLS
+  cert verification against the domain remains the identity check;
+  injected transports must honour the connect-only-to-validated-
+  addresses contract; CI wiring for the new guarded-fetch test file
+  still needs adding by the maintainer/integrator.
+- **R4 quote probes: decision taken — gate quotes.** Spec'ing
+  no-hold-before-approval was rejected: holds at quote time are
+  declared commitment semantics (TRUST-AND-IDENTITY §6.4) and
+  reference implementations hold at quote, so the validator now treats
+  quote probes (incl. the error-taxonomy quote) as mutating under the
+  same test-mode gate as approve/execute/cancel/dispute. Production/
+  undeclared endpoints get discovery/capabilities only, 19/31 checks
+  SKIPPED, level capped at L1, zero quote requests sent; reports and
+  signed badges record `quote_probes`. Normative text:
+  DISCOVERY-AND-VERIFICATION §7. Residual: quote flooding against a
+  business by arbitrary agents (not the validator) remains
+  KNOWN-ISSUES #14 abuse-economics, unproven.
+- KNOWN-ISSUES #7 mechanism is now complete in-repo (test-mode gate
+  incl. quotes + SSRF guard); the issue stays open on honesty-based
+  `environment` declaration and unimplemented attestation tiers.

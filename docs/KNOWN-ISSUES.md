@@ -1,4 +1,4 @@
-# Known Issues — Business Agent Protocol (Draft 0.1)
+# Known Issues — Merchant Agent Protocol (Draft 0.1)
 
 Published: 2026-12-20. Status: Draft 0.1, **zero adopters, zero
 unaffiliated independent implementations**, payments simulated. This is the honest
@@ -25,7 +25,7 @@ C = live money / real users, D = 1.0.
 | 4 | **Identity authority is specified, not live.** Self-asserted keys are the default profile. Loop 13 (2026-12-20) built live CIMD/Web Bot Auth resolution (`identity/resolver.mjs`: SSRF guard + validated-IP pinning, cache, continuity pins/stale fallback, RFC 9421 verify; 34/34 faked-DNS/transport tests) + snapshot refresh bridge for the synchronous reference/gateway check. Still unproven against any real CIMD/WBA document; adapters/SDKs sign self-asserted and are refused by authority-required businesses; no OAuth-PKCE/sign-in. | A business cannot yet verify *which platform* approved beyond key possession + self-assertion. | B |
 | 5 | **`signed_at` is unauthenticated.** It sits inside the removed `signature` object, so anyone can rewrite it without invalidating the signature (CANONICALIZATION §2). Freshness/revocation must be judged from the signed body timestamp; moving `signed_at` into the signed body is a queued 0.2 breaking change. | Implementers who trust `signed_at` alone get revocation/freshness wrong. | B (documented mitigation), fixed in 0.2 |
 | 6 | **Public-tree hygiene undecided.** Announce drafts, design-partner outreach material, and unsubmitted upstream proposals live in the public tree; domain control of the protocol namespace is not evidenced in-repo. Deletion does not unpublish. | Decision (accept / history-rewrite / fresh repo) required before announcement or outreach. Nobody has been contacted. | A |
-| 7 | **Registry is prototype-grade.** Validator-earned levels and signed expiring badges exist, but attestation tiers T2/T3 (legal identity, licensing) are unimplemented, Cycle 16 implemented the test-mode mandate (signed `environment`; validator/registry/adversarial refuse mutating probes against non-test remote endpoints absent exact-host operator override), but the declaration is honesty-based and quote probes still mutate/hold. A badge means "passed these checks on this date", never "safe to transact". | False-confidence risk if badge copy outruns checks. | C |
+| 7 | **Registry is prototype-grade.** Validator-earned levels and signed expiring badges exist, but attestation tiers T2/T3 (legal identity, licensing) are unimplemented, Cycle 16 implemented the test-mode mandate (signed `environment`; validator/registry/adversarial refuse mutating probes against non-test remote endpoints absent exact-host operator override) and Cycle 17 track A gated quote probes too (R4: a quote may hold capacity, so production endpoints get discovery/capabilities only, capped at L1) and added the registry/validator SSRF DNS guard + validated-IP pinning (R2), but the `environment` declaration is honesty-based and neither has live-deployment evidence. A badge means "passed these checks on this date", never "safe to transact". | False-confidence risk if badge copy outruns checks. | C |
 
 ## P1 — interoperability / adoption
 
@@ -34,7 +34,7 @@ C = live money / real users, D = 1.0.
 | 10 | **Live bindings partially proven, no real host.** Loop 11 (2026-12-20): Poppy live guest surface serves poppy.json/conversations/tasks, upstream offline validator 8/0/0/6 on live-generated doc, 79/79 local checks; no HTTPS deployment, live validator, sign-in, or real PAP agent. MCP streamable-HTTP server 57/57 protocol tests + stdio 35/35; official SDK client unavailable offline, no real-host/OAuth run. A2A: SDK interop, not conformance suite. UCP: stub. | Claim only the dated, scoped evidence; never "certified". | B |
 | 11 | **Version negotiation unexercised.** `protocol_version` is emitted and unsupported values refused, but no 0.1↔0.2 skew drill has run; `protocol_version` becomes required in the next minor. Unknown-field-in-signed-object behavior must never become "ignore and approve unrendered terms". | First breaking change will discover the gaps unless drilled deliberately. | B |
 | 13 | **Privacy is a design intention, not a verified property.** Pseudonymous IDs, declared `data_required`, purpose/retention exist; correlation analysis, retention enforcement, existence-oracle and log-leakage tests, and GDPR/CCPA role assignment (legal) are incomplete. | Do not claim privacy properties beyond data minimization by design. | C |
-| 14 | **Abuse economics asserted, not flooded.** Rate limits/state caps exist in prototypes; quote/hold flooding, Sybil agents, approval-fatigue, and per-IP limits behind proxies lack an abuse suite. | A business could be forced to disable BAP by cheap request spam. | C |
+| 14 | **Abuse economics asserted, not flooded.** Rate limits/state caps exist in prototypes; quote/hold flooding, Sybil agents, approval-fatigue, and per-IP limits behind proxies lack an abuse suite. | A business could be forced to disable Merchant Agent Protocol by cheap request spam. | C |
 
 ## P2 — follow first design partners
 
@@ -54,7 +54,7 @@ C = live money / real users, D = 1.0.
   (`tools/check_error_registry.mjs`, 23/23) scanning code+spec for
   unregistered/category-mismatched codes. `dispute` added as a ninth
   error category to conform the pre-existing
-  `bap.dispute.evidence_incomplete` wire code. Alias clusters remain
+  `merchant-agent-protocol.dispute.evidence_incomplete` wire code. Alias clusters remain
   registered as-emitted, ranked in ERROR-REGISTRY §8.
 
 - **2026-12-20 — ES256/RS256 implemented + vectored** (was Gate A
@@ -74,7 +74,7 @@ C = live money / real users, D = 1.0.
   guarded so import does not start a run). 73/73.
 - **2026-12-20 — Cycle-16 hardening** (was issues #8/#9 + Gate A
   security-review item): duplicate JSON keys rejected at parse time
-  everywhere on the wire (`bap.validation.duplicate_keys`, 198th
+  everywhere on the wire (`merchant-agent-protocol.validation.duplicate_keys`, 198th
   registered code; strict-json 31/31, vectors 55/18); ES256/RS256
   verification parity for business + agent/principal keys across
   reference/seller/appointments/gateway/PAP/kit (agent-key-parity
@@ -83,6 +83,20 @@ C = live money / real users, D = 1.0.
   same-author security review `docs/SECURITY-REVIEW-2026-12-20.md`
   (F1–F7 fixed, residuals ranked there). Gate A still NOT passed:
   claims audit + hygiene decision + final-head CI remain.
+
+- **2026-12-22 — Cycle-17 track A: R2 SSRF guard + R4 quote gating**
+  (security-review residuals): shared `identity/guarded-fetch.mjs`
+  (mock-DNS private/mixed/rebinding + pinned-transport tests 35/35),
+  validator independent copy + quote probes gated with the mutating
+  set (validate.test 42/42; production = 19/31 SKIPPED, zero quote
+  requests, `quote_probes`/`ssrf_guard` in report and badge), registry
+  fetches pinned with bare-origin/port-443 `base_url` (registry
+  100/100). Spec: DISCOVERY-AND-VERIFICATION §7. Draft addendum:
+  `docs/SECURITY-REVIEW-2026-12-20.md` §7. Residuals: no live
+  deployment/real-domain evidence, upstream DNS spoofing out of scope
+  (TLS cert vs domain remains the identity check), CI wiring for the
+  new guarded-fetch test pending, quote flooding by arbitrary agents
+  remains issue #14. Gates unchanged.
 
 ## What "resolved" means here
 

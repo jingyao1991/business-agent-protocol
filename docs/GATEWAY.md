@@ -1,13 +1,13 @@
-# Hosted BAP Gateway — design
+# Hosted Merchant Agent Protocol Gateway — design
 
 Status: design draft, 2026-12-20. This document designs a **hosted
-gateway entity** for the Business Agent Protocol (BAP): a pass-through
+gateway entity** for the Merchant Agent Protocol: a pass-through
 "super entry point" that independent brands onboard with once, so personal
 agents can discover and transact with them directly — on the brand's own
 domain, under the brand's own terms, without a marketplace in between.
 
-> **Honest status, up front.** BAP is Draft 0.1 with zero adopters.
-> **Muse does not speak BAP natively today**, and no agent platform has
+> **Honest status, up front.** Merchant Agent Protocol is Draft 0.1 with zero adopters.
+> **Muse does not speak Merchant Agent Protocol natively today**, and no agent platform has
 > committed to it. The independent-seller demo
 > ([`examples/independent-seller/`](../examples/independent-seller/README.md))
 > plays Muse's role faithfully; it is not a live Muse integration. The
@@ -26,7 +26,7 @@ moisturizer for eczema-prone skin under $60, from an independent brand"*,
 the agent today can only scrape the site, drive a browser, or default to a
 marketplace that has a connector. The gateway fixes the supply side: the
 brand connects its store (Shopify, WooCommerce, or manual catalog) once;
-the gateway operates a **business agent** for the brand — signed discovery
+the gateway operates a **Merchant Agent Protocol** for the brand — signed discovery
 document on the brand's domain, typed capabilities (`product.search`,
 `product.order`, `order.cancel`, `order.status`, `shop.support`), binding
 signed quotes, hash-bound user approval, signed receipts — and lists the
@@ -40,9 +40,9 @@ implement protocols; platforms do. One gateway integration onboards
 thousands of brands; one registry gives every personal agent a single
 place to find them.
 
-## 2. Why a gateway, why not each brand implementing BAP
+## 2. Why a gateway, why not each brand implementing Merchant Agent Protocol
 
-BAP is implementable by a single business — the reference implementation
+Merchant Agent Protocol is implementable by a single business — the reference implementation
 and [implementation kit](../kit/SKILL.md) exist for exactly that. But the
 long tail will not do it, for the same reason most brands did not build
 their own checkout:
@@ -54,7 +54,7 @@ their own checkout:
 - **Conformance is a moving target.** Badges expire (90 days) and lapse
   unless re-proven. Someone has to keep the endpoint passing the public
   validator as the spec evolves from 0.1 toward 1.0.
-- **Discovery is a network problem.** A lone `business-agent.json` helps
+- **Discovery is a network problem.** A lone `merchant-agent-protocol.json` helps
   an agent that already knows the domain. Being *found* — searched by
   capability, category, ingredient constraints, service area — needs a
   registry with verified listings, and registries need supply density to
@@ -83,7 +83,7 @@ target list). The fit is specific, not generic:
   brand's own catalog, with structured attributes (ingredients, skin
   type, shade, fragrance-free, vegan), is the verified answer.
 - **Trust is the brand.** Independent beauty sells on transparency —
-  published costs, ingredient decks, founder credibility. BAP's signed
+  published costs, ingredient decks, founder credibility. Merchant Agent Protocol's signed
   quote and signed receipt are that ethos in machine-readable form: the
   agent can verify the exact total, terms, and seller identity instead of
   trusting a scraped page.
@@ -122,16 +122,16 @@ being first in the registry when agent platforms integrate.
                     ┌───────────────────┐  ┌──────────────────────────────┐
                     │ Verified registry │  │ Brand domain                 │
                     │ capability search │  │ /.well-known/                │
-                    │ signed badges     │  │   business-agent.json        │
+                    │ signed badges     │  │   merchant-agent-protocol.json        │
                     │ (expiring,        │  │   (brand-signed, delegates   │
                     │  re-verified)     │  │    to gateway keys)          │
                     └───────────────────┘  └──────────────┬───────────────┘
                                                           │ endpoints
                                                           ▼
    ┌──────────────────────────────────────────────────────────────────────┐
-   │ HOSTED BAP GATEWAY                                                   │
+   │ HOSTED Merchant Agent Protocol GATEWAY                                                   │
    │                                                                      │
-   │  Per-brand business agent          Catalog sync                      │
+   │  Per-brand Merchant Agent Protocol          Catalog sync                      │
    │  · discovery + capabilities        · Shopify / WooCommerce APIs      │
    │  · quote (holds, tax, shipping)    · manual CSV / dashboard          │
    │  · approval verification           · inventory + variant freshness   │
@@ -183,14 +183,14 @@ Design principles:
 ### 4.1 Brand domain delegation
 
 The discovery document MUST be served from the brand's domain
-(`https://<brand-domain>/.well-known/business-agent.json`) with
+(`https://<brand-domain>/.well-known/merchant-agent-protocol.json`) with
 `business.domain` matching the serving host — that is the identity anchor
 (TRUST-AND-IDENTITY §1.1). Three hosting shapes, in preference order:
 
 | Shape | How | Trade-off |
 |---|---|---|
 | **A. Brand-hosted discovery, gateway endpoints** (preferred) | Brand (or its Shopify/Woo app install) serves the signed discovery document; `endpoints` point at the gateway; document contains a signed `delegations[]` entry for gateway keys | Strongest identity story; needs one static file / app install on brand side |
-| **B. Reverse-proxied well-known + `/bap/*`** | Brand DNS/CDN routes `/.well-known/business-agent.json` and `/bap/*` to the gateway (CNAME / worker / app proxy) | Zero brand code after DNS; brand must trust gateway to serve its identity document — mitigate with brand-signed document the gateway cannot alter |
+| **B. Reverse-proxied well-known + `/merchant-agent-protocol/*`** | Brand DNS/CDN routes `/.well-known/merchant-agent-protocol.json` and `/merchant-agent-protocol/*` to the gateway (CNAME / worker / app proxy) | Zero brand code after DNS; brand must trust gateway to serve its identity document — mitigate with brand-signed document the gateway cannot alter |
 | **C. Gateway subdomain per brand** (`brand.gateway.example`) | Gateway hosts everything under its own domain | Fastest demo, weakest identity: `business.domain` would be the gateway's, not the brand's. Acceptable for sandbox/preview only, never the production claim |
 
 In all shapes the discovery document is **signed by a brand key** and
@@ -204,8 +204,8 @@ single normative timeline (`spec/GRANTS-AND-REVOCATION.md` §5.1,
 
 PAP coexistence: where a brand also publishes `poppy.json`, the gateway
 can generate both documents from the same source of truth, cross-advertise
-the BAP endpoint via the PAP extension, and require identity-anchor match
-between them (see [`adapters/pap/`](../adapters/pap/README.md)). BAP runs
+the Merchant Agent Protocol endpoint via the PAP extension, and require identity-anchor match
+between them (see [`adapters/pap/`](../adapters/pap/README.md)). Merchant Agent Protocol runs
 over PAP sessions where they exist; it does not fork them.
 
 ### 4.2 Catalog sync
@@ -228,7 +228,7 @@ Sources, in build order:
 Freshness rules: search results carry availability as of sync time;
 quotes re-check inventory at quote time and **hold** units until quote
 expiry (counting other live holds), returning
-`bap.capacity.insufficient_inventory` with the available count rather
+`merchant-agent-protocol.capacity.insufficient_inventory` with the available count rather
 than overselling. Price/shipping/tax in a quote are binding once signed;
 if sync data was stale, that is the gateway/brand's loss, not a licence
 to re-price at execute (PAYMENTS-AND-LIABILITY §2).
@@ -243,30 +243,30 @@ brand's assertions, signed in quotes; the gateway must not embellish
 them, and regulated claims (drug claims, SPF) stay the brand's legal
 responsibility (§6).
 
-### 4.3 Hosted business-agent endpoint per brand
+### 4.3 Hosted merchant-agent-protocol endpoint per brand
 
 Each brand gets an isolated tenant implementing the full lifecycle, as in
 the independent-seller example, generalised:
 
-- `GET /.well-known/business-agent.json` — brand-signed discovery,
+- `GET /.well-known/merchant-agent-protocol.json` — brand-signed discovery,
   delegation, policies (data use, retention, abuse/rate limits, human
   fallback), conformance level claim.
-- `GET /bap/capabilities` — typed capabilities with input/output schemas:
+- `GET /merchant-agent-protocol/capabilities` — typed capabilities with input/output schemas:
   `product.search`, `product.order`, `order.cancel`, `order.status`,
   `shop.support`; appointments profile capabilities where applicable.
-- `POST /bap/actions/search` — anonymous, no identity required, live
+- `POST /merchant-agent-protocol/actions/search` — anonymous, no identity required, live
   availability, honest sold-outs.
-- `POST /bap/actions/quote` — signed binding quote: line items (goods,
+- `POST /merchant-agent-protocol/actions/quote` — signed binding quote: line items (goods,
   shipping, tax), exact total = payment cap, cancellation/refund terms,
   inventory hold with expiry, data required, commitment hash.
-- `POST /bap/actions/approve` — verifies user approval bound to the
+- `POST /merchant-agent-protocol/actions/approve` — verifies user approval bound to the
   commitment hash, single-use, pseudonymous approver; wrong hash is
   rejected, always.
-- `POST /bap/actions/execute` — idempotent; verifies approval + payment
+- `POST /merchant-agent-protocol/actions/execute` — idempotent; verifies approval + payment
   authorization share the commitment hash and cap; creates the order in
   the brand's store; returns signed receipt.
-- `GET /bap/actions/status/:receiptId`, `POST /bap/actions/cancel`,
-  `POST /bap/actions/dispute`, `POST /bap/actions/support` — follow-up
+- `GET /merchant-agent-protocol/actions/status/:receiptId`, `POST /merchant-agent-protocol/actions/cancel`,
+  `POST /merchant-agent-protocol/actions/dispute`, `POST /merchant-agent-protocol/actions/support` — follow-up
   on the receipt: lifecycle events (signed, hash-chained), cancel with
   refund per quoted terms, dispute evidence bundle, support conversation
   that can advise but never expand consent.
@@ -283,7 +283,7 @@ Options, presented to the brand as an explicit choice with consequences:
 | Option | Who holds brand key | Gateway signs with | Fit |
 |---|---|---|---|
 | **1. Brand-held key, gateway delegate keys** (preferred) | Brand (or its password manager / KMS) | Gateway keys named in brand-signed `delegations[]`, scoped (`quote`, `execute`, `receipt`, …), expiring | Brands with any technical capacity; strongest story: gateway can be fired by republishing one document |
-| **2. Gateway-custodied brand key** | Gateway HSM/KMS, per-brand key, exportable on exit | Brand key directly | Smallest brands; requires contractual + technical guarantees: key export, audit log of every signature, no signing outside BAP lifecycle |
+| **2. Gateway-custodied brand key** | Gateway HSM/KMS, per-brand key, exportable on exit | Brand key directly | Smallest brands; requires contractual + technical guarantees: key export, audit log of every signature, no signing outside Merchant Agent Protocol lifecycle |
 | **3. Threshold / co-signing** (later) | Split brand + gateway | Both, for high-value quotes | Prestige/high-AOV brands once volume justifies it |
 
 Non-negotiables in all options: Ed25519 per spec; rotation with overlap
@@ -309,7 +309,7 @@ counterparties with unexecuted commitments, freeze mandate execution).
   consented to release (shipping address only after approval). The brand
   fulfils exactly as it fulfils a web order.
 - **Status webhooks in.** Paid / shipped / delivered / refunded events
-  from the store become signed BAP lifecycle events referencing the
+  from the store become signed Merchant Agent Protocol lifecycle events referencing the
   receipt, so the personal agent can answer "where is my order?" without
   scraping. Refunds execute on the original instrument per quoted terms;
   free-window cancellations auto-refund.
@@ -335,18 +335,18 @@ pay-to-rank in trust surfaces.
 Discovery paths for a personal agent, in order of directness:
 
 1. **Direct**: agent knows the brand domain → fetches
-   `/.well-known/business-agent.json`. No registry, no gateway permission
+   `/.well-known/merchant-agent-protocol.json`. No registry, no gateway permission
    needed. This must always work; it is the anti-gatekeeper property.
 2. **Registry search**: agent queries the registry ("beauty,
    fragrance-free moisturizer, ships to CA, L3+") → verified listings with
    badge freshness → direct transact with the brand endpoint.
 3. **Federated catalogs**: registry exports signed snapshots / ARD-AI
    Catalog entries so other catalogs can index brands without a silo.
-4. **Adapters**: PAP sessions carry BAP calls where the brand has Poppy;
+4. **Adapters**: PAP sessions carry Merchant Agent Protocol calls where the brand has Poppy;
    an MCP bridge exposes gateway brands as tools to MCP hosts today
    (approval still hash-bound, never auto-approved — see
    [`adapters/mcp/`](../adapters/mcp/README.md)). Adapters are how agents
-   meet BAP before native support; they must never degrade silently
+   meet Merchant Agent Protocol before native support; they must never degrade silently
    (session ≠ consent, tool success ≠ transaction success).
 
 The "super entry point" is therefore two-sided: **one onboarding for
@@ -394,9 +394,9 @@ Flow:
    256-bit token **once**, with exact publication instructions. Only its
    SHA-256 hash is stored (including in the append-only state file).
 2. Brand publishes either:
-   - DNS TXT at `_business-agent-challenge.<domain>` with value
-     `business-agent-domain-verification=<token>`, or
-   - HTTPS `/.well-known/business-agent-challenge.txt` on the claimed
+   - DNS TXT at `_merchant-agent-protocol-challenge.<domain>` with value
+     `merchant-agent-protocol-domain-verification=<token>`, or
+   - HTTPS `/.well-known/merchant-agent-protocol-challenge.txt` on the claimed
      domain with that value (or the bare token) as the body. Redirects
      are not proof; the claimed domain must serve it directly.
 3. Operator: `POST /admin/domain-challenges/:challenge_id/verify`. The
@@ -430,7 +430,7 @@ Testability: `GATEWAY_DOMAIN_VERIFICATION_MOCK=1` plus
 `GATEWAY_DOMAIN_VERIFICATION_MOCK_FILE=<path>` injects a mock resolver.
 The JSON file is re-read on every verification, so a test issues a
 challenge, writes the evidence a brand would publish
-(`{dns_txt: {"_business-agent-challenge.example.com": [["business-agent-domain-verification=…"]]},
+(`{dns_txt: {"_merchant-agent-protocol-challenge.example.com": [["merchant-agent-protocol-domain-verification=…"]]},
 well_known: {"example.com": "…"}}`), then verifies. Mock mode is refused
 under `NODE_ENV=production`.
 
@@ -460,7 +460,7 @@ future callback surface):
   `169.254.169.254`), CGNAT, documentation/benchmarking, multicast,
   reserved, and IPv6 transition ranges embedding an IPv4 address are
   refused; one non-public answer poisons the set. Rejection is
-  `400 bap.validation.invalid_webhook_url` with a stable code, and runs
+  `400 merchant-agent-protocol.validation.invalid_webhook_url` with a stable code, and runs
   before the domain-control challenge is consumed.
 - **Every delivery attempt** re-validates and re-resolves (an endpoint
   that rebinds to a private address after onboarding is blocked as
@@ -622,7 +622,7 @@ failure. Not lock-in — portability is contractual.
 
 **Risks:**
 
-- **Muse (or another platform) adopts BAP natively.** Best case for the
+- **Muse (or another platform) adopts Merchant Agent Protocol natively.** Best case for the
   protocol; gateway becomes one supply aggregator among others, competing
   on vertical depth and ops. If Muse instead builds a closed connector
   programme for beauty, gateway brands still have direct discovery +
@@ -630,7 +630,7 @@ failure. Not lock-in — portability is contractual.
   easiest path for Muse to integrate (registry API, MCP bridge, clean
   conformance), not a toll booth in front of it.
 - **PAP absorbs the contract layer.** PAP's roadmap already lists signed
-  approvals and payments. If Sierra/Meta ship those, BAP must align
+  approvals and payments. If Sierra/Meta ship those, Merchant Agent Protocol must align
   formats and interoperate (already the design) — gateway value shifts to
   vertical catalogs, registry verification, and ops. Mitigation: adapter
   first, never fork; track PAP releases and re-validate.
@@ -640,7 +640,7 @@ failure. Not lock-in — portability is contractual.
   depth, independent registry trust, and being the design partner Shopify
   merchants ask for by name. Also: pitch Shopify as a platform partner
   early; wholesale (§8) beats being crushed by default settings.
-- **UCP/ACP cover retail checkout well enough.** BAP deliberately does
+- **UCP/ACP cover retail checkout well enough.** Merchant Agent Protocol deliberately does
   not compete head-on with checkout protocols; gateway retail must
   interoperate (one system of record, never silent degradation) and win
   on advice-shaped discovery, replenishment mandates, services attach,
@@ -713,7 +713,7 @@ trademark/domain-check (availability not verified):
   name; may limit vertical expansion.)
 - **Provenance** — verified origin, anti-counterfeit; prestige fit.
 - **Agentfront** — storefront for agents; clear, maybe too literal.
-- **BAP Gateway** as the descriptive fallback until a brand name earns
+- **Merchant Agent Protocol Gateway** as the descriptive fallback until a brand name earns
   its keep; protocol name stays neutral regardless.
 
 Naming constraints: no "Muse" in the name (no affiliation to imply), no

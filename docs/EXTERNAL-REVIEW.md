@@ -1,15 +1,15 @@
-# External review packet — Business Agent Protocol Draft 0.1
+# External review packet — Merchant Agent Protocol Draft 0.1
 
 Date: 2026-12-20. Status: **Draft 0.1, zero adopters, zero unaffiliated
-implementations, payments simulated, no host ships BAP.** This packet
+implementations, payments simulated, no host ships Merchant Agent Protocol.** This packet
 exists to get the first unaffiliated eyes on the work. Nothing here is
 a certification claim; conformance levels L1–L4 are self-asserted
 against an in-repo validator until an external party says otherwise.
 
 ## What this is (2 minutes)
 
-BAP is a proposed **business contract layer** for personal agents:
-signed discovery (`/.well-known/business-agent.json`), typed
+Merchant Agent Protocol is a proposed **business contract layer** for personal agents:
+signed discovery (`/.well-known/merchant-agent-protocol.json`), typed
 capabilities, and a quote → approve (exact commitment hash) →
 execute (idempotent) → signed receipt lifecycle, with payment
 authorization bound to the commitment hash and a hard amount cap.
@@ -66,7 +66,7 @@ NOT passed).
 
 ### 2-hour path (hands-on)
 1. `docs/SANDBOX.md` one-command sandbox; inspector dry-run both
-   verticals (`tools/bap.mjs`, deliberately no approve command).
+   verticals (`tools/merchant-agent-protocol.mjs`, deliberately no approve command).
 2. 5-minute quickstart (`examples/quickstart/`), timed.
 3. Attack it: tamper a quote after approval, replay an approval,
    inflate a cap, cross-origin endpoint — expect refusal.
@@ -85,7 +85,7 @@ Goal: validate/refute the 19–37h human estimate in CORE-PROFILE §12
 spec coherence, not human effort).
 
 - **Participant:** engineer unaffiliated with the project, any
-  language, no prior BAP exposure beyond this packet.
+  language, no prior Merchant Agent Protocol exposure beyond this packet.
 - **Materials allowed:** `spec/CORE-PROFILE.md`, `schemas/`,
   `conformance/vectors/`, validator CLI (run only, source unread).
   Not allowed: reference/examples/SDK/adapter source.

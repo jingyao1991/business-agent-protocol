@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const tmp = mkdtempSync(join(tmpdir(), "bap-keys-"));
+const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-keys-"));
 let passed = 0;
 const check = (name, cond, detail = "") => {
   if (!cond) throw new Error(`FAIL: ${name} ${detail}`);
@@ -81,19 +81,19 @@ function approval(quote) {
       method: "card_wallet", provider: "test-wallet", token_reference: "tok_test_only",
       amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash, status: "authorized" },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
     value: sign(null, Buffer.from(canonical(unsigned), "utf8"), agent.privateKey).toString("base64url"),
     signed_at: new Date().toISOString() } };
 }
 async function buy(base, prefix, capability_id, parameters) {
-  const q = await call(base, "POST", `${prefix}/bap/actions/quote`, { capability_id, parameters });
+  const q = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/quote`, { capability_id, parameters });
   if (!q.ok) throw new Error(`quote failed ${q.status} ${JSON.stringify(q.json)}`);
   const a = approval(q.json);
-  const ap = await call(base, "POST", `${prefix}/bap/actions/approve`, a);
+  const ap = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`, a);
   if (!ap.ok) throw new Error(`approve failed ${ap.status} ${JSON.stringify(ap.json)}`);
-  const ex = await call(base, "POST", `${prefix}/bap/actions/execute`,
+  const ex = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`,
     { quote_id: q.json.quote_id, approval_id: a.approval_id, idempotency_key: `exec_${randomUUID()}` });
   if (!ex.ok) throw new Error(`execute failed ${ex.status} ${JSON.stringify(ex.json)}`);
   return { quote: q.json, receipt: ex.json };
@@ -103,8 +103,8 @@ const rotate = (...a) => execFileSync(process.execPath, [join(root, "tools/rotat
 async function drillBusiness(label, cmd, env, quoteArgs, keyId) {
   console.log(`\n${label}: persistence -> rotation -> revocation`);
   const file = join(tmp, `${label}.json`);
-  let s = await start(cmd, { ...env, BAP_KEY_FILE: file, BAP_KEY_ID: keyId }, /(http:\/\/127\.0\.0\.1:\d+)/);
-  let disc = (await call(s.base, "GET", "/.well-known/business-agent.json")).json;
+  let s = await start(cmd, { ...env, MERCHANT_AGENT_PROTOCOL_KEY_FILE: file, MERCHANT_AGENT_PROTOCOL_KEY_ID: keyId }, /(http:\/\/127\.0\.0\.1:\d+)/);
+  let disc = (await call(s.base, "GET", "/.well-known/merchant-agent-protocol.json")).json;
   const first = activeOf(disc);
   check(`${label} key file generated 0600`, (statSync(file).mode & 0o777) === 0o600);
   check(`${label} discovery signed by active key, no private material`,
@@ -115,14 +115,14 @@ async function drillBusiness(label, cmd, env, quoteArgs, keyId) {
     verifyDoc(oldReceipt, first.public_key));
   await stop(s);
 
-  s = await start(cmd, { ...env, BAP_KEY_FILE: file, BAP_KEY_ID: keyId }, /(http:\/\/127\.0\.0\.1:\d+)/);
-  disc = (await call(s.base, "GET", "/.well-known/business-agent.json")).json;
+  s = await start(cmd, { ...env, MERCHANT_AGENT_PROTOCOL_KEY_FILE: file, MERCHANT_AGENT_PROTOCOL_KEY_ID: keyId }, /(http:\/\/127\.0\.0\.1:\d+)/);
+  disc = (await call(s.base, "GET", "/.well-known/merchant-agent-protocol.json")).json;
   check(`${label} restart keeps same key (persistence)`, activeOf(disc).public_key === first.public_key);
   await stop(s);
 
   rotate("--file", file, "--new-key-id", `${keyId}-2`);
-  s = await start(cmd, { ...env, BAP_KEY_FILE: file }, /(http:\/\/127\.0\.0\.1:\d+)/);
-  disc = (await call(s.base, "GET", "/.well-known/business-agent.json")).json;
+  s = await start(cmd, { ...env, MERCHANT_AGENT_PROTOCOL_KEY_FILE: file }, /(http:\/\/127\.0\.0\.1:\d+)/);
+  disc = (await call(s.base, "GET", "/.well-known/merchant-agent-protocol.json")).json;
   const second = activeOf(disc), retiring = keyOf(disc, first.key_id);
   check(`${label} rotation publishes retiring+active, discovery signed by new`,
     retiring?.status === "retiring" && second.key_id === `${keyId}-2` &&
@@ -137,8 +137,8 @@ async function drillBusiness(label, cmd, env, quoteArgs, keyId) {
   const stored = JSON.parse(readFileSync(file, "utf8"));
   check(`${label} revoked private material removed from key file`,
     !stored.keys.find((k) => k.key_id === first.key_id).private_key_pem);
-  s = await start(cmd, { ...env, BAP_KEY_FILE: file }, /(http:\/\/127\.0\.0\.1:\d+)/);
-  disc = (await call(s.base, "GET", "/.well-known/business-agent.json")).json;
+  s = await start(cmd, { ...env, MERCHANT_AGENT_PROTOCOL_KEY_FILE: file }, /(http:\/\/127\.0\.0\.1:\d+)/);
+  disc = (await call(s.base, "GET", "/.well-known/merchant-agent-protocol.json")).json;
   const revoked = keyOf(disc, first.key_id);
   check(`${label} revocation published, discovery signed by surviving active key`,
     revoked?.status === "revoked" && revoked.revoked_at && revoked.revocation_reason === "compromise" &&
@@ -190,13 +190,13 @@ try {
   const rot = await call(s.base, "POST", "/admin/brands/drill-beauty.example.com/rotate-key",
     { new_key_id: "drill-beauty-gateway-2" }, { "x-admin-token": "drill-admin" });
   check("gateway rotate-key endpoint", rot.ok && rot.json.active_key.key_id === "drill-beauty-gateway-2", JSON.stringify(rot.json));
-  let disc = (await call(s.base, "GET", `${prefix}/.well-known/business-agent.json`)).json;
+  let disc = (await call(s.base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`)).json;
   check("gateway discovery publishes retiring+active, signed by new",
     keyOf(disc, gwFirst.key_id)?.status === "retiring" && disc.signature.key_id === "drill-beauty-gateway-2" &&
     verifyDoc(gwReceipt, keyOf(disc, gwFirst.key_id).public_key));
   const rev = await call(s.base, "POST", "/admin/brands/drill-beauty.example.com/revoke-key",
     { key_id: gwFirst.key_id, reason: "compromise" }, { "x-admin-token": "drill-admin" });
-  disc = (await call(s.base, "GET", `${prefix}/.well-known/business-agent.json`)).json;
+  disc = (await call(s.base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`)).json;
   check("gateway revoke-key endpoint publishes revocation",
     rev.ok && keyOf(disc, gwFirst.key_id)?.status === "revoked" && disc.signature.key_id === "drill-beauty-gateway-2");
   await stop(s);
@@ -211,9 +211,9 @@ try {
   const { privateKey } = generateKeyPairSync("ed25519");
   const pem = privateKey.export({ format: "pem", type: "pkcs8" });
   s = await start([join(root, "examples/independent-seller/server.mjs")],
-    { PORT: "0", BAP_PRIVATE_KEY_PEM: pem.replace(/\n/g, "\\n"), BAP_KEY_ID: "env-key-1" },
+    { PORT: "0", MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM: pem.replace(/\n/g, "\\n"), MERCHANT_AGENT_PROTOCOL_KEY_ID: "env-key-1" },
     /(http:\/\/127\.0\.0\.1:\d+)/);
-  disc = (await call(s.base, "GET", "/.well-known/business-agent.json")).json;
+  disc = (await call(s.base, "GET", "/.well-known/merchant-agent-protocol.json")).json;
   check("env-injected key is the active signer", disc.signature.key_id === "env-key-1" &&
     verifyDoc(disc, activeOf(disc).public_key));
   await stop(s);

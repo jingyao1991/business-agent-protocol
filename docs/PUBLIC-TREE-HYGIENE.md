@@ -1,7 +1,7 @@
 # Public-tree hygiene — inventory and decisions needed before announce
 
 Audit date: 2026-12-20 (adversarial cycle 5, track D). Scope: local tree
-at `~/workspace/business-agent-protocol/`. This audit did **not** verify
+at `~/workspace/merchant-agent-protocol/`. This audit did **not** verify
 GitHub state (no push, no remote check).
 
 > **Urgency flag.** Parent context says this tree may already be public
@@ -63,7 +63,7 @@ defensible, choose deliberately.
 | `docs/announce/` (blog, HN, X, LinkedIn, FAQ, checklist) | All "DRAFT — NOT POSTED"; checklist contains launch timing/response plan and "do not push" pointer to outreach list | **Move private** (or keep only after posting, as archive) | Launch posts readable before launch; HN/X drafts look astroturfed if discovered pre-post; checklist reveals timing strategy. |
 | `docs/ANNOUNCE.md` | Draft launch post, linked from README repo map + `llms.txt` | **Jing decision**: keep as honest draft (it is well-hedged) or move private until posted; if removed, fix README/llms links | Low content risk; mainly duplicate-content/voice risk at launch. |
 | `research/fundamentals-brief-2026-12-20.pdf` | Binary research brief that several docs cite as source of truth; authorship/licence to redistribute not stated in-repo | **Jing decision**: confirm right to publish; else move private and cite by title/date | Copyright/redistribution question; binary in history is permanent and unreviewable in diffs. |
-| `docs/upstream/poppy-extension-proposal.md`, `docs/upstream/a2a-extension-proposal.md` | "DRAFT — NOT SUBMITTED, do not submit without approval"; uses `businessagentprotocol.org` namespace whose domain control is unverified (BRIEF-COMPLIANCE C4) | **Jing decision**: public drafts are normal in standards work, but only after domain control is verified; else move private | Upstream communities find unsubmitted proposals via search before maintainers engage; namespace claim without proven control undermines credibility. |
+| `docs/upstream/poppy-extension-proposal.md`, `docs/upstream/a2a-extension-proposal.md` | "DRAFT — NOT SUBMITTED, do not submit without approval"; uses `jingyao1991.github.io/merchant-agent-protocol` namespace whose domain control is unverified (BRIEF-COMPLIANCE C4) | **Jing decision**: public drafts are normal in standards work, but only after domain control is verified; else move private | Upstream communities find unsubmitted proposals via search before maintainers engage; namespace claim without proven control undermines credibility. |
 
 ### P1 — internal working material; public is a choice, not a default
 
@@ -117,7 +117,7 @@ spot-check showed Draft 0.1 / no-adopters wording present.
 3. **Decide P1 transparency posture** (reviews/hardening/brief-audit/
    research): publish-as-honesty-asset is defensible and consistent
    with the Draft 0.1 framing — but choose it, don't drift into it.
-4. Verify `businessagentprotocol.org` domain control before upstream
+4. Verify `jingyao1991.github.io/merchant-agent-protocol` domain control before upstream
    proposals or namespace claims go public (BRIEF-COMPLIANCE C4).
 5. Run a real secret scanner over full history; re-run the claims
    audit (test counts decay — see docs/announce/checklist.md).

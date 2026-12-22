@@ -67,7 +67,7 @@ const signWith = (identity, unsigned) => ({
     signed_at: new Date().toISOString(),
   },
 });
-const ext = (identity) => ({ "org.businessagentprotocol.reference": { agent_signing_key: identity.agentKey } });
+const ext = (identity) => ({ "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: identity.agentKey } });
 
 let currentBusiness = { domain: "unknown.example.com" };
 const sha256Hash = (v) => ({ algorithm: "sha-256",
@@ -166,12 +166,12 @@ function spawnServer(label, script, env) {
     env: {
       ...process.env, PORT: "0",
       // Long retry delay: a failed delivery stays pending until revoked.
-      BAP_EVENT_DELIVERY_RETRY_DELAYS_MS: "60000,60000",
-      BAP_EVENT_CHALLENGE_TIMEOUT_MS: "2000",
+      MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_RETRY_DELAYS_MS: "60000,60000",
+      MERCHANT_AGENT_PROTOCOL_EVENT_CHALLENGE_TIMEOUT_MS: "2000",
       // Local receiver fixtures are loopback: explicit dev opt-in
       // (cycle-4 SSRF guard refuses loopback callbacks by default).
-      BAP_ALLOW_LOOPBACK_CALLBACKS: "1",
-      BAP_EVENT_DELIVERY_TIMEOUT_MS: "2000",
+      MERCHANT_AGENT_PROTOCOL_ALLOW_LOOPBACK_CALLBACKS: "1",
+      MERCHANT_AGENT_PROTOCOL_EVENT_DELIVERY_TIMEOUT_MS: "2000",
       ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -190,7 +190,7 @@ function spawnServer(label, script, env) {
   return { child, ready };
 }
 
-const tmp = mkdtempSync(join(tmpdir(), "bap-grants-"));
+const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-grants-"));
 const children = [];
 const receivers = [];
 let slotDay = 1;
@@ -203,7 +203,7 @@ async function runSuite(cfg) {
   const recvBase = await new Promise((r) =>
     receiver.server.listen(0, "127.0.0.1", () => r(`http://127.0.0.1:${receiver.server.address().port}`)));
   const stateFile = join(tmp, `${label}.jsonl`);
-  let srv = spawnServer(label, cfg.script, { BAP_STATE_FILE: stateFile, ...cfg.env });
+  let srv = spawnServer(label, cfg.script, { MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile, ...cfg.env });
   children.push(srv.child);
   let base = await srv.ready;
   const prefix = cfg.prefix ?? "";
@@ -219,25 +219,25 @@ async function runSuite(cfg) {
   }
   const bearer = (token) => ({ authorization: `Bearer ${token}` });
   if (cfg.onboard) await cfg.onboard(base);
-  const discovery = (await call("GET", "/.well-known/business-agent.json")).json;
+  const discovery = (await call("GET", "/.well-known/merchant-agent-protocol.json")).json;
   currentBusiness = { domain: discovery.business.domain, legal_name: discovery.business.legal_name };
   check(label, "discovery advertises grants endpoint + payments.authorize scope",
     typeof discovery?.endpoints?.grants === "string" &&
-    discovery.endpoints.grants.endsWith("/bap/grants") &&
+    discovery.endpoints.grants.endsWith("/merchant-agent-protocol/grants") &&
     (discovery.scopes_supported ?? []).some((s) => s.id === "payments.authorize"),
     discovery?.endpoints?.grants);
 
   const quote = async () => {
-    const q = (await call("POST", "/bap/actions/quote", cfg.quoteBody())).json;
+    const q = (await call("POST", "/merchant-agent-protocol/actions/quote", cfg.quoteBody())).json;
     if (!q?.quote_id) throw new Error(`${label} quote failed: ${JSON.stringify(q)}`);
     return q;
   };
   const approve = (identity, q, opts) =>
-    call("POST", "/bap/actions/approve", makeApproval(identity, q, cfg.capabilityId, opts));
-  const execute = (q, approvalId) => call("POST", "/bap/actions/execute", {
+    call("POST", "/merchant-agent-protocol/actions/approve", makeApproval(identity, q, cfg.capabilityId, opts));
+  const execute = (q, approvalId) => call("POST", "/merchant-agent-protocol/actions/execute", {
     quote_id: q.quote_id, approval_id: approvalId, idempotency_key: `exec_${randomUUID()}`,
   });
-  const issue = (identity, fields) => call("POST", "/bap/grants", makeGrantRequest(identity, fields));
+  const issue = (identity, fields) => call("POST", "/merchant-agent-protocol/grants", makeGrantRequest(identity, fields));
 
   const q0 = await quote();
   const price = q0.price.amount_minor;
@@ -248,7 +248,7 @@ async function runSuite(cfg) {
   // --- issuance negatives ---------------------------------------------------
   let r = await issue(alice, { scopes: ["account.delete"], data_fields: dataFields });
   check(label, "unsupported scope refused at issuance",
-    r.status === 403 && r.json?.code === "bap.policy.grant_scope_exceeded", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.grant_scope_exceeded", JSON.stringify(r.json));
   r = await issue(alice, { scopes: [cfg.createScope, "payments.authorize"], data_fields: dataFields });
   check(label, "payments.authorize without spending cap refused",
     r.status >= 400 && r.status < 500, JSON.stringify(r.json));
@@ -256,7 +256,7 @@ async function runSuite(cfg) {
     scopes: [cfg.createScope], data_fields: dataFields, spending_cap: cap2,
   });
   forged.purpose = "tampered after signing";
-  r = await call("POST", "/bap/grants", forged);
+  r = await call("POST", "/merchant-agent-protocol/grants", forged);
   check(label, "forged grant signature rejected", r.status === 403, JSON.stringify(r.json));
 
   // --- main grant -------------------------------------------------------------
@@ -265,7 +265,7 @@ async function runSuite(cfg) {
     capability_ids: [cfg.capabilityId], data_fields: dataFields, spending_cap: cap2,
     purpose: "two purchases + event delivery",
   });
-  r = await call("POST", "/bap/grants", mainReq);
+  r = await call("POST", "/merchant-agent-protocol/grants", mainReq);
   check(label, "grant issued (201, signed, usage = full cap)",
     r.status === 201 && r.json?.grant?.status === "active" &&
     typeof r.json?.management_token === "string" &&
@@ -273,10 +273,10 @@ async function runSuite(cfg) {
     verifyBusinessSig(r.json.grant, discovery), JSON.stringify(r.json));
   const grantId = r.json.grant.grant_id;
   const grantToken = r.json.management_token;
-  r = await call("POST", "/bap/grants", mainReq);
+  r = await call("POST", "/merchant-agent-protocol/grants", mainReq);
   check(label, "grant nonce replay rejected", r.status === 409, JSON.stringify(r.json));
 
-  const listPath = `/bap/grants?grantor_id=${alice.pseudonymous_id}&platform=${alice.platform}`;
+  const listPath = `/merchant-agent-protocol/grants?grantor_id=${alice.pseudonymous_id}&platform=${alice.platform}`;
   r = await call("GET", listPath, undefined, bearer("wrong-token-wrong-token-wrong"));
   check(label, "list with wrong management token rejected", r.status === 403);
   r = await call("GET", listPath, undefined, bearer(grantToken));
@@ -290,14 +290,14 @@ async function runSuite(cfg) {
   const qN = await quote();
   r = await approve(alice, qN, { grantId: narrowId });
   check(label, "approval exceeding grant scopes rejected",
-    r.status === 403 && r.json?.code === "bap.policy.grant_scope_exceeded", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.grant_scope_exceeded", JSON.stringify(r.json));
 
   const noData = await issue(alice, {
     scopes: [cfg.createScope, "payments.authorize"], data_fields: [], spending_cap: cap2,
   });
   r = await approve(alice, await quote(), { grantId: noData.json.grant.grant_id });
   check(label, "approval consented data beyond grant rejected",
-    r.status === 403 && r.json?.code === "bap.policy.grant_scope_exceeded", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.grant_scope_exceeded", JSON.stringify(r.json));
 
   const tinyCap = await issue(alice, {
     scopes: [cfg.createScope, "payments.authorize"], data_fields: dataFields,
@@ -305,7 +305,7 @@ async function runSuite(cfg) {
   });
   r = await approve(alice, await quote(), { grantId: tinyCap.json.grant.grant_id });
   check(label, "approval exceeding spending cap rejected",
-    r.status === 403 && r.json?.code === "bap.consent.grant_spending_cap_exceeded",
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.consent.grant_spending_cap_exceeded",
     JSON.stringify(r.json));
 
   r = await approve(bob, await quote(), { grantId });
@@ -325,13 +325,13 @@ async function runSuite(cfg) {
   await sleep(900);
   r = await approve(alice, await quote(), { grantId: shortLived.json.grant.grant_id });
   check(label, "expired grant approval rejected",
-    r.status === 410 && r.json?.code === "bap.consent.grant_expired", JSON.stringify(r.json));
+    r.status === 410 && r.json?.code === "merchant-agent-protocol.consent.grant_expired", JSON.stringify(r.json));
   r = await call("GET", listPath, undefined, bearer(shortLived.json.management_token));
   check(label, "expired grant reported expired in list",
     r.json.grants.find((g) => g.grant_id === shortLived.json.grant.grant_id)?.status === "expired");
 
   // --- bound subscriptions -------------------------------------------------------
-  const subscribe = (identity, fields) => call("POST", "/bap/events/subscriptions", signWith(identity, {
+  const subscribe = (identity, fields) => call("POST", "/merchant-agent-protocol/events/subscriptions", signWith(identity, {
     scopes: ["events.read"], event_types: ["cancellation.*"],
     subscriber: { pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
     nonce: `subnonce-${randomUUID()}`, extensions: ext(identity), ...fields,
@@ -340,7 +340,7 @@ async function runSuite(cfg) {
     endpoint: `${recvBase}/good`, grant_id: narrowId, scopes: ["events.read", "receipts.read"],
   });
   check(label, "subscription scopes beyond grant rejected",
-    r.status === 403 && r.json?.code === "bap.policy.grant_scope_exceeded", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.policy.grant_scope_exceeded", JSON.stringify(r.json));
   const goodSub = await subscribe(alice, { endpoint: `${recvBase}/good`, grant_id: grantId });
   const deadSub = await subscribe(alice, { endpoint: `${recvBase}/always500`, grant_id: grantId });
   check(label, "grant-bound subscriptions activate",
@@ -350,7 +350,7 @@ async function runSuite(cfg) {
   // --- bound execute + reservation accounting --------------------------------------
   const q1 = await quote();
   const a1 = makeApproval(alice, q1, cfg.capabilityId, { grantId });
-  r = await call("POST", "/bap/actions/approve", a1);
+  r = await call("POST", "/merchant-agent-protocol/actions/approve", a1);
   check(label, "bound approval recorded", r.ok, JSON.stringify(r.json));
   r = await execute(q1, a1.approval_id);
   check(label, "bound execute succeeds", r.ok && r.json?.receipt_id, JSON.stringify(r.json));
@@ -363,15 +363,15 @@ async function runSuite(cfg) {
 
   const q2 = await quote();
   const a2 = makeApproval(alice, q2, cfg.capabilityId, { grantId });
-  r = await call("POST", "/bap/actions/approve", a2);
+  r = await call("POST", "/merchant-agent-protocol/actions/approve", a2);
   check(label, "second bound approval recorded (reserves cap)", r.ok, JSON.stringify(r.json));
   r = await approve(alice, await quote(), { grantId });
   check(label, "reservation counts against cap (third approval refused)",
-    r.status === 403 && r.json?.code === "bap.consent.grant_spending_cap_exceeded",
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.consent.grant_spending_cap_exceeded",
     JSON.stringify(r.json));
 
   // Create a pending delivery for the dead bound subscription.
-  r = await call("POST", "/bap/actions/cancel",
+  r = await call("POST", "/merchant-agent-protocol/actions/cancel",
     receiptAction(alice, "cancel", receipt1, `cancel_${randomUUID()}`));
   check(label, "cancel executed order", r.ok, JSON.stringify(r.json));
   await waitFor(() => eventsAt(receiver.hits, "/good").length >= 1, `${label} bound delivery`);
@@ -381,10 +381,10 @@ async function runSuite(cfg) {
     eventsAt(receiver.hits, "/good")[0].body.event_type === "cancellation.completed");
 
   // --- revocation cascade ------------------------------------------------------------
-  r = await call("POST", `/bap/grants/${grantId}/revoke`,
+  r = await call("POST", `/merchant-agent-protocol/grants/${grantId}/revoke`,
     { reason: "user withdrew consent" }, bearer("wrong-token-wrong-token"));
   check(label, "revoke with wrong token rejected", r.status === 403);
-  r = await call("POST", `/bap/grants/${grantId}/revoke`,
+  r = await call("POST", `/merchant-agent-protocol/grants/${grantId}/revoke`,
     { reason: "user withdrew consent" }, bearer(grantToken));
   const cascade = r.json?.cascade ?? {};
   check(label, "revoke returns signed revoked grant + complete cascade",
@@ -398,13 +398,13 @@ async function runSuite(cfg) {
 
   r = await execute(q2, a2.approval_id);
   check(label, "invalidated approval cannot execute",
-    r.status === 403 && r.json?.code === "bap.consent.approval_invalidated", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.consent.approval_invalidated", JSON.stringify(r.json));
   r = await approve(alice, q2, { authorizationId: a2.payment_authorization.authorization_id });
   check(label, "voided payment authorization id permanently refused",
-    r.status === 402 && r.json?.code === "bap.payment.payment_authorization_voided",
+    r.status === 402 && r.json?.code === "merchant-agent-protocol.payment.payment_authorization_voided",
     JSON.stringify(r.json));
   const a2fresh = makeApproval(alice, q2, cfg.capabilityId, {});
-  r = await call("POST", "/bap/actions/approve", a2fresh);
+  r = await call("POST", "/merchant-agent-protocol/actions/approve", a2fresh);
   check(label, "quote not burned: fresh guest approval supersedes invalidated", r.ok,
     JSON.stringify(r.json));
   r = await execute(q2, a2fresh.approval_id);
@@ -414,12 +414,12 @@ async function runSuite(cfg) {
 
   r = await approve(alice, await quote(), { grantId });
   check(label, "approval under revoked grant rejected",
-    r.status === 403 && r.json?.code === "bap.consent.grant_revoked", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.consent.grant_revoked", JSON.stringify(r.json));
   r = await subscribe(alice, { endpoint: `${recvBase}/good`, grant_id: grantId });
   check(label, "subscription under revoked grant rejected", r.status === 403, JSON.stringify(r.json));
 
   const subListPath =
-    `/bap/events/subscriptions?subscriber_id=${alice.pseudonymous_id}&platform=${alice.platform}`;
+    `/merchant-agent-protocol/events/subscriptions?subscriber_id=${alice.pseudonymous_id}&platform=${alice.platform}`;
   r = await call("GET", subListPath, undefined, bearer(goodSub.json.management_token));
   check(label, "bound subscriptions stopped (absent or deleted in list)",
     r.ok && r.json.subscriptions.every((s) =>
@@ -427,19 +427,19 @@ async function runSuite(cfg) {
       s.status === "deleted"), JSON.stringify(r.json));
 
   const goodBefore = eventsAt(receiver.hits, "/good").length;
-  await call("POST", "/bap/actions/cancel",
+  await call("POST", "/merchant-agent-protocol/actions/cancel",
     receiptAction(alice, "cancel", receipt2, `cancel_${randomUUID()}`));
   await sleep(600);
   check(label, "no delivery after revocation", eventsAt(receiver.hits, "/good").length === goodBefore);
 
-  r = await call("GET", `/bap/grants/${grantId}/audit`, undefined, bearer(grantToken));
+  r = await call("GET", `/merchant-agent-protocol/grants/${grantId}/audit`, undefined, bearer(grantToken));
   const actions = (r.json?.audit ?? []).map((e) => e.action);
   check(label, "audit log records issue, cascade effects, completion",
     r.ok && ["grant.issued", "grant.revoked", "subscription.stopped",
       "approval.invalidated", "payment_authorization.voided", "cascade.completed"]
       .every((a) => actions.includes(a)), actions.join(","));
 
-  r = await call("GET", `/bap/events?subject=grant:${grantId}`, undefined, bearer(grantToken));
+  r = await call("GET", `/merchant-agent-protocol/events?subject=grant:${grantId}`, undefined, bearer(grantToken));
   const grantEvents = r.json?.events ?? r.json?.items ?? [];
   check(label, "grant events replayable, signed, sequenced",
     r.ok && grantEvents.map((e) => e.event_type).join(",") ===
@@ -448,7 +448,7 @@ async function runSuite(cfg) {
     grantEvents.every((e, i) => i === 0 || e.sequence > grantEvents[i - 1].sequence),
     JSON.stringify(r.json).slice(0, 400));
 
-  r = await call("DELETE", `/bap/grants/${grantId}`, undefined, bearer(grantToken));
+  r = await call("DELETE", `/merchant-agent-protocol/grants/${grantId}`, undefined, bearer(grantToken));
   check(label, "re-revoke idempotent with same cascade",
     r.ok && r.json.grant.status === "revoked" &&
     r.json.cascade.approvals_invalidated.includes(a2.approval_id), JSON.stringify(r.json));
@@ -456,7 +456,7 @@ async function runSuite(cfg) {
   // --- persistence across restart ------------------------------------------------------
   srv.child.kill("SIGKILL");
   await sleep(200);
-  srv = spawnServer(label, cfg.script, { BAP_STATE_FILE: stateFile, ...cfg.env });
+  srv = spawnServer(label, cfg.script, { MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile, ...cfg.env });
   children.push(srv.child);
   base = await srv.ready;
   if (cfg.onboard) { /* tenant restored from state; do not re-onboard */ }
@@ -467,12 +467,12 @@ async function runSuite(cfg) {
     JSON.stringify(r.json).slice(0, 300));
   r = await execute(q2, a2.approval_id);
   check(label, "approval invalidation survives restart",
-    r.status === 403 && r.json?.code === "bap.consent.approval_invalidated", JSON.stringify(r.json));
+    r.status === 403 && r.json?.code === "merchant-agent-protocol.consent.approval_invalidated", JSON.stringify(r.json));
   r = await approve(alice, await quote(), { authorizationId: a2.payment_authorization.authorization_id });
   check(label, "payment void survives restart",
-    r.status === 402 && r.json?.code === "bap.payment.payment_authorization_voided",
+    r.status === 402 && r.json?.code === "merchant-agent-protocol.payment.payment_authorization_voided",
     JSON.stringify(r.json));
-  r = await call("GET", `/bap/grants/${grantId}/audit`, undefined, bearer(grantToken));
+  r = await call("GET", `/merchant-agent-protocol/grants/${grantId}/audit`, undefined, bearer(grantToken));
   check(label, "audit log survives restart", r.ok && r.json.audit.length >= 6);
   srv.child.kill("SIGKILL");
 }

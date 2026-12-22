@@ -1,7 +1,7 @@
 # Signing-key custody
 
 How a business (or a gateway/registry acting for one) generates, stores,
-rotates, and revokes the Ed25519 keys that sign BAP discovery documents,
+rotates, and revokes the Ed25519 keys that sign Merchant Agent Protocol discovery documents,
 quotes, receipts, and lifecycle events.
 
 The rule everything else follows from: **the private key is the business
@@ -78,7 +78,7 @@ export — and alert on use from unexpected principals or regions.
 ### 2. Secret manager injected as an environment variable
 
 The reference/seller/registry servers accept a PEM via
-`BAP_PRIVATE_KEY_PEM` (registry: `REGISTRY_PRIVATE_KEY_PEM`). Inject it
+`MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM` (registry: `REGISTRY_PRIVATE_KEY_PEM`). Inject it
 from your platform's secret store (AWS Secrets Manager, GCP Secret
 Manager, Vault, 1Password, your PaaS secret config) at deploy time:
 
@@ -93,15 +93,15 @@ Manager, Vault, 1Password, your PaaS secret config) at deploy time:
 
 ### 3. Key file on disk
 
-`BAP_KEY_FILE` (gateway tenants: `GATEWAY_KEY_FILE`; registry:
+`MERCHANT_AGENT_PROTOCOL_KEY_FILE` (gateway tenants: `GATEWAY_KEY_FILE`; registry:
 `REGISTRY_KEY_FILE`) points at a key file outside the repo and outside
 the web root:
 
 ```sh
-mkdir -p ~/.bap-keys          # or /etc/<business>/keys, a mounted secret volume, …
-chmod 700 ~/.bap-keys
+mkdir -p ~/.merchant-agent-protocol-keys          # or /etc/<business>/keys, a mounted secret volume, …
+chmod 700 ~/.merchant-agent-protocol-keys
 # generate or copy the key in, then:
-chmod 600 ~/.bap-keys/<business>-2026-01.pem
+chmod 600 ~/.merchant-agent-protocol-keys/<business>-2026-01.pem
 ```
 
 - Mode **0600**, owned by the service user, in a 0700 directory. If the
@@ -119,7 +119,7 @@ domain takeover to agents that pinned your previous key.
 
 ## Never commit key material
 
-- The repo root `.gitignore` covers `*.pem`, `*.key`, `.bap-keys/`,
+- The repo root `.gitignore` covers `*.pem`, `*.key`, `.merchant-agent-protocol-keys/`,
   `*-key.json`, and similar patterns — but `.gitignore` is a seatbelt,
   not a guarantee: `git add -f`, renames, and files generated under other
   names all bypass it. Check `git status` before committing anything

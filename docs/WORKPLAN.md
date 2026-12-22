@@ -1,7 +1,7 @@
-# Business Agent Protocol — Workplan
+# Merchant Agent Protocol — Workplan
 
 Status: living plan, started 2026-12-19. Owner: maintainer (Jing) + Muse.
-Repo: github.com/jingyao1991/business-agent-protocol (public, Apache-2.0).
+Repo: github.com/jingyao1991/merchant-agent-protocol (public, Apache-2.0).
 
 ## How to use this plan
 
@@ -70,7 +70,7 @@ Machine-readable shapes for everything CORE.md describes in prose.
 
 **Acceptance:** validator script exits 0 on all examples; a deliberately
 broken example fails; schemas cross-reference via `$id`
-(`https://businessagentprotocol.org/schemas/0.1/…`); hash test vectors
+(`https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/…`); hash test vectors
 reproduce in Python and TypeScript.
 
 ## Phase 2 — Reference implementation (verifiability floor)
@@ -104,7 +104,7 @@ checks; server payloads validate against Phase 1 schemas.
 - [ ] GitHub hygiene: topics, description, Discussions enabled, issue
       templates (ambiguity report, design partner, spec proposal)
 
-**Acceptance:** a stranger can answer "what is BAP, what exists, what
+**Acceptance:** a stranger can answer "what is Merchant Agent Protocol, what exists, what
 doesn't, how do I implement/verify/contribute" from README alone; no claim
 in docs exceeds what code/schemas prove; announce draft reviewed by Jing
 before anything is posted anywhere.
@@ -137,7 +137,7 @@ hooks; no gap from the coverage map is left without a spec home.
 
 ## Phase 5 — Adapters (meet agents where they are)
 
-- [ ] PAP adapter spec + notes (BAP over PAP session; session ≠ consent)
+- [ ] PAP adapter spec + notes (Merchant Agent Protocol over PAP session; session ≠ consent)
 - [ ] MCP binding: capability → tool mapping, generated from schemas
 - [ ] OpenAPI generation from schemas
 - [ ] AP2 mandate binding for payment authorization
@@ -150,7 +150,7 @@ reference server.
 
 ## Phase 6 — Conformance validator, full battery (verifiability with teeth)
 
-- [ ] `conformance/` CLI: `bap-validate <url> --level L1..L4 [--profile …]`,
+- [ ] `conformance/` CLI: `merchant-agent-protocol-validate <url> --level L1..L4 [--profile …]`,
       JSON + human report, spec references per check
 - [ ] L1–L2 checks (discovery, schemas, binding quotes)
 - [ ] L3 checks (approval binding, idempotency, unknown-outcome,
@@ -250,7 +250,7 @@ uploads.) Exact messages:
 32. `spec(core): cross-reference companion specs and prune open questions`
 
 ### Phase 5 — Adapters
-33. `spec(adapter-pap): define BAP over PAP sessions, session is not consent`
+33. `spec(adapter-pap): define Merchant Agent Protocol over PAP sessions, session is not consent`
 34. `feat(adapter-mcp): generate MCP tool binding from capability schemas`
 35. `feat(adapter-openapi): generate OpenAPI description from schemas`
 36. `spec(adapter-ap2): bind AP2 payment mandates to commitment hash`
@@ -280,7 +280,7 @@ uploads.) Exact messages:
 
 ## Risks and mitigations (tracked, reviewed weekly)
 
-- **Platform absorption** (PAP roadmap items #1–2 are BAP territory):
+- **Platform absorption** (PAP roadmap items #1–2 are Merchant Agent Protocol territory):
   move fast, align formats (AP2 mandates), interoperate rather than fork.
 - **Chicken-and-egg adoption:** platform-shaped first adopters (vertical
   SaaS), verified-registry distribution value, adapter discoverability.

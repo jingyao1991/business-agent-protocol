@@ -1,6 +1,6 @@
-# Business Agent Protocol — Iteration Basis v3 for Loops 16–20
+# Merchant Agent Protocol — Iteration Basis v3 for Loops 16–20
 
-Date: 2026-12-20. Basis for the next five adversarial iteration
+Date: 2026-12-20. Renamed to Merchant Agent Protocol 2026-12-21, briefly Counterbound 2026-12-20 (see docs/RENAME.md); name references updated, history in reviews preserved. Basis for the next five adversarial iteration
 loops; supersedes v2 (loops 11–15). Sources: fundamentals brief
 (`research/fundamentals-brief-2026-12-20.pdf`),
 `docs/reviews/cycle-1.md` … `cycle-15.md`, `docs/0.2-PROPOSAL.md`,
@@ -45,7 +45,7 @@ One capability model, several bindings; namespaced extensions;
 must-ignore; idempotent writes; inbound content untrusted; signed-out
 zero-OAuth operation.
 
-Documented deviations: (1) BAP commitment primitives because Poppy
+Documented deviations: (1) Merchant Agent Protocol commitment primitives because Poppy
 1.0 lacks signed approvals/receipts (roadmap #1/#2) — align when it
 ships them; (2) simulated payments vs brief's "Nothing. Wait." —
 keep simulated, Gate C before live money.
@@ -55,12 +55,12 @@ material parked behind gates, nobody contacted without per-batch
 approval; clear commits, frequent check-ins, non-stopping progress;
 stick to the PDF; adversarial review each revision; loops of five;
 MCP-comparable adoption is the bar; honest claims (Draft 0.1, zero
-adopters, simulated payments, Muse does not natively speak BAP,
+adopters, simulated payments, Muse does not natively speak Merchant Agent Protocol,
 never "certified").
 
 ## 2. State after cycles 1–15
 
-Public repo `github.com/jingyao1991/business-agent-protocol`, docs
+Public repo `github.com/jingyao1991/merchant-agent-protocol`, docs
 site live. Draft 0.1, **zero adopters, zero unaffiliated
 implementations, SDKs unpublished, nobody contacted**.
 
@@ -68,7 +68,7 @@ implementations, SDKs unpublished, nobody contacted**.
   hash-bound single-use approval lifecycle, cancel/dispute,
   must-ignore, scopes, grants/revocation, mandates, signer authority,
   events/replay, persistent keys + JSONL recovery, manifest compiler
-  (BAP/poppy/A2A/MCP/OpenAPI/UCP stub), reference/seller/gateway/
+  (Merchant Agent Protocol/poppy/A2A/MCP/OpenAPI/UCP stub), reference/seller/gateway/
   registry prototypes. Adversarial 300/300.
 - **6–10 funnel:** inspector CLI (no approve command), verified
   quickstart, Core Profile (19–37h unvalidated), appointments server,
@@ -138,7 +138,7 @@ simulation timings.
 - **Standard (Gate D):** ≥2 independent implementations
   interoperating; ≥3 production partners ≥90 days; live payments
   under Gate C; multi-maintainer governance; exercised deprecation.
-- **MCP-comparable:** a host people already use ships BAP by default.
+- **MCP-comparable:** a host people already use ships Merchant Agent Protocol by default.
 
 Current: **below proof tier** (re-scored cycle 15).
 

@@ -71,33 +71,33 @@ const makeReceipt = (quote, approval, charged = quote.price) => signDoc({
   references: { business_reference: "MO-TEST", payment_reference: "pay_test" },
   terms_snapshot: { cancellation_policy: quote.terms.cancellation_policy },
   dispute: { window_ends_at: new Date(Date.now() + 30 * 86400_000).toISOString(),
-             route_url: "https://marenandoak.example/bap/disputes" },
+             route_url: "https://marenandoak.example/merchant-agent-protocol/disputes" },
   support: { url: "https://marenandoak.example/support" } }, biz.privateKey, "biz-1");
 
 const provider = new MockPaymentProvider();
 const quote = makeQuote();
 const auth = provider.authorize({ quote_id: quote.quote_id, commitment_hash: quote.commitment_hash,
-  amount_cap: PRICE, token_reference: "tok_opaque_123" });
+  amount_cap: PRICE, token_reference: "tok_test_opaque_123" });
 check("authorize binds cap to commitment_hash", auth.status === "authorized" && auth.amount_cap.amount_minor === 5462);
-expectCode("duplicate authorization id rejected (reuse)", "bap.payment.authorization_reused",
+expectCode("duplicate authorization id rejected (reuse)", "merchant-agent-protocol.payment.authorization_reused",
   () => provider.authorize({ authorization_id: auth.authorization_id, quote_id: quote.quote_id,
-    commitment_hash: quote.commitment_hash, amount_cap: PRICE, token_reference: "tok_x" }));
-expectCode("PAN-shaped token rejected", "bap.payment.rail_declined",
+    commitment_hash: quote.commitment_hash, amount_cap: PRICE, token_reference: "tok_test_x" }));
+expectCode("PAN-shaped token rejected", "merchant-agent-protocol.payment.rail_declined",
   () => provider.authorize({ quote_id: quote.quote_id, commitment_hash: quote.commitment_hash,
     amount_cap: PRICE, token_reference: "4242 4242 4242 4242" }));
-expectCode("malformed commitment_hash rejected", "bap.payment.binding_mismatch",
+expectCode("malformed commitment_hash rejected", "merchant-agent-protocol.payment.binding_mismatch",
   () => provider.authorize({ quote_id: quote.quote_id, commitment_hash: { algorithm: "sha-256", value: "zz" },
-    amount_cap: PRICE, token_reference: "tok_x" }));
+    amount_cap: PRICE, token_reference: "tok_test_x" }));
 
 console.log("Capture enforcement");
-expectCode("over-cap capture rejected", "bap.payment.cap_exceeded",
+expectCode("over-cap capture rejected", "merchant-agent-protocol.payment.cap_exceeded",
   () => provider.capture(auth.authorization_id, { amount: { amount_minor: 5463, currency: "USD" },
     commitment_hash: quote.commitment_hash, idempotency_key: "cap-1" }));
 const otherQuote = makeQuote({ amount_minor: 100, currency: "USD" });
-expectCode("hash-mismatch capture rejected", "bap.payment.binding_mismatch",
+expectCode("hash-mismatch capture rejected", "merchant-agent-protocol.payment.binding_mismatch",
   () => provider.capture(auth.authorization_id, { amount: PRICE,
     commitment_hash: otherQuote.commitment_hash, idempotency_key: "cap-2" }));
-expectCode("currency-mismatch capture rejected", "bap.payment.binding_mismatch",
+expectCode("currency-mismatch capture rejected", "merchant-agent-protocol.payment.binding_mismatch",
   () => provider.capture(auth.authorization_id, { amount: { amount_minor: 5462, currency: "EUR" },
     commitment_hash: quote.commitment_hash, idempotency_key: "cap-3" }));
 const approval = makeApproval(quote, auth);
@@ -110,10 +110,10 @@ const replay = provider.capture(auth.authorization_id, { amount: PRICE,
   commitment_hash: quote.commitment_hash, idempotency_key: "cap-4" });
 check("idempotent capture replay returns original, no double charge",
   replay.payment_record_id === capture.payment_record_id);
-expectCode("second capture with new key rejected (single-use)", "bap.payment.authorization_reused",
+expectCode("second capture with new key rejected (single-use)", "merchant-agent-protocol.payment.authorization_reused",
   () => provider.capture(auth.authorization_id, { amount: PRICE,
     commitment_hash: quote.commitment_hash, idempotency_key: "cap-5" }));
-expectCode("authorization reuse for another quote's hash rejected", "bap.payment.authorization_reused",
+expectCode("authorization reuse for another quote's hash rejected", "merchant-agent-protocol.payment.authorization_reused",
   () => provider.capture(auth.authorization_id, { amount: otherQuote.price,
     commitment_hash: otherQuote.commitment_hash, idempotency_key: "cap-6" }));
 
@@ -121,16 +121,16 @@ console.log("Expiry and void");
 let clock = new Date();
 const timed = new MockPaymentProvider({ now: () => clock });
 const expAuth = timed.authorize({ quote_id: quote.quote_id, commitment_hash: quote.commitment_hash,
-  amount_cap: PRICE, token_reference: "tok_exp", valid_until: new Date(clock.getTime() + 60_000).toISOString() });
+  amount_cap: PRICE, token_reference: "tok_test_exp", valid_until: new Date(clock.getTime() + 60_000).toISOString() });
 clock = new Date(clock.getTime() + 61_000);
-expectCode("expired authorization capture rejected", "bap.payment.authorization_expired",
+expectCode("expired authorization capture rejected", "merchant-agent-protocol.payment.authorization_expired",
   () => timed.capture(expAuth.authorization_id, { amount: PRICE,
     commitment_hash: quote.commitment_hash, idempotency_key: "exp-1" }));
 const voidAuth = provider.authorize({ quote_id: quote.quote_id, commitment_hash: quote.commitment_hash,
-  amount_cap: PRICE, token_reference: "tok_void" });
+  amount_cap: PRICE, token_reference: "tok_test_void" });
 check("void of unused authorization settles", provider.void(voidAuth.authorization_id,
   { commitment_hash: quote.commitment_hash }).type === "void");
-expectCode("capture after void rejected", "bap.payment.authorization_reused",
+expectCode("capture after void rejected", "merchant-agent-protocol.payment.authorization_reused",
   () => provider.capture(voidAuth.authorization_id, { amount: PRICE,
     commitment_hash: quote.commitment_hash, idempotency_key: "void-1" }));
 
@@ -142,7 +142,7 @@ check("partial refund auto-approved -> submitted -> settled",
   && verifyRecord(r1.record, provider.key.public_key));
 check("refund replay idempotent", provider.refund(auth.authorization_id,
   { amount: { amount_minor: 2000, currency: "USD" }, idempotency_key: "ref-1" }).refund_id === r1.refund_id);
-expectCode("cumulative refund over capture rejected", "bap.payment.refund_denied",
+expectCode("cumulative refund over capture rejected", "merchant-agent-protocol.payment.refund_denied",
   () => provider.refund(auth.authorization_id, { amount: { amount_minor: 3463, currency: "USD" },
     idempotency_key: "ref-2" }));
 const denied = provider.refund(auth.authorization_id, { amount: { amount_minor: 100, currency: "USD" },
@@ -155,30 +155,30 @@ check("failed refund does not consume refundable balance", failed.state === "fai
 const r2 = provider.refund(auth.authorization_id, { amount: { amount_minor: 3462, currency: "USD" },
   reason: "remainder", idempotency_key: "ref-5" });
 check("remaining balance refundable to exactly capture total", r2.state === "settled");
-expectCode("refund beyond fully-refunded capture rejected", "bap.payment.refund_denied",
+expectCode("refund beyond fully-refunded capture rejected", "merchant-agent-protocol.payment.refund_denied",
   () => provider.refund(auth.authorization_id, { amount: { amount_minor: 1, currency: "USD" },
     idempotency_key: "ref-6" }));
 
 console.log("Chargeback evidence bundle");
-const bundle = buildEvidenceBundle({ discovery: { bap_version: "0.1", business: quote.business },
+const bundle = buildEvidenceBundle({ discovery: { merchant_agent_protocol_version: "0.1", business: quote.business },
   quote, approval, receipt, payment_records: provider.recordsFor(auth.authorization_id) });
-const ext = bundle.extensions["org.businessagentprotocol.payments"];
+const ext = bundle.extensions["io.github.jingyao1991.merchant-agent-protocol.payments"];
 check("bundle assembles with verified hash chain + bundle hash",
   ext.chain_verification.valid && /^[a-f0-9]{64}$/.test(ext.bundle_hash.value)
   && bundle.evidence.payment_authorization.authorization_id === auth.authorization_id
   && bundle.evidence.payment_records.length === 3);
 const tampered = { ...quote, price: { amount_minor: 9999, currency: "USD" } };
 const err = expectCode("tampered quote breaks chain, bundle refused",
-  "bap.dispute.evidence_incomplete",
+  "merchant-agent-protocol.dispute.evidence_incomplete",
   () => buildEvidenceBundle({ discovery: {}, quote: tampered, approval, receipt }));
 check("broken-chain report names the failing check",
   err.checks.some((c) => c.name === "quote_commitment_hash_recomputes" && !c.ok));
 const overCharged = makeReceipt(quote, approval, { amount_minor: 6000, currency: "USD" });
-expectCode("receipt charged over cap breaks chain", "bap.dispute.evidence_incomplete",
+expectCode("receipt charged over cap breaks chain", "merchant-agent-protocol.dispute.evidence_incomplete",
   () => buildEvidenceBundle({ discovery: {}, quote, approval, receipt: overCharged }));
 
-if (process.env.BAP_BUNDLE_OUT) {
+if (process.env.MERCHANT_AGENT_PROTOCOL_BUNDLE_OUT) {
   const { writeFileSync } = await import("node:fs");
-  writeFileSync(process.env.BAP_BUNDLE_OUT, JSON.stringify(bundle, null, 2));
+  writeFileSync(process.env.MERCHANT_AGENT_PROTOCOL_BUNDLE_OUT, JSON.stringify(bundle, null, 2));
 }
 console.log(`\nAll ${passed} payment-hardening checks passed.`);

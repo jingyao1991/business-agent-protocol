@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Business Agent Protocol conformance validator.
+// Merchant Agent Protocol conformance validator.
 // Zero dependencies: Node.js builtins only. This is an independent
 // implementation of the checking side — it shares no code with the
 // reference server, so a pass means the wire protocol agrees, not the code.
@@ -8,6 +8,7 @@
 // Usage:
 //   node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json]
 //                     [--allow-production-probes=<host>]
+//                     [--allow-private-addresses]
 //
 // Levels (spec/CORE.md section 12):
 //   L1 discoverable   signed discovery document, identity, endpoints, policies
@@ -15,33 +16,54 @@
 //   L3 transactable   idempotent execute, signed receipt, error taxonomy
 //   L4 full lifecycle status follow-up, idempotent cancel, dispute evidence bundle
 //
-// Test-mode gate (KNOWN-ISSUES #7, docs/0.2-PROPOSAL.md): the approve /
-// execute / cancel / dispute probes create and cancel a real transaction
+// Test-mode gate (KNOWN-ISSUES #7, docs/0.2-PROPOSAL.md): the quote /
+// approve / execute / cancel / dispute probes are mutating — a quote may
+// hold capacity/inventory until expiry (security-review R4: quote probes
+// are gated, not assumed read-only; see spec/DISCOVERY-AND-VERIFICATION
+// §7) and approve/execute/cancel/dispute create and cancel a real
+// transaction
 // on whatever endpoint they run against, so they run only when the
 // endpoint is loopback, or its *signed* discovery document declares
 // environment:"test" (signature verified — an unsigned "test" claim is
 // worthless), or the operator passes --allow-production-probes=<host>
 // naming this exact host (loudly logged on stderr and in the report).
 // Absent/invalid environment means NOT test (fail-safe for 0.1 endpoints
-// predating the field). When probes are refused, read-only checks
-// (discovery, capabilities, quote) still run and refused checks are
-// reported as skipped, capping the achieved level honestly — a
-// production endpoint can earn L1 here, never a transactable badge by
-// omission. Quote probes still run: a quote is a priced offer, not a
-// booking, and L2 evidence depends on it (see SECURITY-REVIEW notes on
-// quote/hold flooding as a residual).
+// predating the field). When probes are refused, only genuinely
+// read-only checks (discovery, capabilities) still run and refused
+// checks are reported as skipped, capping the achieved level honestly —
+// a production endpoint can earn L1 here, never a quotable/transactable
+// badge by omission.
+//
+// SSRF guard (security-review R2): every call resolves DNS itself,
+// requires every A/AAAA answer to be globally routable, and pins the
+// connection to the validated addresses (custom lookup, SNI/cert
+// against the hostname, no pooling, redirects never followed) — the
+// registry runs this validator against submitter-chosen domains, so a
+// domain resolving inward must never be connected to, and rebinding
+// between calls is re-validated per call. Non-loopback bases must be
+// https on port 443. Loopback bases (local dev) must resolve only to
+// loopback. --allow-private-addresses is the explicit operator opt-in
+// for a staging/LAN target the operator themselves named (loudly
+// logged, recorded in the report; registries must never pass it for
+// submitter-chosen domains). This is an independent copy of the
+// identity/guarded-fetch.mjs policy: the validator stays one
+// self-contained file sharing no code with the servers it checks.
 //
 // Exit code: 0 if the achieved level meets --require (default L4), else 1;
 // 2 on usage errors (unknown flag, bad --require, malformed override).
 import { constants, createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+import { lookup as dnsLookupDefault } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { brotliDecompress, gunzip, inflate } from "node:zlib";
 import { pathToFileURL } from "node:url";
 
 // CLI entry only when run directly; importing this module (e.g. the
 // canonical-vector runner checking the validator's own canonicalizer,
 // KNOWN-ISSUES #15) must not start a validation run.
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-const USAGE = "usage: node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json] [--allow-production-probes=<host>]";
+const USAGE = "usage: node validate.mjs <base-url> [--require L1|L2|L3|L4] [--json] [--allow-production-probes=<host>] [--allow-private-addresses]";
 
 // --- test-mode probe gate (pure; exported for conformance/validate.test.mjs)
 const normalizeHost = (h) => String(h ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
@@ -69,7 +91,7 @@ function probeGate({ baseUrl, discovery, discoverySignatureValid, allowProductio
   const override = host && allowProductionProbes.map(normalizeHost).includes(host) ? host : null;
   if (host && isLoopbackHost(host)) {
     return { allowed: true, host, environment, override,
-      reason: "loopback endpoint (local development); mutating probes allowed" };
+      reason: "loopback endpoint (local development); mutating probes (incl. quote) allowed" };
   }
   // "test" is trusted only over HTTPS with a valid signature: the
   // signing key travels inside the document, so over plain HTTP a
@@ -78,11 +100,11 @@ function probeGate({ baseUrl, discovery, discoverySignatureValid, allowProductio
   // unlock mutating probes against a production business.
   if (host && protocol === "https:" && environment === "test" && discoverySignatureValid) {
     return { allowed: true, host, environment, override,
-      reason: "signed discovery declares environment:\"test\"; mutating probes allowed" };
+      reason: "signed discovery declares environment:\"test\"; mutating probes (incl. quote) allowed" };
   }
   if (override) {
     return { allowed: true, host, environment, override,
-      reason: `OPERATOR OVERRIDE --allow-production-probes=${override}: mutating probes allowed against a non-test endpoint` };
+      reason: `OPERATOR OVERRIDE --allow-production-probes=${override}: mutating probes (incl. quote) allowed against a non-test endpoint` };
   }
   const why = environment === "test"
     ? `discovery declares environment:"test" but it is not trusted here (${!discoverySignatureValid ? "signature does not verify" : "not served over HTTPS from a parseable host"})`
@@ -90,15 +112,16 @@ function probeGate({ baseUrl, discovery, discoverySignatureValid, allowProductio
       ? "signed discovery declares environment:\"production\""
       : "discovery declares no environment (absent/invalid means not test)";
   return { allowed: false, host, environment, override: null,
-    reason: `${why}; refusing approve/execute/cancel/dispute probes against ${host || "(unparseable base URL)"} ` +
+    reason: `${why}; refusing quote/approve/execute/cancel/dispute probes against ${host || "(unparseable base URL)"} ` +
       `(pass --allow-production-probes=${host || "<host>"} only if creating and cancelling a real transaction there is acceptable)` };
 }
 
 function parseArgs(argv) {
-  const out = { base: "", requireLevel: "L4", asJson: false, allowProductionProbes: [] };
+  const out = { base: "", requireLevel: "L4", asJson: false, allowProductionProbes: [], allowPrivateAddresses: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") out.asJson = true;
+    else if (a === "--allow-private-addresses") out.allowPrivateAddresses = true;
     else if (a === "--require") {
       const v = (argv[++i] ?? "").toUpperCase();
       if (!["L1", "L2", "L3", "L4"].includes(v)) return { error: `--require must be L1|L2|L3|L4, got ${JSON.stringify(argv[i] ?? "")}` };
@@ -116,14 +139,22 @@ function parseArgs(argv) {
     else return { error: `unexpected extra argument ${JSON.stringify(a)}` };
   }
   if (!out.base) return { error: "missing <base-url>" };
+  let baseUrl;
+  try { baseUrl = new URL(out.base); } catch { return { error: `<base-url> is not a valid URL: ${JSON.stringify(out.base)}` }; }
+  if (baseUrl.protocol !== "http:" && baseUrl.protocol !== "https:") {
+    return { error: "<base-url> must use http or https" };
+  }
+  if (baseUrl.username || baseUrl.password || baseUrl.hash || baseUrl.search) {
+    return { error: "<base-url> must not contain credentials, a query, or a fragment" };
+  }
   return out;
 }
-const parsed = isMain ? parseArgs(process.argv.slice(2)) : { base: "", requireLevel: "L4", asJson: false, allowProductionProbes: [] };
+const parsed = isMain ? parseArgs(process.argv.slice(2)) : { base: "", requireLevel: "L4", asJson: false, allowProductionProbes: [], allowPrivateAddresses: false };
 if (isMain && parsed.error) {
   console.error(`validator: ${parsed.error}\n${USAGE}`);
   process.exit(2);
 }
-const { base, requireLevel, asJson, allowProductionProbes } = parsed;
+const { base, requireLevel, asJson, allowProductionProbes, allowPrivateAddresses } = parsed;
 
 const ERROR_CATEGORIES = new Set([
   "validation", "consent", "payment", "capacity",
@@ -132,7 +163,7 @@ const ERROR_CATEGORIES = new Set([
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // --- independent canonical-JSON + signature verification -------------------
-// BAP canonical form (spec/CANONICALIZATION.md): RFC 8785 (JCS) restricted
+// Merchant Agent Protocol canonical form (spec/CANONICALIZATION.md): RFC 8785 (JCS) restricted
 // to the subset signed objects use — sorted keys, no whitespace, integers.
 function canonical(value) {
   if (value === null) return "null";
@@ -168,7 +199,7 @@ const sha256Hex = (v) => createHash("sha256").update(canonical(v), "utf8").diges
 // show this validator a different document than another receiver
 // sees (KNOWN-ISSUES #9). Malformed JSON throws the platform
 // SyntaxError unchanged; duplicates throw with
-// code "bap.validation.duplicate_keys".
+// code "merchant-agent-protocol.validation.duplicate_keys".
 function parseJsonStrict(text) {
   const value = JSON.parse(text);
   const stack = []; // {keys:Set|null, expectingKey} per container
@@ -187,7 +218,7 @@ function parseJsonStrict(text) {
         if (t.keys.has(key)) {
           throw Object.assign(
             new SyntaxError(`duplicate JSON object key ${JSON.stringify(key)}`),
-            { code: "bap.validation.duplicate_keys", key });
+            { code: "merchant-agent-protocol.validation.duplicate_keys", key });
         }
         t.keys.add(key);
         t.expectingKey = false;
@@ -316,59 +347,294 @@ function skip(level, name, reason) {
   return false;
 }
 const MAX_RESPONSE_BYTES = 1024 * 1024;
-async function call(method, path, body) {
-  // Redirects are never followed: the registry runs this validator against
-  // submitted domains, so a 3xx hop to another origin (internal service,
-  // other tenant) would be SSRF by proxy. A redirect is a failed check.
-  // Bodies are byte-capped and calls time out for the same reason.
-  let res;
-  try {
-    res = await fetch(base + path, {
-      method,
-      headers: { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: "manual",
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch { return { status: 0, ok: false, json: null }; }
-  if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel().catch(() => {});
-    return { status: res.status, ok: false, json: null };
+
+// --- SSRF guard (R2; independent copy of identity/guarded-fetch.mjs) -------
+// Public = globally routable unicast. Private/loopback/link-local/CGNAT/
+// documentation/benchmarking/multicast/reserved and transition forms
+// embedding a non-public IPv4 are refused (same classification as
+// identity/resolver.mjs isPublicIp, re-implemented here).
+const IPV4_BLOCKED = [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24],
+  ["192.0.2.0", 24], ["192.31.196.0", 24], ["192.52.193.0", 24],
+  ["192.88.99.0", 24], ["192.168.0.0", 16], ["192.175.48.0", 24],
+  ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
+  ["224.0.0.0", 4], ["240.0.0.0", 4],
+];
+const ipv4ToInt = (t) => {
+  const parts = String(t).split(".");
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255) return null;
+    n = n * 256 + Number(part);
   }
-  const chunks = [];
-  let total = 0;
-  try {
-    if (res.body) {
-      const reader = res.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.length;
-        if (total > MAX_RESPONSE_BYTES) {
-          await reader.cancel().catch(() => {});
-          return { status: res.status, ok: false, json: null };
-        }
-        chunks.push(value);
-      }
-    }
-  } catch { return { status: res.status, ok: false, json: null }; }
-  let json = null;
-  try { json = parseJsonStrict(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON body, or duplicate keys: no document to verify */ }
-  return { status: res.status, ok: res.ok, json };
+  return n >>> 0;
+};
+function isPublicIp(address) {
+  const fam = isIP(String(address));
+  if (fam === 4) {
+    const n = ipv4ToInt(address);
+    if (n === null) return false;
+    return !IPV4_BLOCKED.some(([base, prefix]) => {
+      const mask = (0xffffffff << (32 - prefix)) >>> 0;
+      return (n & mask) === (ipv4ToInt(base) & mask);
+    });
+  }
+  if (fam !== 6 || String(address).includes("%")) return false;
+  let rest = String(address).toLowerCase();
+  const lastColon = rest.lastIndexOf(":");
+  if (lastColon !== -1 && rest.slice(lastColon + 1).includes(".")) {
+    const v4 = ipv4ToInt(rest.slice(lastColon + 1));
+    if (v4 === null) return false;
+    rest = `${rest.slice(0, lastColon + 1)}${(v4 >>> 16).toString(16)}:${(v4 & 0xffff).toString(16)}`;
+  }
+  const halves = rest.split("::");
+  if (halves.length > 2) return false;
+  const parseHalf = (h) => h === "" ? [] : h.split(":").map((g) =>
+    /^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : null);
+  const left = parseHalf(halves[0]);
+  const right = halves.length === 2 ? parseHalf(halves[1]) : [];
+  if (left.includes(null) || right.includes(null)) return false;
+  const g = halves.length === 1 ? left
+    : [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+  if (g.length !== 8) return false;
+  const embedded = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+  // v4-mapped / NAT64 judged by the embedded IPv4 (mapped-private blocked).
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return isPublicIp(embedded);
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return isPublicIp(embedded);
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 0x1) return isPublicIp(embedded);
+  if ((g[0] & 0xe000) !== 0x2000) return false; // global unicast 2000::/3 only
+  if (g[0] === 0x2001 && (g[1] === 0 || g[1] === 1 || g[1] === 2 || g[1] === 0xdb8 ||
+      (g[1] >= 0x10 && g[1] <= 0x2f))) return false; // Teredo/assignments/bench/doc/ORCHID
+  if (g[0] === 0x2002) return false; // 6to4 embeds an unvetted IPv4
+  if (g[0] === 0x3fff && g[1] < 0x1000) return false; // documentation
+  return true;
 }
-// Schema-shaped error object, unwrapped: {code:"bap.<category>.<code>", ...}
+const isLoopbackIp = (ip) => ip === "::1" || (isIP(ip) === 4 && ip.split(".")[0] === "127");
+class SsrfGuardError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+const guardReject = (code, message) => { throw new SsrfGuardError(code, message); };
+const NON_PUBLIC_SUFFIXES = [".localhost", ".local", ".home.arpa", ".internal", ".intranet", ".corp", ".lan"];
+
+// Guarded caller for one base URL. Mode: "loopback" for loopback bases,
+// "private-operator" only with --allow-private-addresses, else "public"
+// (https:443, FQDN/public literal, every DNS answer public). Each call
+// re-resolves + re-validates and pins the socket to the validated
+// addresses; redirects are failed checks, bodies byte-capped (incl.
+// decompressed), one deadline per call. dnsLookup/transport injectable
+// for validate.test.mjs mock-DNS cases; an injected transport must
+// connect only to `addresses` with TLS verified against the hostname.
+function createGuardedCaller({ baseUrl, allowPrivateAddresses = false,
+  dnsLookup = undefined, transport = undefined, timeoutMs = 15_000,
+  maxBytes = MAX_RESPONSE_BYTES } = {}) {
+  let baseOrigin = null;
+  let baseHost = "";
+  try {
+    const u = new URL(baseUrl);
+    baseOrigin = u.origin;
+    baseHost = normalizeHost(u.hostname);
+  } catch { /* unparseable: every call refuses below */ }
+  const mode = isLoopbackHost(baseHost) ? "loopback"
+    : allowPrivateAddresses ? "private-operator" : "public";
+
+  function parseTarget(raw) {
+    let url;
+    try { url = new URL(raw); } catch { guardReject("invalid_url", "target is not a valid URL"); }
+    if (url.username || url.password) guardReject("url_credentials_forbidden", "target must not embed credentials");
+    if (url.hash) guardReject("url_fragment_forbidden", "target must not contain a fragment");
+    if (!baseOrigin || url.origin !== baseOrigin) {
+      guardReject("origin_mismatch", "target origin differs from the validated base origin; refusing");
+    }
+    const host = normalizeHost(url.hostname);
+    if (mode === "public") {
+      if (url.protocol !== "https:") guardReject("https_required", "non-loopback base must use https (or --allow-private-addresses for an operator-named staging target)");
+      if (url.port && url.port !== "443") guardReject("port_forbidden", "non-loopback base must use port 443");
+      if (isIP(host)) {
+        if (!isPublicIp(host)) guardReject("non_public_address", `host ${host} is not a public address`);
+      } else if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host) ||
+          /^\d+$/.test(host.split(".").at(-1)) ||
+          NON_PUBLIC_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+        guardReject("non_public_host", `host ${host} is not a fully-qualified public DNS name`);
+      }
+    } else if (mode === "loopback" && !isLoopbackHost(host)) {
+      guardReject("non_loopback_host", `host ${host} is not a loopback host`);
+    }
+    url.hostname = isIP(host) === 6 ? `[${host}]` : host;
+    return { url, host };
+  }
+
+  async function resolveValidated(host) {
+    if (isIP(host)) return [{ address: host, family: isIP(host) }];
+    const lookup = dnsLookup ?? ((h) => dnsLookupDefault(h, { all: true, verbatim: true }));
+    let records;
+    let timer;
+    try {
+      records = await Promise.race([
+        Promise.resolve().then(() => lookup(host)),
+        new Promise((_, rej) => {
+          timer = setTimeout(() => rej(new SsrfGuardError(
+            "dns_resolution_failed", `DNS lookup for ${host} timed out`)), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (err) {
+      if (err instanceof SsrfGuardError) throw err;
+      guardReject("dns_resolution_failed", `host ${host} did not resolve (${err?.code ?? err?.message ?? err})`);
+    } finally { clearTimeout(timer); }
+    const seen = new Set();
+    const addresses = [];
+    for (const entry of Array.isArray(records) ? records : [records]) {
+      const address = typeof entry === "string" ? entry : String(entry?.address ?? "");
+      if (!isIP(address) || address.includes("%")) {
+        guardReject("dns_resolution_failed", `DNS for ${host} returned a non-IP record`);
+      }
+      if (!seen.has(address)) { seen.add(address); addresses.push({ address, family: isIP(address) }); }
+    }
+    if (!addresses.length) guardReject("dns_no_records", `no A/AAAA records resolved for ${host}`);
+    if (addresses.length > 32) guardReject("dns_too_many_records", `too many A/AAAA records for ${host}`);
+    // One bad answer poisons the set: mixed answers are a rebinding
+    // attempt, not a partially usable endpoint.
+    if (mode === "public") {
+      const bad = addresses.find((a) => !isPublicIp(a.address));
+      if (bad) guardReject("non_public_address",
+        `host ${host} resolves to non-public address ${bad.address}; refusing to connect (SSRF guard)`);
+    } else if (mode === "loopback") {
+      const bad = addresses.find((a) => !isLoopbackIp(a.address));
+      if (bad) guardReject("non_loopback_address",
+        `host ${host} resolves to non-loopback address ${bad.address}; refusing to connect`);
+    }
+    return addresses;
+  }
+
+  function defaultTransport(url, { method, headers, body, addresses }) {
+    const host = normalizeHost(url.hostname);
+    const request = url.protocol === "https:" ? httpsRequest : httpRequest;
+    return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const settle = (fn, v) => { if (!settled) { settled = true; clearTimeout(deadline); fn(v); } };
+      const req = request(url, {
+        method,
+        agent: false, // no pooling: a reused socket would skip re-validation
+        // Pin to the validated addresses; Host + SNI/cert stay the hostname.
+        lookup: (hostname, options, callback) => {
+          if (typeof options === "function") { callback = options; options = {}; }
+          if (normalizeHost(hostname) !== host) {
+            callback(new Error(`lookup for unexpected host ${hostname}`));
+            return;
+          }
+          const pool = options?.family ? addresses.filter((a) => a.family === options.family) : addresses;
+          if (!pool.length) {
+            callback(Object.assign(new Error(`no validated address for ${host}`), { code: "ENOTFOUND" }));
+            return;
+          }
+          if (options?.all) callback(null, pool.map((a) => ({ ...a })));
+          else callback(null, pool[0].address, pool[0].family);
+        },
+        ...(url.protocol === "https:" && !isIP(host)
+          ? { servername: host, rejectUnauthorized: true, minVersion: "TLSv1.2" } : {}),
+        headers: { ...headers, connection: "close" },
+      }, (res) => {
+        const chunks = [];
+        let total = 0;
+        const wireCap = maxBytes * 4 + 64 * 1024;
+        res.on("data", (chunk) => {
+          total += chunk.length;
+          if (total > wireCap) {
+            req.destroy(new SsrfGuardError("response_too_large", `response exceeded ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => settle(resolvePromise,
+          { status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+        res.on("error", (err) => settle(rejectPromise, err));
+      });
+      const deadline = setTimeout(() => {
+        req.destroy(new SsrfGuardError("fetch_timeout", `call timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      deadline.unref?.();
+      req.on("error", (err) => settle(rejectPromise, err));
+      req.end(body);
+    });
+  }
+
+  async function decompress(body, encoding) {
+    const enc = String(encoding ?? "identity").trim().toLowerCase();
+    if (enc === "identity" || enc === "") return body;
+    const fn = enc === "gzip" || enc === "x-gzip" ? gunzip
+      : enc === "deflate" ? inflate
+      : enc === "br" ? brotliDecompress : null;
+    if (!fn) guardReject("invalid_content_encoding", `content-encoding ${JSON.stringify(enc)} is not accepted`);
+    return new Promise((resolvePromise, rejectPromise) => {
+      fn(body, { maxOutputLength: maxBytes + 1 }, (err, out) => {
+        if (err) rejectPromise(new SsrfGuardError(
+          err.code === "ERR_BUFFER_TOO_LARGE" ? "response_too_large" : "invalid_content_encoding",
+          err.code === "ERR_BUFFER_TOO_LARGE"
+            ? `response exceeded ${maxBytes} bytes` : `response body is not valid ${enc}`));
+        else resolvePromise(out);
+      });
+    });
+  }
+
+  async function call(method, path, body) {
+    try {
+      const { url, host } = parseTarget(String(baseUrl).replace(/\/$/, "") + path);
+      const addresses = await resolveValidated(host);
+      const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
+      const response = await (transport ?? defaultTransport)(url, {
+        method, addresses, timeoutMs, maxBytes, body: payload,
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "merchant-agent-protocol-validator/0.1",
+          "accept-encoding": "gzip, deflate, br",
+          ...(payload ? { "content-length": String(payload.length) } : {}),
+        },
+      });
+      const status = response?.status;
+      if (typeof status !== "number") guardReject("fetch_failed", "transport returned no status");
+      if (status >= 300 && status < 400) {
+        // Redirects are never followed: a 3xx hop to another origin
+        // (internal service, other tenant) would be SSRF by proxy.
+        return { status, ok: false, json: null, error: "redirect_refused" };
+      }
+      const headers = {};
+      for (const [k, v] of Object.entries(response.headers ?? {})) {
+        headers[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : String(v);
+      }
+      let resBody = response.body ?? Buffer.alloc(0);
+      if (typeof resBody === "string") resBody = Buffer.from(resBody, "utf8");
+      else if (resBody instanceof Uint8Array) resBody = Buffer.from(resBody);
+      else guardReject("fetch_failed", "transport returned a body that is not string|Buffer");
+      resBody = await decompress(resBody, headers["content-encoding"]);
+      if (resBody.length > maxBytes) guardReject("response_too_large", `response exceeded ${maxBytes} bytes`);
+      let json = null;
+      try { json = parseJsonStrict(resBody.toString("utf8")); } catch { /* non-JSON body, or duplicate keys: no document to verify */ }
+      return { status, ok: status >= 200 && status < 300, json };
+    } catch (err) {
+      return { status: 0, ok: false, json: null,
+        error: err?.code ?? "fetch_failed", detail: cleanDetail(err?.message ?? err) };
+    }
+  }
+  return { call, mode };
+}
+const guardedCaller = createGuardedCaller({ baseUrl: base, allowPrivateAddresses });
+const call = guardedCaller.call;
+// Schema-shaped error object, unwrapped: {code:"merchant-agent-protocol.<category>.<code>", ...}
 const isError = (r) =>
   r.json && ERROR_CATEGORIES.has(r.json.category) &&
-  typeof r.json.code === "string" && r.json.code.startsWith(`bap.${r.json.category}.`) &&
+  typeof r.json.code === "string" && r.json.code.startsWith(`merchant-agent-protocol.${r.json.category}.`) &&
   typeof r.json.message === "string" && typeof r.json.retryable === "boolean" &&
   typeof r.json.occurred_at === "string";
 
 async function main() {
   // ---- L1: discoverable ----------------------------------------------------
-  const disc = await call("GET", "/.well-known/business-agent.json");
+  const disc = await call("GET", "/.well-known/merchant-agent-protocol.json");
   const d = disc.json ?? {};
-  check("L1", "discovery document served at /.well-known/business-agent.json (bap_version 0.1)",
-    disc.ok && d.bap_version === "0.1");
+  check("L1", "discovery document served at /.well-known/merchant-agent-protocol.json (merchant_agent_protocol_version 0.1)",
+    disc.ok && d.merchant_agent_protocol_version === "0.1",
+    disc.error ? `${disc.error}: ${disc.detail ?? ""}` : "");
   check("L1", "protocol_versions declared", Array.isArray(d.protocol_versions) && d.protocol_versions.length > 0, (d.protocol_versions ?? []).join(","));
   const signingKeys = d.signing_keys ?? [];
   const activeKey = signingKeys.find(
@@ -409,11 +675,17 @@ async function main() {
   }
   if (!gate.allowed) {
     console.error(`\n*** VALIDATOR TEST-MODE GATE: ${gate.reason} ***\n` +
-      `*** Read-only checks (discovery/capabilities/quote) still run; approve/execute/cancel/dispute are SKIPPED. ***\n`);
+      `*** Read-only checks (discovery/capabilities) still run; quote/approve/execute/cancel/dispute are SKIPPED ` +
+      `(a quote may hold capacity/inventory — R4). ***\n`);
   } else if (gate.override && !isLoopbackHost(gate.host) && gate.environment !== "test") {
-    console.error(`\n*** WARNING: --allow-production-probes=${gate.override} — running MUTATING approve/execute/cancel/dispute ` +
+    console.error(`\n*** WARNING: --allow-production-probes=${gate.override} — running MUTATING quote/approve/execute/cancel/dispute ` +
       `probes against ${gate.host} (environment: ${gate.environment ?? "undeclared"}). ` +
       `This creates and cancels a real transaction. ***\n`);
+  }
+  if (guardedCaller.mode === "private-operator") {
+    console.error(`\n*** WARNING: --allow-private-addresses — SSRF guard relaxed for operator-named target ${gate.host} ` +
+      `(private/LAN addresses, http, and non-443 ports allowed; pinning/caps/redirect-refusal still apply). ` +
+      `Never use this for submitter-chosen domains. ***\n`);
   }
   // Endpoint URLs are canonical https; map their pathnames onto the base URL.
   const pathOf = (u) => { try { return new URL(u).pathname.replace(/\/$/, ""); } catch { return ""; } };
@@ -441,15 +713,28 @@ async function main() {
     ?.example_input ?? { service_id: "haircut", party_size: 1 };
   const parameters = { ...exampleInput };
   if ("starts_at" in parameters) parameters.starts_at = new Date(Date.now() + (7 + Math.random() * 60) * 86400_000).toISOString();
-  const quoteRes = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: cap.capability_id, parameters }) : { json: null };
-  const quote = quoteRes.json ?? {};
-  check("L2", "quote issued for example parameters", quoteRes.ok && UUID.test(quote.quote_id ?? ""), quote.quote_id ?? JSON.stringify(quote).slice(0, 120));
-  check("L2", "quote carries parameters, exact price, line_items, terms, future expiry",
-    Boolean(quote.parameters && Number.isInteger(quote.price?.amount_minor) && Array.isArray(quote.line_items) && quote.terms?.summary && quote.terms?.cancellation_policy && Date.parse(quote.expires_at) > Date.now()),
-    quote.price ? `${quote.price.amount_minor} ${quote.price.currency}, expires ${quote.expires_at}` : "");
-  check("L2", "commitment_hash = {sha-256, SHA-256 of canonical quote minus signature/commitment_hash}",
-    hashesEqual(quote.commitment_hash, commitmentHash(quote)));
-  check("L2", "quote signature verifies against a published, active key", verifyBusinessDoc(signingKeys, quote, "live"));
+  // Quote probes are mutating (R4): a quote may hold capacity/inventory
+  // until expiry, so they run only under the same test-mode gate as
+  // approve/execute/cancel/dispute. Refused => SKIPPED, level capped
+  // below L2; capabilities (GET) above remain the read-only L2 evidence.
+  let quoteRes = { ok: false, json: null };
+  let quote = {};
+  if (!gate.allowed) {
+    skip("L2", "quote issued for example parameters", gate.reason);
+    skip("L2", "quote carries parameters, exact price, line_items, terms, future expiry", gate.reason);
+    skip("L2", "commitment_hash = {sha-256, SHA-256 of canonical quote minus signature/commitment_hash}", gate.reason);
+    skip("L2", "quote signature verifies against a published, active key", gate.reason);
+  } else {
+    quoteRes = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: cap.capability_id, parameters }) : { json: null };
+    quote = quoteRes.json ?? {};
+    check("L2", "quote issued for example parameters", quoteRes.ok && UUID.test(quote.quote_id ?? ""), quote.quote_id ?? JSON.stringify(quote).slice(0, 120));
+    check("L2", "quote carries parameters, exact price, line_items, terms, future expiry",
+      Boolean(quote.parameters && Number.isInteger(quote.price?.amount_minor) && Array.isArray(quote.line_items) && quote.terms?.summary && quote.terms?.cancellation_policy && Date.parse(quote.expires_at) > Date.now()),
+      quote.price ? `${quote.price.amount_minor} ${quote.price.currency}, expires ${quote.expires_at}` : "");
+    check("L2", "commitment_hash = {sha-256, SHA-256 of canonical quote minus signature/commitment_hash}",
+      hashesEqual(quote.commitment_hash, commitmentHash(quote)));
+    check("L2", "quote signature verifies against a published, active key", verifyBusinessDoc(signingKeys, quote, "live"));
+  }
 
   // Approval bound to the exact commitment hash (agent-signed, schema-shaped).
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
@@ -463,7 +748,7 @@ async function main() {
     nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(),
     ...extra,
     extensions: {
-      "org.businessagentprotocol.reference": {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": {
         agent_signing_key: { key_id: "validator-1", algorithm: "Ed25519", public_key: agentPublicKey, status: "active" },
       },
     },
@@ -506,7 +791,7 @@ async function main() {
       status: "authorized",
     },
     extensions: {
-      "org.businessagentprotocol.reference": {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": {
         agent_signing_key: { key_id: "validator-1", algorithm: "Ed25519", public_key: agentPublicKey, status: "active" },
       },
     },
@@ -567,11 +852,17 @@ async function main() {
     check("L3", "receipt retrievable by id and signature verifies",
       fetched.ok && verifyBusinessDoc(signingKeys, fetched.json ?? {}, "archival"));
   }
-  // Error-taxonomy probe is a quote for a nonexistent capability: no
-  // booking, no hold, so it runs even when mutating probes are refused.
-  const badCap = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: "does.not_exist", parameters: {} }) : { json: null };
-  check("L3", "errors use the standard taxonomy (bap.<category>.<code>, unwrapped)",
-    !badCap.ok && isError(badCap), badCap.json?.code ?? "");
+  // Error-taxonomy probe is a quote POST (nonexistent capability). It
+  // should not hold anything, but it is still a quote request against
+  // the endpoint, so under R4 it is gated with the other quote probes
+  // rather than assumed harmless.
+  if (!gate.allowed) {
+    skip("L3", "errors use the standard taxonomy (merchant-agent-protocol.<category>.<code>, unwrapped)", gate.reason);
+  } else {
+    const badCap = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: "does.not_exist", parameters: {} }) : { json: null };
+    check("L3", "errors use the standard taxonomy (merchant-agent-protocol.<category>.<code>, unwrapped)",
+      !badCap.ok && isError(badCap), badCap.json?.code ?? "");
+  }
   if (!gate.allowed) {
     skip("L3", "execute without idempotency key is rejected", gate.reason);
   } else {
@@ -596,7 +887,7 @@ async function main() {
       events.every((e) => UUID.test(e.event_id ?? "") && e.event_hash?.algorithm === "sha-256" && verifyBusinessDoc(signingKeys, e, "archival")),
       `${status.json?.status ?? ""}, ${events.length} events`);
     // Event replay (section 8): subject-scoped, after_sequence exclusive. Servers
-    // with BAP_EVENTS_TOKEN set require bearer + events.read; the validator
+    // with MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN set require bearer + events.read; the validator
     // runs against the default (receipt-capability) mode.
     const eventsPath = actionsPath ? actionsPath.replace(/\/actions$/, "/events") : null;
     const eventReplay = eventsPath && receipt.receipt_id
@@ -651,13 +942,22 @@ async function main() {
       business_domain: businessDomain,
       domain_matches_host: domainMatchesHost,
       mutating_probes: gate.allowed ? "ran" : "refused",
+      // Quote probes are part of the mutating set since R4 (a quote may
+      // hold capacity); named separately so badge consumers can see
+      // quotability was/was not exercised.
+      quote_probes: gate.allowed ? "ran" : "refused",
+      // SSRF guard mode for this run: "public" (https:443, public DNS,
+      // pinned), "loopback", or "private-operator" (explicit
+      // --allow-private-addresses; a registry must not badge such a run
+      // as public-endpoint evidence).
+      ssrf_guard: guardedCaller.mode,
       mutating_probes_reason: gate.reason,
       production_probe_override: gate.override,
       results,
     }, null, 2));
   } else {
-    console.log(`Business Agent Protocol conformance \u2014 ${base}`);
-    console.log(`environment: ${gate.environment ?? "undeclared (treated as not test)"}; mutating probes: ${gate.allowed ? "ran" : "REFUSED"} \u2014 ${gate.reason}\n`);
+    console.log(`Merchant Agent Protocol conformance \u2014 ${base}`);
+    console.log(`environment: ${gate.environment ?? "undeclared (treated as not test)"}; mutating probes (incl. quote): ${gate.allowed ? "ran" : "REFUSED"}; ssrf guard: ${guardedCaller.mode} \u2014 ${gate.reason}\n`);
     for (const level of levels) {
       console.log(`${level}`);
       for (const r of results.filter((x) => x.level === level)) {
@@ -683,3 +983,4 @@ if (isMain) {
 export { canonical as validatorCanonical, parseJsonStrict as validatorParseJsonStrict };
 // Exported for conformance/validate.test.mjs (test-mode gate matrix).
 export { probeGate as validatorProbeGate, parseArgs as validatorParseArgs, isLoopbackHost as validatorIsLoopbackHost };
+export { createGuardedCaller as validatorGuardedCaller, isPublicIp as validatorIsPublicIp };

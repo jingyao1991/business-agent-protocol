@@ -23,7 +23,7 @@ const cases = vectors.cases;
 const pyScript = `
 import json, sys
 sys.path.insert(0, ${JSON.stringify(join(root, "sdk", "python", "src"))})
-from business_agent_protocol import verify_with_signing_key
+from merchant_agent_protocol import verify_with_signing_key
 doc = json.load(open(${JSON.stringify(join(here, "vectors", "signatures.json"))}, encoding="utf-8"))
 print(json.dumps([{"name": c["name"],
                    "valid": verify_with_signing_key(c["document"], c["signing_key"])}

@@ -1,26 +1,29 @@
 {
   "bin": {
-    "bap-validate": "./validate.mjs",
-    "bap-adversarial": "./adversarial.mjs",
-    "bap-faults": "./faults.mjs",
-    "bap-load": "./load.mjs",
-    "bap-event-subscriptions": "./event-subscriptions.mjs",
-    "bap-grants": "./grants.mjs",
-    "bap-cycle2-global-rules": "./cycle2-global-rules.mjs",
-    "bap-cycle3-authority": "./cycle3-authority.mjs",
-    "bap-cycle4-consistency": "./cycle4-consistency.mjs",
-    "bap-cycle4-wire-versioning": "./cycle4-wire-versioning.mjs",
-    "bap-cycle4-inbound": "./cycle4-inbound.mjs",
-    "bap-cycle5-openapi": "./cycle5-openapi.mjs",
-    "bap-cycle5-events": "./cycle5-events.mjs",
-    "bap-cycle5-compaction": "./cycle5-compaction.mjs"
+    "merchant-agent-protocol-validate": "./validate.mjs",
+    "merchant-agent-protocol-adversarial": "./adversarial.mjs",
+    "merchant-agent-protocol-faults": "./faults.mjs",
+    "merchant-agent-protocol-load": "./load.mjs",
+    "merchant-agent-protocol-event-subscriptions": "./event-subscriptions.mjs",
+    "merchant-agent-protocol-grants": "./grants.mjs",
+    "merchant-agent-protocol-cycle2-global-rules": "./cycle2-global-rules.mjs",
+    "merchant-agent-protocol-cycle3-authority": "./cycle3-authority.mjs",
+    "merchant-agent-protocol-cycle4-consistency": "./cycle4-consistency.mjs",
+    "merchant-agent-protocol-cycle4-wire-versioning": "./cycle4-wire-versioning.mjs",
+    "merchant-agent-protocol-cycle4-inbound": "./cycle4-inbound.mjs",
+    "merchant-agent-protocol-cycle5-openapi": "./cycle5-openapi.mjs",
+    "merchant-agent-protocol-cycle5-events": "./cycle5-events.mjs",
+    "merchant-agent-protocol-cycle5-compaction": "./cycle5-compaction.mjs",
+    "merchant-agent-protocol-canonical-vectors": "./canonical-vectors.mjs",
+    "merchant-agent-protocol-signature-vectors": "./signature-vectors.mjs",
+    "merchant-agent-protocol-agent-key-parity": "./agent-key-parity.mjs"
   },
-  "description": "Zero-dependency conformance validator (L1-L4), adversarial robustness harness, and fault-injection harness for the Business Agent Protocol.",
+  "description": "Zero-dependency conformance validator (L1-L4), adversarial robustness harness, and fault-injection harness for the Merchant Agent Protocol.",
   "engines": {
     "node": ">=18"
   },
   "license": "Apache-2.0",
-  "name": "business-agent-protocol-conformance",
+  "name": "merchant-agent-protocol-conformance",
   "private": true,
   "type": "module",
   "version": "0.1.0",
@@ -38,6 +41,10 @@
     "cycle4-inbound": "node cycle4-inbound.mjs",
     "cycle5-openapi": "node cycle5-openapi.mjs",
     "cycle5-events": "node cycle5-events.mjs",
-    "cycle5-compaction": "node cycle5-compaction.mjs"
+    "cycle5-compaction": "node cycle5-compaction.mjs",
+    "canonical-vectors": "node canonical-vectors.mjs",
+    "signature-vectors": "node signature-vectors.mjs",
+    "agent-key-parity": "node agent-key-parity.mjs",
+    "validate-test": "node validate.test.mjs"
   }
 }

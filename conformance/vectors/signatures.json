@@ -1,5 +1,5 @@
 {
-  "name": "BAP signature verification vectors",
+  "name": "Merchant Agent Protocol signature verification vectors",
   "version": "0.1",
   "date": "2026-12-20",
   "spec": "spec/CANONICALIZATION.md section 2.1 (Ed25519 raw key; ES256/RS256 SPKI DER key, strict unpadded base64url)",

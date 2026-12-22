@@ -1,7 +1,7 @@
 # Conformance by binding
 
 Status: Draft 0.1, 2026-12-20. Per the fundamentals brief
-(`research/fundamentals-brief-2026-12-20.pdf`): BAP is a conformance
+(`research/fundamentals-brief-2026-12-20.pdf`): Merchant Agent Protocol is a conformance
 profile + extension set over existing standards, not a competing wire
 protocol. One capability manifest compiles to every binding
 ([MANIFEST.md](MANIFEST.md)); this document says what "conformant"
@@ -23,7 +23,7 @@ Also on 2026-12-20 the **official A2A SDK client**
 (`@a2a-js/sdk` 1.3.0) was driven against the A2A adapter end-to-end
 (1.0 transport and v0.3 compat transport; §3, §7) — that is SDK
 interop, not the A2A conformance suite, and no UCP upstream
-validator has run. Claim only "BAP-conformant (self-tested); Poppy
+validator has run. Claim only "Merchant-Agent-Protocol-conformant (self-tested); Poppy
 1.0 discovery document passes upstream offline check 2026-12-20;
 A2A adapter interoperates with official @a2a-js/sdk 1.3.0 client
 2026-12-20" — never "Poppy/A2A/UCP certified".
@@ -31,9 +31,9 @@ A2A adapter interoperates with official @a2a-js/sdk 1.3.0 client
 Legend: ✅ implemented + internal test in CI · 🟡 implemented,
 partial/manual check · ⬜ not implemented / not yet run.
 
-## 1. BAP core (the contract layer we own)
+## 1. Merchant Agent Protocol core (the contract layer we own)
 
-Discovery `/.well-known/business-agent.json`, typed capabilities,
+Discovery `/.well-known/merchant-agent-protocol.json`, typed capabilities,
 quote → approve (hash-bound) → execute (idempotent) → receipt,
 cancel/dispute/support, graceful gaps, scopes, disclosure/handoff.
 
@@ -65,11 +65,11 @@ Spec: https://personalagentprotocol.org/docs/1.0/spec ·
 Adapter: [adapters/pap/](../adapters/pap/README.md) ·
 Research: [research/pap-deep-dive.md](../research/pap-deep-dive.md)
 
-- [x] ✅ `poppy.json` generated from manifest, BAP advertised via
+- [x] ✅ `poppy.json` generated from manifest, Merchant Agent Protocol advertised via
   domain-namespaced extension (`tools/compile_manifest.test.mjs`)
-- [x] ✅ Identity-anchor match across poppy.json / business-agent.json
+- [x] ✅ Identity-anchor match across poppy.json / merchant-agent-protocol.json
   / serving host (compiler-enforced)
-- [x] 🟡 Session carriage specified: BAP calls ride `Poppy-Session`
+- [x] 🟡 Session carriage specified: Merchant Agent Protocol calls ride `Poppy-Session`
   JWT + OAuth token; guest = session only; scopes gate account access,
   never per-commitment approval (loop 11: guest session verification implemented in `adapters/pap/server.mjs`, ES256 delegated-key + CIMD jwks_uri; sign-in/OAuth not implemented)
 - [x] 🟡 Operations-extension mapping (refuse-with-terms → approve →
@@ -112,7 +112,7 @@ Research: [research/pap-deep-dive.md](../research/pap-deep-dive.md)
   2. `apis` entries lacked the required `description`.
   3. `extensions` values were objects (operations version a number);
      PAP requires a list of entries with a string `version` per
-     extension — BAP payload now rides inside the version-1 entry.
+     extension — Merchant Agent Protocol payload now rides inside the version-1 entry.
   4. `supported_versions` pointed "1.0" at the spec URL; it maps
      *other* versions to that version's document on the same host, so
      the compiler now omits it.
@@ -120,8 +120,8 @@ Research: [research/pap-deep-dive.md](../research/pap-deep-dive.md)
   checkable discovery rule we could read — and then passed the
   executed offline validator above.
 - [x] 🟡 **Live Poppy surface (loop 11, 2026-12-20)** —
-  `adapters/pap/server.mjs` wraps a BAP business: serves live-generated
-  `/.well-known/poppy.json` (verified signed BAP discovery, BAP
+  `adapters/pap/server.mjs` wraps a Merchant Agent Protocol business: serves live-generated
+  `/.well-known/poppy.json` (verified signed Merchant Agent Protocol discovery, Merchant Agent Protocol
   cross-advertised), conversations/messages/events/handoff/cancel,
   Direct Conversations, tasks/feedback, operations v3 mapping
   (revision = commitment_hash, terms embed signed quote, never
@@ -142,7 +142,7 @@ Spec: https://a2a-protocol.org/ · Adapter:
 [adapters/a2a/](../adapters/a2a/README.md)
 
 - [x] ✅ Agent Card at `/.well-known/agent-card.json` generated live
-  from signed BAP discovery; capabilities → skills; approval semantics
+  from signed Merchant Agent Protocol discovery; capabilities → skills; approval semantics
   carried in skill metadata, never dropped
 - [x] ✅ Task lifecycle: quote → `TASK_STATE_INPUT_REQUIRED` + signed
   quote artifact; approve+execute → `TASK_STATE_COMPLETED` + signed
@@ -182,9 +182,9 @@ Spec: https://a2a-protocol.org/ · Adapter:
 
 Adapter: [adapters/mcp/](../adapters/mcp/README.md)
 
-- [x] ✅ Lifecycle as MCP tools (`bap_discover`,
-  `bap_list_capabilities`, `bap_quote`, `bap_approve`, `bap_execute`,
-  `bap_receipt`, `bap_status`, `bap_cancel`) over stdio JSON-RPC
+- [x] ✅ Lifecycle as MCP tools (`merchant_agent_protocol_discover`,
+  `merchant_agent_protocol_list_capabilities`, `merchant_agent_protocol_quote`, `merchant_agent_protocol_approve`, `merchant_agent_protocol_execute`,
+  `merchant_agent_protocol_receipt`, `merchant_agent_protocol_status`, `merchant_agent_protocol_cancel`) over stdio JSON-RPC
   (`node adapters/mcp/test.mjs`, 35/35)
 - [x] ✅ Manifest compiler emits MCP `tools/list` shape with approval
   semantics in descriptions/`_meta`
@@ -217,26 +217,26 @@ Adapter: [adapters/mcp/](../adapters/mcp/README.md)
   lifecycle paths as the reference servers route them
   (quote/approve/execute/receipt/cancel/status/events/subscriptions/
   grants), one operation per capability with its input/output schemas,
-  `$ref`s to the canonical BAP schemas, the error taxonomy, and
-  approval semantics in `x-bap` + descriptions — transactable
+  `$ref`s to the canonical Merchant Agent Protocol schemas, the error taxonomy, and
+  approval semantics in `x-merchant-agent-protocol` + descriptions — transactable
   capability operations return a signed quote, never an execution
   (`tools/compile_manifest.test.mjs`, `conformance/cycle4-wire-versioning.mjs`)
 - [x] ✅ Discovery advertises `endpoints.openapi`; poppy.json's openapi
   API entry now points at a document the compiler actually emits
 - [x] ✅ Serving `openapi.json` from the reference/seller/gateway servers
-  themselves (cycle 5): each serves `GET /bap/openapi.json` generated
+  themselves (cycle 5): each serves `GET /merchant-agent-protocol/openapi.json` generated
   live from its actual `capabilities()` via the compiler's shared
   `buildOpenApi` (one source of truth — served document cannot drift
   from the compiler binding) and advertises `endpoints.openapi` inside
-  signed discovery; base URL = public/brand origin, `x-bap`
+  signed discovery; base URL = public/brand origin, `x-merchant-agent-protocol`
   `capability_hash` equals the signed-discovery hash for every
   capability, approval semantics preserved, read rate-limit bucket.
-  Gateway is tenant-scoped (`/brands/:domain/bap/openapi.json`, no
+  Gateway is tenant-scoped (`/brands/:domain/merchant-agent-protocol/openapi.json`, no
   cross-tenant name/domain/hash leakage, unknown tenant 404, suspended
   410). Proven by `conformance/cycle5-openapi.mjs` (39/39, CI).
   Caveats, honestly: per-capability OpenAPI operations are still a
   binding definition for implementers, not a claim that the servers
-  route `POST /bap/capabilities/:id` — the generic lifecycle paths are
+  route `POST /merchant-agent-protocol/capabilities/:id` — the generic lifecycle paths are
   the ones they implement; the gateway prototype has no Host-based
   canonical-brand route, so the brand-origin URL advertised in
   discovery is fetched via the `/brands/:domain/` prefix until a
@@ -252,7 +252,7 @@ Adapter: [adapters/mcp/](../adapters/mcp/README.md)
   at a checkout endpoint; retail enabled / services disabled logic
   tested (`tools/compile_manifest.test.mjs`)
 - [ ] ⬜ Real UCP catalog/cart/checkout implementation — deliberately
-  not built; checkout stays UCP/ACP's system of record, BAP supplies
+  not built; checkout stays UCP/ACP's system of record, Merchant Agent Protocol supplies
   quote/approval/receipt semantics around it
 - [ ] ⬜ **UCP profile validation against upstream schemas/checker** —
   not yet run (see §7). Do not publish the stub as a live
@@ -280,9 +280,9 @@ claim above until fixed.
    Status 2026-12-20: **offline check executed and passed** (both
    example manifests + adapter example: 8 pass / 0 fail / 0 warn /
    6 network-skips, exit 0; §2). Reproduce: generate via
-   `node tools/compile_manifest.mjs examples/manifest/maren-and-oak.manifest.json --out /tmp/bap-bindings`,
+   `node tools/compile_manifest.mjs examples/manifest/maren-and-oak.manifest.json --out /tmp/merchant-agent-protocol-bindings`,
    then in a clone of the PAP repo at `1eef4ec` run
-   `node kit/company/validate/index.ts check --file /tmp/bap-bindings/poppy.json`.
+   `node kit/company/validate/index.ts check --file /tmp/merchant-agent-protocol-bindings/poppy.json`.
    Remaining: the live
    signed-out checks additionally need a deployment that actually
    serves the advertised Poppy surface over HTTPS on a dotted host
@@ -313,11 +313,11 @@ claim above until fixed.
    this checks host-side tool-schema acceptance.
 5. **Re-run cadence:** on every upstream minor release for a binding
    we claim, and before any public conformance claim or design-partner
-   onboarding. Internal CI stays the gate for BAP core.
+   onboarding. Internal CI stays the gate for Merchant Agent Protocol core.
 
 ## 8. Claim rules
 
-- Claim per binding, with level and date: e.g. "BAP L4 (self-tested
+- Claim per binding, with level and date: e.g. "Merchant Agent Protocol L4 (self-tested
   2026-12-20); Poppy live guest surface 79/79 local checks and
   upstream offline validator 8/0/0/6 on the live-generated
   `poppy.json` 2026-12-20 (no HTTPS deployment, live validator,

@@ -33,12 +33,12 @@ agent/business implementers who want to write code.
 ### A1. See it run (before modelling your own business)
 
 ```bash
-git clone https://github.com/jingyao1991/business-agent-protocol
-cd business-agent-protocol
+git clone https://github.com/jingyao1991/merchant-agent-protocol
+cd merchant-agent-protocol
 node tools/sandbox.mjs        # terminal 1; Ctrl-C stops everything
 # terminal 2:
-node tools/bap.mjs dry-run http://127.0.0.1:8791   # seller approval preview
-node tools/bap.mjs dry-run http://127.0.0.1:8793   # appointments preview
+node tools/merchant-agent-protocol.mjs dry-run http://127.0.0.1:8791   # seller approval preview
+node tools/merchant-agent-protocol.mjs dry-run http://127.0.0.1:8793   # appointments preview
 node examples/quickstart/agent.mjs http://127.0.0.1:8787
 node conformance/validate.mjs http://127.0.0.1:8793 --require L4
 ```
@@ -77,13 +77,13 @@ or
 node tools/compile_manifest.mjs <your-manifest.json> --out dist/well-known
 ```
 
-- [ ] Generated `business-agent.json` / `poppy.json` /
+- [ ] Generated `merchant-agent-protocol.json` / `poppy.json` /
       `agent-card.json` / `mcp-tools.json` / `openapi.json`
       reviewed. `ucp-profile.json` understood as a **stub** — not
       published as live checkout support.
 - [ ] Understood: generated documents *advertise*; something must
       still serve the endpoints (gateway prototype or your server),
-      and unsigned `business-agent.json` carries an
+      and unsigned `merchant-agent-protocol.json` carries an
       `UNSIGNED-...` placeholder until signed with the active key.
       The compiler never holds private keys.
 
@@ -103,7 +103,7 @@ Choose one, record which in the pilot log:
       grants/mandates/subscriptions/multi-party are extension-tier
       and out of pilot scope unless explicitly agreed. The
       [kit](../../kit/SKILL.md) is written to hand to a coding agent.
-- [ ] **Agent side:** point `BapClient`
+- [ ] **Agent side:** point `MerchantAgentProtocolClient`
       ([sdk/typescript](../../sdk/typescript/) or
       [sdk/python](../../sdk/python/)) at a sandbox/partner test
       URL; approval rendered on your surface, never auto-approved.
@@ -124,9 +124,9 @@ Whichever path:
 ### A4. Prove it like a skeptic (→ L3 pilot milestone)
 
 ```bash
-node tools/bap.mjs discover     <your-test-base-url>
-node tools/bap.mjs capabilities <your-test-base-url>
-node tools/bap.mjs dry-run      <your-test-base-url>
+node tools/merchant-agent-protocol.mjs discover     <your-test-base-url>
+node tools/merchant-agent-protocol.mjs capabilities <your-test-base-url>
+node tools/merchant-agent-protocol.mjs dry-run      <your-test-base-url>
 node conformance/validate.mjs   <your-test-base-url> --require L3
 ```
 

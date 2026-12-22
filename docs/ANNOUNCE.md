@@ -1,4 +1,4 @@
-# Announcing the Business Agent Protocol (Draft 0.1)
+# Announcing the Merchant Agent Protocol (Draft 0.1)
 
 *Draft launch post — not yet published. Honest-status version: this is a
 design draft seeking design partners, not a launched standard.*
@@ -25,7 +25,7 @@ dispute as protocol operations instead of support tickets. Liability
 defaults when something goes wrong. And conformance levels so "we support
 it" is a test result, not a logo.
 
-That's the layer the **Business Agent Protocol (BAP)** is designed to be:
+That's the layer the **Merchant Agent Protocol** is designed to be:
 the general business contract layer designed to run *over* PAP sessions
 (live guest surface implemented, 79/79 local checks; no HTTPS deployment, live validator, sign-in, or real PAP host yet), MCP, or
 plain HTTPS, and to bind payment authorization to commitments instead
@@ -39,20 +39,20 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
 ```
 
 A business publishes a signed discovery document at
-`/.well-known/business-agent.json` advertising typed capabilities
+`/.well-known/merchant-agent-protocol.json` advertising typed capabilities
 (reserve, order, cancel, support, …) with schemas, pricing, and policies.
 Quotes are signed and binding until expiry. The user approves the hash of
 the exact commitment on their agent's surface; that approval can't be
 reused for a different deal. Execution is idempotent. The receipt is signed,
 and follow-up operations reference it. Consent is scoped and revocable, data
 release is minimized to what the approved action needs, and an optional
-business-agent conversation channel can advise and negotiate — but can never
+merchant-agent-protocol conversation channel can advise and negotiate — but can never
 expand consent.
 
 ## Where we are, honestly
 
 This is **Draft 0.1**, started this month. **There are no adopters yet.**
-No business runs BAP in production and no agent platform has committed to
+No business runs Merchant Agent Protocol in production and no agent platform has committed to
 it. What exists: a core spec draft, positioning and market research, JSON
 Schemas validated 22/22, a TypeScript reference implementation (business
 server + agent client; `bash reference/typescript/demo.sh` on Node ≥ 22.6
@@ -79,7 +79,7 @@ clinics, salons, local services — where quote/hold/cancel/receipt pain is
 acute, payments are simpler, and no protocol owns the contract layer yet.
 Local-services marketplaces are next.
 
-Governance matters as much as the wire format. BAP is Apache-2.0 (spec text
+Governance matters as much as the wire format. Merchant Agent Protocol is Apache-2.0 (spec text
 intended CC-BY), developed in public, interoperate-first with PAP/MCP/AP2/
 UCP, and committed in writing to neutral-foundation governance if adoption
 makes neutrality the bottleneck — the path MCP, A2A, and AP2 took. A
@@ -103,7 +103,7 @@ We're looking for 5–10 implementing design partners before any broader
 push. If that's you, open an issue titled `Design partner: <your thing>` in
 the repo, or just start implementing and tell us what hurt.
 
-Repo: https://github.com/jingyao1991/business-agent-protocol
+Repo: https://github.com/jingyao1991/merchant-agent-protocol
 
 Browser automation got agents this far. Businesses deserve a first-party
 door, users deserve approval that means something, and both sides deserve

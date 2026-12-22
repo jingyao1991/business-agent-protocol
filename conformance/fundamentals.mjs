@@ -25,7 +25,7 @@ async function req(url, opts = {}) {
   return { status: res.status, headers: res.headers, json };
 }
 async function exercise(label, base) {
-  const d = await req(`${base}/.well-known/business-agent.json`);
+  const d = await req(`${base}/.well-known/merchant-agent-protocol.json`);
   check(`${label}: discovery graceful_gaps with alternatives + feedback`,
     Array.isArray(d.json?.graceful_gaps?.unsupported) && d.json.graceful_gaps.unsupported.every((u) => u.action && u.alternative) &&
     typeof d.json.graceful_gaps.feedback_endpoint === "string");
@@ -37,22 +37,22 @@ async function exercise(label, base) {
     d.json?.conversation_policy?.human_handoff_available === true &&
     d.json?.conversation_policy?.participant?.kind === "ai_agent");
   check(`${label}: extensions_supported declared`, Array.isArray(d.json?.extensions_supported));
-  const caps = await req(`${base}/bap/capabilities`);
+  const caps = await req(`${base}/merchant-agent-protocol/capabilities`);
   check(`${label}: capabilities declare scopes with hints`,
     (caps.json?.capabilities ?? []).length > 0 &&
     caps.json.capabilities.every((c) => Array.isArray(c.scopes) && c.scopes.every((s) => s.change && s.reversibility && s.personal_data)));
-  const opt = await req(`${base}/bap/capabilities`, { headers: { "bap-extensions": "org.example.unknown;v=9" } });
+  const opt = await req(`${base}/merchant-agent-protocol/capabilities`, { headers: { "merchant-agent-protocol-extensions": "org.example.unknown;v=9" } });
   check(`${label}: unknown optional extension must-ignored`, opt.status === 200);
-  const reqd = await req(`${base}/bap/capabilities`, { headers: { "bap-extensions": "org.example.unknown;v=9;required" } });
+  const reqd = await req(`${base}/merchant-agent-protocol/capabilities`, { headers: { "merchant-agent-protocol-extensions": "org.example.unknown;v=9;required" } });
   check(`${label}: unknown required extension refused (taxonomy)`,
-    reqd.status === 400 && reqd.json?.code === "bap.validation.unsupported_extension");
-  check(`${label}: protocol version header echoed`, opt.headers.get("bap-protocol-version") === "0.1");
-  const sup = await req(`${base}/bap/actions/support`, { method: "POST", body: JSON.stringify({ message: "Please get a human, I have an allergy question" }) });
+    reqd.status === 400 && reqd.json?.code === "merchant-agent-protocol.validation.unsupported_extension");
+  check(`${label}: protocol version header echoed`, opt.headers.get("merchant-agent-protocol-protocol-version") === "0.1");
+  const sup = await req(`${base}/merchant-agent-protocol/actions/support`, { method: "POST", body: JSON.stringify({ message: "Please get a human, I have an allergy question" }) });
   check(`${label}: support discloses AI participant`,
     sup.json?.participant?.kind === "ai_agent" && /AI assistant/.test(sup.json?.participant?.disclosure ?? ""));
   check(`${label}: human handoff requested + pending_human`,
     sup.json?.handoff?.state === "requested" && sup.json?.handoff?.to_kind === "human" && sup.json?.status === "pending_human");
-  const sup2 = await req(`${base}/bap/actions/support`, { method: "POST", body: JSON.stringify({ message: "What are your hours?" }) });
+  const sup2 = await req(`${base}/merchant-agent-protocol/actions/support`, { method: "POST", body: JSON.stringify({ message: "What are your hours?" }) });
   check(`${label}: handoff offered when not requested`, sup2.json?.handoff?.state === "offered" && sup2.json?.participant?.kind === "ai_agent");
 }
 const ref = await start("node", ["reference/typescript/src/server.ts"], { PORT: "0" }, /(http:\/\/127\.0\.0\.1:\d+)/);

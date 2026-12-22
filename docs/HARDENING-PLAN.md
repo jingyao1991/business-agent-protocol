@@ -1,4 +1,4 @@
-# Business Agent Protocol — Hardening Plan
+# Merchant Agent Protocol — Hardening Plan
 
 Status: execution plan, 2026-12-20. Companion to
 [../spec/ROBUSTNESS.md](../spec/ROBUSTNESS.md), which inventories
@@ -63,14 +63,14 @@ Exit: Gate A crypto items pass. Canonicalization maturity M2 → M3.
 Exit: idempotency and unknown-outcome move M1/M2 → M3. Gate B core.
 
 State-log compaction (cycle 5, all three servers): the append-only
-`BAP_STATE_FILE` JSONL log is atomically rewritten (0600 tmp file in the
+`MERCHANT_AGENT_PROTOCOL_STATE_FILE` JSONL log is atomically rewritten (0600 tmp file in the
 same directory + fsync + rename + directory fsync) as meta + one
 checksummed snapshot record (gateway: snapshot only) capturing the full
 durable state — signing/delegated keys, receipts, idempotency, consumed
 approvals/nonces, subscriptions/deliveries, grants/cascade/audit,
 events with sequence continuity, inventory/slots/orders, gateway
 tenants/challenges/webhooks and domain-control proof — when it reaches
-`BAP_STATE_COMPACT_BYTES` (default 16 MiB) or `BAP_STATE_COMPACT_RECORDS`
+`MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_BYTES` (default 16 MiB) or `MERCHANT_AGENT_PROTOCOL_STATE_COMPACT_RECORDS`
 tail records (default 10000), checked before an append and on startup.
 Snapshot+tail replay equals full-log replay; pre-compaction logs still
 load; a crash before the rename leaves the old log intact (stale tmp
@@ -218,7 +218,7 @@ proven by injection, not argument.
 ### 6.2 Harness design
 
 - Fault hooks in reference implementation behind env flag
-  (`BAP_FAULT=crash_after_commit` etc.), never in production builds.
+  (`MERCHANT_AGENT_PROTOCOL_FAULT=crash_after_commit` etc.), never in production builds.
 - Proxy-based network faults (delay/drop/duplicate) so SDK client
   behavior is tested, not just server behavior.
 - Mock payment rail with programmable failure modes before real

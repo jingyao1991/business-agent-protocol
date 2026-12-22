@@ -5,7 +5,7 @@
 // Proves spec/EVENTS-AND-LIFECYCLE.md §5 delivery semantics in the hosted
 // gateway: at-least-once retry with backoff, 429/Retry-After honoured,
 // dead-letter after max attempts (inspectable + redrivable), and pending
-// deliveries redelivered after a SIGKILL restart from BAP_STATE_FILE —
+// deliveries redelivered after a SIGKILL restart from MERCHANT_AGENT_PROTOCOL_STATE_FILE —
 // while dead-lettered entries stay parked across restart.
 // Retry schedule is compressed via GATEWAY_WEBHOOK_* env (production
 // default is the spec schedule: 1m, 5m, 30m, 2h, 6h, 24h, daily, daily).
@@ -71,7 +71,7 @@ function makeApproval(quote) {
       token_reference: "tok_test_only", amount_cap: quote.payment.amount_cap,
       commitment_hash: quote.commitment_hash, status: "authorized",
     },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   return {
     ...unsigned,
@@ -124,7 +124,7 @@ function makeReceiver(handler) {
 const listen = (server, port = 0) =>
   new Promise((r) => server.listen(port, "127.0.0.1", () => r(`http://127.0.0.1:${server.address().port}`)));
 
-const tmp = mkdtempSync(join(tmpdir(), "bap-webhook-retry-"));
+const tmp = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-webhook-retry-"));
 const children = [];
 const servers = [];
 try {
@@ -153,7 +153,7 @@ try {
   const deadPort = await freePort(); // nothing listening: connection refused
 
   const gw1 = spawnGateway({
-    BAP_STATE_FILE: join(tmp, "gw1.jsonl"),
+    MERCHANT_AGENT_PROTOCOL_STATE_FILE: join(tmp, "gw1.jsonl"),
     GATEWAY_WEBHOOK_RETRY_DELAYS_MS: "60,120,240",
     GATEWAY_WEBHOOK_MAX_ATTEMPTS: "4",
     GATEWAY_WEBHOOK_JITTER_RATIO: "0",
@@ -179,11 +179,11 @@ try {
     if (!r.ok) throw new Error(`onboard ${domain} failed: ${r.status} ${JSON.stringify(r.json)}`);
   }
   async function buy(domain) {
-    const quote = (await call("POST", `/brands/${domain}/bap/actions/quote`,
+    const quote = (await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/quote`,
       { capability_id: "product.order", parameters: { items: [{ sku: "serum", quantity: 1 }] } })).json;
     const approval = makeApproval(quote);
-    await call("POST", `/brands/${domain}/bap/actions/approve`, approval);
-    const exec = await call("POST", `/brands/${domain}/bap/actions/execute`,
+    await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/approve`, approval);
+    const exec = await call("POST", `/brands/${domain}/merchant-agent-protocol/actions/execute`,
       { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `exec_${randomUUID()}` });
     if (!exec.ok) throw new Error(`execute ${domain} failed: ${exec.status} ${JSON.stringify(exec.json)}`);
     return exec.json;
@@ -211,12 +211,12 @@ try {
     `attempts=${entry1.attempts}`);
   check("retry payload byte-identical, same event_id (receiver dedup key)",
     flaky.hits.every((h) => h.raw === flaky.hits[0].raw && h.body.event_id === entry1.event_id));
-  check("spec §5 headers on every attempt (BAP-Event-Id/Type/Signature + attempt)",
+  check("spec §5 headers on every attempt (Merchant-Agent-Protocol-Event-Id/Type/Signature + attempt)",
     flaky.hits.every((h, i) =>
-      h.headers["bap-event-id"] === entry1.event_id &&
-      h.headers["bap-event-type"] === "order.created" &&
-      h.headers["bap-signature"] === entry1.payload.signature.value &&
-      h.headers["x-bap-attempt"] === String(i + 1)));
+      h.headers["merchant-agent-protocol-event-id"] === entry1.event_id &&
+      h.headers["merchant-agent-protocol-event-type"] === "order.created" &&
+      h.headers["merchant-agent-protocol-signature"] === entry1.payload.signature.value &&
+      h.headers["x-merchant-agent-protocol-attempt"] === String(i + 1)));
   check("backoff delays recorded and increasing (60ms then 120ms, jitter off)",
     entry1.attempt_history.length === 3 &&
     entry1.attempt_history[0].next_delay_ms === 60 &&
@@ -292,7 +292,7 @@ try {
   const deadPort2 = await freePort();
   const stateFile = join(tmp, "gw2.jsonl");
   const gw2Env = {
-    BAP_STATE_FILE: stateFile,
+    MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile,
     GATEWAY_WEBHOOK_RETRY_DELAYS_MS: "300,300",
     GATEWAY_WEBHOOK_MAX_ATTEMPTS: "3",
     GATEWAY_WEBHOOK_JITTER_RATIO: "0",

@@ -1,14 +1,14 @@
 # Design-partner sandbox
 
-One command starts every runnable BAP example business on your
+One command starts every runnable Merchant Agent Protocol example business on your
 machine, so a prospective design partner — a vertical-SaaS team, a
 personal-agent developer, a skeptic — can go from clone to a verified
 quote → approve → execute → receipt lifecycle in minutes, without
 starting three servers by hand or guessing ports.
 
 ```bash
-git clone https://github.com/jingyao1991/business-agent-protocol
-cd business-agent-protocol
+git clone https://github.com/jingyao1991/merchant-agent-protocol
+cd merchant-agent-protocol
 node tools/sandbox.mjs        # Ctrl-C stops everything
 ```
 
@@ -53,10 +53,10 @@ With the sandbox running, in another terminal:
 # 1. Inspect — every signature verified locally, nothing approved.
 #    The inspector deliberately has no approve command: consent
 #    belongs on the personal agent's approval surface.
-node tools/bap.mjs discover     http://127.0.0.1:8791
-node tools/bap.mjs capabilities http://127.0.0.1:8793
-node tools/bap.mjs dry-run      http://127.0.0.1:8791   # exact approval preview
-node tools/bap.mjs dry-run      http://127.0.0.1:8793
+node tools/merchant-agent-protocol.mjs discover     http://127.0.0.1:8791
+node tools/merchant-agent-protocol.mjs capabilities http://127.0.0.1:8793
+node tools/merchant-agent-protocol.mjs dry-run      http://127.0.0.1:8791   # exact approval preview
+node tools/merchant-agent-protocol.mjs dry-run      http://127.0.0.1:8793
 
 # 2. Transact as a personal agent (~40 lines, simulated approval).
 node examples/quickstart/agent.mjs http://127.0.0.1:8787
@@ -87,7 +87,7 @@ What to look at while you do it:
 ## Honest limits
 
 - **Draft 0.1, zero adopters.** No personal-agent platform speaks
-  BAP yet, including the one this project is developed with. The
+  Merchant Agent Protocol yet, including the one this project is developed with. The
   sandbox proves the contract layer works end to end on your
   machine; it does not prove anyone will show up to use it. That is
   the distribution problem, and it is not solved.
@@ -97,8 +97,8 @@ What to look at while you do it:
   sandbox charges anyone.
 - **Fictional businesses, in-memory state, ephemeral keys.** Restart
   the sandbox and quotes, bookings, orders, and receipts are gone.
-  The launcher also scrubs `BAP_STATE_FILE` / `BAP_KEY_FILE` /
-  `BAP_PRIVATE_KEY_PEM` / `BAP_EVENTS_TOKEN` from the child
+  The launcher also scrubs `MERCHANT_AGENT_PROTOCOL_STATE_FILE` / `MERCHANT_AGENT_PROTOCOL_KEY_FILE` /
+  `MERCHANT_AGENT_PROTOCOL_PRIVATE_KEY_PEM` / `MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN` from the child
   environment, so a shell that exports them cannot silently persist
   sandbox state or load a real key into a throwaway business.
 - **Loopback HTTP only.** Real deployments serve HTTPS on the
@@ -151,7 +151,7 @@ pack authorizes outreach or a production pilot.
 - **Personal-agent developer**: SDKs in
   [sdk/typescript](../sdk/typescript/) and
   [sdk/python](../sdk/python/) (`approvalPreview`, `formatMoney`,
-  `simulatedPaymentAuthorization` included). Point `BapClient` at a
+  `simulatedPaymentAuthorization` included). Point `MerchantAgentProtocolClient` at a
   sandbox URL and you are integrating against the real wire format.
 - **Small business**: you should never implement a protocol. The
   hosted [gateway](../gateway/) prototype is the intended path —

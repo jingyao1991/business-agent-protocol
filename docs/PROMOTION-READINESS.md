@@ -80,7 +80,7 @@ document, with no-HTTPS/live-validator/sign-in/real-host limits.)
    That's desired evidence — but only if we can respond fast
    enough to keep them. Batch size = response capacity.
 6. **Positioning fight.** Poppy/A2A/MCP/UCP incumbents' communities
-   may read BAP as competing. Framing must stay
+   may read Merchant Agent Protocol as competing. Framing must stay
    profile/extension + contract layer, with upstream drafts as
    contribution, not challenge.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Business Agent Protocol load / soak harness.
+// Merchant Agent Protocol load / soak harness.
 // Zero dependencies: Node.js builtins only.
 //
 // faults.mjs asks "does it stay correct when the network misbehaves?";
@@ -136,7 +136,7 @@ class Client {
     return { status, ok: status >= 200 && status < 300, json };
   }
   quote(sku) {
-    return this.call("quote", "POST", "/bap/actions/quote",
+    return this.call("quote", "POST", "/merchant-agent-protocol/actions/quote",
       { capability_id: "product.order", parameters: { items: [{ sku, quantity: 1 }] } });
   }
   buildApproval(quote) {
@@ -156,18 +156,18 @@ class Client {
         payer: { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
         purpose: quote.parameters?.payment_plan === "deposit" || quote.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment",
         valid_until: quote.expires_at,
-        method: "card_wallet", provider: "load-harness", token_reference: "tok_load_test_only",
+        method: "card_wallet", provider: "load-harness", token_reference: "tok_test_load_only",
         amount_cap: clone(quote.payment.amount_cap), commitment_hash: clone(quote.commitment_hash),
         status: "authorized",
       },
-      extensions: { "org.businessagentprotocol.reference": {
+      extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": {
         agent_signing_key: { key_id: agent.key_id, algorithm: "Ed25519", public_key: agent.public_key, status: "active" },
       } },
     });
   }
-  approve(approval) { return this.call("approve", "POST", "/bap/actions/approve", approval); }
+  approve(approval) { return this.call("approve", "POST", "/merchant-agent-protocol/actions/approve", approval); }
   execute(quote, approval, key) {
-    return this.call("execute", "POST", "/bap/actions/execute",
+    return this.call("execute", "POST", "/merchant-agent-protocol/actions/execute",
       { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: key });
   }
   async inventory() {
@@ -240,7 +240,7 @@ async function runTarget(label, base, { loadSku, scarceSku, flows }) {
     winners.length === 1, `${winners.length} winners`);
   check(`${label}: contention losers are taxonomy capacity rejections, no 5xx`,
     losers.every((r) => r.status >= 400 && r.status < 500 &&
-      r.json?.category === "capacity" && String(r.json?.code ?? "").startsWith("bap.")),
+      r.json?.category === "capacity" && String(r.json?.code ?? "").startsWith("merchant-agent-protocol.")),
     losers.map((r) => `${r.status}:${r.json?.code}`).join(","));
   let scarceReceipt = null;
   if (winners.length === 1) {

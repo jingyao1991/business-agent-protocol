@@ -12,7 +12,7 @@ with timings, and what was fixed in-repo versus left open.
   until 24h before; **required `service.address`** in `data_required`).
 - **Path:** manifest authoring → `tools/compile_manifest.mjs` → serve
   Core lifecycle (`examples/pilot-partner/server.mjs`, manifest-driven)
-  → inspector dry-run (`tools/bap.mjs`) → SDK lifecycle →
+  → inspector dry-run (`tools/merchant-agent-protocol.mjs`) → SDK lifecycle →
   `conformance/validate.mjs --require L3`.
 - **Result after fixes:** `node examples/pilot-partner/simulate.mjs`
   completes in **1.04s** (keygen 0.16s, compile 0.12s, serve 0.14s,
@@ -41,7 +41,7 @@ with timings, and what was fixed in-repo versus left open.
 Authored `graceful_gaps`, `scopes_supported`, and `conversation_policy`
 in the manifest (the validator requires all three at L1); the compiler
 treated them as unknown top-level fields and must-ignored them.
-Compiled `business-agent.json` simply lacked them — no error, no
+Compiled `merchant-agent-protocol.json` simply lacked them — no error, no
 warning. A partner serving the compiled document verbatim fails 3 L1
 checks for reasons invisible in their own manifest.
 
@@ -59,7 +59,7 @@ The capability publishes `example_input` under the partner's own
 reverse-domain extension (`com.example.brightnest-cleaning`). The
 inspector accepts any extension and dry-ran fine (0.27s, USD 154.00
 preview). The validator only looked in
-`org.businessagentprotocol.reference`, fell back to haircut parameters
+`io.github.jingyao1991.merchant-agent-protocol.reference`, fell back to haircut parameters
 (`{service_id:"haircut",party_size:1}`), got a quote error, then
 **crashed**: `validator error: Cannot read properties of undefined
 (reading 'amount_cap')` (0.19s) — masking the root cause entirely. A
@@ -77,7 +77,7 @@ business, three separate clients hardcoded consent to
 `["user.pseudonymous_id"]`:
 
 - validator approval → would be refused
-  `bap.consent.required_data_not_consented`;
+  `merchant-agent-protocol.consent.required_data_not_consented`;
 - TypeScript SDK `approve()` default → reproduced:
   `APPROVE FAILED: Required field service.address not consented`
   (0.33s);
@@ -186,7 +186,7 @@ canonical-JSON signing themselves to replace the placeholder.
 - Manifest → six bindings deterministic and fast (0.12s); served
   `capability_hash` equals the compiled hash, so manifest/bindings/
   discovery/quote cannot drift (asserted in simulation).
-- Error taxonomy made the capacity refusal (`bap.capacity.
+- Error taxonomy made the capacity refusal (`merchant-agent-protocol.capacity.
   slot_unavailable`) and consent refusal self-explanatory.
 - Validator L3 boundary is honest: 25/31 with L4 gaps declared, not
   faked.

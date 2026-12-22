@@ -7,14 +7,14 @@ exercise, not an engineering project. This document is that checklist.
 
 | Package | Registry | Name | Current version | Source |
 |---|---|---|---|---|
-| TypeScript SDK | npm | `@business-agent-protocol/sdk` | `0.1.0` | `sdk/typescript/` |
-| Python SDK | PyPI | `business-agent-protocol` | `0.1.0` | `sdk/python/` |
+| TypeScript SDK | npm | `@merchant-agent-protocol/sdk` | `0.1.0` | `sdk/typescript/` |
+| Python SDK | PyPI | `merchant-agent-protocol` | `0.1.0` | `sdk/python/` |
 
 Name availability was checked read-only on 2026-12-20: both names
 returned 404 (unclaimed) from their registries. **Unclaimed is not
 reserved** — re-check immediately before publishing, and note the npm
 name is *scoped*, so it additionally requires creating the
-`business-agent-protocol` organization on npm (below).
+`merchant-agent-protocol` organization on npm (below).
 
 ## 0. Release gates (all must be true before any publish)
 
@@ -33,9 +33,9 @@ name is *scoped*, so it additionally requires creating the
 ### npm
 
 - [ ] npm account for Jing with **2FA enabled** (auth-and-writes).
-- [ ] Create the **`business-agent-protocol` organization** on npm
+- [ ] Create the **`merchant-agent-protocol` organization** on npm
       (free orgs can publish public packages). Without the org, the
-      scoped name `@business-agent-protocol/sdk` cannot be published.
+      scoped name `@merchant-agent-protocol/sdk` cannot be published.
       Decide the fallback if the org name is taken (e.g. an unscoped
       name) *before* announcing anything.
 - [ ] Confirm the package will be **public**: `publishConfig.access` is
@@ -52,7 +52,7 @@ name is *scoped*, so it additionally requires creating the
 - [ ] PyPI account for Jing with **2FA enabled**; same for TestPyPI
       (separate account/database) for the rehearsal in §5.
 - [ ] Configure a **trusted publisher** (OIDC) for project
-      `business-agent-protocol` bound to this GitHub repo + the release
+      `merchant-agent-protocol` bound to this GitHub repo + the release
       workflow + environment, so CI publishes without a stored API
       token. PyPI supports a *pending* trusted publisher before the
       project exists, which also claims the name on first publish.
@@ -78,7 +78,7 @@ name is *scoped*, so it additionally requires creating the
 - **Python** (`sdk/python/`): `pyproject.toml` (setuptools, PEP 639
   license expression, classifiers, `py.typed`) builds an sdist + wheel;
   version is single-sourced from
-  `business_agent_protocol.__version__`. `MANIFEST.in` keeps the sdist
+  `merchant_agent_protocol.__version__`. `MANIFEST.in` keeps the sdist
   to sources + README + LICENSE + tests. Stdlib-only at runtime;
   `cryptography` stays an optional extra.
 
@@ -86,13 +86,13 @@ name is *scoped*, so it additionally requires creating the
 
 - Both SDKs version **in lockstep** with each other (same `x.y.z`),
   starting at `0.1.0` for Draft 0.1 of the protocol. SDK version is
-  *not* the protocol version (`bap_version: "0.1"` on the wire), but
+  *not* the protocol version (`merchant_agent_protocol_version: "0.1"` on the wire), but
   while pre-1.0, keep them obviously aligned.
 - Pre-1.0 semver: breaking API/protocol changes bump **minor**
   (`0.1.0` → `0.2.0`), fixes bump patch. Nothing is stable until 1.0;
   say so in the README/announce.
 - Bump procedure: `sdk/typescript/package.json` `version` **and**
-  `sdk/python/src/business_agent_protocol/__init__.py` `__version__`
+  `sdk/python/src/merchant_agent_protocol/__init__.py` `__version__`
   (Python packaging reads it from there — do not add a version back to
   `pyproject.toml`). Update both READMEs if they mention the version.
 - Tag the release commit `sdk-vX.Y.Z` (one tag for both SDKs) and
@@ -119,10 +119,10 @@ Verify the dry-run tarball contains exactly: `package.json`, `README.md`,
 tarball the way a consumer would:
 
 ```bash
-npm pack                    # writes business-agent-protocol-sdk-X.Y.Z.tgz
-mkdir /tmp/bap-consumer && cd /tmp/bap-consumer && npm init -y
-npm install /path/to/business-agent-protocol-sdk-X.Y.Z.tgz
-node -e "import('@business-agent-protocol/sdk').then(m => console.log(Object.keys(m)))"
+npm pack                    # writes merchant-agent-protocol-sdk-X.Y.Z.tgz
+mkdir /tmp/merchant-agent-protocol-consumer && cd /tmp/merchant-agent-protocol-consumer && npm init -y
+npm install /path/to/merchant-agent-protocol-sdk-X.Y.Z.tgz
+node -e "import('@merchant-agent-protocol/sdk').then(m => console.log(Object.keys(m)))"
 # and, with a TypeScript consumer, tsc --noEmit a file importing the types
 ```
 
@@ -144,22 +144,22 @@ Dry-run (safe, repeatable, publishes nothing):
 
 ```bash
 cd sdk/python
-python3 -m venv /tmp/bap-pub-venv
-/tmp/bap-pub-venv/bin/pip install build twine
-/tmp/bap-pub-venv/bin/python -m build        # sdist + wheel into dist/
-/tmp/bap-pub-venv/bin/twine check dist/*     # must PASS for both
+python3 -m venv /tmp/merchant-agent-protocol-pub-venv
+/tmp/merchant-agent-protocol-pub-venv/bin/pip install build twine
+/tmp/merchant-agent-protocol-pub-venv/bin/python -m build        # sdist + wheel into dist/
+/tmp/merchant-agent-protocol-pub-venv/bin/twine check dist/*     # must PASS for both
 python3 tests/test_sdk.py                    # from repo root, as in CI
 ```
 
 Inspect contents before trusting them: the wheel should contain only
-`business_agent_protocol/{__init__,canonical,client,ed25519,signing}.py`,
+`merchant-agent-protocol/{__init__,canonical,client,ed25519,signing}.py`,
 `py.typed`, and `dist-info/` (incl. `licenses/LICENSE`); the sdist adds
 `README.md`, `LICENSE`, `pyproject.toml`, `MANIFEST.in`, `tests/`.
 No `__pycache__`, no keys. Smoke-test the wheel in a clean venv:
 
 ```bash
-/tmp/bap-pub-venv/bin/pip install --force-reinstall dist/business_agent_protocol-X.Y.Z-py3-none-any.whl
-/tmp/bap-pub-venv/bin/python -c "import business_agent_protocol as b; print(b.__version__)"
+/tmp/merchant-agent-protocol-pub-venv/bin/pip install --force-reinstall dist/merchant_agent_protocol-X.Y.Z-py3-none-any.whl
+/tmp/merchant-agent-protocol-pub-venv/bin/python -c "import merchant_agent_protocol as b; print(b.__version__)"
 ```
 
 Rehearse on **TestPyPI** first (`twine upload --repository testpypi
@@ -176,8 +176,8 @@ attestations automatically:
 ## 6. After publishing
 
 - [ ] Verify from a clean machine/venv: `npm install
-      @business-agent-protocol/sdk` and `pip install
-      business-agent-protocol`, import both, run the quickstarts.
+      @merchant-agent-protocol/sdk` and `pip install
+      merchant-agent-protocol`, import both, run the quickstarts.
 - [ ] Check registry pages render the README, license (Apache-2.0),
       homepage/repository links, and (npm) the provenance badge.
 - [ ] Push the `sdk-vX.Y.Z` tag; publish release notes; only then send

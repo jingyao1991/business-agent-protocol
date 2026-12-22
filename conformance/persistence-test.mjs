@@ -1,7 +1,7 @@
 // Crash-recovery / persistence harness (hardening: state survives restart).
 //
 // For each server (reference, independent seller, gateway tenant):
-//   spawn with BAP_STATE_FILE -> quote -> approve -> execute
+//   spawn with MERCHANT_AGENT_PROTOCOL_STATE_FILE -> quote -> approve -> execute
 //   -> SIGKILL (simulated crash, no graceful shutdown)
 //   -> append a torn partial JSON line (crash mid-append)
 //   -> restart with the same state file
@@ -66,7 +66,7 @@ function receiptAction(action, receiptId, key, extra = {}) {
     receipt_id: receiptId, idempotency_key: key, action,
     requester: { type: "user", pseudonymous_id: "user_persistence_test", platform: "persistence-test" },
     nonce: `nonce-${randomUUID()}`, requested_at: new Date().toISOString(), ...extra,
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   return { ...unsigned, signature: { algorithm: "Ed25519", key_id: agentKey.key_id,
     value: sign(null, Buffer.from(canonical(unsigned), "utf8"), privateKey).toString("base64url"),
@@ -102,7 +102,7 @@ function makeApproval(quote) {
       commitment_hash: quote.commitment_hash,
       status: "authorized",
     },
-    extensions: { "org.businessagentprotocol.reference": { agent_signing_key: agentKey } },
+    extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
   };
   return {
     ...unsigned,
@@ -118,7 +118,7 @@ function makeApproval(quote) {
 // --- server lifecycle -------------------------------------------------------
 function startServer(script, stateFile, extraEnv = {}) {
   const proc = spawn(process.execPath, [join(root, script)], {
-    env: { ...process.env, PORT: "0", BAP_STATE_FILE: stateFile, ...extraEnv },
+    env: { ...process.env, PORT: "0", MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile, ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
@@ -160,24 +160,24 @@ async function call(base, method, path, body, headers = {}) {
 //        initialInventory, afterExecute, afterCancel }
 async function scenario(cfg) {
   console.log(`\n== ${cfg.name} ==`);
-  const dir = mkdtempSync(join(tmpdir(), "bap-persistence-"));
+  const dir = mkdtempSync(join(tmpdir(), "merchant-agent-protocol-persistence-"));
   const stateFile = join(dir, "nested", "state.jsonl"); // parent must be created
   let srv = startServer(cfg.script, stateFile, cfg.env);
   try {
     let base = await srv.base;
     const prefix = cfg.prefix ? await cfg.prefix(base) : "";
-    const disc1 = await call(base, "GET", `${prefix}/.well-known/business-agent.json`);
+    const disc1 = await call(base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`);
     check("discovery before crash", disc1.ok && verifyDoc(disc1.json, disc1.json.signing_keys[0].public_key));
     const keyBefore = disc1.json.signing_keys[0].public_key;
 
-    const quote = await call(base, "POST", `${prefix}/bap/actions/quote`, cfg.quoteBody);
+    const quote = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/quote`, cfg.quoteBody);
     check("quote issued", quote.ok, quote.text.slice(0, 200));
     const approval = makeApproval(quote.json);
-    const approved = await call(base, "POST", `${prefix}/bap/actions/approve`, approval);
+    const approved = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`, approval);
     check("approval recorded", approved.ok, approved.text.slice(0, 200));
     const idem = `persist-${randomUUID()}`;
     const execBody = { quote_id: quote.json.quote_id, approval_id: approval.approval_id, idempotency_key: idem };
-    const exec = await call(base, "POST", `${prefix}/bap/actions/execute`, execBody);
+    const exec = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`, execBody);
     check("execute succeeds", exec.ok && exec.json.receipt_id, exec.text.slice(0, 200));
     const receipt = exec.json;
     if (cfg.inventory) {
@@ -192,24 +192,24 @@ async function scenario(cfg) {
 
     srv = startServer(cfg.script, stateFile, cfg.env);
     base = await srv.base;
-    const disc2 = await call(base, "GET", `${prefix}/.well-known/business-agent.json`);
+    const disc2 = await call(base, "GET", `${prefix}/.well-known/merchant-agent-protocol.json`);
     check("signing key survives restart", disc2.ok && disc2.json.signing_keys[0].public_key === keyBefore);
     check("pre-crash receipt still verifies", verifyDoc(receipt, keyBefore));
 
-    const replay = await call(base, "POST", `${prefix}/bap/actions/execute`, execBody);
+    const replay = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`, execBody);
     check("idempotent replay returns same receipt after crash",
       replay.ok && replay.json.receipt_id === receipt.receipt_id, replay.text.slice(0, 200));
-    const fetched = await call(base, "GET", `${prefix}/bap/actions/receipts/${receipt.receipt_id}`);
+    const fetched = await call(base, "GET", `${prefix}/merchant-agent-protocol/actions/receipts/${receipt.receipt_id}`);
     check("receipt retrievable after crash", fetched.ok && fetched.json.receipt_id === receipt.receipt_id);
-    const status = await call(base, "GET", `${prefix}/bap/actions/status/${receipt.receipt_id}`);
+    const status = await call(base, "GET", `${prefix}/merchant-agent-protocol/actions/status/${receipt.receipt_id}`);
     check("status + lifecycle events survive crash",
       status.ok && (status.json.lifecycle_events ?? []).length >= 4, status.text.slice(0, 200));
 
-    const approvalReplay = await call(base, "POST", `${prefix}/bap/actions/approve`, approval);
+    const approvalReplay = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`, approval);
     check("approval replay still rejected after crash",
       !approvalReplay.ok && /approval_replay|approval_already/.test(approvalReplay.json?.code ?? ""),
       approvalReplay.text.slice(0, 200));
-    const reexecute = await call(base, "POST", `${prefix}/bap/actions/execute`,
+    const reexecute = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`,
       { ...execBody, idempotency_key: `persist-${randomUUID()}` });
     check("consumed approval cannot re-execute after crash",
       !reexecute.ok && /approval_already_used/.test(reexecute.json?.code ?? ""), reexecute.text.slice(0, 200));
@@ -220,33 +220,33 @@ async function scenario(cfg) {
 
     // Fresh transaction after recovery proves the torn tail was truncated,
     // not left to corrupt the next append.
-    const quote2 = await call(base, "POST", `${prefix}/bap/actions/quote`, cfg.quoteBody2);
+    const quote2 = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/quote`, cfg.quoteBody2);
     check("fresh quote after recovery", quote2.ok, quote2.text.slice(0, 200));
     const approval2 = makeApproval(quote2.json);
     check("fresh approval after recovery",
-      (await call(base, "POST", `${prefix}/bap/actions/approve`, approval2)).ok);
-    const exec2 = await call(base, "POST", `${prefix}/bap/actions/execute`,
+      (await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/approve`, approval2)).ok);
+    const exec2 = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`,
       { quote_id: quote2.json.quote_id, approval_id: approval2.approval_id, idempotency_key: `persist-${randomUUID()}` });
     check("fresh execute after recovery", exec2.ok && exec2.json.receipt_id !== receipt.receipt_id);
 
     // Cancel the first order, crash again: cancellation must persist.
-    const cancel = await call(base, "POST", `${prefix}/bap/actions/cancel`,
+    const cancel = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/cancel`,
       receiptAction("cancel", receipt.receipt_id, `persist-cancel-${randomUUID()}`));
     check("cancel succeeds", cancel.ok && cancel.json.status === "cancelled", cancel.text.slice(0, 200));
     await killHard(srv.proc);
     srv = startServer(cfg.script, stateFile, cfg.env);
     base = await srv.base;
-    const cancelReplay = await call(base, "POST", `${prefix}/bap/actions/cancel`,
+    const cancelReplay = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/cancel`,
       receiptAction("cancel", receipt.receipt_id, `persist-cancel-${randomUUID()}`));
     check("cancel replay returns same cancellation after crash",
       cancelReplay.ok && cancelReplay.json.receipt_id === cancel.json.receipt_id);
-    const status2 = await call(base, "GET", `${prefix}/bap/actions/status/${receipt.receipt_id}`);
+    const status2 = await call(base, "GET", `${prefix}/merchant-agent-protocol/actions/status/${receipt.receipt_id}`);
     check("cancelled status persists", status2.ok && status2.json.status === "cancelled");
     if (cfg.inventory) {
       check("restock/free-slot persists (minus fresh txn)",
         (await cfg.inventory(base, prefix)) === cfg.afterCancel);
     }
-    const execReplay2 = await call(base, "POST", `${prefix}/bap/actions/execute`, execBody);
+    const execReplay2 = await call(base, "POST", `${prefix}/merchant-agent-protocol/actions/execute`, execBody);
     check("original idempotent replay still same receipt after cancel+crash",
       execReplay2.ok && execReplay2.json.receipt_id === receipt.receipt_id);
   } finally {

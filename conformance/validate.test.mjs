@@ -1,12 +1,20 @@
 #!/usr/bin/env node
-// Test-mode gate tests for conformance/validate.mjs (KNOWN-ISSUES #7).
+// Test-mode gate + SSRF guard tests for conformance/validate.mjs
+// (KNOWN-ISSUES #7, security-review R2/R4).
 //
-// The validator's approve/execute/cancel/dispute probes create and cancel
-// a real transaction, so they must run only against loopback endpoints,
-// endpoints whose *signed* discovery declares environment:"test", or an
-// exact host named by --allow-production-probes=<host>. Everything else
-// (production, undeclared, invalid, unsigned "test") gets read-only
-// checks only, with mutating checks reported SKIPPED.
+// The validator's quote/approve/execute/cancel/dispute probes are
+// mutating (a quote may hold capacity/inventory; the rest create and
+// cancel a real transaction), so they must run only against loopback
+// endpoints, endpoints whose *signed* discovery declares
+// environment:"test", or an exact host named by
+// --allow-production-probes=<host>. Everything else (production,
+// undeclared, invalid, unsigned "test") gets read-only checks
+// (discovery/capabilities) only, with mutating checks reported SKIPPED
+// and zero quote requests sent. Separately, the SSRF guard must refuse
+// private/mixed/rebinding DNS answers before connecting (mock DNS
+// below), pin connections to validated addresses, and refuse
+// non-https/non-443/private-literal bases unless the operator passes
+// --allow-private-addresses for a target they named.
 //
 //   node validate.test.mjs
 import { spawn } from "node:child_process";
@@ -15,7 +23,7 @@ import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { hostname, networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { validatorProbeGate, validatorParseArgs, validatorIsLoopbackHost } from "./validate.mjs";
+import { validatorProbeGate, validatorParseArgs, validatorIsLoopbackHost, validatorGuardedCaller, validatorIsPublicIp } from "./validate.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VALIDATOR = join(HERE, "validate.mjs");
@@ -76,6 +84,97 @@ check("override with scheme/port/wildcard is a usage error",
 check("exact-host override parses",
   validatorParseArgs(["https://shop.example.com", "--allow-production-probes=shop.example.com"])
     .allowProductionProbes[0] === "shop.example.com");
+check("--allow-private-addresses parses; unknown flags and credential/query bases are usage errors",
+  validatorParseArgs(["http://192.168.1.5:8787", "--allow-private-addresses"]).allowPrivateAddresses === true &&
+  Boolean(validatorParseArgs(["https://shop.example.com", "--allow-private"]).error) &&
+  Boolean(validatorParseArgs(["https://user:pass@shop.example.com"]).error) &&
+  Boolean(validatorParseArgs(["https://shop.example.com/?x=1"]).error) &&
+  Boolean(validatorParseArgs(["ftp://shop.example.com"]).error));
+
+// --- unit: SSRF guard with mock DNS (R2) -------------------------------------
+console.log("SSRF guard (mock DNS)");
+{
+  const PUBLIC = "93.184.216.34";
+  const captureTransport = (capture) => async (url, opts) => {
+    capture.push({ url: url.href, addresses: opts.addresses });
+    return { status: 200, headers: { "content-type": "application/json" }, body: '{"ok":true}' };
+  };
+  check("isPublicIp classification matches identity/resolver policy",
+    validatorIsPublicIp(PUBLIC) && !validatorIsPublicIp("10.0.0.5") &&
+    !validatorIsPublicIp("169.254.169.254") && !validatorIsPublicIp("::ffff:127.0.0.1") &&
+    !validatorIsPublicIp("100.64.0.1") && validatorIsPublicIp("2606:4700:4700::1111"));
+  for (const [name, answers] of [
+    ["private DNS answer refused before connecting", ["10.0.0.5"]],
+    ["mixed public+private answers poison the set", [PUBLIC, "192.168.0.9"]],
+    ["metadata DNS answer refused", ["169.254.169.254"]],
+    ["IPv4-mapped private DNS answer refused", ["::ffff:127.0.0.1"]],
+  ]) {
+    const capture = [];
+    const caller = validatorGuardedCaller({
+      baseUrl: "https://shop.example.com",
+      dnsLookup: async () => answers.map((address) => ({ address })),
+      transport: captureTransport(capture),
+    });
+    const res = await caller.call("GET", "/.well-known/merchant-agent-protocol.json");
+    check(name, caller.mode === "public" && res.status === 0 &&
+      res.error === "non_public_address" && capture.length === 0,
+      `error=${res.error} transportCalls=${capture.length}`);
+  }
+  {
+    // Rebinding across calls: public first (pinned), private second
+    // (refused; earlier validation never reused).
+    const capture = [];
+    let n = 0;
+    const caller = validatorGuardedCaller({
+      baseUrl: "https://shop.example.com",
+      dnsLookup: async () => [{ address: n++ === 0 ? PUBLIC : "127.0.0.1" }],
+      transport: captureTransport(capture),
+    });
+    const first = await caller.call("GET", "/.well-known/merchant-agent-protocol.json");
+    const second = await caller.call("POST", "/merchant-agent-protocol/actions/quote", {});
+    check("rebinding: public answer pinned, rebound private answer refused",
+      first.ok && capture.length === 1 && capture[0].addresses[0].address === PUBLIC &&
+      second.status === 0 && second.error === "non_public_address",
+      `calls=${capture.length} second=${second.error}`);
+  }
+  for (const [name, baseUrl, error] of [
+    ["http non-loopback base refused", "http://shop.example.com", "https_required"],
+    ["non-443 port refused", "https://shop.example.com:2379", "port_forbidden"],
+    ["private IP literal refused", "https://10.0.0.5", "non_public_address"],
+    ["obfuscated private literal refused (URL-normalized)", "https://0x0a000005", "non_public_address"],
+    ["single-label host refused", "https://intranet", "non_public_host"],
+  ]) {
+    const capture = [];
+    const caller = validatorGuardedCaller({
+      baseUrl, dnsLookup: async () => [{ address: PUBLIC }],
+      transport: captureTransport(capture),
+    });
+    const res = await caller.call("GET", "/.well-known/merchant-agent-protocol.json");
+    check(name, res.status === 0 && res.error === error && capture.length === 0,
+      `error=${res.error}`);
+  }
+  {
+    const capture = [];
+    const caller = validatorGuardedCaller({
+      baseUrl: "http://192.168.1.5:8787", allowPrivateAddresses: true,
+      dnsLookup: async () => [{ address: "192.168.1.5" }],
+      transport: captureTransport(capture),
+    });
+    const res = await caller.call("GET", "/.well-known/merchant-agent-protocol.json");
+    check("--allow-private-addresses: operator-named LAN target reachable, still pinned",
+      caller.mode === "private-operator" && res.ok &&
+      capture[0].addresses[0].address === "192.168.1.5");
+    const loopCapture = [];
+    const loop = validatorGuardedCaller({
+      baseUrl: "http://localhost:8787",
+      dnsLookup: async () => [{ address: PUBLIC }],
+      transport: captureTransport(loopCapture),
+    });
+    const loopRes = await loop.call("GET", "/");
+    check("loopback base resolving outward refused",
+      loop.mode === "loopback" && loopRes.error === "non_loopback_address" && loopCapture.length === 0);
+  }
+}
 
 // --- end-to-end: fake business on a non-loopback address ---------------------
 // Binding the machine's LAN address makes the base URL genuinely
@@ -101,12 +200,12 @@ function fakeBusiness({ environment, tamperSignature = false } = {}) {
     value: sign(null, Buffer.from(canonical(doc), "utf8"), privateKey).toString("base64url") } });
   const hits = { discovery: 0, capabilities: 0, quote: 0, approve: 0, execute: 0, cancel: 0, dispute: 0 };
   const discovery = signDoc({
-    bap_version: "0.1", protocol_versions: ["0.1"],
+    merchant_agent_protocol_version: "0.1", protocol_versions: ["0.1"],
     ...(environment === undefined ? {} : { environment }),
     business: { legal_name: "Fake Co", display_name: "Fake", domain: "shop.example.com" },
     signing_keys: [{ key_id: "fake-1", algorithm: "Ed25519", status: "active", public_key: pub }],
-    endpoints: { capabilities: "https://shop.example.com/bap/capabilities",
-      actions: "https://shop.example.com/bap/actions" },
+    endpoints: { capabilities: "https://shop.example.com/merchant-agent-protocol/capabilities",
+      actions: "https://shop.example.com/merchant-agent-protocol/actions" },
     supported_action_types: ["reserve"], conformance_level: "L4",
     policies: { data_use_url: "https://shop.example.com/privacy" },
     human_fallback: { url: "https://shop.example.com/support" },
@@ -128,20 +227,20 @@ function fakeBusiness({ environment, tamperSignature = false } = {}) {
   };
   const error = (res, status, category, code) => {
     res.writeHead(status, { "content-type": "application/json" });
-    res.end(JSON.stringify({ code: `bap.${category}.${code}`, category, message: code,
+    res.end(JSON.stringify({ code: `merchant-agent-protocol.${category}.${code}`, category, message: code,
       retryable: false, occurred_at: new Date().toISOString() }));
   };
   const server = createServer((req, res) => {
     const path = new URL(req.url, "http://fake.local").pathname;
     const json = (obj) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
-    if (path === "/.well-known/business-agent.json") { hits.discovery++; return json(discovery); }
-    if (path === "/bap/capabilities") { hits.capabilities++; return json({ capabilities: [capability] }); }
+    if (path === "/.well-known/merchant-agent-protocol.json") { hits.discovery++; return json(discovery); }
+    if (path === "/merchant-agent-protocol/capabilities") { hits.capabilities++; return json({ capabilities: [capability] }); }
     let body = "";
     req.on("data", (c) => { body += c; });
     req.on("end", () => {
       let parsed = {};
       try { parsed = JSON.parse(body || "{}"); } catch { /* keep {} */ }
-      if (path === "/bap/actions/quote") {
+      if (path === "/merchant-agent-protocol/actions/quote") {
         hits.quote++;
         if (parsed.capability_id === "does.not_exist") return error(res, 404, "validation", "unknown_capability");
         const quote = {
@@ -158,7 +257,7 @@ function fakeBusiness({ environment, tamperSignature = false } = {}) {
         return json(signDoc(quote));
       }
       for (const action of ["approve", "execute", "cancel", "dispute"]) {
-        if (path === `/bap/actions/${action}`) { hits[action]++; return error(res, 400, "validation", "fake_refusal"); }
+        if (path === `/merchant-agent-protocol/actions/${action}`) { hits[action]++; return error(res, 400, "validation", "fake_refusal"); }
       }
       return error(res, 404, "validation", "unknown_route");
     });
@@ -198,7 +297,7 @@ async function reachableRemoteHost() {
     const { server } = fakeBusiness({});
     const port = await listen(server, "0.0.0.0");
     const ok = await new Promise((resolve) => {
-      const req = httpGet(`http://${host}:${port}/.well-known/business-agent.json`,
+      const req = httpGet(`http://${host}:${port}/.well-known/merchant-agent-protocol.json`,
         { timeout: 3000 }, (res) => { res.resume(); resolve(res.statusCode === 200); });
       req.on("error", () => resolve(false));
       req.on("timeout", () => { req.destroy(); resolve(false); });
@@ -239,24 +338,32 @@ async function e2e() {
     const { server, hits } = fakeBusiness(c.opts);
     const port = await listen(server, "0.0.0.0");
     try {
+      // The fake business sits on a LAN address over http: reaching it
+      // at all requires the explicit operator opt-in (SSRF guard);
+      // without it the guard refuses before discovery (tested below).
       const { code, stderr, report } = await runValidator(
-        [`http://${remoteHost}:${port}`, "--require", "L1", "--json", ...c.extra]);
+        [`http://${remoteHost}:${port}`, "--require", "L1", "--json",
+         "--allow-private-addresses", ...c.extra]);
       const mutatingHits = hits.approve + hits.execute + hits.cancel + hits.dispute;
       check(`${c.name}: mutating probes ${c.expectProbes ? "ran" : "never sent"}`,
         c.expectProbes ? mutatingHits > 0 : mutatingHits === 0,
         `approve=${hits.approve} execute=${hits.execute} cancel=${hits.cancel} dispute=${hits.dispute}`);
-      check(`${c.name}: read-only checks still ran (discovery/capabilities/quote)`,
-        hits.discovery > 0 && hits.capabilities > 0 && hits.quote > 0);
+      check(`${c.name}: read-only checks ran (discovery/capabilities); quote probes ${c.expectProbes ? "ran" : "never sent (R4)"}`,
+        hits.discovery > 0 && hits.capabilities > 0 &&
+        (c.expectProbes ? hits.quote > 0 : hits.quote === 0),
+        `quote=${hits.quote}`);
       check(`${c.name}: report records environment + gate outcome`,
         report?.environment === c.expectEnv &&
         report?.mutating_probes === (c.expectProbes ? "ran" : "refused") &&
+        report?.quote_probes === (c.expectProbes ? "ran" : "refused") &&
+        report?.ssrf_guard === "private-operator" &&
         (report?.production_probe_override ?? null) === (c.expectOverride ?? null),
         `environment=${report?.environment} mutating=${report?.mutating_probes} override=${report?.production_probe_override}`);
       if (!c.expectProbes) {
         const expectAchieved = c.expectAchieved ?? "L1";
         const expectExit = c.expectExit ?? 0;
-        check(`${c.name}: refused checks are SKIPPED (14), level capped at ${expectAchieved}, gate loudly logged`,
-          report?.skipped === 14 && report?.achieved === expectAchieved &&
+        check(`${c.name}: refused checks are SKIPPED (19 incl. quote), level capped at ${expectAchieved}, gate loudly logged`,
+          report?.skipped === 19 && report?.achieved === expectAchieved &&
           report.results.filter((r) => r.skipped).every((r) => r.pass === false) &&
           /TEST-MODE GATE/.test(stderr),
           `skipped=${report?.skipped} achieved=${report?.achieved} passed=${report?.passed}/${report?.total}`);
@@ -282,13 +389,30 @@ async function e2e() {
     const port = await listen(server, "127.0.0.1");
     try {
       const { report } = await runValidator([`http://127.0.0.1:${port}`, "--require", "L1", "--json"]);
-      check("loopback production-declared endpoint still gets mutating probes (local dev)",
-        hits.approve > 0 && report?.mutating_probes === "ran");
+      check("loopback production-declared endpoint still gets mutating probes incl. quote (local dev)",
+        hits.approve > 0 && hits.quote > 0 && report?.mutating_probes === "ran" &&
+        report?.quote_probes === "ran" && report?.ssrf_guard === "loopback");
     } finally { await close(server); }
   }
   const badRequire = await runValidator(["http://127.0.0.1:1", "--require", "L9"]);
   check("CLI --require L9 exits 2 with usage (not silent pass)",
     badRequire.code === 2 && /usage:/.test(badRequire.stderr), `exit=${badRequire.code}`);
+  // SSRF guard at the CLI: private literal / http remote bases are
+  // refused before any connection (discovery check fails with the
+  // guard code in its detail; no level earned).
+  for (const [name, url, code] of [
+    ["private IP literal base", "https://10.0.0.5", "non_public_address"],
+    ["metadata IP literal base", "https://169.254.169.254", "non_public_address"],
+    ["http remote base", "http://shop.example.com", "https_required"],
+    ["non-443 remote base", "https://shop.example.com:2379", "port_forbidden"],
+  ]) {
+    const r = await runValidator([url, "--require", "L1", "--json"]);
+    check(`SSRF guard refuses ${name} (${code})`,
+      r.code === 1 && r.report?.achieved === "none" && r.report?.ssrf_guard === "public" &&
+      r.report?.quote_probes === "refused" && r.report?.skipped === 19 &&
+      r.report.results[0].detail.includes(code),
+      `exit=${r.code} detail=${r.report?.results[0].detail}`);
+  }
   const badOverride = await runValidator(["https://shop.example.com", "--allow-production-probes=*.example.com"]);
   check("CLI wildcard override exits 2 with usage",
     badOverride.code === 2 && /exact bare host/.test(badOverride.stderr), `exit=${badOverride.code}`);

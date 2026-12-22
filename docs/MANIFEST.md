@@ -6,7 +6,7 @@ the compiler (`tools/compile_manifest.mjs`) generates each protocol's
 discovery document from it. The manifest itself is **not a wire protocol and
 not a competing standard** — it is build-time input. Every generated document
 is a profile/binding of an existing standard, owned by that standard's
-governance. BAP's contribution is the shared capability model and the
+governance. Merchant Agent Protocol's contribution is the shared capability model and the
 contract semantics (binding quote → hash-bound approval → signed receipt)
 that ride inside those bindings without forking them.
 
@@ -23,18 +23,18 @@ documents out — safe to diff in code review and CI.
 
 | Generated file | Publish at | Binding of |
 |---|---|---|
-| `business-agent.json` | `/.well-known/business-agent.json` | BAP discovery ([schemas/discovery.schema.json](../schemas/discovery.schema.json)) |
-| `poppy.json` | `/.well-known/poppy.json` | PAP 1.0, BAP riding its domain-namespaced extension ([adapters/pap](../adapters/pap/README.md)) |
+| `merchant-agent-protocol.json` | `/.well-known/merchant-agent-protocol.json` | Merchant Agent Protocol discovery ([schemas/discovery.schema.json](../schemas/discovery.schema.json)) |
+| `poppy.json` | `/.well-known/poppy.json` | PAP 1.0, Merchant Agent Protocol riding its domain-namespaced extension ([adapters/pap](../adapters/pap/README.md)) |
 | `agent-card.json` | `/.well-known/agent-card.json` | A2A agent card; capabilities become skills |
 | `mcp-tools.json` | served by your MCP server (`tools/list`) | MCP tool list; one tool per capability |
-| `openapi.json` | `/bap/openapi.json` (advertised as discovery `endpoints.openapi`) | OpenAPI 3.1 wire API: core lifecycle (quote/approve/execute/receipt/cancel/status/events/subscriptions/grants) + one operation per capability, schema refs to the canonical BAP schemas, error taxonomy, approval semantics in `x-bap` + descriptions. The reference/seller/gateway servers also serve this document live at that path (gateway: tenant-scoped `/brands/:domain/bap/openapi.json`), generated from their actual capabilities — see below |
+| `openapi.json` | `/merchant-agent-protocol/openapi.json` (advertised as discovery `endpoints.openapi`) | OpenAPI 3.1 wire API: core lifecycle (quote/approve/execute/receipt/cancel/status/events/subscriptions/grants) + one operation per capability, schema refs to the canonical Merchant Agent Protocol schemas, error taxonomy, approval semantics in `x-merchant-agent-protocol` + descriptions. The reference/seller/gateway servers also serve this document live at that path (gateway: tenant-scoped `/brands/:domain/merchant-agent-protocol/openapi.json`), generated from their actual capabilities — see below |
 | `ucp-profile.json` | `/.well-known/ucp` | UCP profile **stub** (see caveats) |
 
 ## The model
 
 Schema: [schemas/manifest.schema.json](../schemas/manifest.schema.json).
 A manifest carries business identity, public signing keys, policies, human
-fallback, and `capabilities[]` — each a BAP capability
+fallback, and `capabilities[]` — each a Merchant Agent Protocol capability
 ([schemas/capability.schema.json](../schemas/capability.schema.json)) minus
 the business ref, which the compiler injects. Optional `bindings` hints
 (PAP scopes, A2A streaming, MCP tool prefix, UCP checkout) tune a generated
@@ -52,7 +52,7 @@ in CI; friction log in [docs/pilot/SIMULATION-LOG.md](pilot/SIMULATION-LOG.md)).
 
 Discovery-level declarations are manifest fields too: `graceful_gaps`,
 `scopes_supported`, `conversation_policy`, and `extensions_supported` pass
-through to compiled `business-agent.json` (the validator requires the
+through to compiled `merchant-agent-protocol.json` (the validator requires the
 first three at L1). They are never fabricated: absent stays absent, except
 `scopes_supported`, which the compiler derives from capability `scopes`
 when the manifest omits it. `pricing.fixed_amount` (with
@@ -73,7 +73,7 @@ when the manifest omits it. `pricing.fixed_amount` (with
   able to commit the user without approval, in any binding.
 - **Approval semantics are never dropped.** A2A skills, MCP tools, and
   OpenAPI capability operations carry `approval_requirement` /
-  `binding_quote` / `capability_hash` in metadata (`x-bap` in OpenAPI) and
+  `binding_quote` / `capability_hash` in metadata (`x-merchant-agent-protocol` in OpenAPI) and
   descriptions, because none of those formats has a native equivalent.
   Transactable OpenAPI capability operations return a signed quote, never
   an execution. An MCP host must still gate
@@ -84,27 +84,27 @@ when the manifest omits it. `pricing.fixed_amount` (with
   private key material fails validation. See
   [docs/KEY-CUSTODY.md](KEY-CUSTODY.md).
 - **Identity anchors agree.** Every binding names the same domain and points
-  back to the same BAP discovery URL, so an agent arriving via PAP, A2A, MCP,
+  back to the same Merchant Agent Protocol discovery URL, so an agent arriving via PAP, A2A, MCP,
   OpenAPI, or UCP can cross-check it is talking to the same business.
 - **Capability semantics are hash-bound.** The compiler computes each
   capability's `capability_hash` (SHA-256 of the canonical semantic
   projection, spec/MUST-IGNORE-AND-VERSIONING.md §4.2) into signed
-  discovery `capabilities[]`, A2A/MCP metadata, and OpenAPI `x-bap`; the
+  discovery `capabilities[]`, A2A/MCP metadata, and OpenAPI `x-merchant-agent-protocol`; the
   business's quotes carry the same hash, so approval binds the exact
   semantics. Advertising `endpoints.openapi` commits the business to
   serving the generated document — a dead URL is non-conformant. Since
   cycle 5 the three in-repo servers honour that themselves: each serves
-  `GET /bap/openapi.json` (gateway tenant-scoped at
-  `/brands/:domain/bap/openapi.json`, unknown tenant 404, suspended 410)
+  `GET /merchant-agent-protocol/openapi.json` (gateway tenant-scoped at
+  `/brands/:domain/merchant-agent-protocol/openapi.json`, unknown tenant 404, suspended 410)
   generated live from its actual `capabilities()` via the compiler's
   shared `buildOpenApi` — one source of truth, so the served document
-  cannot drift from the compiler binding and its `x-bap`
+  cannot drift from the compiler binding and its `x-merchant-agent-protocol`
   `capability_hash` values equal the signed-discovery hashes — and
   advertises `endpoints.openapi` in signed discovery, base URL = the
   public/brand origin, read rate-limit bucket
   (`conformance/cycle5-openapi.mjs`, 39 checks, CI). Honest caveats:
   per-capability OpenAPI operations remain a binding definition, not a
-  claim the servers route `POST /bap/capabilities/:id` — the generic
+  claim the servers route `POST /merchant-agent-protocol/capabilities/:id` — the generic
   lifecycle paths are the ones they implement; the gateway prototype has
   no Host-based canonical-brand route, so the brand-origin URL in
   discovery/the document is served via the `/brands/:domain/` prefix
@@ -114,7 +114,7 @@ when the manifest omits it. `pricing.fixed_amount` (with
 
 ## Signing
 
-Without `discovery_signature` in the manifest, `business-agent.json` carries
+Without `discovery_signature` in the manifest, `merchant-agent-protocol.json` carries
 a clearly marked `UNSIGNED-...` placeholder. Sign the generated document
 with the active key (canonicalization:
 [spec/CANONICALIZATION.md](../spec/CANONICALIZATION.md)) before publishing,
@@ -125,7 +125,7 @@ First key, for a partner who has none yet:
 
 ```bash
 node tools/keygen.mjs --key-id acme-2026-01 \
-  --out ~/.bap-keys/acme.json --manifest manifest.json
+  --out ~/.merchant-agent-protocol-keys/acme.json --manifest manifest.json
 ```
 
 That writes the key file (mode 0600, refuses to overwrite) and inserts
@@ -140,9 +140,9 @@ out of the repo / in a secret manager; rotate later with
   UCP: [research/market-landscape.md](../research/market-landscape.md)).
   Verify against the current upstream schemas before publishing; the UCP
   output is explicitly a stub — checkout stays UCP/ACP's system of record,
-  BAP carries the quote/approval/receipt lifecycle around it.
+  Merchant Agent Protocol carries the quote/approval/receipt lifecycle around it.
 - Generated documents advertise capabilities; they do not implement them.
-  The endpoints must actually serve BAP actions and pass
+  The endpoints must actually serve Merchant Agent Protocol actions and pass
   [conformance](../conformance/README.md) before any conformance claim.
 - Draft 0.1, no adopters yet. The manifest format will change; must-ignore is
   what makes that survivable.

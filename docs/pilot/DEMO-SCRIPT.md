@@ -31,7 +31,7 @@ Say, verbatim in substance:
 ### 1:00–2:30 — Start the sandbox (terminal 1)
 
 ```bash
-cd business-agent-protocol
+cd merchant-agent-protocol
 node tools/sandbox.mjs        # Ctrl-C stops everything
 ```
 
@@ -45,10 +45,10 @@ real key cannot leak into a throwaway business.
 ### 2:30–5:00 — Inspect; never approve (terminal 2)
 
 ```bash
-node tools/bap.mjs discover     http://127.0.0.1:8791
-node tools/bap.mjs capabilities http://127.0.0.1:8793
-node tools/bap.mjs dry-run      http://127.0.0.1:8791
-node tools/bap.mjs dry-run      http://127.0.0.1:8793
+node tools/merchant-agent-protocol.mjs discover     http://127.0.0.1:8791
+node tools/merchant-agent-protocol.mjs capabilities http://127.0.0.1:8793
+node tools/merchant-agent-protocol.mjs dry-run      http://127.0.0.1:8791
+node tools/merchant-agent-protocol.mjs dry-run      http://127.0.0.1:8793
 ```
 
 Narrate: discovery is signed, anchored in domain + key, verified
