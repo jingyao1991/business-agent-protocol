@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Business Agent Protocol (BAP) -> Model Context Protocol (MCP) adapter,
+// Merchant Agent Protocol -> Model Context Protocol (MCP) adapter,
 // Streamable HTTP transport (the remote-host binding).
 //
 // Zero dependencies: Node.js builtins only. Requires Node >= 18.
 //
-//   BAP_BASE_URL=http://127.0.0.1:8787 node http-server.mjs
+//   MERCHANT_AGENT_PROTOCOL_BASE_URL=http://127.0.0.1:8787 node http-server.mjs
 //   # MCP endpoint: POST http://127.0.0.1:8796/mcp
 //
-// This is the same adapter as server.mjs (stdio) — same 8 BAP tools,
+// This is the same adapter as server.mjs (stdio) — same 8 Merchant Agent Protocol tools,
 // same discovery verification, endpoint-origin containment, and
 // never-auto-approve approval safety, imported from ./server.mjs —
 // served over the MCP Streamable HTTP transport (protocol revisions
@@ -30,22 +30,22 @@
 //   DELETE /mcp     Terminate the Mcp-Session-Id session (204).
 //   GET    /health  Unauthenticated liveness only.
 //
-// Approval safety is unchanged and transport-independent: bap_approve
+// Approval safety is unchanged and transport-independent: merchant_agent_protocol_approve
 // NEVER auto-approves (exact commitment_hash + explicit approver +
 // consented scope + user_confirmed: true, or refusal before anything
-// is signed), and bap_execute without a recorded approval_id fails at
-// the business. The MCP host must still gate bap_approve/bap_cancel
+// is signed), and merchant_agent_protocol_execute without a recorded approval_id fails at
+// the business. The MCP host must still gate merchant_agent_protocol_approve/merchant_agent_protocol_cancel
 // behind a real user approval surface; user_confirmed is a guardrail,
 // not proof of consent (see README, spec/APPROVAL-UX.md).
 //
-// Trust model: one adapter process bridges ONE BAP business for ONE
+// Trust model: one adapter process bridges ONE Merchant Agent Protocol business for ONE
 // trusted host/tenant. MCP sessions are protocol sessions, not tenant
 // isolation — tool state (stored quotes/approvers, the ephemeral agent
 // signing key) is process-global, exactly as in the stdio adapter.
 // Do not expose one process to mutually distrusting clients.
 //
 // Environment:
-//   BAP_BASE_URL         (required) Base URL of the BAP business (see
+//   MERCHANT_AGENT_PROTOCOL_BASE_URL         (required) Base URL of the Merchant Agent Protocol business (see
 //                        server.mjs; https required unless loopback,
 //                        discovery endpoints same-origin contained).
 //   HOST                 (optional) Listen host. Default 127.0.0.1
@@ -73,7 +73,7 @@
 //   MCP_SESSION_TTL_MS   (optional) Idle session lifetime. Default
 //                        1800000 (30 min). Expired/unknown session ids
 //                        get 404 so the client re-initializes.
-//   BAP_BEARER_TOKEN / BAP_AGENT_KEY_ID / BAP_TIMEOUT_MS
+//   MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN / MERCHANT_AGENT_PROTOCOL_AGENT_KEY_ID / MERCHANT_AGENT_PROTOCOL_TIMEOUT_MS
 //                        As in server.mjs.
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
@@ -238,7 +238,7 @@ async function handlePost(req, res) {
   } catch (err) {
     if (err?.status === 413) return sendRpcError(res, 413, null, -32600, err.message);
     return sendRpcError(res, 400, null, -32700, isDuplicateJsonKeyError(err)
-      ? "Parse error: duplicate JSON object keys are rejected (bap.validation.duplicate_keys)."
+      ? "Parse error: duplicate JSON object keys are rejected (merchant-agent-protocol.validation.duplicate_keys)."
       : "Parse error: expected a JSON-RPC 2.0 message.");
   }
   if (Array.isArray(message)) {
@@ -384,6 +384,6 @@ server.listen(PORT, HOST, () => {
   console.error(
     `[${SERVER_NAME}] Streamable HTTP MCP server on http://${displayHost}:${address.port}/mcp ` +
       `(protocol ${HTTP_PROTOCOL_VERSIONS.join(", ")}${AUTH_TOKEN ? ", bearer token required" : ""}); ` +
-      `bridging BAP business at ${process.env.BAP_BASE_URL || "(BAP_BASE_URL not set)"}`,
+      `bridging Merchant Agent Protocol business at ${process.env.MERCHANT_AGENT_PROTOCOL_BASE_URL || "(MERCHANT_AGENT_PROTOCOL_BASE_URL not set)"}`,
   );
 });

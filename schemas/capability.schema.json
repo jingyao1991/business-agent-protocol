@@ -185,6 +185,58 @@
       "items": {
         "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/scope"
       }
+    },
+    "abuse_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declared abuse economics for quote holds (TRUST-AND-IDENTITY section 6). Signed quote requests prove agent-key possession; unsigned requests may be given a smaller hold budget. Declared limits are the contract: enforcement beyond them is a conformance failure.",
+      "properties": {
+        "signed_quote_requests": {
+          "type": "string",
+          "enum": [
+            "optional",
+            "required",
+            "unsupported"
+          ]
+        },
+        "unsigned_live_holds_per_ip": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "signed_live_holds_per_agent": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unsigned_hold_ttl_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "signed_hold_ttl_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unsigned_global_hold_percent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "contention_adaptive": {
+          "type": "boolean"
+        },
+        "proof_of_intent": {
+          "type": "string",
+          "enum": [
+            "none",
+            "approval",
+            "payment-hold",
+            "deposit"
+          ]
+        },
+        "holds_concurrent_per_user": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
     }
   },
   "required": [

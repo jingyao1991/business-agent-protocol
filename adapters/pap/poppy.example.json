@@ -1,9 +1,9 @@
 {
-  "_comment": "Illustrative PAP 1.0 poppy.json for a business that also serves BAP. Shape statically verified against the upstream kit poppy schema 2026-12-20 (docs/CONFORMANCE-BY-BINDING.md section 2); upstream validator not yet executed. BAP advertisement rides PAP's domain-namespaced extension mechanism (list of version entries); PAP-only agents ignore unknown extensions. Remove _comment in production.",
+  "_comment": "Illustrative PAP 1.0 poppy.json for a business that also serves Merchant Agent Protocol. Shape verified against the upstream kit poppy schema and the upstream validator's offline discovery check 2026-12-20 (docs/CONFORMANCE-BY-BINDING.md section 2; live server in server.mjs, see README section 9). Note this example advertises an OAuth issuer, MCP API, and browser-session endpoint that the shipped guest-only server does not serve; the server generates its own honest document instead. Merchant Agent Protocol advertisement rides PAP's domain-namespaced extension mechanism (list of version entries); PAP-only agents ignore unknown extensions. Remove _comment in production.",
   "agent": {
     "protocols": [
       {
-        "description": "Example Bistro business agent: availability, reservations, cancellation, support",
+        "description": "Example Bistro Merchant Agent Protocol: availability, reservations, cancellation, support",
         "endpoint": "https://bistro.example.com/agent",
         "type": "poppy"
       }
@@ -11,12 +11,12 @@
   },
   "apis": [
     {
-      "description": "Example Bistro structured actions (BAP capabilities) as OpenAPI",
+      "description": "Example Bistro structured actions (Merchant Agent Protocol capabilities) as OpenAPI",
       "type": "openapi",
-      "url": "https://bistro.example.com/bap/openapi.json"
+      "url": "https://bistro.example.com/merchant-agent-protocol/openapi.json"
     },
     {
-      "description": "Example Bistro structured actions (BAP capabilities) as MCP tools",
+      "description": "Example Bistro structured actions (Merchant Agent Protocol capabilities) as MCP tools",
       "type": "mcp",
       "url": "https://bistro.example.com/mcp"
     }
@@ -25,13 +25,13 @@
     "issuer": "https://bistro.example.com/oauth"
   },
   "extensions": {
-    "businessagentprotocol.org/bap": [
+    "jingyao1991.github.io/merchant-agent-protocol": [
       {
         "approval": {
           "binding": "commitment_hash",
           "operations_mapping": true
         },
-        "bap_versions": [
+        "merchant_agent_protocol_versions": [
           "0.1"
         ],
         "capabilities": [
@@ -41,11 +41,11 @@
           "support.contact"
         ],
         "conformance_level": "L3",
-        "discovery_url": "https://bistro.example.com/.well-known/business-agent.json",
-        "endpoint": "https://bistro.example.com/.well-known/business-agent.json",
+        "discovery_url": "https://bistro.example.com/.well-known/merchant-agent-protocol.json",
+        "endpoint": "https://bistro.example.com/.well-known/merchant-agent-protocol.json",
         "endpoints": {
-          "actions": "https://bistro.example.com/bap/actions",
-          "capabilities": "https://bistro.example.com/bap/capabilities"
+          "actions": "https://bistro.example.com/merchant-agent-protocol/actions",
+          "capabilities": "https://bistro.example.com/merchant-agent-protocol/capabilities"
         },
         "session": {
           "guest_allowed": true,

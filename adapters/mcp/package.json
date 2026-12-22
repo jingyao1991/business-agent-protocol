@@ -1,1 +1,20 @@
-{"bin":{"bap-mcp-adapter":"./server.mjs"},"description":"Zero-dependency MCP (stdio) adapter bridging a Business Agent Protocol business to MCP hosts such as Claude.","engines":{"node":">=18"},"license":"Apache-2.0","name":"business-agent-protocol-mcp-adapter","private":true,"scripts":{"start":"node server.mjs","test":"node test.mjs"},"type":"module","version":"0.1.0"}
+{
+  "bin": {
+    "merchant-agent-protocol-mcp-adapter": "./server.mjs"
+  },
+  "description": "Zero-dependency MCP adapter (stdio + Streamable HTTP) bridging a Merchant Agent Protocol business to MCP hosts such as Claude.",
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "Apache-2.0",
+  "name": "merchant-agent-protocol-mcp-adapter",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs",
+    "start:http": "node http-server.mjs",
+    "test": "node test.mjs",
+    "test:http": "node http-test.mjs"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

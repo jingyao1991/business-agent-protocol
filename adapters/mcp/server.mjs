@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Business Agent Protocol (BAP) -> Model Context Protocol (MCP) adapter.
+// Merchant Agent Protocol -> Model Context Protocol (MCP) adapter.
 //
 // Zero dependencies: Node.js builtins only (global fetch, node:crypto).
 // Requires Node >= 18.
 //
-//   BAP_BASE_URL=http://127.0.0.1:8787 node server.mjs
+//   MERCHANT_AGENT_PROTOCOL_BASE_URL=http://127.0.0.1:8787 node server.mjs
 //
 // Speaks MCP over stdio: newline-delimited JSON-RPC 2.0 on stdin/stdout.
 // All diagnostics go to stderr; stdout carries protocol messages only.
@@ -12,26 +12,26 @@
 // http-server.mjs, which imports handleMessage() from this module;
 // the stdio loop below only runs when this file is the entry point.
 //
-// The adapter bridges one BAP business (BAP_BASE_URL) to any MCP host
+// The adapter bridges one Merchant Agent Protocol business (MERCHANT_AGENT_PROTOCOL_BASE_URL) to any MCP host
 // (Claude Desktop, Claude Code, other MCP clients). It fetches the
-// business's signed discovery document (/.well-known/business-agent.json)
-// and typed capabilities, and exposes the BAP lifecycle as MCP tools:
+// business's signed discovery document (/.well-known/merchant-agent-protocol.json)
+// and typed capabilities, and exposes the Merchant Agent Protocol lifecycle as MCP tools:
 //
-//   bap_discover            GET  /.well-known/business-agent.json
-//   bap_list_capabilities   GET  endpoints.capabilities
-//   bap_quote               POST endpoints.actions/quote
-//   bap_approve             POST endpoints.actions/approve
-//   bap_execute             POST endpoints.actions/execute
-//   bap_receipt             GET  endpoints.actions/receipts/:id
-//   bap_status              GET  endpoints.actions/status/:id
-//   bap_cancel              POST endpoints.actions/cancel
+//   merchant_agent_protocol_discover            GET  /.well-known/merchant-agent-protocol.json
+//   merchant_agent_protocol_list_capabilities   GET  endpoints.capabilities
+//   merchant_agent_protocol_quote               POST endpoints.actions/quote
+//   merchant_agent_protocol_approve             POST endpoints.actions/approve
+//   merchant_agent_protocol_execute             POST endpoints.actions/execute
+//   merchant_agent_protocol_receipt             GET  endpoints.actions/receipts/:id
+//   merchant_agent_protocol_status              GET  endpoints.actions/status/:id
+//   merchant_agent_protocol_cancel              POST endpoints.actions/cancel
 //
-// Approval safety: bap_approve NEVER auto-approves. The caller must supply
+// Approval safety: merchant_agent_protocol_approve NEVER auto-approves. The caller must supply
 // the exact commitment_hash from a quote the user has seen, explicit
 // approver fields, the consented scope, and user_confirmed: true. The
 // adapter signs that approval with its own Ed25519 agent key (ephemeral
 // per process; see README) and forwards it. An MCP host must gate
-// bap_approve (and bap_cancel) behind a real user approval surface —
+// merchant_agent_protocol_approve (and merchant_agent_protocol_cancel) behind a real user approval surface —
 // a model deciding to call the tool is not user consent.
 //
 // Verification: the adapter verifies the business's signature
@@ -42,24 +42,24 @@
 // passed through for the host/agent to verify.
 //
 // Environment:
-//   BAP_BASE_URL       (required) Base URL of the BAP business,
+//   MERCHANT_AGENT_PROTOCOL_BASE_URL       (required) Base URL of the Merchant Agent Protocol business,
 //                      e.g. http://127.0.0.1:8787 or https://studio.example.
 //                      Non-loopback bases must use https, and discovery
 //                      endpoints must be same-origin with the base;
 //                      auth is never sent cross-origin.
-//   BAP_BEARER_TOKEN   (optional) Sent as Authorization: Bearer <token> on
-//                      BAP requests (e.g. a PAP/OAuth session token), only
-//                      to the configured BAP origin. Never logged.
-//   BAP_AGENT_KEY_ID   (optional) key_id for the adapter's approval
-//                      signing key. Default "bap-mcp-adapter-1".
-//   BAP_TIMEOUT_MS     (optional) Per-request timeout. Default 15000.
+//   MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN   (optional) Sent as Authorization: Bearer <token> on
+//                      Merchant Agent Protocol requests (e.g. a PAP/OAuth session token), only
+//                      to the configured Merchant Agent Protocol origin. Never logged.
+//   MERCHANT_AGENT_PROTOCOL_AGENT_KEY_ID   (optional) key_id for the adapter's approval
+//                      signing key. Default "merchant-agent-protocol-mcp-adapter-1".
+//   MERCHANT_AGENT_PROTOCOL_TIMEOUT_MS     (optional) Per-request timeout. Default 15000.
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { verifyDocument } from "../../identity/verify.mjs";
 import { isDuplicateJsonKeyError, parseJsonStrict } from "../../identity/strict-json.mjs";
 
-const SERVER_NAME = "business-agent-protocol-mcp-adapter";
+const SERVER_NAME = "merchant-agent-protocol-mcp-adapter";
 const SERVER_VERSION = "0.1.0";
 // Newest first. 2024-11-05 is stdio-only here: that revision's HTTP
 // transport was the separate HTTP+SSE endpoint pair, which this adapter
@@ -67,15 +67,15 @@ const SERVER_VERSION = "0.1.0";
 // HTTP transport only).
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const BASE_URL = (process.env.BAP_BASE_URL ?? "").replace(/\/$/, "");
-const BEARER_TOKEN = process.env.BAP_BEARER_TOKEN ?? "";
-const TIMEOUT_MS = Number(process.env.BAP_TIMEOUT_MS ?? 15000);
+const BASE_URL = (process.env.MERCHANT_AGENT_PROTOCOL_BASE_URL ?? "").replace(/\/$/, "");
+const BEARER_TOKEN = process.env.MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN ?? "";
+const TIMEOUT_MS = Number(process.env.MERCHANT_AGENT_PROTOCOL_TIMEOUT_MS ?? 15000);
 
 // --- Adapter agent signing key (approval signatures) -----------------------
 // Ephemeral per process, like the reference client. Production deployments
 // should use a persistent platform key resolvable from the agent platform's
 // own discovery document (spec/TRUST-AND-IDENTITY.md).
-const agentKeyId = process.env.BAP_AGENT_KEY_ID ?? "bap-mcp-adapter-1";
+const agentKeyId = process.env.MERCHANT_AGENT_PROTOCOL_AGENT_KEY_ID ?? "merchant-agent-protocol-mcp-adapter-1";
 const { privateKey: agentPrivateKey, publicKey: agentPublicKey } = generateKeyPairSync("ed25519");
 const agentPublicKeyB64Url = agentPublicKey.export({ format: "jwk" }).x;
 
@@ -121,10 +121,10 @@ const agentSigningKey = () => ({
   key_id: agentKeyId, algorithm: "Ed25519", public_key: agentPublicKeyB64Url, status: "active",
 });
 
-// Cycle-2 binding state, in-process only: quotes seen via bap_quote
-// (canonical cap/business/purpose source for bap_approve) and the
-// approver recorded at bap_approve, mapped to the receipt at
-// bap_execute so bap_cancel can sign the ownership proof for the same
+// Cycle-2 binding state, in-process only: quotes seen via merchant_agent_protocol_quote
+// (canonical cap/business/purpose source for merchant_agent_protocol_approve) and the
+// approver recorded at merchant_agent_protocol_approve, mapped to the receipt at
+// merchant_agent_protocol_execute so merchant_agent_protocol_cancel can sign the ownership proof for the same
 // approver/key. Callers whose quote/approval happened elsewhere pass
 // business (approve) / approver (cancel) explicitly instead.
 const quotesById = new Map();
@@ -149,17 +149,17 @@ function signedReceiptAction(action, receiptId, idempotencyKey, approver, reason
     requested_at: new Date().toISOString(),
     ...(reason ? { reason } : {}),
     extensions: {
-      "org.businessagentprotocol.reference": { agent_signing_key: agentSigningKey() },
+      "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentSigningKey() },
     },
   });
 }
 
-// --- BAP HTTP bridge --------------------------------------------------------
+// --- Merchant Agent Protocol HTTP bridge --------------------------------------------------------
 
-class BapError extends Error {
+class MerchantAgentProtocolError extends Error {
   constructor(message, body) {
     super(message);
-    this.body = body; // schema-shaped BAP error object, when the business sent one
+    this.body = body; // schema-shaped Merchant Agent Protocol error object, when the business sent one
   }
 }
 
@@ -171,23 +171,23 @@ function isLoopbackHost(hostname) {
 
 function requireBaseUrl() {
   if (!BASE_URL) {
-    throw new BapError("BAP_BASE_URL environment variable is not set; the adapter does not know which BAP business to bridge.");
+    throw new MerchantAgentProtocolError("MERCHANT_AGENT_PROTOCOL_BASE_URL environment variable is not set; the adapter does not know which Merchant Agent Protocol business to bridge.");
   }
   let base;
   try {
     base = new URL(BASE_URL);
   } catch {
-    throw new BapError(`BAP_BASE_URL is not a valid URL: ${BASE_URL}`);
+    throw new MerchantAgentProtocolError(`MERCHANT_AGENT_PROTOCOL_BASE_URL is not a valid URL: ${BASE_URL}`);
   }
   if (base.protocol !== "http:" && base.protocol !== "https:") {
-    throw new BapError(`BAP_BASE_URL must use http or https, not ${base.protocol}`);
+    throw new MerchantAgentProtocolError(`MERCHANT_AGENT_PROTOCOL_BASE_URL must use http or https, not ${base.protocol}`);
   }
   if (base.username || base.password) {
-    throw new BapError("BAP_BASE_URL must not contain credentials; use BAP_BEARER_TOKEN instead.");
+    throw new MerchantAgentProtocolError("MERCHANT_AGENT_PROTOCOL_BASE_URL must not contain credentials; use MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN instead.");
   }
   if (!isLoopbackHost(base.hostname) && base.protocol !== "https:") {
-    throw new BapError(
-      `BAP_BASE_URL must use https for a non-loopback business (got ${base.origin}); ` +
+    throw new MerchantAgentProtocolError(
+      `MERCHANT_AGENT_PROTOCOL_BASE_URL must use https for a non-loopback business (got ${base.origin}); ` +
         "http is only accepted for loopback development bases.",
     );
   }
@@ -197,7 +197,7 @@ function requireBaseUrl() {
 /**
  * Resolve a discovery endpoint URL against the configured base, with
  * endpoint-origin containment: a (signed) discovery document must not be
- * able to redirect this adapter — or its BAP bearer token — to another
+ * able to redirect this adapter — or its Merchant Agent Protocol bearer token — to another
  * origin.
  *
  * - Non-loopback base: the endpoint must be https and same-origin with
@@ -207,25 +207,25 @@ function requireBaseUrl() {
  * - Loopback dev exception: discovery documents carry canonical https
  *   endpoint URLs naming the public host even for a local business, so
  *   only the pathname+query is taken and the request is rewritten onto
- *   the configured base origin (same host/port/scheme as BAP_BASE_URL).
+ *   the configured base origin (same host/port/scheme as MERCHANT_AGENT_PROTOCOL_BASE_URL).
  *   The named host is never contacted.
  */
 function resolveEndpoint(endpointUrl) {
   const base = requireBaseUrl();
   if (typeof endpointUrl !== "string" || endpointUrl.length === 0) {
-    throw new BapError("Discovery endpoint is missing or not a string.");
+    throw new MerchantAgentProtocolError("Discovery endpoint is missing or not a string.");
   }
   let endpoint;
   try {
     endpoint = new URL(endpointUrl, base);
   } catch {
-    throw new BapError(`Discovery endpoint is not a valid URL: ${endpointUrl}`);
+    throw new MerchantAgentProtocolError(`Discovery endpoint is not a valid URL: ${endpointUrl}`);
   }
   if (endpoint.protocol !== "http:" && endpoint.protocol !== "https:") {
-    throw new BapError(`Refusing discovery endpoint with non-http(s) scheme: ${endpointUrl}`);
+    throw new MerchantAgentProtocolError(`Refusing discovery endpoint with non-http(s) scheme: ${endpointUrl}`);
   }
   if (endpoint.username || endpoint.password) {
-    throw new BapError(`Refusing credentialed discovery endpoint: ${endpoint.origin}`);
+    throw new MerchantAgentProtocolError(`Refusing credentialed discovery endpoint: ${endpoint.origin}`);
   }
   endpoint.hash = "";
   if (isLoopbackHost(base.hostname)) {
@@ -233,24 +233,24 @@ function resolveEndpoint(endpointUrl) {
     return new URL(path + endpoint.search, base.origin).toString().replace(/\/$/, "");
   }
   if (endpoint.protocol !== "https:") {
-    throw new BapError(`Refusing non-https discovery endpoint for a non-loopback business: ${endpointUrl}`);
+    throw new MerchantAgentProtocolError(`Refusing non-https discovery endpoint for a non-loopback business: ${endpointUrl}`);
   }
   if (endpoint.origin !== base.origin) {
-    throw new BapError(
-      `Refusing cross-origin discovery endpoint ${endpoint.origin}: endpoints must be same-origin with BAP_BASE_URL (${base.origin}).`,
+    throw new MerchantAgentProtocolError(
+      `Refusing cross-origin discovery endpoint ${endpoint.origin}: endpoints must be same-origin with MERCHANT_AGENT_PROTOCOL_BASE_URL (${base.origin}).`,
     );
   }
   return endpoint.toString().replace(/\/$/, "");
 }
 
-async function bapRequest(method, url, body) {
-  // Defense in depth: every BAP request (and therefore the bearer token)
+async function merchantAgentProtocolRequest(method, url, body) {
+  // Defense in depth: every Merchant Agent Protocol request (and therefore the bearer token)
   // goes to the configured base origin only. Redirects are refused rather
   // than followed, so a 3xx cannot bounce the token to another origin.
   const base = requireBaseUrl();
   const target = new URL(url);
   if (target.origin !== base.origin) {
-    throw new BapError(`Refusing cross-origin BAP request to ${target.origin}; only ${base.origin} is allowed and auth is never sent cross-origin.`);
+    throw new MerchantAgentProtocolError(`Refusing cross-origin Merchant Agent Protocol request to ${target.origin}; only ${base.origin} is allowed and auth is never sent cross-origin.`);
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -269,7 +269,7 @@ async function bapRequest(method, url, body) {
     });
   } catch (err) {
     const reason = err?.name === "AbortError" ? `timed out after ${TIMEOUT_MS}ms` : err?.message ?? String(err);
-    throw new BapError(`BAP request failed: ${method} ${url} — ${reason}`);
+    throw new MerchantAgentProtocolError(`Merchant Agent Protocol request failed: ${method} ${url} — ${reason}`);
   } finally {
     clearTimeout(timer);
   }
@@ -279,13 +279,13 @@ async function bapRequest(method, url, body) {
     json = parseJsonStrict(text);
   } catch (err) {
     if (isDuplicateJsonKeyError(err)) {
-      throw new BapError(`BAP business returned duplicate JSON keys (bap.validation.duplicate_keys) for ${method} ${url}; refusing the document.`);
+      throw new MerchantAgentProtocolError(`Merchant Agent Protocol business returned duplicate JSON keys (merchant-agent-protocol.validation.duplicate_keys) for ${method} ${url}; refusing the document.`);
     }
-    throw new BapError(`BAP business returned non-JSON (HTTP ${res.status}) for ${method} ${url}: ${text.slice(0, 200)}`);
+    throw new MerchantAgentProtocolError(`Merchant Agent Protocol business returned non-JSON (HTTP ${res.status}) for ${method} ${url}: ${text.slice(0, 200)}`);
   }
   if (!res.ok) {
-    // BAP errors are schema-shaped (schemas/error.schema.json), sent unwrapped.
-    throw new BapError(json?.message ?? `BAP business returned HTTP ${res.status} for ${method} ${url}`, json);
+    // Merchant Agent Protocol errors are schema-shaped (schemas/error.schema.json), sent unwrapped.
+    throw new MerchantAgentProtocolError(json?.message ?? `Merchant Agent Protocol business returned HTTP ${res.status} for ${method} ${url}`, json);
   }
   return json;
 }
@@ -307,13 +307,13 @@ function verifyDiscoveryDoc(doc) {
 
 async function discover() {
   const base = requireBaseUrl();
-  const doc = await bapRequest("GET", `${base.origin}${base.pathname.replace(/\/$/, "")}/.well-known/business-agent.json`);
+  const doc = await merchantAgentProtocolRequest("GET", `${base.origin}${base.pathname.replace(/\/$/, "")}/.well-known/merchant-agent-protocol.json`);
   if (!verifyDiscoveryDoc(doc)) {
-    throw new BapError(
+    throw new MerchantAgentProtocolError(
       "Discovery document signature does not verify against its published active signing keys; refusing to trust its endpoints.",
     );
   }
-  // Containment is checked here too, so bap_discover never presents
+  // Containment is checked here too, so merchant_agent_protocol_discover never presents
   // cross-origin/downgrade endpoints as trustworthy and no later tool
   // can be steered to them.
   const eps = doc?.endpoints ?? {};
@@ -326,7 +326,7 @@ async function endpoints() {
   const discovery = await discover();
   const eps = discovery?.endpoints ?? {};
   if (!eps.capabilities || !eps.actions) {
-    throw new BapError("Discovery document does not declare endpoints.capabilities and endpoints.actions.");
+    throw new MerchantAgentProtocolError("Discovery document does not declare endpoints.capabilities and endpoints.actions.");
   }
   return {
     discovery,
@@ -340,7 +340,7 @@ async function endpoints() {
 // the approval binds to is checked before anything is signed or sent.
 
 function fail(message) {
-  throw new BapError(message);
+  throw new MerchantAgentProtocolError(message);
 }
 
 function requireObject(args, field) {
@@ -397,32 +397,32 @@ const MONEY_SCHEMA = {
 
 const TOOLS = [
   {
-    name: "bap_discover",
+    name: "merchant_agent_protocol_discover",
     description:
-      "Fetch the BAP business's signed discovery document (/.well-known/business-agent.json): identity, signing keys, endpoints, policies, conformance level. Call this first to learn who the business is.",
+      "Fetch the Merchant Agent Protocol business's signed discovery document (/.well-known/merchant-agent-protocol.json): identity, signing keys, endpoints, policies, conformance level. Call this first to learn who the business is.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: true },
     handler: async () => discover(),
   },
   {
-    name: "bap_list_capabilities",
+    name: "merchant_agent_protocol_list_capabilities",
     description:
-      "List the business's typed capabilities: action types with input/output JSON Schemas, pricing model, commitment and cancellation terms, approval requirement, data required, idempotency. Use a capability's input_schema to build bap_quote parameters.",
+      "List the business's typed capabilities: action types with input/output JSON Schemas, pricing model, commitment and cancellation terms, approval requirement, data required, idempotency. Use a capability's input_schema to build merchant_agent_protocol_quote parameters.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: true },
     handler: async () => {
       const { capabilitiesUrl } = await endpoints();
-      return bapRequest("GET", capabilitiesUrl);
+      return merchantAgentProtocolRequest("GET", capabilitiesUrl);
     },
   },
   {
-    name: "bap_quote",
+    name: "merchant_agent_protocol_quote",
     description:
       "Request a signed, binding quote for a capability. The quote fixes exact price, terms, expiry, and a commitment_hash. Show the quote to the user; approval binds to its commitment_hash and cannot be reused for different terms.",
     inputSchema: {
       type: "object",
       properties: {
-        capability_id: { type: "string", description: "Capability id from bap_list_capabilities, e.g. appointment.reserve." },
+        capability_id: { type: "string", description: "Capability id from merchant_agent_protocol_list_capabilities, e.g. appointment.reserve." },
         parameters: {
           type: "object",
           description: "Parameters conforming to the capability's input_schema.",
@@ -437,24 +437,24 @@ const TOOLS = [
       const capability_id = requireString(args, "capability_id");
       const parameters = requireObject(args, "parameters");
       const { actionsUrl } = await endpoints();
-      const quote = await bapRequest("POST", `${actionsUrl}/quote`, { capability_id, parameters });
+      const quote = await merchantAgentProtocolRequest("POST", `${actionsUrl}/quote`, { capability_id, parameters });
       if (quote?.quote_id) quotesById.set(quote.quote_id, quote);
       return quote;
     },
   },
   {
-    name: "bap_approve",
+    name: "merchant_agent_protocol_approve",
     description:
       "Record the user's approval of one exact quote. NEVER auto-approve: only call this after the user has seen the quote (price, terms, expiry) and explicitly confirmed on the host's approval surface. Requires the quote's exact commitment_hash, explicit approver fields, consented scope, and user_confirmed: true. The approval is single-use and bound to that hash.",
     inputSchema: {
       type: "object",
       properties: {
-        quote_id: { type: "string", description: "quote_id from bap_quote." },
+        quote_id: { type: "string", description: "quote_id from merchant_agent_protocol_quote." },
         capability_id: { type: "string", description: "capability_id from the quote." },
         business: {
           type: "object",
           description:
-            "Business from the quote (quote.business). Optional when the quote came from bap_quote in this adapter process (filled from the stored quote); required otherwise. Must equal quote.business.",
+            "Business from the quote (quote.business). Optional when the quote came from merchant_agent_protocol_quote in this adapter process (filled from the stored quote); required otherwise. Must equal quote.business.",
           properties: {
             domain: { type: "string" },
             legal_name: { type: "string" },
@@ -499,7 +499,7 @@ const TOOLS = [
         payment_authorization: {
           type: "object",
           description:
-            "Optional payment authorization bound to the same commitment_hash; amount_cap must exactly equal quote.payment.amount_cap (the canonical cap, also scope.max_amount). Binding fields (quote_id, business, payer, purpose, valid_until) are filled by the adapter from the quote/approver; supplied values that disagree are refused. Token references only — never raw card or bank credentials. Required by most businesses before bap_execute.",
+            "Optional payment authorization bound to the same commitment_hash; amount_cap must exactly equal quote.payment.amount_cap (the canonical cap, also scope.max_amount). Binding fields (quote_id, business, payer, purpose, valid_until) are filled by the adapter from the quote/approver; supplied values that disagree are refused. Token references only — never raw card or bank credentials. Required by most businesses before merchant_agent_protocol_execute.",
           properties: {
             authorization_id: { type: "string" },
             quote_id: { type: "string" },
@@ -530,7 +530,7 @@ const TOOLS = [
     handler: async (args) => {
       if (args?.user_confirmed !== true) {
         fail(
-          "Refusing to approve: \"user_confirmed\" must be true. Show the user the exact quote (price, terms, expiry, commitment_hash) and only call bap_approve after explicit confirmation. This adapter never auto-approves.",
+          "Refusing to approve: \"user_confirmed\" must be true. Show the user the exact quote (price, terms, expiry, commitment_hash) and only call merchant_agent_protocol_approve after explicit confirmation. This adapter never auto-approves.",
         );
       }
       const quote_id = requireString(args, "quote_id");
@@ -552,7 +552,7 @@ const TOOLS = [
         fail('"approval_method" is not a recognized approval method.');
       }
       // Canonical cap + binding fields come from the stored quote when
-      // bap_quote issued it in this process. Without a stored quote the
+      // merchant_agent_protocol_quote issued it in this process. Without a stored quote the
       // caller must name the business, and scope.max_amount is the cap
       // the payment authorization must exactly equal.
       const quote = quotesById.get(quote_id);
@@ -576,7 +576,7 @@ const TOOLS = [
         business = args.business !== undefined ? requireObject(args, "business") : undefined;
         if (!business?.domain) {
           fail(
-            "This adapter has no stored quote for quote_id (quote via bap_quote first, or pass \"business\" " +
+            "This adapter has no stored quote for quote_id (quote via merchant_agent_protocol_quote first, or pass \"business\" " +
             "copied from quote.business); approval must name the business it pays.",
           );
         }
@@ -648,11 +648,11 @@ const TOOLS = [
           // Same reference profile as reference/typescript/src/client.ts: the
           // adapter's signing key travels in a namespaced extension for
           // signature verification.
-          "org.businessagentprotocol.reference": { agent_signing_key: agentSigningKey() },
+          "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentSigningKey() },
         },
       });
       const { actionsUrl } = await endpoints();
-      const recorded = await bapRequest("POST", `${actionsUrl}/approve`, approval);
+      const recorded = await merchantAgentProtocolRequest("POST", `${actionsUrl}/approve`, approval);
       approverByApproval.set(approval.approval_id, {
         pseudonymous_id: approver.pseudonymous_id, platform: approver.platform,
       });
@@ -660,14 +660,14 @@ const TOOLS = [
     },
   },
   {
-    name: "bap_execute",
+    name: "merchant_agent_protocol_execute",
     description:
       "Execute an approved quote. Idempotent: retrying with the same idempotency_key and payload returns the original signed receipt instead of double-executing. Returns the signed receipt (keep its receipt_id for status/cancel/dispute).",
     inputSchema: {
       type: "object",
       properties: {
         quote_id: { type: "string" },
-        approval_id: { type: "string", description: "approval_id returned by bap_approve." },
+        approval_id: { type: "string", description: "approval_id returned by merchant_agent_protocol_approve." },
         idempotency_key: {
           type: "string",
           minLength: 8,
@@ -684,14 +684,14 @@ const TOOLS = [
       const idempotency_key = requireString(args, "idempotency_key");
       if (idempotency_key.length < 8) fail('"idempotency_key" must be at least 8 characters.');
       const { actionsUrl } = await endpoints();
-      const receipt = await bapRequest("POST", `${actionsUrl}/execute`, { quote_id, approval_id, idempotency_key });
+      const receipt = await merchantAgentProtocolRequest("POST", `${actionsUrl}/execute`, { quote_id, approval_id, idempotency_key });
       const approver = approverByApproval.get(approval_id);
       if (approver && receipt?.receipt_id) approverByReceipt.set(receipt.receipt_id, approver);
       return receipt;
     },
   },
   {
-    name: "bap_receipt",
+    name: "merchant_agent_protocol_receipt",
     description: "Fetch the signed receipt for a receipt_id (what happened, amount charged, terms snapshot, dispute window and route).",
     inputSchema: {
       type: "object",
@@ -703,11 +703,11 @@ const TOOLS = [
     handler: async (args) => {
       const receipt_id = requireString(args, "receipt_id");
       const { actionsUrl } = await endpoints();
-      return bapRequest("GET", `${actionsUrl}/receipts/${encodeURIComponent(receipt_id)}`);
+      return merchantAgentProtocolRequest("GET", `${actionsUrl}/receipts/${encodeURIComponent(receipt_id)}`);
     },
   },
   {
-    name: "bap_status",
+    name: "merchant_agent_protocol_status",
     description: "Follow up on a receipt: current status, outcome, and signed lifecycle events.",
     inputSchema: {
       type: "object",
@@ -719,13 +719,13 @@ const TOOLS = [
     handler: async (args) => {
       const receipt_id = requireString(args, "receipt_id");
       const { actionsUrl } = await endpoints();
-      return bapRequest("GET", `${actionsUrl}/status/${encodeURIComponent(receipt_id)}`);
+      return merchantAgentProtocolRequest("GET", `${actionsUrl}/status/${encodeURIComponent(receipt_id)}`);
     },
   },
   {
-    name: "bap_cancel",
+    name: "merchant_agent_protocol_cancel",
     description:
-      "Cancel a completed execution by receipt_id, per the cancellation policy in the quote/receipt terms. The adapter signs an ownership proof with its agent key for the approver recorded at bap_approve (or the approver passed here when approval happened elsewhere). Idempotent at the business. Only call after the user explicitly confirms the cancellation (user_confirmed: true). Returns a signed cancellation receipt.",
+      "Cancel a completed execution by receipt_id, per the cancellation policy in the quote/receipt terms. The adapter signs an ownership proof with its agent key for the approver recorded at merchant_agent_protocol_approve (or the approver passed here when approval happened elsewhere). Idempotent at the business. Only call after the user explicitly confirms the cancellation (user_confirmed: true). Returns a signed cancellation receipt.",
     inputSchema: {
       type: "object",
       properties: {
@@ -738,7 +738,7 @@ const TOOLS = [
         approver: {
           type: "object",
           description:
-            "Approver who approved this receipt ({pseudonymous_id, platform}). Optional when bap_approve/bap_execute ran in this adapter process (stored); required otherwise.",
+            "Approver who approved this receipt ({pseudonymous_id, platform}). Optional when merchant_agent_protocol_approve/merchant_agent_protocol_execute ran in this adapter process (stored); required otherwise.",
           properties: {
             pseudonymous_id: { type: "string", minLength: 1 },
             platform: { type: "string", minLength: 1 },
@@ -776,7 +776,7 @@ const TOOLS = [
         );
       }
       const { actionsUrl } = await endpoints();
-      return bapRequest("POST", `${actionsUrl}/cancel`, signedReceiptAction(
+      return merchantAgentProtocolRequest("POST", `${actionsUrl}/cancel`, signedReceiptAction(
         "cancel",
         receipt_id,
         args.idempotency_key ? String(args.idempotency_key) : `mcp-cancel-${receipt_id}`,
@@ -794,7 +794,7 @@ const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
 // HTTP transport in http-server.mjs. It returns the JSON-RPC response
 // object to send back, or null for notifications (no response). Tool
 // state (stored quotes/approvers) is process-global: one adapter process
-// bridges one BAP business for one trusted host/tenant, whichever
+// bridges one Merchant Agent Protocol business for one trusted host/tenant, whichever
 // transport it serves; MCP sessions are protocol sessions, not tenant
 // isolation.
 
@@ -817,7 +817,7 @@ function toolResult(value) {
 }
 
 function toolError(err) {
-  const body = err instanceof BapError && err.body ? err.body : { error: err?.message ?? String(err) };
+  const body = err instanceof MerchantAgentProtocolError && err.body ? err.body : { error: err?.message ?? String(err) };
   return {
     content: [{ type: "text", text: JSON.stringify(body, null, 2) }],
     structuredContent: body,
@@ -845,7 +845,7 @@ export async function handleMessage(message, { supportedVersions = SUPPORTED_PRO
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
         instructions:
-          "Bridges one Business Agent Protocol business. Flow: bap_discover -> bap_list_capabilities -> bap_quote -> show the user the exact quote -> bap_approve (only after explicit user confirmation; never auto-approve) -> bap_execute -> bap_receipt/bap_status. Approval binds to the quote's commitment_hash.",
+          "Bridges one Merchant Agent Protocol business. Flow: merchant_agent_protocol_discover -> merchant_agent_protocol_list_capabilities -> merchant_agent_protocol_quote -> show the user the exact quote -> merchant_agent_protocol_approve (only after explicit user confirmation; never auto-approve) -> merchant_agent_protocol_execute -> merchant_agent_protocol_receipt/merchant_agent_protocol_status. Approval binds to the quote's commitment_hash.",
       });
     }
     case "notifications/initialized":
@@ -872,7 +872,7 @@ export async function handleMessage(message, { supportedVersions = SUPPORTED_PRO
         return resultMessage(id, toolResult(value));
       } catch (err) {
         // Tool execution errors are results with isError, per MCP convention;
-        // BAP error objects pass through unwrapped.
+        // Merchant Agent Protocol error objects pass through unwrapped.
         return resultMessage(id, toolError(err));
       }
     }
@@ -897,7 +897,7 @@ if (isMain) {
       message = parseJsonStrict(trimmed);
     } catch (err) {
       send(errorMessage(null, -32700, isDuplicateJsonKeyError(err)
-        ? "Parse error: duplicate JSON object keys are rejected (bap.validation.duplicate_keys)."
+        ? "Parse error: duplicate JSON object keys are rejected (merchant-agent-protocol.validation.duplicate_keys)."
         : "Parse error: expected newline-delimited JSON-RPC 2.0."));
       return;
     }
@@ -914,6 +914,6 @@ if (isMain) {
   });
 
   console.error(
-    `[${SERVER_NAME}] stdio MCP server ready; bridging BAP business at ${BASE_URL || "(BAP_BASE_URL not set)"}`,
+    `[${SERVER_NAME}] stdio MCP server ready; bridging Merchant Agent Protocol business at ${BASE_URL || "(MERCHANT_AGENT_PROTOCOL_BASE_URL not set)"}`,
   );
 }
