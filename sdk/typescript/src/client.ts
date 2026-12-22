@@ -148,7 +148,8 @@ const QUOTE_FIELDS = new Set([
   "terms", "hold", "data_required", "payment", "approval_requirement",
   "signature", "extensions", "protocol_version", "capability_version", "capability_hash",
 ]);
-const PAYMENT_FIELDS = new Set(["required", "methods", "amount_cap", "timing"]);
+const PAYMENT_FIELDS = new Set(["required", "methods", "amount_cap", "timing",
+  "amount_due_on_execute", "balance_due_on_fulfillment"]);
 const MONEY_FIELDS = new Set(["amount_minor", "currency"]);
 
 function unknownFields(obj: unknown, known: Set<string>): string[] {
@@ -197,6 +198,23 @@ export function quoteTermsViolation(quote: Quote): string | null {
   }
   if (cap.amount_minor < price.amount_minor) {
     return `quote payment amount_cap ${cap.amount_minor} is below the price ${price.amount_minor} ${price.currency}`;
+  }
+  // Core charge split (cycle 18): when present, both legs are closed
+  // money in the cap currency and together never exceed the cap.
+  let dueTotal = 0;
+  for (const field of ["amount_due_on_execute", "balance_due_on_fulfillment"] as const) {
+    const leg = payment[field];
+    if (leg === undefined) continue;
+    if (unknownFields(leg, MONEY_FIELDS).length || !isMoney(leg)) {
+      return `quote.payment.${field} is not valid closed money`;
+    }
+    if ((leg as Money).currency !== cap.currency) {
+      return `quote.payment.${field} currency does not match the cap currency`;
+    }
+    dueTotal += (leg as Money).amount_minor;
+  }
+  if (dueTotal > cap.amount_minor) {
+    return "quote payment charge split exceeds the amount_cap";
   }
   if (!["none", "user_approval", "strong_approval"].includes(quote.approval_requirement)) {
     return `quote approval_requirement ${String(quote.approval_requirement)} is not recognized`;
@@ -258,6 +276,11 @@ export function approvalPreview(quote: Quote): ApprovalPreview {
   const lines = [
     `${business} — ${quote.capability_id}`,
     `Price: ${formatMoney(quote.price)} (max charge ${formatMoney(quote.payment.amount_cap)})`,
+    ...(quote.payment.amount_due_on_execute
+      ? [`Due on execute: ${formatMoney(quote.payment.amount_due_on_execute)}` +
+         (quote.payment.balance_due_on_fulfillment
+           ? `; balance on fulfillment: ${formatMoney(quote.payment.balance_due_on_fulfillment)}` : "")]
+      : []),
     `Terms: ${quote.terms.summary}`,
     `Cancellation: ${quote.terms.cancellation_policy}`,
     `Expires: ${quote.expires_at}`,

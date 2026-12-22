@@ -302,11 +302,11 @@ is run deliberately before 1.0.
 
 Nine categories, `merchant-agent-protocol.<category>.<name>` codes, schema-enforced
 shape. ~~No central registry file~~ Resolved 2026-12-20:
-`spec/error-registry.json` (198 active codes) + normative
+`spec/error-registry.json` (199 active codes) + normative
 [ERROR-REGISTRY.md](ERROR-REGISTRY.md) (registration/deprecation,
 unknown-code client behaviour by category in §3, retry semantics)
 + CI checker (`tools/check_error_registry.mjs`, 23/23 checker tests;
-198 registered / 198 observed, 0 errors) scanning code+spec for
+199 registered / 199 observed, 0 errors) scanning code+spec for
 unregistered or category-mismatched codes. Remaining: unknown-code
 client behaviour is specified but not yet test-proven in the SDKs;
 alias clusters remain registered as-emitted (ERROR-REGISTRY §8);
@@ -449,7 +449,7 @@ we can't support.
       vice versa; unknown-field-in-signed-object rule decided+tested.
 - [ ] Error-code registry file; unknown-code client behavior tested.
       *(Partial 2026-12-20: registry file done —
-      `spec/error-registry.json` 198 codes + `spec/ERROR-REGISTRY.md`
+      `spec/error-registry.json` 199 codes + `spec/ERROR-REGISTRY.md`
       + CI checker 23/23, 0 errors; unknown-code behaviour specified
       (ERROR-REGISTRY §3) but not yet test-proven in the SDKs, so
       this box stays open.)*

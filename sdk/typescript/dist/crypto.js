@@ -78,7 +78,14 @@ export function capabilityHash(capability) {
 export function hashesEqual(a, b) {
     const ha = a;
     const hb = b;
-    return Boolean(ha && hb && ha.algorithm === "sha-256" && hb.algorithm === "sha-256" && ha.value === hb.value);
+    // Closed hash objects (cycle 18): extra fields are unknown critical
+    // terms, never ignored — equality requires exactly {algorithm, value}.
+    const closed = (h) => Object.keys(h).length === 2 &&
+        Object.prototype.hasOwnProperty.call(h, "algorithm") &&
+        Object.prototype.hasOwnProperty.call(h, "value");
+    return Boolean(ha && hb && closed(ha) && closed(hb) &&
+        ha.algorithm === "sha-256" && hb.algorithm === "sha-256" &&
+        typeof ha.value === "string" && ha.value === hb.value);
 }
 /**
  * Strict unpadded base64url decoding (spec/CANONICALIZATION.md §2.1):

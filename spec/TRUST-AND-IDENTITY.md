@@ -354,6 +354,22 @@ key, freshness within ±5 minutes, and nonce single-use. Missing proof is
 proof is `403 merchant-agent-protocol.consent.authenticated_read_invalid`. Businesses that
 do not require authenticated reads MUST still serve reads `no-store`.
 
+**Existence-oracle rule (cycle 18).** Where a read or management endpoint
+requires proof (authenticated reads, management token, ownership
+signature), the proof check MUST run before any existence disclosure:
+a nonexistent ID and an existent-but-not-yours ID return the same
+status, code, and message to an unauthenticated caller (missing proof
+→ the "required" error; present-but-invalid proof → the "invalid"
+error; only a caller who passes proof may learn `unknown_*`). Token
+comparison MUST run against a dummy hash for missing records so coarse
+timing does not reintroduce the oracle. Unauthenticated surfaces
+(support/conversation) MUST NOT confirm that a receipt exists or
+disclose order/booking status, dates, or references; status belongs to
+the authenticated read. Error responses MUST NOT echo internal error
+detail (filesystem paths, state internals); a generic message plus
+`correlation_id` is the contract. Personal-data responses are
+`no-store`/`no-referrer` by default.
+
 ## 5. Reputation without a central gatekeeper
 
 Reputation is *portable evidence*, not a score owned by a platform.
@@ -416,20 +432,28 @@ the cost of abuse explicit and declared in advance, never improvised.
 
 ### 6.1 Declared policies
 
-Discovery `policies` and each capability MUST declare, before any quote:
+Discovery `policies` MUST declare, before any quote (a capability MAY
+carry its own `abuse_policy` overriding the discovery declaration for
+that capability; the shape is `policies.abuse_policy` in
+schemas/discovery.schema.json / schemas/capability.schema.json):
 
 ```json
 "abuse_policy": {
-  "rate_limits": {"quotes_per_hour_per_agent": 60,
-                  "quotes_per_hour_per_user": 10,
-                  "holds_concurrent_per_user": 2},
+  "signed_quote_requests": "optional | required | unsupported",
+  "unsigned_live_holds_per_ip": 8,
+  "signed_live_holds_per_agent": 16,
+  "unsigned_hold_ttl_seconds": 300,
+  "signed_hold_ttl_seconds": 900,
+  "unsigned_global_hold_percent": 80,
+  "contention_adaptive": true,
   "proof_of_intent": "none | approval | payment-hold | deposit",
-  "deposit": {"amount": {"amount": "20.00", "currency": "USD"},
-              "refund": "on-arrival | on-completion | credit"},
-  "no_show_fee": {"amount": "20.00", "currency": "USD"},
-  "cancellation": {"free_until_offset": "-2h", "late_fee": "…"}
+  "holds_concurrent_per_user": 2
 }
 ```
+
+Deposit/no-show/cancellation economics are declared in the capability
+commitment and fixed exactly in each signed quote; they are not
+duplicated here.
 
 Terms in a quote MUST NOT exceed the declared policy; a quote that does
 is non-conforming and the PA SHOULD reject it
@@ -491,7 +515,54 @@ raw identity is prohibited.
 - Expiry MUST release inventory and any payment hold automatically;
   retaining a hold past expiry without execution is `business_fault`.
 - Concurrent-hold limits (§6.1) are enforced at `held`, counted per
-  pseudonymous ID.
+  pseudonymous ID. Where a quote itself holds inventory (reference
+  implementations), the same limits MUST bound live quote holds, not
+  only post-approval holds.
+
+### 6.5 Signed quote requests and hold tiers (cycle 18)
+
+A quote that holds scarce inventory is a mutating request, yet quote
+requests were unsigned: per-IP buckets were the only brake, so a
+distributed flooder (many source IPs, each under its cap) could exhaust
+the global hold budget or slot calendar at zero identity cost and deny
+legitimate agents. Businesses that hold at quote time SHOULD therefore
+offer two declared tiers (`policies.abuse_policy`, §6.1):
+
+- **Unsigned** — still accepted for discovery/first contact, with a
+  smaller per-source-IP live-hold cap, a shorter hold TTL, and a global
+  sub-budget (`unsigned_global_hold_percent` of live holds) so an
+  unsigned flood can never consume the whole hold budget.
+- **Signed** — proof of agent-key possession. The quote request body
+  carries `agent_signing_key` `{key_id, algorithm, public_key}` and
+  `quote_request` `{nonce, requested_at, audience, signature}`, where
+  the signature covers the canonical object `{capability_id,
+  parameters, nonce, requested_at, audience}` and `audience` is the
+  business domain from signed discovery. Signed requests get the full
+  declared TTL, a per-agent-key live-hold cap, and access to the
+  reserved global headroom. SDKs sign by default.
+
+Rules: a claimed signed tier that is malformed, stale (outside ±5
+minutes), addressed to another business, or does not verify MUST be
+rejected (`403 merchant-agent-protocol.validation.invalid_quote_request_signature`),
+never silently downgraded to unsigned. Nonces are single-use per
+(audience, agent key); reuse is `409
+merchant-agent-protocol.consent.nonce_replay`. Nonce state is bounded and recorded only
+after the signature verifies, so unsigned junk cannot fill it. Per-IP
+caps across all agent keys still apply to the signed tier, so rotating
+free keypairs from one address cannot multiply the allowance; Sybil
+identities remain bounded by the unsigned sub-budget until they
+actually transact. Under declared contention (many live holds from
+many source IPs — flood posture, not one busy agent) a business MAY
+halve the unsigned per-IP cap and TTL (`contention_adaptive: true`);
+signed terms MUST NOT tighten under contention, and no tier may be
+tightened beyond the declared policy silently: a `429` names the
+resource, limit, and tier that was hit
+(`merchant-agent-protocol.capacity.state_capacity_exceeded` with `details.resource` /
+`details.tier`), so a conforming agent can sign, wait, or walk away.
+This is a brake, not a proof: a sufficiently distributed attacker can
+still consume the unsigned sub-budget and some signed headroom with
+real keys; deposit/payment-hold rungs (§6.2) remain the stronger
+economics for scarce inventory.
 
 ## 7. Verification, re-testing, and archival
 

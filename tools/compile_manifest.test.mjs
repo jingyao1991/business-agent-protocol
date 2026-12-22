@@ -375,4 +375,28 @@ check("invalid environment is rejected, not dropped", () => {
   assert.throws(() => compileManifest(m), /environment/);
 });
 
+
+// abuse_policy (cycle 18): declared tiers pass through to discovery;
+// unknown fields / invalid shapes are refused, never silently dropped.
+check("abuse_policy passes through to discovery policies", () => {
+  const m = structuredClone(maren);
+  m.policies.abuse_policy = { signed_quote_requests: "optional",
+    unsigned_live_holds_per_ip: 8, signed_live_holds_per_agent: 16,
+    unsigned_hold_ttl_seconds: 300, signed_hold_ttl_seconds: 900,
+    unsigned_global_hold_percent: 80, contention_adaptive: true };
+  const d = compileManifest(m)["merchant-agent-protocol.json"];
+  assert.deepEqual(d.policies.abuse_policy, m.policies.abuse_policy);
+});
+check("abuse_policy unknown field is refused, not dropped", () => {
+  const m = structuredClone(maren);
+  m.policies.abuse_policy = { signed_quote_requests: "optional", secret_tier: 1 };
+  assert.ok(validateManifest(m).some((e) => /abuse_policy/.test(e)));
+  assert.throws(() => compileManifest(m), /abuse_policy/);
+});
+check("capability abuse_policy invalid shape is refused", () => {
+  const m = structuredClone(maren);
+  m.capabilities[0].abuse_policy = { unsigned_global_hold_percent: 101 };
+  assert.ok(validateManifest(m).some((e) => /abuse_policy/.test(e)));
+});
+
 console.log(`\nAll ${passed} manifest compiler checks passed.`);

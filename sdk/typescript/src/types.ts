@@ -178,6 +178,9 @@ export interface Quote {
      */
     amount_cap: Money;
     timing: "on_execute" | "on_fulfillment" | "deposit_then_balance";
+    /** Core charge split (cycle 18); legs together never exceed amount_cap. */
+    amount_due_on_execute?: Money;
+    balance_due_on_fulfillment?: Money;
     [key: string]: unknown;
   };
   approval_requirement: ApprovalRequirement;

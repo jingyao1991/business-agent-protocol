@@ -70,7 +70,7 @@ newer peers. The two reconcile by object class, not by blanket rule:
 | Class | Unknown material | Behavior |
 |---|---|---|
 | Descriptive (discovery, capabilities list, status, support, error, manifest top level) | fields, enum values, extensions | **Ignore** (preserve if forwarding/archiving) |
-| Commitment (quote, approval, receipt, grant, payment authorization, cancel/dispute request) | any field outside `extensions`; any field inside `price`/`payment`/`scope`/`approver`/`business`/money objects | **Refuse** `unknown_critical_field`, no state change |
+| Commitment (quote, approval, receipt, grant, payment authorization, cancel/dispute request, **execute envelope**) | any field outside `extensions`; any field inside `price`/`payment`/`scope`/`approver`/`business`/money/**hash** objects; any field inside the **`signature` object** (excluded from the signed canonical form, so extras would be unsigned, post-signing-mutable terms) | **Refuse** `unknown_critical_field`, no state change (a refused execute consumes neither approval nor idempotency key) |
 | Extensions bag | reverse-domain keys, opaque values | Ignore unknown; **never act** on them; producers MUST NOT put price/consent/identity/safety semantics there. Non-namespaced keys are refused. A *known* extension (e.g. the reference agent-signing-key extension) is identity-bearing and validated closed |
 | Manifest capabilities | unknown capability/commitment/pricing/data fields | Compiler **rejects**; silently dropping a consent condition is a silent-commitment bug, not must-ignore |
 | Required extension / unknown signature algorithm / unknown approval requirement | — | **Refuse**; never downgrade |
@@ -97,6 +97,29 @@ Merchant-Agent-Protocol-Extensions: org.example.loyalty;v=1, org.example.strict-
   extension — that is the safety exception applied to negotiation.
 - Servers SHOULD echo accepted extensions in
   `Merchant-Agent-Protocol-Extensions-Accepted` and always send `Merchant-Agent-Protocol-Protocol-Version`.
+- Cycle 18: the request `Merchant-Agent-Protocol-Protocol-Version`
+  header is **read, never silently downgraded** — a present unsupported
+  value refuses `unsupported_version` before route/state handling on
+  every route (absent means 0.1 in Draft 0.1). Extension `;v=` params
+  are checked against the supported version: a known id at an
+  unsupported version is treated as unknown (refused when `;required`,
+  ignored and not echoed as accepted otherwise).
+- Cycle 18: price/timing semantics live in core structured fields
+  (the quote payment object's `amount_due_on_execute` and
+  `balance_due_on_fulfillment` fields),
+  never only in an ignorable extension; an extension copy is descriptive
+  and execute charges from core. Grant/subscription creation validates
+  `extensions` and closes `signature` exactly like approval.
+- Descriptive-schema precedence: closed descriptive schemas are the
+  0.1 *producer* shape; the must-ignore table above is the *receiver*
+  wire rule toward newer peers. `protocol_versions` MUST contain
+  `merchant_agent_protocol_version` (validator/compiler-enforced; JSON
+  Schema cannot express the sibling invariant).
+- Per-profile approval verdicts (cycle 18): grant/mandate/delegate
+  approvals are known core fields. Reference/seller/gateway evaluate
+  them under grant/mandate rules; appointments and the shared kit
+  refuse them with `consent.delegated_approval_not_supported` — never
+  `unknown_critical_field`, which is reserved for truly unknown fields.
 - A business that requires an extension for a capability MUST declare
   it `required: true` in discovery and in that capability; agents
   that do not support it must not attempt the capability.
@@ -158,7 +181,11 @@ be indistinguishable from corruption. Therefore:
   ownership) carry it likewise.
 - Producers MUST emit it. Receivers MUST refuse a present value they
   do not support with `merchant-agent-protocol.validation.unsupported_version` and no
-  state change — never guess semantics. In Draft 0.1 a missing value
+  state change — never guess semantics. The version check runs
+  **first** on signed/commitment requests (quote, approve, execute,
+  grant, subscription, search, support), so a newer peer learns
+  `unsupported_version` — the negotiation signal — not
+  `unknown_critical_field` for its new fields or a state lookup miss. In Draft 0.1 a missing value
   is tolerated and means `0.1` (pre-cycle-4 peers); it becomes
   required in the next minor version, which is exactly the kind of
   tightening §4 reserves for a breaking-unit bump. Moving `signed_at`
