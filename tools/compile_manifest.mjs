@@ -93,7 +93,7 @@ export function validateManifest(m) {
   // compiler would silently not emit).
   const ABUSE_POLICY_FIELDS = ["signed_quote_requests","unsigned_live_holds_per_ip",
     "signed_live_holds_per_agent","unsigned_hold_ttl_seconds","signed_hold_ttl_seconds",
-    "unsigned_global_hold_percent","contention_adaptive","proof_of_intent",
+    "unsigned_global_hold_percent","contention_adaptive","hold_weighting","proof_of_intent",
     "holds_concurrent_per_user"];
   const abusePolicyIssue = (ap, at) => {
     if (!isObj(ap)) return `${at} must be an object`;
@@ -115,6 +115,9 @@ export function validateManifest(m) {
       return `${at}.unsigned_global_hold_percent must be an integer 1-100`;
     if (ap.contention_adaptive !== undefined && typeof ap.contention_adaptive !== "boolean")
       return `${at}.contention_adaptive must be a boolean`;
+    if (ap.hold_weighting !== undefined &&
+        !["resource","count"].includes(ap.hold_weighting))
+      return `${at}.hold_weighting must be resource|count`;
     return null;
   };
   if (isObj(m.policies) && m.policies.abuse_policy !== undefined) {
@@ -909,7 +912,7 @@ export function compileManifest(m) {
       ...(isObj(m.policies.abuse_policy) ? { abuse_policy: pick(m.policies.abuse_policy,
         ["signed_quote_requests","unsigned_live_holds_per_ip","signed_live_holds_per_agent",
          "unsigned_hold_ttl_seconds","signed_hold_ttl_seconds","unsigned_global_hold_percent",
-         "contention_adaptive","proof_of_intent","holds_concurrent_per_user"]) } : {}),
+         "contention_adaptive","hold_weighting","proof_of_intent","holds_concurrent_per_user"]) } : {}),
     },
     ...(Array.isArray(m.verification_claims) && m.verification_claims.length
       ? { verification_claims: m.verification_claims.map((c) => pick(c, ["claim","issuer","subject","evidence_url","issued_at","expires_at","details","issuer_signature"])) } : {}),

@@ -94,10 +94,18 @@ ownership request: requester = the receipt approval's approver, signed
 by the same agent key that signed the approval, fresh `requested_at`,
 single-use nonce (idempotent cancel replay excepted). Knowing a
 receipt_id alone authorizes nothing. Read/status by unguessable UUID
-remains a bearer read in Draft 0.1 reference implementations — responses
+remains a bearer read in Draft 0.1 core reference implementations when authenticated reads are off — responses
 are `no-store`/`no-referrer`, IDs must never be logged or put in URLs
 shared with third parties, and production deployments should require
-authenticated reads. All mutating endpoints require
+authenticated reads. The appointments example requires authenticated
+reads always (cycle 20: its status capability is authenticated, so GET
+receipt/status and receipt-subject event replay are not a UUID bypass,
+and cancel/reschedule quotes require a signed quote request from the
+booking owner's agent key before disclosing anything). Cancel/dispute
+existence is masked behind the ownership proof everywhere (cycle 20),
+and execute/quote idempotency keys are scoped per agent+capability so
+a low-entropy key is neither a cross-agent oracle nor a disclosure
+channel. All mutating endpoints require
 `application/json` and reject cross-origin `Origin` (CSRF closure).
 
 ## 8. Conversation

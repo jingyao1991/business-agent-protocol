@@ -357,12 +357,23 @@ The business MUST:
    already consumed by a *different* idempotency key is rejected; the same
    key + same payload returns the original receipt.
 2. Write-ahead the idempotency record **before** side effects, scoped to
-   (business, capability, key): same key + same payload → original result,
-   no re-execution, for at least 24 hours (RECOMMENDED 7 days); same key +
-   different payload → `409 merchant-agent-protocol.validation.idempotency_key_reuse`, never
-   execute the second payload under a reused key. One key ⇒ at most one
-   charge, one booking, one shipment, however many times it arrives,
-   including concurrent duplicates (exactly one winner).
+   (business, approver/agent key, capability, key) (cycle 20; was
+   business+capability+key, which made a low-entropy client key a
+   cross-agent reuse oracle): same scoped key + same payload → original
+   result, no re-execution, for at least 24 hours (RECOMMENDED 7 days);
+   same scoped key + different payload →
+   `409 merchant-agent-protocol.validation.idempotency_key_reuse`, never
+   execute the second payload under a reused key. A different agent
+   presenting the same client key is an independent scope, not a
+   conflict. Replay MUST be resolved only after the presented
+   quote+approval are known and bound to each other, so a guessed key
+   with unknown/mismatched ids reveals neither reuse nor the receipt;
+   the stored record SHOULD key on a hash of the scope+key, never the
+   raw client key. One scoped key ⇒ at most one charge, one booking,
+   one shipment, however many times it arrives, including concurrent
+   duplicates (exactly one winner). Quote-level idempotency, where
+   offered, is scoped the same way (signed agent, or unsigned source
+   bucket, plus capability).
 3. Perform the business action atomically and charge/hold only within the
    approved cap. If execution fails, no completed receipt is issued and no
    money is kept for an unexecuted commitment: capture last, or
@@ -387,7 +398,16 @@ and receipt IDs (unguessable UUIDs) must never be logged or placed in URLs
 shared with third parties: knowing a `receipt_id` authorizes no mutation,
 and mutating follow-ups are not part of the Core Profile at all.
 Authenticated receipt/status reads are an extension-tier strengthening a
-business MAY add, advertised in `policies.authenticated_reads`.
+business MAY add, advertised in `policies.authenticated_reads`
+(TRUST-AND-IDENTITY §4.5, including the `events.read` action for
+receipt-subject event replay, which MUST NOT bypass authenticated
+reads). A vertical profile MAY require them: the appointments profile
+does (its status capability is authenticated, so the core GET
+receipt/status routes and receipt-subject replay must not be a
+receipt-UUID bypass around it), and booking-bound quote capabilities
+(cancel/reschedule) MUST prove booking ownership — a signed quote
+request from the booking owner's agent key — before disclosing
+booking details, refund/fee terms, or an already-cancelled receipt.
 
 **Unknown outcome.** A timeout or dropped connection after execute means
 *unknown*, not failed. Resolution is: retry execute with the **same**

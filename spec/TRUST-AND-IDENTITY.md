@@ -345,7 +345,7 @@ cancel/dispute). For reads, a business MAY require authenticated
 receipt/status reads, advertised as discovery
 `policies.authenticated_reads: true` (reference profile:
 `MERCHANT_AGENT_PROTOCOL_REQUIRE_AUTHENTICATED_READS=1`). The reader signs
-`{action: "receipt.read"|"status.read", receipt_id, requester, nonce,
+`{action: "receipt.read"|"status.read"|"events.read", receipt_id, requester, nonce,
 requested_at}` with the approval's agent key and sends it in
 `Merchant-Agent-Protocol-Read-Requester/-Platform/-Nonce/-Requested-At/-Key-Id/-Signature`
 headers (Web Bot Auth style signed request; GET has no body). The
@@ -355,9 +355,16 @@ key, freshness within ±5 minutes, and nonce single-use. Missing proof is
 proof is `403 merchant-agent-protocol.consent.authenticated_read_invalid`. Businesses that
 do not require authenticated reads MUST still serve reads `no-store`.
 
-**Existence-oracle rule (cycle 18).** Where a read or management endpoint
-requires proof (authenticated reads, management token, ownership
-signature), the proof check MUST run before any existence disclosure:
+**Existence-oracle rule (cycle 18; extended cycle 20).** Where a read or
+management endpoint requires proof (authenticated reads, management
+token, ownership signature), the proof check MUST run before any
+existence disclosure. This includes cancel/dispute (ownership proof
+against a dummy record for unknown receipts — never `unknown_receipt`
+before proof), receipt-subject event replay under authenticated reads
+(action `events.read`; the receipt UUID is not a bypass), and
+booking-bound quote capabilities such as appointment cancel/reschedule
+(signed quote request from the booking owner's agent key before any
+booking/refund disclosure):
 a nonexistent ID and an existent-but-not-yours ID return the same
 status, code, and message to an unauthenticated caller (missing proof
 → the "required" error; present-but-invalid proof → the "invalid"
@@ -442,11 +449,12 @@ schemas/discovery.schema.json / schemas/capability.schema.json):
 "abuse_policy": {
   "signed_quote_requests": "optional | required | unsupported",
   "unsigned_live_holds_per_ip": 8,
-  "signed_live_holds_per_agent": 16,
+  "signed_live_holds_per_agent": 64,
   "unsigned_hold_ttl_seconds": 300,
   "signed_hold_ttl_seconds": 900,
   "unsigned_global_hold_percent": 80,
   "contention_adaptive": true,
+  "hold_weighting": "resource | count",
   "proof_of_intent": "none | approval | payment-hold | deposit",
   "holds_concurrent_per_user": 2
 }
@@ -481,6 +489,15 @@ raw identity is prohibited.
 
 ### 6.3 Rate limits and agent conduct
 
+- Per-source-IP limits bucket IPv4 addresses exactly and IPv6
+  addresses by /64 prefix (cycle 20): a host typically controls a
+  whole /64, so keying the full address lets host-part rotation
+  (privacy addresses included) mint a fresh bucket per request.
+  IPv4-mapped IPv6 buckets as the IPv4 address. Distinct customers
+  sharing one /64 share a bucket, as with shared IPv4 NAT; the
+  signed tier is the escape hatch. Bucket keys are for limiting
+  only — trusted-proxy matching, SSRF checks, and peer logging keep
+  exact addresses.
 - Limits apply per platform, per pseudonymous user, and per capability.
   Exceeding a limit returns `429` with error `policy.rate_limited`,
   `retry_after_seconds`, and the limit that was hit. Silent shadow-banning
@@ -564,6 +581,25 @@ This is a brake, not a proof: a sufficiently distributed attacker can
 still consume the unsigned sub-budget and some signed headroom with
 real keys; deposit/payment-hold rungs (§6.2) remain the stronger
 economics for scarce inventory.
+
+**Resource-weighted budgets (cycle 20).** Counting quotes underprices
+heavy holds: one quote for 20 units, a party of 4, a long slot, or a
+high-value item spent the same budget — including the signed reserve —
+as one light hold. With `hold_weighting: "resource"` every live-hold
+budget (unsigned per-IP, signed per-agent, per-IP across keys, the
+unsigned global sub-budget, and the global cap) is spent in weighted
+units priced from server-computed facts only (catalog quantity, slot
+duration × party size, catalog price — never client-claimed values):
+`weight = max(1, units, ceil(units × duration_minutes / 45),
+ceil(amount_minor / 10000))`, so a single cheap unit or a baseline
+45-minute party-of-1 slot weighs exactly 1 and light traffic is
+unchanged. Admission is `live_weight + weight ≤ cap`; a single hold
+heavier than a tier's whole budget is refused by that tier, and the
+`429` names `details.hold_weight` alongside resource/limit/tier so
+the agent can shrink the hold, sign, wait, or walk away. Absent
+`hold_weighting` means `"count"` (pre-cycle-20 declarations); a
+business MUST NOT declare `"resource"` while counting quotes, or
+vice versa — declared limits are the contract (§6.1).
 
 ## 7. Verification, re-testing, and archival
 

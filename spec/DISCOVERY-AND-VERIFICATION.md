@@ -281,8 +281,14 @@ never a bare "Merchant Agent Protocol certified."
 
 ## 8. Badges, expiry, re-verification
 
-- A badge is a signed statement: {business domain, level, profiles,
-  validator version, verified_at, expires_at, report URL/hash}. Embeddable
+- A badge is a signed statement: {business domain, level, environment
+  (test/production/undeclared), mutating/quote probe outcome, profiles,
+  discovery hash (semantic: canonical discovery minus
+  signature/updated_at), merchant_agent_protocol_version,
+  protocol_versions, abuse_policy summary, validator version,
+  verified_at, expires_at, report URL/hash}. A badge earned against
+  `environment: "test"` MUST surface that in every rendering (including
+  the badge image), never as unqualified "verified". Embeddable
   (README/site) but always resolvable to the live registry record —
   a static image alone proves nothing and PAs MUST check the record, not
   the image.
@@ -293,8 +299,16 @@ never a bare "Merchant Agent Protocol certified."
   re-proven — that is the point.
 - **Continuous spot checks:** registry MAY re-validate at any time
   (key rotation, complaint, random sampling). Material failure (double
-  charge, approval reuse accepted, forged receipt) → immediate suspension
-  pending fix + re-pass, with public incident note. Claim/badge
+  charge, approval reuse accepted, forged receipt, broken discovery
+  signature, domain mismatch) → immediate suspension
+  pending fix + re-pass, with public incident note. Transient failure
+  (endpoint unreachable, validator error, conformance temporarily lost)
+  MUST NOT suspend on a single observation — especially where reverify
+  is unauthenticated, or timing a check into a brief outage becomes a
+  suspension attack. Registries record a degraded streak with
+  exponential backoff and a grace window (reference registry: 24h
+  grace, 15m→6h backoff, badge expiry never extended by a failure)
+  and suspend only when the failure persists past grace. Claim/badge
   revocation deadlines: GRANTS-AND-REVOCATION.md §5.1 (revoke on
   determination; tier recomputed on seeing it).
 - **Dispute feedback loop:** upheld disputes against a business feed its
