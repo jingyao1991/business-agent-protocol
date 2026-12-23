@@ -43,8 +43,8 @@ the appointment — is exercised end-to-end in `test.mjs`.
 | `appointment.list_services` | `POST /merchant-agent-protocol/actions/search` | none | Public catalog; custom styling declares `bookable_online: false` + alternatives |
 | `appointment.search_availability` | `POST /merchant-agent-protocol/actions/search` | none | Indicative slots (studio hours, America/Los_Angeles); holds nothing, binds no price, needs no user data |
 | `appointment.reserve` | `POST /merchant-agent-protocol/actions/quote` | user | Signed quote **holds the provider slot** until expiry (300s default, 900s profile cap) |
-| `appointment.reschedule` | `POST /merchant-agent-protocol/actions/quote` | user | New quote cycle; new slot held, original released only on execute — abandonment leaves the booking intact; same `booking_reference` |
-| `appointment.cancel` | `POST /merchant-agent-protocol/actions/quote` | user | Quote states exact refund/fee before approval; already-cancelled returns the original cancellation receipt |
+| `appointment.reschedule` | `POST /merchant-agent-protocol/actions/quote` | user | New quote cycle; new slot held, original released only on execute — abandonment leaves the booking intact; same `booking_reference`. Quote request must be signed by the booking owner's agent key (cycle 20) |
+| `appointment.cancel` | `POST /merchant-agent-protocol/actions/quote` | user | Quote states exact refund/fee before approval; already-cancelled returns the original cancellation receipt to the proven owner. Quote request must be signed by the booking owner's agent key (cycle 20) |
 | `appointment.status` | `POST /merchant-agent-protocol/actions/invoke` | none (authenticated) | Signed ownership proof (same approver/agent key as the booking); status + signed lifecycle events |
 | `appointment.request_quote` | `POST /merchant-agent-protocol/actions/quote` | user | `quote_issued` (binding quote, slot held), `pending_review` + `respond_by` for custom/intake work, or `refused` + alternatives |
 | `appointment.request_handoff` | `POST /merchant-agent-protocol/actions/invoke` | none | Ticket, disclosed `ai_agent` participant, realistic next-business-day callback window |
@@ -59,7 +59,10 @@ operations dispatch at `POST /merchant-agent-protocol/capabilities/<id>`),
 `POST /merchant-agent-protocol/actions/approve|execute|cancel|dispute`,
 `GET /merchant-agent-protocol/actions/receipts/:id`, `GET /merchant-agent-protocol/actions/status/:receiptId`,
 and event replay at `GET /merchant-agent-protocol/events?subject=receipt:<id>` (or
-`subject=quote:<id>` for `quote.expired`).
+`subject=quote:<id>` for `quote.expired`). Receipt/status/receipt-event
+reads require authenticated read headers (cycle 20, discovery
+`policies.authenticated_reads: true`); a receipt id alone discloses
+nothing and existence is masked before proof.
 
 ## Money: deposit, fees, and the worst case
 

@@ -14,7 +14,18 @@
 //   L1 discoverable   signed discovery document, identity, endpoints, policies
 //   L2 quotable       typed capabilities, binding signed quote, approval hash binding
 //   L3 transactable   idempotent execute, signed receipt, error taxonomy
-//   L4 full lifecycle status follow-up, idempotent cancel, dispute evidence bundle
+//   L4 full lifecycle status follow-up, idempotent cancel, dispute evidence
+//                    bundle + cycle-18 abuse tiers (declared abuse_policy,
+//                    signed-quote tier honoured, forged signed request
+//                    rejected never downgraded, unsigned hold tier within
+//                    its declared TTL). Abuse tiers are extension-tier for
+//                    the Core Profile (CORE-PROFILE §9), so absent/invalid/
+//                    unsupported abuse_policy caps the level at L3, never
+//                    L4; the report/badge surface the declaration either
+//                    way. Tier probes are quote probes: same test-mode
+//                    gate as every mutating probe, at most one extra live
+//                    hold, and the validator never floods to a declared
+//                    cap (cap enforcement is cycle18-abuse's job).
 //
 // Test-mode gate (KNOWN-ISSUES #7, docs/0.2-PROPOSAL.md): the quote /
 // approve / execute / cancel / dispute probes are mutating — a quote may
@@ -593,7 +604,7 @@ function createGuardedCaller({ baseUrl, allowPrivateAddresses = false,
     });
   }
 
-  async function call(method, path, body) {
+  async function call(method, path, body, extraHeaders = {}) {
     try {
       const { url, host } = parseTarget(String(baseUrl).replace(/\/$/, "") + path);
       // One overall deadline across DNS + transport.
@@ -608,6 +619,7 @@ function createGuardedCaller({ baseUrl, allowPrivateAddresses = false,
           "content-type": "application/json",
           "user-agent": "merchant-agent-protocol-validator/0.1",
           "accept-encoding": "gzip, deflate, br",
+          ...extraHeaders,
           ...(payload ? { "content-length": String(payload.length) } : {}),
         },
       });
@@ -646,6 +658,88 @@ const isError = (r) =>
   typeof r.json.code === "string" && r.json.code.startsWith(`merchant-agent-protocol.${r.json.category}.`) &&
   typeof r.json.message === "string" && typeof r.json.retryable === "boolean" &&
   typeof r.json.occurred_at === "string";
+
+// --- cycle-18 abuse tiers (pure; exported for cycle20 tests) ---------------
+// Effective policy: a capability abuse_policy overrides the discovery
+// declaration for that capability (TRUST-AND-IDENTITY §6.1). A tier claim
+// is only valid when the fields that tier needs are declared with sane
+// values. Unknown fields are must-ignored (a newer minor may add tier
+// fields; a typo'd required field still fails the required-field checks
+// below), and the sanitized policy in the report drops them.
+function assessAbusePolicy(discovery, capability) {
+  const fromCapability = capability?.abuse_policy !== undefined;
+  const raw = fromCapability ? capability.abuse_policy : discovery?.policies?.abuse_policy;
+  const source = raw === undefined ? null : fromCapability ? "capability" : "discovery";
+  const issues = [];
+  const posInt = (v) => Number.isSafeInteger(v) && v >= 1 && v <= 1_000_000;
+  if (raw === undefined) issues.push("abuse_policy absent (discovery policies and capability)");
+  else if (!raw || typeof raw !== "object" || Array.isArray(raw)) issues.push("abuse_policy is not an object");
+  else {
+    const mode = raw.signed_quote_requests;
+    if (!["optional", "required", "unsupported"].includes(mode)) {
+      issues.push("signed_quote_requests must be optional|required|unsupported");
+    }
+    for (const f of ["unsigned_live_holds_per_ip", "signed_live_holds_per_agent",
+        "unsigned_hold_ttl_seconds", "signed_hold_ttl_seconds", "holds_concurrent_per_user"]) {
+      if (raw[f] !== undefined && !posInt(raw[f])) issues.push(`${f} must be a positive integer`);
+    }
+    if (raw.unsigned_global_hold_percent !== undefined &&
+        !(Number.isSafeInteger(raw.unsigned_global_hold_percent) &&
+          raw.unsigned_global_hold_percent >= 1 && raw.unsigned_global_hold_percent <= 100)) {
+      issues.push("unsigned_global_hold_percent must be an integer 1..100");
+    }
+    if (raw.contention_adaptive !== undefined && typeof raw.contention_adaptive !== "boolean") {
+      issues.push("contention_adaptive must be boolean");
+    }
+    if (raw.proof_of_intent !== undefined &&
+        !["none", "approval", "payment-hold", "deposit"].includes(raw.proof_of_intent)) {
+      issues.push("proof_of_intent must be none|approval|payment-hold|deposit");
+    }
+    // Fields each claimed tier needs: a signed tier without a per-agent
+    // cap/TTL, or an unsigned tier without a per-IP cap/TTL/sub-budget,
+    // is a declaration with nothing to honour.
+    if (mode === "optional" || mode === "required") {
+      if (!posInt(raw.signed_live_holds_per_agent)) issues.push("signed tier needs signed_live_holds_per_agent");
+      if (!posInt(raw.signed_hold_ttl_seconds)) issues.push("signed tier needs signed_hold_ttl_seconds");
+    }
+    if (mode === "optional" || mode === "unsupported") {
+      if (!posInt(raw.unsigned_live_holds_per_ip)) issues.push("unsigned tier needs unsigned_live_holds_per_ip");
+      if (!posInt(raw.unsigned_hold_ttl_seconds)) issues.push("unsigned tier needs unsigned_hold_ttl_seconds");
+    }
+    if (mode === "optional" && raw.unsigned_global_hold_percent === undefined) {
+      issues.push("optional signed tier needs unsigned_global_hold_percent (unsigned sub-budget)");
+    }
+    if (posInt(raw.unsigned_hold_ttl_seconds) && posInt(raw.signed_hold_ttl_seconds) &&
+        raw.unsigned_hold_ttl_seconds > raw.signed_hold_ttl_seconds) {
+      issues.push("unsigned_hold_ttl_seconds exceeds signed_hold_ttl_seconds (unsigned tier must not out-hold signed)");
+    }
+  }
+  const policy = raw && typeof raw === "object" && !Array.isArray(raw) ? {
+    signed_quote_requests: ["optional", "required", "unsupported"].includes(raw.signed_quote_requests)
+      ? raw.signed_quote_requests : null,
+    unsigned_live_holds_per_ip: posInt(raw.unsigned_live_holds_per_ip) ? raw.unsigned_live_holds_per_ip : null,
+    signed_live_holds_per_agent: posInt(raw.signed_live_holds_per_agent) ? raw.signed_live_holds_per_agent : null,
+    unsigned_hold_ttl_seconds: posInt(raw.unsigned_hold_ttl_seconds) ? raw.unsigned_hold_ttl_seconds : null,
+    signed_hold_ttl_seconds: posInt(raw.signed_hold_ttl_seconds) ? raw.signed_hold_ttl_seconds : null,
+    unsigned_global_hold_percent: Number.isSafeInteger(raw.unsigned_global_hold_percent) &&
+      raw.unsigned_global_hold_percent >= 1 && raw.unsigned_global_hold_percent <= 100
+      ? raw.unsigned_global_hold_percent : null,
+    contention_adaptive: typeof raw.contention_adaptive === "boolean" ? raw.contention_adaptive : null,
+  } : null;
+  return { declared: raw !== undefined, valid: issues.length === 0, source, policy, issues };
+}
+// Quote hold TTL actually granted, seconds; null when unmeasurable.
+// issued_at (signed body) is exact; otherwise expiry minus request start
+// overstates TTL by latency, so callers add slack in that case.
+function quoteHoldTtlSeconds(quote, requestStartedAtMs) {
+  const expiry = Math.min(
+    ...[quote?.expires_at, quote?.hold_expires_at]
+      .map((v) => Date.parse(v)).filter(Number.isFinite));
+  if (!Number.isFinite(expiry)) return null;
+  const issued = Date.parse(quote?.issued_at);
+  const start = Number.isFinite(issued) ? issued : requestStartedAtMs;
+  return { seconds: (expiry - start) / 1000, exact: Number.isFinite(issued) };
+}
 
 async function main() {
   // ---- L1: discoverable ----------------------------------------------------
@@ -732,19 +826,43 @@ async function main() {
     ?.example_input ?? { service_id: "haircut", party_size: 1 };
   const parameters = { ...exampleInput };
   if ("starts_at" in parameters) parameters.starts_at = new Date(Date.now() + (7 + Math.random() * 60) * 86400_000).toISOString();
+  // Agent key up front: the main quote is signed when a signed tier is
+  // declared (SDKs sign by default, TRUST §6.5), so a signed_quote_requests
+  // :"required" business is quotable by the validator at all. The same
+  // key/approver signs approval/cancel/dispute below.
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const agentPublicKey = publicKey.export({ format: "jwk" }).x;
+  const approver = { type: "user", pseudonymous_id: `validator_${randomUUID().slice(0, 8)}`, platform: "conformance-validator" };
+  const abuse = assessAbusePolicy(d, cap);
+  const abuseMode = abuse.valid ? abuse.policy.signed_quote_requests : null;
+  const signedQuoteFields = (params) => {
+    const nonce = `qr-${randomUUID()}`;
+    const requested_at = new Date().toISOString();
+    const audience = businessDomain ?? gate.host;
+    const signed = signDoc({ capability_id: cap.capability_id, parameters: params,
+      nonce, requested_at, audience }, "validator-1", privateKey);
+    return { agent_signing_key: { key_id: "validator-1", algorithm: "Ed25519",
+        public_key: agentPublicKey, status: "active" },
+      quote_request: { nonce, requested_at, audience, signature: signed.signature } };
+  };
   // Quote probes are mutating (R4): a quote may hold capacity/inventory
   // until expiry, so they run only under the same test-mode gate as
   // approve/execute/cancel/dispute. Refused => SKIPPED, level capped
   // below L2; capabilities (GET) above remain the read-only L2 evidence.
   let quoteRes = { ok: false, json: null };
   let quote = {};
+  let quoteRequestedAtMs = null;
   if (!gate.allowed) {
     skip("L2", "quote issued for example parameters", gate.reason);
     skip("L2", "quote carries parameters, exact price, line_items, terms, future expiry", gate.reason);
     skip("L2", "commitment_hash = {sha-256, SHA-256 of canonical quote minus signature/commitment_hash}", gate.reason);
     skip("L2", "quote signature verifies against a published, active key", gate.reason);
   } else {
-    quoteRes = actionsPath ? await call("POST", `${actionsPath}/quote`, { capability_id: cap.capability_id, parameters }) : { json: null };
+    quoteRequestedAtMs = Date.now();
+    quoteRes = actionsPath ? await call("POST", `${actionsPath}/quote`, {
+      capability_id: cap.capability_id, parameters,
+      ...(abuseMode === "optional" || abuseMode === "required" ? signedQuoteFields(parameters) : {}),
+    }) : { json: null };
     quote = quoteRes.json ?? {};
     check("L2", "quote issued for example parameters", quoteRes.ok && UUID.test(quote.quote_id ?? ""), quote.quote_id ?? JSON.stringify(quote).slice(0, 120));
     check("L2", "quote carries parameters, exact price, line_items, terms, future expiry",
@@ -756,11 +874,6 @@ async function main() {
   }
 
   // Approval bound to the exact commitment hash (agent-signed, schema-shaped).
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const agentPublicKey = publicKey.export({ format: "jwk" }).x;
-  // One stable approver: cancel/dispute sign the ownership proof for
-  // the same approver/key as the approval.
-  const approver = { type: "user", pseudonymous_id: `validator_${randomUUID().slice(0, 8)}`, platform: "conformance-validator" };
   const receiptAction = (action, receiptId, key, extra = {}) => signDoc({
     receipt_id: receiptId, idempotency_key: key, action,
     requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
@@ -772,6 +885,21 @@ async function main() {
       },
     },
   }, "validator-1", privateKey);
+  const readHeaders = (action, receiptId) => {
+    const nonce = `nonce-${randomUUID()}`;
+    const requested_at = new Date().toISOString();
+    const signed = signDoc({ action, receipt_id: receiptId,
+      requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      nonce, requested_at }, "validator-1", privateKey);
+    return {
+      "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+      "merchant-agent-protocol-read-platform": approver.platform,
+      "merchant-agent-protocol-read-nonce": nonce,
+      "merchant-agent-protocol-read-requested-at": requested_at,
+      "merchant-agent-protocol-read-key-id": "validator-1",
+      "merchant-agent-protocol-read-signature": signed.signature.value,
+    };
+  };
   const requiredDataFields = [...new Set((quote.data_required ?? [])
     .filter((d) => d?.required && typeof d.field === "string" && d.field).map((d) => d.field))];
   if (!requiredDataFields.length) requiredDataFields.push("user.pseudonymous_id");
@@ -867,7 +995,7 @@ async function main() {
     check("L3", "idempotent execute replay returns same receipt",
       replay.ok && replay.json?.receipt_id === receipt.receipt_id);
     const fetched = actionsPath && receipt.receipt_id
-      ? await call("GET", `${actionsPath}/receipts/${receipt.receipt_id}`) : { json: null };
+      ? await call("GET", `${actionsPath}/receipts/${receipt.receipt_id}`, undefined, readHeaders("receipt.read", receipt.receipt_id)) : { json: null };
     check("L3", "receipt retrievable by id and signature verifies",
       fetched.ok && verifyBusinessDoc(signingKeys, fetched.json ?? {}, "archival"));
   }
@@ -889,6 +1017,76 @@ async function main() {
     check("L3", "execute without idempotency key is rejected", !noKey.ok && isError(noKey), noKey.json?.code ?? "");
   }
 
+  // ---- L4 abuse tiers (cycle 18; cap L3 if absent/invalid/unsupported) -----
+  // Declaration is read-only evidence (discovery/capabilities already
+  // fetched) and always runs. Tier probes are quote probes under the
+  // test-mode gate: one forged signed request (must reject, no hold) and
+  // at most one extra unsigned quote (optional) or unsigned attempt that
+  // must reject (required). Never a flood to the declared caps.
+  check("L4", "abuse_policy declared with valid signed/unsigned hold tiers (absent/invalid caps level at L3)",
+    abuse.valid,
+    abuse.valid ? `${abuse.source}: signed_quote_requests=${abuseMode}`
+      : abuse.issues.join("; "));
+  const abuseProbeState = !abuse.valid || abuseMode === "unsupported"
+    ? "not_applicable_absent_invalid_or_unsupported"
+    : gate.allowed ? "ran" : "refused";
+  if (abuseProbeState === "refused") {
+    skip("L4", "signed quote request honoured within declared signed hold TTL; forged signed request rejected, never downgraded", gate.reason);
+    skip("L4", "unsigned hold tier honoured within declared unsigned TTL (or unsigned rejected when signed required)", gate.reason);
+  } else if (abuseProbeState !== "ran") {
+    const why = abuse.valid
+      ? "signed_quote_requests declared unsupported: no signed tier to honour (caps level at L3)"
+      : `no valid abuse_policy: ${abuse.issues.join("; ")} (caps level at L3)`;
+    check("L4", "signed quote request honoured within declared signed hold TTL; forged signed request rejected, never downgraded", false, why);
+    check("L4", "unsigned hold tier honoured within declared unsigned TTL (or unsigned rejected when signed required)", false, why);
+  } else {
+    const signedTtl = quoteHoldTtlSeconds(quote, quoteRequestedAtMs ?? Date.now());
+    const signedTtlOk = signedTtl !== null && signedTtl.seconds > 0 &&
+      signedTtl.seconds <= abuse.policy.signed_hold_ttl_seconds + (signedTtl.exact ? 2 : 15);
+    // Forged claimed-signed tier: valid shape, tampered signature value.
+    // Must reject with the registered code, never silently downgrade to
+    // the unsigned tier and issue a hold.
+    let forged = { ok: false, json: null, status: 0 };
+    if (actionsPath) {
+      const fields = signedQuoteFields(parameters);
+      const v = fields.quote_request.signature.value;
+      fields.quote_request.signature = { ...fields.quote_request.signature,
+        value: (v[0] === "A" ? "B" : "A") + v.slice(1) };
+      forged = await call("POST", `${actionsPath}/quote`,
+        { capability_id: cap.capability_id, parameters, ...fields });
+    }
+    check("L4", "signed quote request honoured within declared signed hold TTL; forged signed request rejected, never downgraded",
+      quoteRes.ok && UUID.test(quote.quote_id ?? "") && signedTtlOk &&
+      forged.status === 403 &&
+      forged.json?.code === "merchant-agent-protocol.validation.invalid_quote_request_signature",
+      `signed quote ${quoteRes.ok ? "issued" : "failed"}, ttl=${signedTtl ? Math.round(signedTtl.seconds) : "?"}s<=${abuse.policy.signed_hold_ttl_seconds}s, forged=${forged.status} ${forged.json?.code ?? ""}`);
+    // Unsigned tier: vary starts_at so the probe does not collide with
+    // the main quote's slot hold. Optional => issued within unsigned TTL;
+    // required => rejected with a taxonomy error, no hold issued.
+    const unsignedParams = { ...parameters };
+    if ("starts_at" in unsignedParams) {
+      const t = Date.parse(unsignedParams.starts_at);
+      unsignedParams.starts_at = new Date((Number.isFinite(t) ? t : Date.now()) + 37 * 86400_000).toISOString();
+    }
+    const unsignedStartedAtMs = Date.now();
+    const unsignedRes = actionsPath
+      ? await call("POST", `${actionsPath}/quote`, { capability_id: cap.capability_id, parameters: unsignedParams })
+      : { ok: false, json: null, status: 0 };
+    if (abuseMode === "required") {
+      check("L4", "unsigned hold tier honoured within declared unsigned TTL (or unsigned rejected when signed required)",
+        !unsignedRes.ok && isError(unsignedRes),
+        `unsigned=${unsignedRes.status} ${unsignedRes.json?.code ?? ""}`);
+    } else {
+      const unsignedTtl = quoteHoldTtlSeconds(unsignedRes.json ?? {}, unsignedStartedAtMs);
+      check("L4", "unsigned hold tier honoured within declared unsigned TTL (or unsigned rejected when signed required)",
+        unsignedRes.ok && UUID.test(unsignedRes.json?.quote_id ?? "") &&
+        verifyBusinessDoc(signingKeys, unsignedRes.json ?? {}, "live") &&
+        unsignedTtl !== null && unsignedTtl.seconds > 0 &&
+        unsignedTtl.seconds <= abuse.policy.unsigned_hold_ttl_seconds + (unsignedTtl.exact ? 2 : 15),
+        `unsigned=${unsignedRes.status}, ttl=${unsignedTtl ? Math.round(unsignedTtl.seconds) : "?"}s<=${abuse.policy.unsigned_hold_ttl_seconds}s`);
+    }
+  }
+
   // ---- L4: full lifecycle -------------------------------------------------------
   if (!gate.allowed) {
     skip("L4", "status follow-up by receipt id with signed lifecycle events", gate.reason);
@@ -899,7 +1097,7 @@ async function main() {
     skip("L4", "status reflects cancellation", gate.reason);
   } else {
     const status = actionsPath && receipt.receipt_id
-      ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`) : { json: null };
+      ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`, undefined, readHeaders("status.read", receipt.receipt_id)) : { json: null };
     const events = status.json?.lifecycle_events ?? [];
     check("L4", "status follow-up by receipt id with signed lifecycle events",
       status.ok && typeof status.json?.status === "string" && events.length > 0 &&
@@ -910,7 +1108,7 @@ async function main() {
     // runs against the default (receipt-capability) mode.
     const eventsPath = actionsPath ? actionsPath.replace(/\/actions$/, "/events") : null;
     const eventReplay = eventsPath && receipt.receipt_id
-      ? await call("GET", `${eventsPath}?subject=receipt:${receipt.receipt_id}&limit=500`) : { json: null };
+      ? await call("GET", `${eventsPath}?subject=receipt:${receipt.receipt_id}&limit=500`, undefined, readHeaders("events.read", receipt.receipt_id)) : { json: null };
     const replayEvents = eventReplay.json?.events ?? [];
     check("L4", "event replay returns signed sequenced envelopes with gap/dedup reporting",
       eventReplay.ok && replayEvents.length === events.length &&
@@ -938,7 +1136,7 @@ async function main() {
     const cancelReplay = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
     check("L4", "cancel is idempotent", cancelReplay.ok && cancelReplay.json?.receipt_id === cancel.json?.receipt_id);
     const statusAfter = actionsPath && receipt.receipt_id
-      ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`) : { json: null };
+      ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`, undefined, readHeaders("status.read", receipt.receipt_id)) : { json: null };
     check("L4", "status reflects cancellation", statusAfter.json?.status === "cancelled");
   }
 
@@ -970,6 +1168,30 @@ async function main() {
       // --allow-private-addresses; a registry must not badge such a run
       // as public-endpoint evidence).
       ssrf_guard: guardedCaller.mode,
+      // Discovery binding for badges: semantic hash of the discovery
+      // document this run validated (canonical minus signature and
+      // updated_at, which servers regenerate per fetch — an exact-byte
+      // hash would mismatch between the registry's fetch and this one)
+      // + its declared protocol versions, so a registry badge cannot be
+      // replayed against a different identity/endpoints/policies/keys/
+      // environment/version than the one exercised. Null if unhashable.
+      discovery_hash: (() => { try {
+        const { signature, updated_at, ...semantic } = d;
+        return { algorithm: "sha-256", value: sha256Hex(semantic) };
+      } catch { return null; } })(),
+      merchant_agent_protocol_version: typeof d.merchant_agent_protocol_version === "string" &&
+        d.merchant_agent_protocol_version.length <= 32 ? d.merchant_agent_protocol_version : null,
+      protocol_versions: Array.isArray(d.protocol_versions)
+        ? d.protocol_versions.filter((v) => typeof v === "string" && v.length <= 32).slice(0, 16) : [],
+      // Abuse-tier declaration + probe outcome (cycle 18/20): a badge
+      // consumer can see whether L4 was capped at L3 for absent tiers
+      // and whether tier probes actually ran (test-mode gate).
+      abuse_policy: {
+        declared: abuse.declared, valid: abuse.valid, source: abuse.source,
+        ...(abuse.policy ?? {}),
+        probes: abuseProbeState,
+        level_cap_if_unhonoured: "L3",
+      },
       mutating_probes_reason: gate.reason,
       production_probe_override: gate.override,
       results,
@@ -1003,3 +1225,4 @@ export { canonical as validatorCanonical, parseJsonStrict as validatorParseJsonS
 // Exported for conformance/validate.test.mjs (test-mode gate matrix).
 export { probeGate as validatorProbeGate, parseArgs as validatorParseArgs, isLoopbackHost as validatorIsLoopbackHost };
 export { createGuardedCaller as validatorGuardedCaller, isPublicIp as validatorIsPublicIp };
+export { assessAbusePolicy as validatorAssessAbusePolicy };

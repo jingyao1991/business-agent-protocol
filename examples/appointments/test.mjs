@@ -63,10 +63,10 @@ async function startServer(env = {}) {
   return { server, base };
 }
 function client(base) {
-  return async function call(method, path, body) {
+  return async function call(method, path, body, headers = {}) {
     const res = await fetch(base + path, {
       method,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();
@@ -121,9 +121,39 @@ const receiptAction = (action, receiptId, extra = {}) => signAsAgent({
   extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: agentKey } },
 });
 
+/** Signed quote request (cycle 20: required for cancel/reschedule,
+ * which must prove booking ownership before any disclosure). */
+function signedQuoteBody(capabilityId, parameters, extra = {}) {
+  const nonce = `nonce-${randomUUID()}`;
+  const requestedAt = new Date().toISOString();
+  const audience = "northwind-studio.example.com";
+  const signed = signAsAgent({ capability_id: capabilityId, parameters,
+    nonce, requested_at: requestedAt, audience });
+  return { capability_id: capabilityId, parameters, ...extra,
+    agent_signing_key: agentKey,
+    quote_request: { nonce, requested_at: requestedAt, audience, signature: signed.signature } };
+}
+/** Authenticated read headers (cycle 20, TRUST-AND-IDENTITY 4.5). */
+function readHeaders(action, receiptId) {
+  const nonce = `nonce-${randomUUID()}`;
+  const requestedAt = new Date().toISOString();
+  const signed = signAsAgent({ action, receipt_id: receiptId,
+    requester: { type: "user", pseudonymous_id: "user_test_1", platform: "test-agent" },
+    nonce, requested_at: requestedAt });
+  return {
+    "merchant-agent-protocol-read-requester": "user_test_1",
+    "merchant-agent-protocol-read-platform": "test-agent",
+    "merchant-agent-protocol-read-nonce": nonce,
+    "merchant-agent-protocol-read-requested-at": requestedAt,
+    "merchant-agent-protocol-read-key-id": agentKey.key_id,
+    "merchant-agent-protocol-read-signature": signed.signature.value,
+  };
+}
+
 /** quote -> approve -> execute for a committing capability. */
 async function transact(call, capabilityId, parameters) {
-  const quoteRes = await call("POST", "/merchant-agent-protocol/actions/quote", { capability_id: capabilityId, parameters });
+  const quoteRes = await call("POST", "/merchant-agent-protocol/actions/quote",
+    signedQuoteBody(capabilityId, parameters));
   if (!quoteRes.ok) return { quoteRes };
   const quote = quoteRes.json.quote ?? quoteRes.json; // request_quote wraps
   const approval = makeApproval(quote);
@@ -242,8 +272,9 @@ try {
   check("idempotent execute replay returns same receipt", replay.json.receipt_id === receipt.receipt_id);
   const reuse = await call("POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: quote.quote_id, approval_id: randomUUID(), idempotency_key: execBody.idempotency_key });
-  check("idempotency key reuse with different payload rejected",
-    reuse.status === 409 && reuse.json.code === "merchant-agent-protocol.validation.idempotency_key_reuse");
+  check("idempotency key with unknown approval reveals no reuse/receipt (cycle 20 scoping)",
+    reuse.status === 409 && reuse.json.code === "merchant-agent-protocol.consent.approval_already_used" &&
+    !reuse.json.receipt_id);
   const noKey = await call("POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: quote.quote_id, approval_id: approval.approval_id });
   check("execute without idempotency key rejected",
@@ -277,7 +308,8 @@ try {
   });
   check("status without ownership proof rejected",
     !statusNoProof.ok && statusNoProof.json.code === "merchant-agent-protocol.consent.receipt_ownership_required");
-  const eventsReplay = await call("GET", `/merchant-agent-protocol/events?subject=receipt:${receipt.receipt_id}&limit=500`);
+  const eventsReplay = await call("GET", `/merchant-agent-protocol/events?subject=receipt:${receipt.receipt_id}&limit=500`,
+    undefined, readHeaders("events.read", receipt.receipt_id));
   check("event replay matches status events, gap-free",
     eventsReplay.ok && eventsReplay.json.events.length === 5 &&
     eventsReplay.json.gap.detected === false && eventsReplay.json.dedup.key === "event_id");
@@ -290,16 +322,16 @@ try {
 
   console.log("reschedule: atomic swap, same booking_reference, original survives abandonment");
   const newStart = at(9 * DAY);
-  const abandoned = await call("POST", "/merchant-agent-protocol/actions/quote", {
-    capability_id: "appointment.reschedule",
-    parameters: { receipt_id: receipt.receipt_id, new_starts_at: at(10 * DAY),
-      provider_id: firstSlot.provider_id },
-  });
+  const abandoned = await call("POST", "/merchant-agent-protocol/actions/quote",
+    signedQuoteBody("appointment.reschedule",
+      { receipt_id: receipt.receipt_id, new_starts_at: at(10 * DAY),
+        provider_id: firstSlot.provider_id }));
   check("reschedule quote: zero delta, free inside window, new slot held",
     abandoned.ok && abandoned.json.price.amount_minor === 0 &&
     abandoned.json.extensions["io.github.jingyao1991.merchant-agent-protocol.appointments"].reschedule.price_delta.amount_minor === 0 &&
     Boolean(abandoned.json.hold));
-  const statusAfterAbandon = await call("GET", `/merchant-agent-protocol/actions/status/${receipt.receipt_id}`);
+  const statusAfterAbandon = await call("GET", `/merchant-agent-protocol/actions/status/${receipt.receipt_id}`,
+    undefined, readHeaders("status.read", receipt.receipt_id));
   check("abandoned reschedule leaves original booking intact",
     statusAfterAbandon.json.booking_status === "confirmed" &&
     Date.parse(statusAfterAbandon.json.starts_at) === Date.parse(firstSlot.starts_at));
@@ -331,7 +363,8 @@ try {
     verifyDoc(cancelled.receipt, businessKey) &&
     cancelled.receipt.outcome.details.refund.amount_minor === 2000 &&
     cancelled.receipt.outcome.details.fee_charged.amount_minor === 0);
-  const statusCancelled = await call("GET", `/merchant-agent-protocol/actions/status/${receipt.receipt_id}`);
+  const statusCancelled = await call("GET", `/merchant-agent-protocol/actions/status/${receipt.receipt_id}`,
+    undefined, readHeaders("status.read", receipt.receipt_id));
   check("status reflects cancellation with cancellation+refund events",
     statusCancelled.json.status === "cancelled" &&
     statusCancelled.json.lifecycle_events.some((e) => e.event_type === "cancellation.completed") &&

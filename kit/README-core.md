@@ -73,7 +73,8 @@ with `hashOf(quote)` *before* adding `commitment_hash` and signing.
 | `send(res, status, obj, headers?)`, `err(res, status, code, message, opts?)` | JSON response with `Merchant-Agent-Protocol-Protocol-Version: 0.1`; error envelope with category derived from the code. |
 | `readBody(req, res, {maxBytes}?)` | Capped (default 256 KiB) JSON-object body reader. Writes its own error response (413 / 400 `malformed_json` / 400 `non_canonical_number` with field path) and returns `undefined` on failure. |
 | `originRejected(req)` | Cross-origin POST guard: no `Origin` (non-browser agent) is fine, mismatched or unparseable `Origin` is rejected. |
-| `createRateLimiter({limit, windowMs, maxEntries, now}?)` | Fixed-window per-key limiter, default 600/minute. Crude on purpose (see Limits). |
+| `createRateLimiter({limit, windowMs, maxEntries, now}?)` | Fixed-window per-key limiter, default 600/minute; IP keys bucket IPv6 by /64 (cycle 20). Crude on purpose (see Limits). |
+| `rateLimitBucketKey(ip)`, `quoteHoldWeight({units, durationMinutes, amountMinor})` | Shared abuse brakes (cycle 20, `identity/rate-limit.mjs`): IPv4-exact / IPv6-/64 bucket key, and resource-weighted quote-hold units (light hold = 1) for hold budgets. |
 | `APPROVAL_KEYS` | The closed set of top-level approval fields. |
 | `verifyApproval(approval, quoteOrUndefined, state, {now}?)` | The whole consent floor, pure check, first failure wins: `{ok: true}` or `{ok: false, status, code, message}`. See below. |
 | `recordApproval(approval, state)` | Records a verified approval as unconsumed and marks approval_id/nonce/authorization_id as seen. Call after `verifyApproval` passes, before responding. |
@@ -164,10 +165,10 @@ took the stricter side:
   unknown-field checks — but the error is not the tidy
   `non_canonical_number` one. Both servers behaved this way; fixing
   it changes wire behaviour and should be its own change with tests.
-- The rate limiter clears its whole map past 10,000 keys (a flood
-  of distinct IPs resets everyone's count) and its wall-clock
-  windows allow up to 2x the limit across a boundary. Backstop, not
-  quota.
+- The rate limiter's wall-clock windows allow up to 2x the limit
+  across a boundary, and past 10,000 keys a new key fails closed
+  (limited) until windows expire — existing buckets are never reset
+  by a flood of distinct keys (cycle 18). Backstop, not quota.
 - `verifyApproval` trusts the stored quote's shape
   (`commitment_hash`, `payment`, `data_required` must exist, as
   your own quote handler wrote them). A malformed stored quote

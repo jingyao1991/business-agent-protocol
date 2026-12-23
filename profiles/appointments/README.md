@@ -113,6 +113,12 @@ Parameters: `receipt_id` (required, the original booking's receipt),
   `booking_reference`) whose outcome records `previous_starts_at`; the
   original receipt is superseded, not deleted, and remains valid
   dispute evidence.
+- Ownership before disclosure (cycle 20): the quote request MUST be
+  signed by the booking owner's agent key (signed quote request,
+  TRUST-AND-IDENTITY §6.5). An unsigned request, an unknown receipt,
+  and a not-owned receipt are masked identically
+  (`receipt_ownership_required` / `receipt_not_owned`); a receipt id
+  alone discloses no booking reference, times, or fee.
 
 ### 2.4 `appointment.cancel`
 
@@ -134,6 +140,9 @@ Parameters: `receipt_id` (required), optional `booking_reference`,
   receipt; cancelling an already-cancelled booking MUST return the
   original cancellation receipt (idempotent), not an error or a second
   refund.
+- Ownership before disclosure (cycle 20): as reschedule — signed quote
+  request from the booking owner's agent key, existence masked; the
+  already-cancelled receipt is returned only to the proven owner.
 
 ### 2.5 `appointment.status`
 
@@ -147,7 +156,13 @@ Parameters: `receipt_id` (required), optional `booking_reference`.
   token); a receipt id alone is not a bearer credential for other
   users' bookings. Unknown or not-owned receipts return
   `merchant-agent-protocol.validation.unknown_receipt` / `merchant-agent-protocol.policy.receipt_not_owned`
-  without leaking which bookings exist.
+  without leaking which bookings exist. The same authentication applies
+  to every read of the booking (cycle 20): core GET receipt/status
+  routes and receipt-subject event replay require the signed read
+  headers of TRUST-AND-IDENTITY §4.5 (`receipt.read` / `status.read` /
+  `events.read`, advertised `policies.authenticated_reads: true`) and
+  mask existence before proof; they MUST NOT be a receipt-UUID bypass
+  around this capability.
 - Status MUST reflect reality promptly: a business-side cancellation or
   delay that only appears in status polling, with no lifecycle event
   (§6), is non-conforming at L4.

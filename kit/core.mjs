@@ -26,6 +26,9 @@ import crypto from "node:crypto";
 import { SIGNING_ALGORITHMS, verifyDocument, verifyWithSigningKey } from "../identity/verify.mjs";
 export { SIGNING_ALGORITHMS };
 import { isDuplicateJsonKeyError, parseJsonStrict } from "../identity/strict-json.mjs";
+// Shared abuse brakes (cycle 20): IPv6 /64 buckets + weighted holds.
+import { normalizeIp, quoteHoldWeight, rateLimitBucketKey } from "../identity/rate-limit.mjs";
+export { quoteHoldWeight, rateLimitBucketKey };
 
 // Re-exported so partner servers built on the kit parse inbound JSON
 // the same strict way readBody does (duplicate keys rejected at any
@@ -212,10 +215,14 @@ export function originRejected(req) {
 // capacity (a flood of distinct keys used to reset everyone's count,
 // including the flooder's own bucket); expired windows evict, and a NEW
 // key at capacity fails closed (limited) rather than allocating or
-// resetting existing buckets.
+// resetting existing buckets. Cycle-20: IP keys bucket by IPv6 /64
+// prefix (rotating host addresses in one /64 share a bucket; IPv4
+// exact), so address rotation cannot mint fresh allowances. Non-IP
+// keys (caller-chosen identifiers) are used verbatim.
 export function createRateLimiter({ limit = 600, windowMs = 60000, maxEntries = 10000, now = Date.now } = {}) {
   const rl = new Map(); // key -> {window, count}
-  return function rateLimited(ip) {
+  return function rateLimited(key) {
+    const ip = normalizeIp(key) ? rateLimitBucketKey(key) : String(key);
     const w = Math.floor(now() / windowMs);
     const entry = rl.get(ip);
     if (entry && entry.window === w) {

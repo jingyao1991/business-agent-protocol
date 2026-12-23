@@ -348,9 +348,15 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   const replaySameKey = await execute(q1, a1, execKey1);
   check("idempotent replay: same key + same payload returns original receipt",
     replaySameKey.ok && replaySameKey.json?.receipt_id === receipt1.receipt_id);
+  // Cycle 20: keys are scoped per agent+capability and replay resolves
+  // only for a known bound quote+approval, so reuse is probed with a
+  // legitimately approved second quote from the same agent.
+  const aTamper = buildApproval(qTamper);
+  check("setup: second quote approval accepted (idempotency reuse probe)",
+    (await approve(aTamper)).ok);
   expectReject("idempotency: key reused with different payload is rejected",
     await call("POST", `${actionsPath}/execute`,
-      { quote_id: qTamper.quote_id, approval_id: a1.approval_id, idempotency_key: execKey1 }).then(noteExecute),
+      { quote_id: qTamper.quote_id, approval_id: aTamper.approval_id, idempotency_key: execKey1 }).then(noteExecute),
     "validation");
   expectReject("execute: unknown approval_id is rejected",
     await call("POST", `${actionsPath}/execute`,
@@ -427,7 +433,9 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
     await cancel(c1.json.receipt_id), "validation");
   expectReject("approval reuse after cancel: executing cancelled order again is rejected",
     await execute(q1, a1), "consent");
-  expectReject("cancel: unknown receipt_id is rejected", await cancel(randomUUID()), "validation");
+  // Cycle 20: existence masked behind ownership proof (consent, not 404).
+  expectReject("cancel: unknown receipt_id is rejected (existence masked)",
+    await cancel(randomUUID()), "consent");
   expectReject("cancel: missing receipt_id is rejected",
     await call("POST", `${actionsPath}/cancel`, { idempotency_key: `adv_${randomUUID()}` }), "validation");
 
@@ -543,8 +551,8 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   expectReject("approve: empty body is rejected", await call("POST", `${actionsPath}/approve`, {}), "validation");
   expectReject("execute: empty body is rejected",
     await call("POST", `${actionsPath}/execute`, {}).then(noteExecute), "validation");
-  expectReject("dispute: unknown receipt is rejected",
-    await dispute(randomUUID(), { reason: "other" }), "validation");
+  expectReject("dispute: unknown receipt is rejected (existence masked, cycle 20)",
+    await dispute(randomUUID(), { reason: "other" }), "consent");
   expectReject("unknown route is taxonomy 404",
     await call("POST", `${actionsPath}/teleport`, {}), "validation");
   expectReject("prototype pollution attempt in parameters is rejected",

@@ -41,7 +41,8 @@ in the report). `environment: "production"`, an absent/invalid
 declaration, or an unsigned `"test"` claim means mutating probes are
 refused: only read-only checks (discovery, capabilities) still run, no
 quote request is sent, refused checks are reported
-`SKIP`/`skipped: true` (19 of 31), and the achieved level is capped
+`SKIP`/`skipped: true` (19 lifecycle checks, plus the 2 abuse-tier
+probes when tiers are declared), and the achieved level is capped
 honestly (a production endpoint earns at most L1 here). The JSON
 report records `environment`, `mutating_probes` and `quote_probes`
 (`"ran"`/`"refused"`), `mutating_probes_reason`,
@@ -69,7 +70,7 @@ node canonical-vectors.mjs   # vectors/canonical.json: 73 cases, TS SDK + refere
 node signature-vectors.mjs   # vectors/signatures.json: 17 Ed25519/ES256/RS256 cases, TS + Python SDKs
 ```
 
-## What it checks (31 checks)
+## What it checks (34 checks)
 
 - **L1 Discoverable** — discovery document at
   `/.well-known/merchant-agent-protocol.json`; protocol versions; business identity
@@ -97,7 +98,24 @@ node signature-vectors.mjs   # vectors/signatures.json: 17 Ed25519/ES256/RS256 c
   schema-shaped evidence bundle
   (discovery hash + signed quote/approval/receipt); cancel issues a
   signed cancellation receipt and is idempotent; status reflects the
-  cancellation.
+  cancellation. L4 additionally requires the cycle-18 abuse tiers
+  (TRUST-AND-IDENTITY §6.5): a valid declared `abuse_policy`
+  (discovery `policies.abuse_policy`, or a capability override) with
+  signed/unsigned hold caps and TTLs; the main quote is signed when a
+  signed tier is declared and must be honoured within the signed TTL;
+  a forged claimed-signed quote request must reject
+  (`validation.invalid_quote_request_signature`), never downgrade; and
+  the unsigned tier must be honoured within its declared TTL (or
+  rejected when `signed_quote_requests: "required"`). Absent, invalid,
+  or `unsupported` abuse policy caps the level at **L3** (abuse
+  ladders are extension-tier for the Core Profile, so L3 is
+  unchanged). Tier probes are quote probes under the same test-mode
+  gate, add at most one extra live hold, and never flood to a declared
+  cap (cap enforcement is `cycle18-abuse.mjs`). The JSON report
+  records `abuse_policy` (declaration, source, caps/TTLs, probe
+  outcome), `discovery_hash` (semantic hash: canonical discovery minus
+  `signature`/`updated_at`), `merchant_agent_protocol_version`, and
+  `protocol_versions` for badge binding.
 
 For full JSON-Schema validation of every live response (not just the
 conformance checks), run `python3 tools/validate_live.py <base-url>`.

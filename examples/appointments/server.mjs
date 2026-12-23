@@ -22,7 +22,9 @@
 //            POST /merchant-agent-protocol/actions/approve               hash-bound approval
 //            POST /merchant-agent-protocol/actions/execute               idempotent execution
 //            GET  /merchant-agent-protocol/actions/receipts/:id          signed receipt
+//                                                      (authenticated read, cycle 20)
 //            GET  /merchant-agent-protocol/actions/status/:receiptId     status + signed events
+//                                                      (authenticated read, cycle 20)
 //            POST /merchant-agent-protocol/actions/cancel                core cancel (signed
 //                                                      ownership proof)
 //            POST /merchant-agent-protocol/actions/dispute               evidence bundle
@@ -51,7 +53,7 @@
 // persistent key (docs/KEY-CUSTODY.md). Serve behind HTTPS in production.
 import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, timingSafeEqual } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { isIP } from "node:net";
 // Same shared OpenAPI builder the seller example uses, generated from this
@@ -59,6 +61,10 @@ import { isIP } from "node:net";
 // signed discovery. Copying this directory standalone means copying
 // tools/compile_manifest.mjs too and adjusting the import path.
 import { buildOpenApi } from "../../tools/compile_manifest.mjs";
+// Shared abuse brakes (cycle 20): IPv6 /64 rate-limit buckets +
+// resource-weighted quote holds. Copying standalone means copying
+// identity/rate-limit.mjs too and adjusting the import path.
+import { quoteHoldWeight, rateLimitBucketKey } from "../../identity/rate-limit.mjs";
 import { isDuplicateJsonKeyError, parseJsonStrict } from "../../identity/strict-json.mjs";
 // Shared strict verifier (identity/verify.mjs, CANONICALIZATION §2.1):
 // Ed25519/ES256/RS256 for business, agent, and principal keys alike.
@@ -89,8 +95,8 @@ const MERCHANT_AGENT_PROTOCOL_ENVIRONMENT = (() => {
 // Cycle-17 secure defaults (security review R3/R6/R8/R10): bind loopback
 // unless HOST is explicitly set (HOST=0.0.0.0 opts into network exposure),
 // refuse non-sandbox payment tokens in test, and REFUSE production
-// outright: this example has in-memory state, no authenticated reads, and
-// no signer-authority resolution, so declaring environment:"production"
+// outright: this example has in-memory state and no signer-authority
+// resolution, so declaring environment:"production"
 // would be a posture it cannot honour. Use reference/seller/gateway (which
 // require persistent state/key + authenticated reads + signer authority in
 // production) or add those mechanisms here first.
@@ -101,8 +107,8 @@ const SANDBOX_TOKEN_RE = /^tok_(test|sandbox)_[A-Za-z0-9_-]+$/;
 if (IS_PRODUCTION) {
   throw new Error(
     "MERCHANT_AGENT_PROTOCOL_ENVIRONMENT=production is refused by the appointments example: " +
-    "it has in-memory state (no MERCHANT_AGENT_PROTOCOL_STATE_FILE persistence), no authenticated " +
-    "receipt/status reads, and no signer-authority resolution. Run it as environment=test, or use " +
+    "it has in-memory state (no MERCHANT_AGENT_PROTOCOL_STATE_FILE persistence) and no " +
+    "signer-authority resolution. Run it as environment=test, or use " +
     "reference/typescript, examples/independent-seller, or gateway for production posture.");
 }
 
@@ -391,7 +397,7 @@ function parseDateTime(value) {
 
 // ------------------------------------------------------------------ state
 const quotes = new Map(); // quote_id -> {doc, meta, executed, expiredEventEmitted, ownerIp}
-const quoteIdempotency = new Map(); // key -> {payload_hash, quote_id}
+const quoteIdempotency = new Map(); // scoped quote key (cycle 20) -> {payload_hash, quote_id}
 const approvals = new Map(); // approval_id -> approval as presented by the PA
 const approvalNonces = new Set();
 const approvalByQuote = new Map(); // quote_id -> approval_id (one approval per quote)
@@ -399,7 +405,7 @@ const consumedApprovals = new Set();
 const paymentAuthorizationIds = new Set(); // one authorization = one commitment
 const receipts = new Map(); // receipt_id -> {doc, booking_reference, kind}
 const bookings = new Map(); // booking_reference -> booking record
-const idempotency = new Map(); // execute key -> {payload_hash, receipt_id}
+const idempotency = new Map(); // scoped execute key (cycle 20) -> {payload_hash, receipt_id}
 const eventsByBooking = new Map(); // booking_reference -> signed events (hash-chained)
 const eventsByQuote = new Map(); // quote_id -> quote-subject events (quote.expired)
 const receiptRequestNonces = new Map(); // nonceKey -> {action, receipt_id}
@@ -632,13 +638,16 @@ const inboundLimiters = {
 const agentLimiter = createTokenBucketLimiter(RATE_LIMITS.agent);
 const agentIpLimiter = createTokenBucketLimiter(RATE_LIMITS.agent_ip);
 const signedIpLimiter = createTokenBucketLimiter(RATE_LIMITS.signed_ip);
-function clientIp(req) {
+// Bucket key for every per-IP brake (cycle 20): IPv4 exact, IPv6 /64
+// prefix -- rotating host addresses inside one /64 (privacy addresses
+// included) must not mint fresh buckets. Never the raw peer address:
+// trusted-proxy/SSRF decisions keep exact addresses elsewhere.
+function clientIpBucket(req) {
   if (RATE_TRUST_PROXY) {
     const first = String(req.headers["x-forwarded-for"] ?? "").split(",").at(-1).trim();
-    if (isIP(first)) return first;
+    if (isIP(first)) return rateLimitBucketKey(first);
   }
-  const remote = req.socket.remoteAddress ?? "unknown";
-  return remote.startsWith("::ffff:") ? remote.slice(7) : remote;
+  return rateLimitBucketKey(req.socket.remoteAddress ?? "unknown");
 }
 function rateLimited(res, denial, scope, cfg) {
   const retryAfterSeconds = Math.max(1, Math.ceil(denial.retryAfterMs / 1000));
@@ -664,14 +673,14 @@ function inboundRateLimited(req, res, pathname) {
       (pathname.endsWith("/merchant-agent-protocol/actions/quote") ||
        pathname.startsWith("/merchant-agent-protocol/capabilities/")) ? "quote"
     : req.method === "GET" || req.method === "HEAD" ? "read" : "write";
-  const denial = consumeToken(inboundLimiters[cls], clientIp(req));
+  const denial = consumeToken(inboundLimiters[cls], clientIpBucket(req));
   if (!denial) return false;
   rateLimited(res, denial, `${cls}_per_ip`, RATE_LIMITS[cls]);
   return true;
 }
 function agentRateLimited(req, res, agentPublicKey) {
   const keyHash = createHash("sha256").update(agentPublicKey).digest("hex");
-  const ip = clientIp(req);
+  const ip = clientIpBucket(req);
   const byPair = consumeToken(agentIpLimiter, `${ip}|${keyHash}`);
   if (byPair) { rateLimited(res, byPair, "signed_write_per_ip_agent", RATE_LIMITS.agent_ip); return true; }
   const byAgent = consumeToken(agentLimiter, keyHash);
@@ -708,8 +717,15 @@ function agentRateLimited(req, res, agentPublicKey) {
 // unchanged. Legitimate agents sign (SDKs do by default) and are
 // unaffected; Sybil keys are still bounded per-IP across all keys and
 // by the unsigned sub-budget until they actually transact.
+// Cycle-20 (KNOWN-ISSUES #14): hold budgets are resource-weighted
+// units (identity/rate-limit.mjs quoteHoldWeight: quantity / slot
+// duration x party / catalog price), not quote counts, and per-IP
+// brakes bucket IPv6 by /64. Caps below are weighted units; a light
+// hold weighs 1, so light traffic is unchanged. The signed per-agent
+// default rises 16 -> 64 units so one legitimately heavy signed hold
+// (e.g. quantity 20) is not permanently over budget.
 const MAX_LIVE_UNSIGNED_QUOTES_PER_IP = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_UNSIGNED_QUOTES_PER_IP", 8, 1));
-const MAX_LIVE_SIGNED_QUOTES_PER_AGENT = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_SIGNED_QUOTES_PER_AGENT", 16, 1));
+const MAX_LIVE_SIGNED_QUOTES_PER_AGENT = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_SIGNED_QUOTES_PER_AGENT", 64, 1));
 const UNSIGNED_QUOTE_TTL_MS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_UNSIGNED_QUOTE_TTL_MS", 300_000, 1));
 const UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT = Math.min(100, Math.max(1,
   envInt("MERCHANT_AGENT_PROTOCOL_UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT", 80, 1)));
@@ -726,6 +742,7 @@ const abusePolicyDeclaration = () => ({
   signed_hold_ttl_seconds: Math.round(QUOTE_TTL_MS / 1000),
   unsigned_global_hold_percent: UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT,
   contention_adaptive: true,
+  hold_weighting: "resource",
 });
 /** Resolve the abuse tier of a quote request. Returns {tier, agentKeyHash}
  *  or {error:{status,category,code,message}}. Unsigned = neither field
@@ -788,37 +805,42 @@ function quoteRequestTier(body, capabilityId, parameters, audience) {
  *  unexecuted) holds; quotes with no recorded owner (replayed state)
  *  count as unsigned. Returns {denial:{resource,limit}|null, ttlMs,
  *  contention}. */
-function abuseHoldTerms({ tier, liveQuotes, liveUnsignedQuotes, liveQuotesForIp,
+function abuseHoldTerms({ tier, weight = 1, liveQuotes, liveUnsignedQuotes, liveQuotesForIp,
     liveUnsignedForIp, liveForAgent, distinctSourceIps, globalCap }) {
+  // Cycle-20: every count below is weighted units (quoteHoldWeight),
+  // not quotes, and admission is live + weight <= cap -- so the signed
+  // reserve and the unsigned sub-budget are resource budgets, and one
+  // heavy hold cannot spend them at the light-hold price.
+  const w = Math.max(1, Math.floor(weight) || 1);
   const contention = liveQuotes >= QUOTE_CONTENTION_LIVE_HOLDS &&
     distinctSourceIps >= QUOTE_CONTENTION_SOURCE_IPS;
   if (tier === "unsigned") {
     let perIpCap = Math.min(MAX_LIVE_QUOTES_PER_IP, MAX_LIVE_UNSIGNED_QUOTES_PER_IP);
     if (contention) perIpCap = Math.max(1, Math.floor(perIpCap / 2));
-    if (liveUnsignedForIp >= perIpCap) {
-      return { denial: { resource: "live_unsigned_quotes_per_ip", limit: perIpCap }, ttlMs: 0, contention };
+    if (liveUnsignedForIp + w > perIpCap) {
+      return { denial: { resource: "live_unsigned_quotes_per_ip", limit: perIpCap }, ttlMs: 0, contention, weight: w };
     }
     const unsignedGlobalCap = Math.max(1, Math.floor(globalCap * UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT / 100));
-    if (liveUnsignedQuotes >= unsignedGlobalCap) {
-      return { denial: { resource: "live_unsigned_quotes", limit: unsignedGlobalCap }, ttlMs: 0, contention };
+    if (liveUnsignedQuotes + w > unsignedGlobalCap) {
+      return { denial: { resource: "live_unsigned_quotes", limit: unsignedGlobalCap }, ttlMs: 0, contention, weight: w };
     }
     let ttlMs = Math.min(QUOTE_TTL_MS, UNSIGNED_QUOTE_TTL_MS);
     if (contention) ttlMs = Math.max(1, Math.floor(ttlMs / 2));
-    if (liveQuotes >= globalCap) {
-      return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention };
+    if (liveQuotes + w > globalCap) {
+      return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention, weight: w };
     }
-    return { denial: null, ttlMs, contention };
+    return { denial: null, ttlMs, contention, weight: w };
   }
-  if (liveForAgent >= MAX_LIVE_SIGNED_QUOTES_PER_AGENT) {
-    return { denial: { resource: "live_signed_quotes_per_agent", limit: MAX_LIVE_SIGNED_QUOTES_PER_AGENT }, ttlMs: 0, contention };
+  if (liveForAgent + w > MAX_LIVE_SIGNED_QUOTES_PER_AGENT) {
+    return { denial: { resource: "live_signed_quotes_per_agent", limit: MAX_LIVE_SIGNED_QUOTES_PER_AGENT }, ttlMs: 0, contention, weight: w };
   }
-  if (liveQuotesForIp >= MAX_LIVE_QUOTES_PER_IP) {
-    return { denial: { resource: "live_quotes_per_ip", limit: MAX_LIVE_QUOTES_PER_IP }, ttlMs: 0, contention };
+  if (liveQuotesForIp + w > MAX_LIVE_QUOTES_PER_IP) {
+    return { denial: { resource: "live_quotes_per_ip", limit: MAX_LIVE_QUOTES_PER_IP }, ttlMs: 0, contention, weight: w };
   }
-  if (liveQuotes >= globalCap) {
-    return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention };
+  if (liveQuotes + w > globalCap) {
+    return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention, weight: w };
   }
-  return { denial: null, ttlMs: QUOTE_TTL_MS, contention };
+  return { denial: null, ttlMs: QUOTE_TTL_MS, contention, weight: w };
 }
 
 class RequestError extends Error {
@@ -1058,7 +1080,9 @@ function capabilityDefinitions() {
       ...capabilityBase("appointment.reschedule", "modify", "Reschedule an appointment",
         "Move a booking to a new slot via a new Quote -> Approve -> Execute cycle. The new slot " +
         "is held by the quote; the original is released only after execution, so a failed or " +
-        "abandoned reschedule leaves the original booking intact. Same booking_reference.",
+        "abandoned reschedule leaves the original booking intact. Same booking_reference. " +
+        "The quote request must be signed by the booking owner's agent key (cycle 20): " +
+        "receipt_id alone discloses nothing.",
         scopeFor("appointments.modify", "write", "reversible_with_fee", "pseudonymous")),
       input_schema: {
         type: "object", additionalProperties: false, required: ["receipt_id", "new_starts_at"],
@@ -1091,6 +1115,7 @@ function capabilityDefinitions() {
       data_required: [DATA_PSEUDONYMOUS],
       idempotency: { required: true, key_ttl_seconds: 86400 },
       error_codes: ["merchant-agent-protocol.validation.unknown_receipt", "merchant-agent-protocol.policy.receipt_not_owned",
+        "merchant-agent-protocol.consent.receipt_ownership_required",
         "merchant-agent-protocol.capacity.slot_unavailable", "merchant-agent-protocol.consent.commitment_hash_mismatch"],
     },
     {
@@ -1098,7 +1123,8 @@ function capabilityDefinitions() {
         "Cancel via Quote -> Approve -> Execute so the exact refund and exact fee are approved " +
         "before anything is captured or refunded. The fee never exceeds what the original " +
         "booking quote declared. Cancelling an already-cancelled booking returns the original " +
-        "cancellation receipt.",
+        "cancellation receipt. The quote request must be signed by the booking owner's agent " +
+        "key (cycle 20): receipt_id alone discloses nothing.",
         scopeFor("appointments.cancel", "destructive", "time_limited", "pseudonymous")),
       input_schema: {
         type: "object", additionalProperties: false, required: ["receipt_id"],
@@ -1123,6 +1149,7 @@ function capabilityDefinitions() {
       data_required: [DATA_PSEUDONYMOUS],
       idempotency: { required: true, key_ttl_seconds: 86400 },
       error_codes: ["merchant-agent-protocol.validation.unknown_receipt", "merchant-agent-protocol.policy.receipt_not_owned",
+        "merchant-agent-protocol.consent.receipt_ownership_required",
         "merchant-agent-protocol.consent.commitment_hash_mismatch"],
     },
     {
@@ -1275,6 +1302,7 @@ function discoveryDoc() {
       retention_days: 90,
       event_retention_days: EVENT_RETENTION_DAYS,
       rate_limits: { requests_per_minute: RATE_LIMITS.quote.limit, burst: RATE_LIMITS.quote.burst },
+      authenticated_reads: true,
       abuse_policy: abusePolicyDeclaration(),
     },
     verification_claims: [{ claim: "domain_control", issuer: DOMAIN }],
@@ -1484,25 +1512,34 @@ function appointmentsExtension({ service, providerId, startsMs, partySize, payme
 function issueQuote(res, req, { capabilityId, parameters, priceMinor, lineItems, terms,
   payment, dataRequired, extension, meta }) {
   sweepExpiredQuotes();
-  // clientIp, not the raw socket: behind a trusted proxy the socket is the
+  // clientIpBucket, not the raw socket: behind a trusted proxy the socket is the
   // proxy, so raw-socket ownership aggregated every client's holds into
   // one per-IP cap (and disagreed with the rate-limit bucket key).
-  const ip = clientIp(req);
+  const ip = clientIpBucket(req);
   const tier = req.quoteTier ?? { tier: "unsigned", agentKeyHash: null };
+  // Weighted units, not quote counts (cycle 20): party size x slot
+  // duration / price, computed server-side from meta + catalog.
+  const holdService = byService.get(meta?.service_id);
+  const holdWeight = quoteHoldWeight({
+    units: meta?.party_size ?? 1,
+    durationMinutes: holdService?.duration_minutes ??
+      (meta?.slot ? (meta.slot.ends_ms - meta.slot.starts_ms) / 60_000 : undefined),
+    amountMinor: priceMinor });
   let liveQuotes = 0, liveUnsignedQuotes = 0, liveQuotesForIp = 0, liveUnsignedForIp = 0, liveForAgent = 0;
   const sourceIps = new Set();
   for (const record of quotes.values()) {
     if (record.executed || Date.parse(record.doc.expires_at) <= Date.now()) continue;
-    liveQuotes++;
+    const w = record.weight ?? 1;
+    liveQuotes += w;
     if (record.ownerIp) sourceIps.add(record.ownerIp);
-    if (!record.ownerAgentHash) liveUnsignedQuotes++;
+    if (!record.ownerAgentHash) liveUnsignedQuotes += w;
     if (record.ownerIp === ip) {
-      liveQuotesForIp++;
-      if (!record.ownerAgentHash) liveUnsignedForIp++;
+      liveQuotesForIp += w;
+      if (!record.ownerAgentHash) liveUnsignedForIp += w;
     }
-    if (tier.agentKeyHash && record.ownerAgentHash === tier.agentKeyHash) liveForAgent++;
+    if (tier.agentKeyHash && record.ownerAgentHash === tier.agentKeyHash) liveForAgent += w;
   }
-  const holdTerms = abuseHoldTerms({ tier: tier.tier, liveQuotes, liveUnsignedQuotes,
+  const holdTerms = abuseHoldTerms({ tier: tier.tier, weight: holdWeight, liveQuotes, liveUnsignedQuotes,
     liveQuotesForIp, liveUnsignedForIp, liveForAgent,
     distinctSourceIps: sourceIps.size, globalCap: MAX_LIVE_QUOTES });
   if (holdTerms.denial) {
@@ -1513,7 +1550,7 @@ function issueQuote(res, req, { capabilityId, parameters, priceMinor, lineItems,
         : ""),
       undefined,
       { resource: holdTerms.denial.resource, limit: holdTerms.denial.limit,
-        tier: tier.tier, contention: holdTerms.contention });
+        tier: tier.tier, contention: holdTerms.contention, hold_weight: holdTerms.weight });
   }
   if (quotes.size >= MAX_RETAINED_QUOTES) {
     return fail(res, 429, "capacity", "state_capacity_exceeded",
@@ -1544,7 +1581,7 @@ function issueQuote(res, req, { capabilityId, parameters, priceMinor, lineItems,
   };
   quote.commitment_hash = commitmentHash(quote);
   const signed = signDoc(quote);
-  quotes.set(signed.quote_id, { doc: signed, meta, executed: false, expiredEventEmitted: false, ownerIp: ip, ownerAgentHash: tier.agentKeyHash });
+  quotes.set(signed.quote_id, { doc: signed, meta, executed: false, expiredEventEmitted: false, ownerIp: ip, ownerAgentHash: tier.agentKeyHash, weight: holdWeight });
   return signed;
 }
 
@@ -1991,12 +2028,126 @@ function quoteRequestQuote(res, req, params) {
   return signed;
 }
 
+
+/** Cycle 20: cancel/reschedule quotes act on an existing booking, so
+ * quoting one must prove booking ownership BEFORE any disclosure
+ * (booking_reference, times, refund/fee, already-cancelled receipt).
+ * Proof = signed quote request from the booking owner's agent key
+ * (the same key that signed the booking approval). Unsigned requests
+ * and unknown/not-owned receipts are masked identically. */
+function bookingQuoteOwnershipIssue(tier, params) {
+  if (typeof params.receipt_id !== "string" || !params.receipt_id) return null;
+  if (tier.tier !== "signed" || !tier.agentKeyHash) {
+    return problem(403, "consent", "receipt_ownership_required",
+      "appointment.cancel/reschedule quotes require a signed quote request " +
+      "(agent_signing_key + quote_request) from the booking owner's agent key; " +
+      "receipt_id alone is not a capability.");
+  }
+  const found = findBookingByReceipt(params.receipt_id, params.booking_reference);
+  const ownerHash = createHash("sha256")
+    .update(String(found?.booking.owner.agent_public_key ?? "\0none")).digest();
+  const presentedHash = Buffer.from(tier.agentKeyHash, "hex");
+  if (!found || presentedHash.length !== ownerHash.length ||
+      !timingSafeEqual(presentedHash, ownerHash)) {
+    return problem(403, "policy", "receipt_not_owned",
+      "Signed quote request does not match the booking owner agent key, or the receipt is unknown.");
+  }
+  return null;
+}
+
+/** Cycle 20: execute idempotency keys are scoped per agent+capability
+ * (stored as a hash, never the raw client key), and quote idempotency
+ * keys per signed agent (or unsigned source bucket) + capability. A
+ * low-entropy key is neither a global reuse oracle nor a disclosure
+ * channel for another agent's quote/receipt. */
+function scopedIdempotencyKey(approval, capabilityId, key) {
+  const agentKey = approval ? agentKeyOf(approval) : undefined;
+  const approver = isPlainObject(approval?.approver) ? approval.approver : {};
+  return "idem1:" + sha256Hash({
+    v: 1,
+    agent_public_key: typeof agentKey?.public_key === "string" ? agentKey.public_key : null,
+    approver_type: typeof approver.type === "string" ? approver.type : null,
+    approver_id: typeof approver.pseudonymous_id === "string" ? approver.pseudonymous_id : null,
+    approver_platform: typeof approver.platform === "string" ? approver.platform : null,
+    capability_id: String(capabilityId ?? ""),
+    key: String(key ?? ""),
+  }).value;
+}
+function scopedQuoteIdempotencyKey(req, tier, capabilityId, key) {
+  return "qidem1:" + sha256Hash({
+    v: 1,
+    agent_key_hash: tier.agentKeyHash ?? null,
+    source_bucket: tier.agentKeyHash ? null : clientIpBucket(req),
+    capability_id: String(capabilityId ?? ""),
+    key: String(key ?? ""),
+  }).value;
+}
+
+/** Cycle 20: authenticated receipt/status/event reads. appointment.status
+ * always required ownership proof; the GET receipt/status routes and
+ * receipt-subject event replay were a receipt-UUID bypass around it.
+ * Now all of them require the signed read headers of
+ * TRUST-AND-IDENTITY section 4.5 (action receipt.read / status.read /
+ * events.read), checked before existence disclosure: missing proof is
+ * 401 and invalid proof 403 for existent and nonexistent ids alike. */
+const receiptReadNonces = new Map();
+function authenticatedReadIssue(req, booking, receiptId, action) {
+  const required = problem(401, "consent", "authenticated_read_required",
+    "This business requires authenticated receipt/status reads: sign the read request " +
+    "with the booking approval agent key (Merchant-Agent-Protocol-Read-* headers).");
+  const invalid = problem(403, "consent", "authenticated_read_invalid",
+    "Signed read request does not match the booking owner's approver/agent key, or is stale/replayed.");
+  const requesterId = req.headers["merchant-agent-protocol-read-requester"];
+  const platform = req.headers["merchant-agent-protocol-read-platform"];
+  const nonce = req.headers["merchant-agent-protocol-read-nonce"];
+  const requestedAt = req.headers["merchant-agent-protocol-read-requested-at"];
+  const signatureValue = req.headers["merchant-agent-protocol-read-signature"];
+  const keyId = req.headers["merchant-agent-protocol-read-key-id"];
+  if (!requesterId || !platform || !nonce || !requestedAt || !signatureValue || !keyId) {
+    return required;
+  }
+  const owner = booking?.owner;
+  if (!owner || requesterId !== owner.pseudonymous_id || platform !== owner.platform ||
+      (owner.agent_key_id !== undefined && keyId !== owner.agent_key_id) ||
+      typeof nonce !== "string" || nonce.length < 16 || nonce.length > 256 ||
+      Math.abs(Date.now() - Date.parse(String(requestedAt))) > 5 * 60_000) {
+    return invalid;
+  }
+  const doc = {
+    action, receipt_id: String(receiptId),
+    requester: { type: "user", pseudonymous_id: requesterId, platform },
+    nonce, requested_at: requestedAt,
+    signature: { algorithm: owner.agent_algorithm, key_id: keyId,
+      value: signatureValue, signed_at: requestedAt },
+  };
+  if (!verifyDoc(doc, { key_id: owner.agent_key_id ?? keyId,
+    algorithm: owner.agent_algorithm, public_key: owner.agent_public_key, status: "active" })) {
+    return invalid;
+  }
+  const nonceKey = [requesterId, platform, owner.agent_public_key, nonce].join("|");
+  if (receiptReadNonces.has(nonceKey)) return invalid;
+  receiptReadNonces.set(nonceKey, Date.now());
+  return null;
+}
+
 function handleQuoteBody(req, res, body) {
   const versionIssue = protocolVersionIssue(body);
   if (versionIssue) return failProblem(res, versionIssue);
   const params = body.parameters ?? {};
-  // Optional quote-level idempotency: same key + same payload returns the
-  // same live quote (and its single hold) instead of double-holding.
+  // Cycle 20: resolve the signed/unsigned tier and, for booking-bound
+  // capabilities, ownership proof BEFORE idempotency replay — a replay
+  // must never disclose a cancel/reschedule quote (or the already-
+  // cancelled receipt) to a caller who has not proved ownership.
+  const tier = quoteRequestTier(body, body.capability_id, params, DOMAIN);
+  if (tier.error) return fail(res, tier.error.status, tier.error.category, tier.error.code, tier.error.message);
+  req.quoteTier = tier;
+  if (["appointment.cancel", "appointment.reschedule"].includes(body.capability_id)) {
+    const ownershipIssue = bookingQuoteOwnershipIssue(tier, params);
+    if (ownershipIssue) return failProblem(res, ownershipIssue);
+  }
+  // Optional quote-level idempotency: same scoped key + same payload
+  // returns the same live quote (and its single hold) instead of
+  // double-holding. Scoped per agent+capability (cycle 20).
   let idemKey = null;
   let payloadHash = null;
   if (body.idempotency_key !== undefined) {
@@ -2004,7 +2155,7 @@ function handleQuoteBody(req, res, body) {
       return fail(res, 400, "validation", "invalid_idempotency_key",
         "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
     }
-    idemKey = body.idempotency_key;
+    idemKey = scopedQuoteIdempotencyKey(req, tier, body.capability_id, body.idempotency_key);
     payloadHash = sha256Hash({ capability_id: body.capability_id, parameters: params }).value;
     const prior = quoteIdempotency.get(idemKey);
     if (prior) {
@@ -2024,9 +2175,6 @@ function handleQuoteBody(req, res, body) {
       }
     }
   }
-  const tier = quoteRequestTier(body, body.capability_id, params, DOMAIN);
-  if (tier.error) return fail(res, tier.error.status, tier.error.category, tier.error.code, tier.error.message);
-  req.quoteTier = tier;
   let signed = null;
   if (body.capability_id === "appointment.reserve") signed = quoteReserve(res, req, params);
   else if (body.capability_id === "appointment.reschedule") signed = quoteReschedule(res, req, params);
@@ -2636,7 +2784,14 @@ async function handleExecute(req, res) {
       "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
   const payloadHash = sha256Hash({ quote_id: body.quote_id, approval_id: body.approval_id }).value;
-  const prior = idempotency.get(idempotencyKey);
+  // Cycle 20: scoped replay lookup only once quote+approval are known
+  // and bound; guessed keys with unknown/mismatched ids reveal nothing.
+  const replayRecord = quotes.get(String(body.quote_id));
+  const replayApproval = approvals.get(String(body.approval_id));
+  const scopedKey = replayRecord && replayApproval &&
+      replayApproval.quote_id === replayRecord.doc.quote_id
+    ? scopedIdempotencyKey(replayApproval, replayRecord.doc.capability_id, idempotencyKey) : null;
+  const prior = scopedKey ? idempotency.get(scopedKey) : undefined;
   if (prior) {
     if (prior.payload_hash !== payloadHash) {
       return fail(res, 409, "validation", "idempotency_key_reuse",
@@ -2679,7 +2834,8 @@ async function handleExecute(req, res) {
   if (!receipt) return; // handler already sent an error; quote stays unexecuted
   record.executed = true;
   consumedApprovals.add(String(approval.approval_id));
-  idempotency.set(idempotencyKey, { payload_hash: payloadHash, receipt_id: receipt.receipt_id });
+  idempotency.set(scopedIdempotencyKey(approval, quote.capability_id, idempotencyKey),
+    { payload_hash: payloadHash, receipt_id: receipt.receipt_id });
   send(res, 201, receipt);
 }
 
@@ -2764,12 +2920,15 @@ async function handleCancel(req, res) {
       "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
   const found = findBookingByReceipt(body.receipt_id);
-  if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
-  const { booking } = found;
-  const existing = booking.cancellation_receipt_id
+  const booking = found?.booking;
+  const existing = booking?.cancellation_receipt_id
     ? receipts.get(booking.cancellation_receipt_id).doc : null;
-  const ownership = receiptOwnershipIssue(body, booking, "cancel", !!existing);
+  // Cycle 20: ownership proof before existence disclosure (dummy owner).
+  const ownership = receiptOwnershipIssue(body, booking ?? { owner: {
+    pseudonymous_id: "\0none", platform: "\0none",
+    agent_algorithm: "Ed25519", agent_public_key: "\0none" } }, "cancel", !!existing);
   if (ownership.issue) return failProblem(res, ownership.issue);
+  if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   recordNonce(ownership, "cancel", body.receipt_id);
   if (existing) return send(res, 200, existing); // idempotent, no second refund
   if (booking.status !== "confirmed") {
@@ -2793,14 +2952,17 @@ async function handleDispute(req, res) {
     return fail(res, 400, "validation", "missing_receipt_id", "receipt_id is required.");
   }
   const found = findBookingByReceipt(body.receipt_id);
+  // Cycle 20: ownership proof before existence disclosure (dummy owner).
+  const ownership = receiptOwnershipIssue(body, found?.booking ?? { owner: {
+    pseudonymous_id: "\0none", platform: "\0none",
+    agent_algorithm: "Ed25519", agent_public_key: "\0none" } }, "dispute");
+  if (ownership.issue) return failProblem(res, ownership.issue);
   if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   const { receipt: receiptRecord, booking } = found;
   const receipt = receiptRecord.doc;
   const quote = quotes.get(String(receipt.quote_id))?.doc;
   const approval = approvals.get(String(receipt.approval_id));
   if (!quote || !approval) return fail(res, 404, "validation", "unknown_receipt", "Evidence for receipt_id not found.");
-  const ownership = receiptOwnershipIssue(body, booking, "dispute");
-  if (ownership.issue) return failProblem(res, ownership.issue);
   recordNonce(ownership, "dispute", body.receipt_id);
   const discovery = discoveryDoc();
   send(res, 201, {
@@ -2949,10 +3111,12 @@ function handleInvokeBody(res, body) {
 // ------------------------------------------------------------ event replay
 // GET /merchant-agent-protocol/events?subject=receipt:<id>&after_sequence=N&limit=100
 // GET /merchant-agent-protocol/events?subject=quote:<id>
-// Subject-scoped replay treats the unguessable receipt/quote id as a
-// capability (same model as core status polling); cross-subject replay
-// fails closed. Retention 30 days with explicit gap reporting.
-function handleEventReplay(res, url) {
+// Cycle 20: receipt-subject replay requires the authenticated read
+// proof (action "events.read") — receipt_id alone is not a capability,
+// matching appointment.status. Quote-subject replay (quote.expired
+// only) still treats the unguessable quote id as a capability.
+// Cross-subject replay fails closed. Retention 30 days, gap reporting.
+function handleEventReplay(req, res, url) {
   sweepExpiredQuotes();
   const subjectParam = url.searchParams.get("subject");
   const m = subjectParam?.match(/^(receipt|quote):(.+)$/);
@@ -2964,6 +3128,8 @@ function handleEventReplay(res, url) {
   let subjectEvents;
   if (kind === "receipt") {
     const found = findBookingByReceipt(id);
+    const readIssue = authenticatedReadIssue(req, found?.booking, id, "events.read");
+    if (readIssue) return failProblem(res, readIssue);
     if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
     subjectEvents = eventsByBooking.get(found.booking.booking_reference) ?? [];
   } else {
@@ -3069,7 +3235,7 @@ const server = createServer((req, res) => {
       if (route === "GET /.well-known/merchant-agent-protocol.json") return send(res, 200, discoveryDoc());
       if (route === "GET /merchant-agent-protocol/capabilities") return send(res, 200, capabilities());
       if (route === "GET /merchant-agent-protocol/openapi.json") return send(res, 200, openApiDoc());
-      if (route === "GET /merchant-agent-protocol/events") return handleEventReplay(res, url);
+      if (route === "GET /merchant-agent-protocol/events") return handleEventReplay(req, res, url);
       if (route === "POST /merchant-agent-protocol/feedback") {
         const body = await readJson(req);
         return send(res, 202, { status: "received", ticket_id: `feedback_${randomUUID().slice(0, 8)}`,
@@ -3107,13 +3273,19 @@ const server = createServer((req, res) => {
       if (route === "POST /merchant-agent-protocol/actions/cancel") return await handleCancel(req, res);
       if (route === "POST /merchant-agent-protocol/actions/dispute") return await handleDispute(req, res);
       if (req.method === "GET" && receiptMatch) {
-        const record = receipts.get(decodeURIComponent(receiptMatch[1]));
+        const id = decodeURIComponent(receiptMatch[1]);
+        const record = receipts.get(id);
+        const readIssue = authenticatedReadIssue(req,
+          findBookingByReceipt(id)?.booking, id, "receipt.read");
+        if (readIssue) return failProblem(res, readIssue);
         if (!record) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
         return send(res, 200, record.doc, "application/json", NO_STORE_HEADERS);
       }
       if (req.method === "GET" && statusMatch) {
         const id = decodeURIComponent(statusMatch[1]);
         const found = findBookingByReceipt(id);
+        const readIssue = authenticatedReadIssue(req, found?.booking, id, "status.read");
+        if (readIssue) return failProblem(res, readIssue);
         if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
         return send(res, 200, bookingStatusView(found.booking, id), "application/json", NO_STORE_HEADERS);
       }
