@@ -471,7 +471,7 @@ class MerchantAgentProtocolClient:
 
     # -- transport ---------------------------------------------------------
 
-    def _request(self, method: str, url: str, body: Optional[Mapping[str, Any]] = None) -> Any:
+    def _request(self, method: str, url: str, body: Optional[Mapping[str, Any]] = None, extra_headers: Optional[Mapping[str,str]] = None) -> Any:
         # Defense in depth: requests (and therefore any Authorization
         # header) go to the configured base origin only, and redirects
         # are refused rather than followed to another origin.
@@ -487,7 +487,7 @@ class MerchantAgentProtocolClient:
             method=method,
             data=None if body is None else json.dumps(body).encode("utf-8"),
             headers={"content-type": "application/json", "accept": "application/json",
-                     **self.headers},
+                     **self.headers, **(extra_headers or {})},
         )
         opener = urllib.request.build_opener(_RefuseRedirects())
         try:
@@ -893,12 +893,34 @@ class MerchantAgentProtocolClient:
                 "receipt commitment_hash does not match the approved quote"
             )
 
+    def _read_headers(self, action: str, receipt_id: str) -> dict:
+        approver = self._approver_by_receipt.get(receipt_id) or self._last_approver
+        if not approver:
+            return {}
+        nonce = f"nonce-{uuid.uuid4()}"
+        requested_at = _now_iso()
+        signed = sign_document(
+            {"action": action, "receipt_id": receipt_id,
+             "requester": {"type": "user",
+                           "pseudonymous_id": approver["pseudonymous_id"],
+                           "platform": approver["platform"]},
+             "nonce": nonce, "requested_at": requested_at},
+            self.keypair, self.agent_key_id)
+        return {
+            "merchant-agent-protocol-read-requester": approver["pseudonymous_id"],
+            "merchant-agent-protocol-read-platform": approver["platform"],
+            "merchant-agent-protocol-read-nonce": nonce,
+            "merchant-agent-protocol-read-requested-at": requested_at,
+            "merchant-agent-protocol-read-key-id": self.agent_key_id,
+            "merchant-agent-protocol-read-signature": signed["signature"]["value"],
+        }
+
     def receipt(self, receipt_id: str) -> dict:
         """Fetch a signed receipt by ID and verify it."""
         self._ensure_discovered()
         receipt = self._request(
-            "GET", f"{self._actions_url}/receipts/{urllib.parse.quote(receipt_id, safe='')}"
-        )
+            "GET", f"{self._actions_url}/receipts/{urllib.parse.quote(receipt_id, safe='')}",
+            extra_headers=self._read_headers("receipt.read", receipt_id))
         self._verify_receipt(receipt, None)
         return receipt
 
@@ -910,8 +932,8 @@ class MerchantAgentProtocolClient:
         """
         self._ensure_discovered()
         status = self._request(
-            "GET", f"{self._actions_url}/status/{urllib.parse.quote(receipt_id, safe='')}"
-        )
+            "GET", f"{self._actions_url}/status/{urllib.parse.quote(receipt_id, safe='')}",
+            extra_headers=self._read_headers("status.read", receipt_id))
         if isinstance(status, Mapping):
             for event in status.get("lifecycle_events") or []:
                 if not isinstance(event, Mapping) or not event.get("signature"):

@@ -719,6 +719,7 @@ export class MerchantAgentProtocolClient {
     const receipt = (await this.request(
       "GET",
       `${actions}/receipts/${encodeURIComponent(receiptId)}`,
+      undefined, this.readHeaders("receipt.read", receiptId),
     )) as Receipt;
     await this.verifyReceipt(receipt);
     return receipt;
@@ -733,7 +734,7 @@ export class MerchantAgentProtocolClient {
    */
   async status(receiptId: string): Promise<Status> {
     const actions = await this.actionsBase();
-    const status = (await this.request("GET", `${actions}/status/${encodeURIComponent(receiptId)}`)) as Status;
+    const status = (await this.request("GET", `${actions}/status/${encodeURIComponent(receiptId)}`, undefined, this.readHeaders("status.read", receiptId))) as Status;
     const discovery = await this.discover();
     for (const event of status.lifecycle_events ?? []) {
       if (!event.signature) {
@@ -867,6 +868,24 @@ export class MerchantAgentProtocolClient {
         "quote capability_hash/version does not match signed discovery; capability semantics changed since discovery");
   }
 
+  private readHeaders(action: string, receiptId: string): Record<string,string> {
+    const approver = this.approverByReceipt.get(receiptId) ?? this.lastApprover;
+    if (!approver) return {};
+    const nonce = `nonce-${randomUUID()}`;
+    const requested_at = new Date().toISOString();
+    const signed = sign({ action, receipt_id: receiptId,
+      requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      nonce, requested_at }, this.agentKey);
+    return {
+      "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+      "merchant-agent-protocol-read-platform": approver.platform,
+      "merchant-agent-protocol-read-nonce": nonce,
+      "merchant-agent-protocol-read-requested-at": requested_at,
+      "merchant-agent-protocol-read-key-id": this.agentKey.key_id,
+      "merchant-agent-protocol-read-signature": signed.signature.value,
+    };
+  }
+
   private async verifyReceipt(receipt: Receipt, expectedCommitmentHash?: Hash): Promise<void> {
     const discovery = await this.discover();
     const key = this.keyFor(discovery, receipt as unknown as Record<string, unknown>, "receipt");
@@ -963,7 +982,7 @@ export class MerchantAgentProtocolClient {
     );
   }
 
-  private async request(method: string, url: string, body?: unknown): Promise<Record<string, unknown>> {
+  private async request(method: string, url: string, body?: unknown, extraHeaders: Record<string,string> = {}): Promise<Record<string, unknown>> {
     // Defense in depth: requests (and therefore the bearer token / custom
     // auth headers) go to the configured base origin only, and redirects
     // are refused rather than followed to another origin.
@@ -980,6 +999,7 @@ export class MerchantAgentProtocolClient {
         "content-type": "application/json",
         ...(this.bearerToken ? { authorization: `Bearer ${this.bearerToken}` } : {}),
         ...this.headers,
+        ...extraHeaders,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(this.timeoutMs),

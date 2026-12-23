@@ -513,7 +513,7 @@ export class MerchantAgentProtocolClient {
     /** Fetch a signed receipt by ID, verifying its signature. */
     async receipt(receiptId) {
         const actions = await this.actionsBase();
-        const receipt = (await this.request("GET", `${actions}/receipts/${encodeURIComponent(receiptId)}`));
+        const receipt = (await this.request("GET", `${actions}/receipts/${encodeURIComponent(receiptId)}`, undefined, this.readHeaders("receipt.read", receiptId)));
         await this.verifyReceipt(receipt);
         return receipt;
     }
@@ -526,7 +526,7 @@ export class MerchantAgentProtocolClient {
      */
     async status(receiptId) {
         const actions = await this.actionsBase();
-        const status = (await this.request("GET", `${actions}/status/${encodeURIComponent(receiptId)}`));
+        const status = (await this.request("GET", `${actions}/status/${encodeURIComponent(receiptId)}`, undefined, this.readHeaders("status.read", receiptId)));
         const discovery = await this.discover();
         for (const event of status.lifecycle_events ?? []) {
             if (!event.signature) {
@@ -628,6 +628,24 @@ export class MerchantAgentProtocolClient {
             quote.capability_version !== listed.version))
             throw new MerchantAgentProtocolVerificationError("quote capability_hash/version does not match signed discovery; capability semantics changed since discovery");
     }
+    readHeaders(action, receiptId) {
+        const approver = this.approverByReceipt.get(receiptId) ?? this.lastApprover;
+        if (!approver)
+            return {};
+        const nonce = `nonce-${randomUUID()}`;
+        const requested_at = new Date().toISOString();
+        const signed = sign({ action, receipt_id: receiptId,
+            requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+            nonce, requested_at }, this.agentKey);
+        return {
+            "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+            "merchant-agent-protocol-read-platform": approver.platform,
+            "merchant-agent-protocol-read-nonce": nonce,
+            "merchant-agent-protocol-read-requested-at": requested_at,
+            "merchant-agent-protocol-read-key-id": this.agentKey.key_id,
+            "merchant-agent-protocol-read-signature": signed.signature.value,
+        };
+    }
     async verifyReceipt(receipt, expectedCommitmentHash) {
         const discovery = await this.discover();
         const key = this.keyFor(discovery, receipt, "receipt");
@@ -719,7 +737,7 @@ export class MerchantAgentProtocolClient {
         }
         throw new MerchantAgentProtocolVerificationError(`refusing cross-origin discovery endpoint ${url.origin}: endpoints must be same-origin with baseUrl (${base.origin})`);
     }
-    async request(method, url, body) {
+    async request(method, url, body, extraHeaders = {}) {
         // Defense in depth: requests (and therefore the bearer token / custom
         // auth headers) go to the configured base origin only, and redirects
         // are refused rather than followed to another origin.
@@ -734,6 +752,7 @@ export class MerchantAgentProtocolClient {
                 "content-type": "application/json",
                 ...(this.bearerToken ? { authorization: `Bearer ${this.bearerToken}` } : {}),
                 ...this.headers,
+                ...extraHeaders,
             },
             body: body === undefined ? undefined : JSON.stringify(body),
             signal: AbortSignal.timeout(this.timeoutMs),

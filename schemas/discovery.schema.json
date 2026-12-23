@@ -403,6 +403,14 @@
             "contention_adaptive": {
               "type": "boolean"
             },
+            "hold_weighting": {
+              "type": "string",
+              "enum": [
+                "resource",
+                "count"
+              ],
+              "description": "resource (cycle 20): live-hold budgets (unsigned_live_holds_per_ip, signed_live_holds_per_agent, unsigned_global_hold_percent) are spent in weighted units priced from server-computed quantity / slot duration x party size / catalog price (TRUST-AND-IDENTITY section 6.5); a light hold weighs 1. count: budgets count quotes. Absent means count (pre-cycle-20 declarations)."
+            },
             "proof_of_intent": {
               "type": "string",
               "enum": [

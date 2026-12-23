@@ -55,7 +55,10 @@ lock ownership),
 `REGISTRY_TRUSTED_PROXIES` (comma-separated exact IPs/CIDRs; cycle 18:
 only when the socket peer is a configured trusted proxy is
 `X-Forwarded-For` honored for per-IP submit/reverify buckets, and only
-its last entry; default none — XFF ignored, socket IP is the bucket),
+its last entry; default none — XFF ignored, socket IP is the bucket;
+cycle 20: per-IP buckets key IPv6 by /64 prefix, IPv4 exact, so
+rotating host addresses inside one /64 cannot mint fresh verification
+budgets — `/registry.json` limits declare `rate_limit_ip_bucket`),
 `REGISTRY_DOMAIN`, `REGISTRY_KEY_ID`,
 `REGISTRY_KEY_FILE` (persistent badge key, generated once `0600`; rotate
 with `tools/rotate_key.mjs` — `/registry.json` publishes retiring+active),
@@ -169,7 +172,15 @@ the same way regardless of seeding:
    (`tok_test_`/`tok_sandbox_`). Listings and signed badges record
    `environment`, `mutating_probes`, and `quote_probes`
    (`"ran"`/`"refused"`) so a badge never implies transactability that
-   was not exercised. The only override is operator configuration
+   was not exercised. The badge SVG surfaces the environment in the
+   image itself (`L4 verified (test)`), and the signed badge binds the
+   semantic discovery hash (canonical discovery minus
+   `signature`/`updated_at`), `merchant_agent_protocol_version`,
+   `protocol_versions`, and the validator's `abuse_policy` summary —
+   absent/invalid/unsupported abuse tiers cap the level at L3. The
+   registry cross-checks the validator report's discovery hash/version
+   against the discovery it fetched; a mismatch is refused, never
+   badged. The only override is operator configuration
    (`REGISTRY_ALLOW_PRODUCTION_PROBES=<exact-host>[,...]`, loudly
    logged); submitters cannot supply it via the API.
 3. Submit: `curl -X POST <registry>/listings -d '{"domain":"<your-domain>"}'`
@@ -221,8 +232,11 @@ the validator subprocess applies the same guard independently).
 loopback development mode still requires loopback-only DNS answers.
 
 **Badges expire; claims decay unless re-proven.** A badge is a signed
-statement `{registry, domain, level, profiles, validator_version,
-verified_at, expires_at, report_hash}` (Ed25519, canonical JSON per
+statement `{registry, domain, level, environment, mutating_probes,
+quote_probes, profiles, discovery_hash,
+merchant_agent_protocol_version, protocol_versions, abuse_policy,
+validator_version, verified_at, expires_at, report_hash}` (Ed25519,
+canonical JSON per
 [spec/CANONICALIZATION.md](../spec/CANONICALIZATION.md)), valid **90 days**
 by default. Past `expires_at` the listing is automatically `lapsed`: the
 badge statement is withdrawn from the record, the SVG stops claiming
@@ -232,10 +246,24 @@ signature against the key published at `/registry.json`.
 
 **Re-verification and suspension.** `POST /reverify/:domain` re-runs the
 full pipeline (discovery signature + validator). Pass → renewed
-`verified_at`/`expires_at`, history appended. Material failure (endpoint
-gone, signature broken, conformance lost) → immediate `suspended` status
-with the reason recorded in the listing history as a public incident note,
-per DISCOVERY-AND-VERIFICATION §8. A production registry additionally
+`verified_at`/`expires_at`, history appended, any transient-failure
+streak cleared. **Transient failures do not suspend** (cycle 20):
+`discovery_unreachable`, `validator_error`, and `conformance_failed`
+mark the listing degraded (`reverification` streak, grace deadline,
+exponential backoff — default 24h grace, 15m→6h backoff;
+`REGISTRY_REVERIFY_TRANSIENT_GRACE_MS` /
+`REGISTRY_REVERIFY_BACKOFF_BASE_MS`), the badge stands until its own
+expiry (expiry is never extended by a failure), the SVG shows
+`reverify degraded`, and reverify inside backoff returns
+`429 reverify_backoff` without running the validator or counting
+toward suspension. Only a transient failure still present past the
+grace window suspends. Material signed-document failures (domain
+mismatch, broken discovery signature, oversized identity fields,
+validator/discovery mismatch) still suspend immediately with the
+reason recorded in the listing history as a public incident note, per
+DISCOVERY-AND-VERIFICATION §8. This is what makes unauthenticated
+reverify safe to expose: anyone may trigger re-proof, but timing it
+into a brief outage cannot suspend a listing. A production registry additionally
 re-runs automatically before expiry and spot-checks on key rotation,
 complaint, or random sampling; this prototype exposes the mechanism and
 leaves scheduling to the operator.
@@ -286,8 +314,10 @@ protocol surface. The registry says so in its own `/registry.json`.
   issues conformance claims only (the evidence for tier T4). Listing
   `level` is the validator-achieved conformance level L1–L4, never a tier.
 - **No auth on submit/reverify** beyond rate limiting — acceptable because
-  both operations only ever *re-prove* a public claim, but a production
-  registry should authenticate operators for suspension appeals.
+  both operations only ever *re-prove* a public claim and transient
+  reverify failures cannot suspend inside the grace window (cycle 20),
+  but a production registry should authenticate operators for
+  suspension appeals.
 - Capability endpoint paths are mapped onto the submitted origin (the same
   rule the validator uses), so a discovery document cannot redirect the
   registry's fetches to arbitrary hosts.

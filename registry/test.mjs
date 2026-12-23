@@ -749,6 +749,10 @@ async function main() {
   const registry = createRegistry({
     now: () => clock,
     ttlMs: 60_000,
+    // Short transient grace/backoff so suspension-after-grace is testable
+    // with the injected clock (cycle 20; defaults are 24h/15m).
+    reverifyTransientGraceMs: 120_000,
+    reverifyBackoffBaseMs: 1_000,
     registryDomain: "registry.test",
     allowLocalBaseUrls: true, // test-only: reference business is on localhost
   });
@@ -863,11 +867,18 @@ async function main() {
     const unknownBadge = await call(reg, "GET", "/badge/never-listed.example.com.svg");
     check("badge for unlisted domain says not listed", unknownBadge.text.includes("not listed"));
 
-    console.log("Suspension on material re-test failure");
+    console.log("Transient reverify failure: grace first, suspension after grace (cycle 20)");
     biz.kill();
     await new Promise((r) => setTimeout(r, 300));
+    const degraded = await call(reg, "POST", `/reverify/${DOMAIN}`);
+    check("endpoint gone at reverify -> degraded inside grace, NOT suspended, badge stands",
+      degraded.ok && degraded.json.status === "verified" && degraded.json.badge !== null &&
+      degraded.json.reverification?.consecutive_transient_failures === 1 &&
+      degraded.json.reverification?.last_error === "discovery_unreachable" &&
+      degraded.json.history?.at(-1)?.event === "reverify_transient_failure");
+    clock += 121_000; // past the 120s grace (and past badge expiry)
     const suspended = await call(reg, "POST", `/reverify/${DOMAIN}`);
-    check("endpoint gone at reverify -> suspended, badge withdrawn, reason recorded",
+    check("endpoint still gone past grace -> suspended, badge withdrawn, reason recorded",
       suspended.ok && suspended.json.status === "suspended" && suspended.json.badge === null &&
       suspended.json.suspended?.reason === "discovery_unreachable" &&
       suspended.json.history?.at(-1)?.event === "suspended");

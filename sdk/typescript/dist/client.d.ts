@@ -275,6 +275,7 @@ export declare class MerchantAgentProtocolClient {
     private receiptActionBody;
     /** Verify a quote's signature, commitment hash, and expiry. Throws on failure. */
     verifyQuote(quote: Quote): Promise<void>;
+    private readHeaders;
     private verifyReceipt;
     /**
      * Published business key matching a document's signature key_id,

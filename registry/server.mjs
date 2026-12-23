@@ -50,6 +50,17 @@
 //                               so submitters behind one proxy share the
 //                               per-IP budget (fail-safe) until the
 //                               operator names that proxy here.
+//   REGISTRY_REVERIFY_TRANSIENT_GRACE_MS
+//                               how long transient reverify failures
+//                               (unreachable / validator error /
+//                               conformance lost) may persist before
+//                               suspension (default 24h; cycle 20)
+//   REGISTRY_REVERIFY_BACKOFF_BASE_MS
+//                               first backoff between transient-failure
+//                               reverifies, doubling to a 6h cap
+//                               (default 15m). Unauthenticated reverify
+//                               can trigger re-proof, never suspension
+//                               on a transient failure inside grace.
 //   REGISTRY_ALLOW_PRODUCTION_PROBES
 //                               comma-separated exact hosts the OPERATOR
 //                               allows mutating validator probes against
@@ -90,6 +101,8 @@ import { dirname, join, resolve } from "node:path";
 import { verifyDocument } from "../identity/verify.mjs";
 import { guardedFetch, isLoopbackHost } from "../identity/guarded-fetch.mjs";
 import { isDuplicateJsonKeyError, parseJsonStrict } from "../identity/strict-json.mjs";
+// Shared abuse brake (cycle 20): IPv6 /64 rate-limit buckets.
+import { rateLimitBucketKey } from "../identity/rate-limit.mjs";
 
 const VALIDATOR_PATH = join(dirname(fileURLToPath(import.meta.url)), "..", "conformance", "validate.mjs");
 export const VALIDATOR_VERSION = "0.1.0";
@@ -109,6 +122,17 @@ export const VERIFICATION_RATE_LIMIT = 10; // attempts/hour/IP+domain pair (subm
 export const VERIFICATION_RATE_LIMIT_PER_IP = 30; // attempts/hour/IP across ALL domains (anti-Sybil rotation)
 export const VERIFICATION_RATE_LIMIT_PER_DOMAIN = 30; // attempts/hour/domain across ALL IPs
 export const MAX_CONCURRENT_VERIFICATIONS = 4; // validator subprocesses are the scarce resource
+export const DEFAULT_REVERIFY_TRANSIENT_GRACE_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_REVERIFY_BACKOFF_BASE_MS = 15 * 60 * 1000;
+export const MAX_REVERIFY_BACKOFF_MS = 6 * 60 * 60 * 1000;
+// Failure classes on reverify (cycle 20). Transient = availability or
+// behaviour that a brief outage/deploy can cause; an unauthenticated
+// caller timing reverify into that window must not suspend a listing.
+// Material = signed-document facts (domain mismatch, broken signature,
+// oversized identity fields, validator/discovery mismatch): immediate
+// suspension, as before. Transient failures suspend only when they
+// persist past the grace window across backoff-spaced attempts.
+export const TRANSIENT_REVERIFY_ERRORS = ["discovery_unreachable", "validator_error", "conformance_failed"];
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 const MAX_RATE_LIMIT_KEYS = 10_000; // distinct IP:domain buckets retained within a window
 const MAX_HISTORY_ENTRIES = 100;
@@ -310,14 +334,18 @@ function ipIsTrustedProxy(ip, trustedProxies) {
       : (parsed.value >> shift) === (t.network >> shift);
   });
 }
-/** Bucket-key IP for a request: last XFF entry only via a trusted proxy. */
+/** Bucket key for a request: last XFF entry only via a trusted proxy,
+ *  then bucketed (cycle 20: IPv6 by /64 prefix, so rotating host
+ *  addresses inside one /64 cannot mint fresh verification budgets;
+ *  IPv4 exact). Trusted-proxy matching above uses the exact socket
+ *  address -- only the returned bucket key is widened. */
 export function clientIpFor(req, trustedProxies) {
   const socketIp = normalizeIp(req.socket?.remoteAddress ?? "unknown");
   if (trustedProxies.length && ipIsTrustedProxy(socketIp, trustedProxies)) {
     const last = String(req.headers?.["x-forwarded-for"] ?? "").split(",").at(-1).trim();
-    if (isIP(last)) return normalizeIp(last);
+    if (isIP(last)) return rateLimitBucketKey(last);
   }
-  return socketIp || "unknown";
+  return rateLimitBucketKey(socketIp || "unknown");
 }
 
 export function createRegistry(options = {}) {
@@ -356,6 +384,10 @@ export function createRegistry(options = {}) {
   const verificationRateLimitPerDomain = positiveInt(
     options.verificationRateLimitPerDomain, VERIFICATION_RATE_LIMIT_PER_DOMAIN);
   const maxConcurrentVerifications = positiveInt(options.maxConcurrentVerifications, MAX_CONCURRENT_VERIFICATIONS);
+  const reverifyTransientGraceMs = positiveInt(
+    options.reverifyTransientGraceMs, DEFAULT_REVERIFY_TRANSIENT_GRACE_MS);
+  const reverifyBackoffBaseMs = positiveInt(
+    options.reverifyBackoffBaseMs, DEFAULT_REVERIFY_BACKOFF_BASE_MS);
   const keySet = options.keySet ?? (options.keyPair
     ? { keys: [keyFromPrivate(keyId, options.keyPair.privateKey)], active: null, source: "injected" }
     : loadKeySet({ file: options.keyFile, privateKeyPem: options.privateKeyPem, keyId, label: "registry" }));
@@ -931,7 +963,8 @@ export function createRegistry(options = {}) {
       "serve a signed discovery document at https://<domain>/.well-known/merchant-agent-protocol.json whose business.domain matches the submitted domain",
       "pass the public conformance validator (conformance/validate.mjs) against the live endpoint; the listing level is what the validator achieves, never self-declared",
       "declare environment:\"test\" in signed discovery for a sandbox endpoint to earn transactable levels: quote/approve/execute/cancel/dispute probes are refused against production or undeclared endpoints — a quote may hold capacity/inventory — so only read-only discovery/capabilities checks run, capping the level at L1; a test endpoint must create no real bookings/charges and accept sandbox tokens",
-      "re-prove before the badge expires (POST /reverify/:domain); lapsed/suspended listings leave verified search",
+      "re-prove before the badge expires (POST /reverify/:domain); lapsed/suspended listings leave verified search; a transient reverify failure (unreachable/validator error/conformance lost) does not suspend inside the grace window — it marks the listing degraded with exponential backoff, and suspends only if it persists past grace; signed-document failures (domain mismatch, broken signature) suspend immediately",
+      "declare policies.abuse_policy hold tiers (signed/unsigned) to earn L4: absent/invalid/unsupported abuse_policy caps the validator level at L3, and the signed badge records the declaration and whether tier probes ran",
     ],
     seeding_is_not_a_submission_path: "seed.json lists only the protocol authors' in-repo reference/demo implementations. Businesses must not be added there; a listing is earned via POST /listings or not at all.",
   };
@@ -964,6 +997,23 @@ export function createRegistry(options = {}) {
     // Declared environment, read only after the discovery signature
     // verified above: absent/invalid is recorded as null (= not test).
     const environment = d.environment === "test" || d.environment === "production" ? d.environment : null;
+    // Discovery binding (cycle 20): the badge signs the hash + protocol
+    // versions of this exact document, so it cannot be replayed against
+    // a different discovery document/version than the one verified.
+    let discoveryHash;
+    try {
+      // Semantic hash: canonical discovery minus signature/updated_at
+      // (regenerated per fetch by reference servers). The validator
+      // computes the same projection; cross-check below refuses a
+      // badge when the two fetches saw different semantics.
+      const { signature, updated_at, ...semantic } = d;
+      discoveryHash = { algorithm: "sha-256", value: sha256Hex(semantic) };
+    }
+    catch { return { error: "discovery_fields_too_large", detail: "discovery document is not canonicalizable JSON" }; }
+    const protocolVersion = typeof d.merchant_agent_protocol_version === "string" &&
+      d.merchant_agent_protocol_version.length <= 32 ? d.merchant_agent_protocol_version : null;
+    const protocolVersions = Array.isArray(d.protocol_versions)
+      ? d.protocol_versions.filter((v) => typeof v === "string" && v.length <= 32).slice(0, 16) : [];
 
     // 2. Conformance: the public validator, behaviourally, against the live
     //    endpoint. The level is what the validator achieved — the business's
@@ -989,13 +1039,44 @@ export function createRegistry(options = {}) {
       ? "loopback" : "public";
     if ((report.business_domain !== undefined && report.business_domain !== domain) ||
         ("environment" in report && report.environment !== environment) ||
-        (report.ssrf_guard !== undefined && report.ssrf_guard !== expectedGuard)) {
+        (report.ssrf_guard !== undefined && report.ssrf_guard !== expectedGuard) ||
+        (report.discovery_hash !== undefined &&
+          report.discovery_hash?.value !== discoveryHash.value) ||
+        (report.merchant_agent_protocol_version !== undefined &&
+          report.merchant_agent_protocol_version !== protocolVersion)) {
       return { error: "validator_report_mismatch",
         detail: clip(`validator report (business_domain=${report.business_domain ?? "?"}, ` +
-          `environment=${report.environment ?? "?"}, ssrf_guard=${report.ssrf_guard ?? "?"}) ` +
+          `environment=${report.environment ?? "?"}, ssrf_guard=${report.ssrf_guard ?? "?"}, ` +
+          `discovery_hash=${report.discovery_hash?.value ?? "?"}, ` +
+          `protocol=${report.merchant_agent_protocol_version ?? "?"}) ` +
           `does not match registry discovery (domain=${domain}, ` +
-          `environment=${environment ?? "undeclared"}, ssrf_guard=${expectedGuard}); refusing to list`) };
+          `environment=${environment ?? "undeclared"}, ssrf_guard=${expectedGuard}, ` +
+          `discovery_hash=${discoveryHash.value}, protocol=${protocolVersion ?? "undeclared"}); refusing to list`) };
     }
+    // Sanitized abuse-tier summary from the validator report (bounded,
+    // known fields only; an old/fake validator without it records null
+    // rather than a claim). Signed into the badge below.
+    const abuseSummary = (() => {
+      const a = report.abuse_policy;
+      if (!a || typeof a !== "object" || Array.isArray(a)) return null;
+      const posInt = (v) => Number.isSafeInteger(v) && v >= 1 && v <= 1_000_000 ? v : null;
+      return {
+        declared: a.declared === true, valid: a.valid === true,
+        source: ["discovery", "capability"].includes(a.source) ? a.source : null,
+        signed_quote_requests: ["optional", "required", "unsupported"].includes(a.signed_quote_requests)
+          ? a.signed_quote_requests : null,
+        unsigned_live_holds_per_ip: posInt(a.unsigned_live_holds_per_ip),
+        signed_live_holds_per_agent: posInt(a.signed_live_holds_per_agent),
+        unsigned_hold_ttl_seconds: posInt(a.unsigned_hold_ttl_seconds),
+        signed_hold_ttl_seconds: posInt(a.signed_hold_ttl_seconds),
+        unsigned_global_hold_percent: Number.isSafeInteger(a.unsigned_global_hold_percent) &&
+          a.unsigned_global_hold_percent >= 1 && a.unsigned_global_hold_percent <= 100
+          ? a.unsigned_global_hold_percent : null,
+        contention_adaptive: typeof a.contention_adaptive === "boolean" ? a.contention_adaptive : null,
+        probes: ["ran", "refused", "not_applicable_absent_invalid_or_unsupported"].includes(a.probes)
+          ? a.probes : null,
+      };
+    })();
     if (!LEVELS.includes(report.achieved)) {
       return { error: "conformance_failed", detail: clip(`achieved ${report.achieved}; failing: ${failingChecks.join("; ") || "unknown"}`) };
     }
@@ -1031,6 +1112,13 @@ export function createRegistry(options = {}) {
       // says whether quotability was actually exercised.
       quote_probes: report.quote_probes === "ran" ? "ran" : "refused",
       profiles: fields.profiles,
+      // Bound to the exact discovery document + protocol version
+      // exercised (cycle 20); environment above says test/production/
+      // undeclared, so a test-mode badge never reads as production.
+      discovery_hash: discoveryHash,
+      merchant_agent_protocol_version: protocolVersion,
+      protocol_versions: protocolVersions,
+      abuse_policy: abuseSummary,
       validator_version: VALIDATOR_VERSION,
       verified_at: iso(verifiedAt),
       expires_at: iso(verifiedAt + ttlMs),
@@ -1046,7 +1134,14 @@ export function createRegistry(options = {}) {
         },
         base_url: base,
         discovery_url: `${base}/.well-known/merchant-agent-protocol.json`,
-        discovery_hash: { algorithm: "sha-256", value: sha256Hex(d) },
+        discovery_hash: discoveryHash,
+        merchant_agent_protocol_version: protocolVersion,
+        protocol_versions: protocolVersions,
+        abuse_policy: abuseSummary,
+        // Transient-reverify state (cycle 20): null when healthy; a
+        // degraded-but-verified listing carries the failure streak,
+        // grace deadline, and backoff here instead of being suspended.
+        reverification: null,
         signing_key_ids: fields.signingKeyIds,
         claimed_level: fields.claimedLevel, // self-declared; never trusted
         level: report.achieved,             // validator-achieved
@@ -1104,6 +1199,18 @@ export function createRegistry(options = {}) {
   async function reverify(domain, ip) {
     const existing = listings.get(domain);
     if (!existing) return { httpStatus: 404, body: { error: "not_listed", domain, ...seedHint(domain) } };
+    // Backoff before any budget/validator spend: inside the backoff
+    // window an unauthenticated reverify neither re-runs the validator
+    // nor counts toward suspension (cycle 20).
+    const backoffUntil = Date.parse(existing.reverification?.backoff_until ?? "");
+    if (Number.isFinite(backoffUntil) && now() < backoffUntil) {
+      return { httpStatus: 429, body: { error: "reverify_backoff",
+        detail: "transient reverify failure recorded; retry after backoff (listing unchanged, not suspended)",
+        domain, status: statusOf(existing),
+        retry_after_seconds: Math.ceil((backoffUntil - now()) / 1000),
+        backoff_until: existing.reverification.backoff_until,
+        grace_until: existing.reverification.grace_until ?? null } };
+    }
     // Same rate limit + concurrency cap as submit: reverify spawns the
     // validator against a third party, so an unauthenticated caller must
     // not be able to drive it in a loop (registry/business DoS, forced
@@ -1113,6 +1220,46 @@ export function createRegistry(options = {}) {
     try {
       const result = await verifyBusiness(domain, existing.base_url);
       if (result.error) {
+        const atMs = now();
+        if (TRANSIENT_REVERIFY_ERRORS.includes(result.error)) {
+          const prior = existing.reverification ?? null;
+          const firstMs = Date.parse(prior?.first_transient_failure_at ?? "");
+          const graceUntilMs = (Number.isFinite(firstMs) ? firstMs : atMs) + reverifyTransientGraceMs;
+          if (atMs < graceUntilMs) {
+            // Grace: degraded, still verified (badge stands until its
+            // own expiry; expiry is NOT extended), backoff doubles.
+            const failures = (prior?.consecutive_transient_failures ?? 0) + 1;
+            const backoffMs = Math.min(
+              reverifyBackoffBaseMs * 2 ** (failures - 1), MAX_REVERIFY_BACKOFF_MS);
+            const degraded = { ...existing,
+              reverification: {
+                consecutive_transient_failures: failures,
+                first_transient_failure_at: prior?.first_transient_failure_at ?? iso(atMs),
+                last_transient_failure_at: iso(atMs),
+                last_error: result.error,
+                grace_until: iso(graceUntilMs),
+                backoff_until: iso(atMs + backoffMs),
+              },
+              history: [...existing.history,
+                { event: "reverify_transient_failure", at: iso(atMs),
+                  reason: result.error, consecutive: failures }].slice(-MAX_HISTORY_ENTRIES) };
+            const commitError = commitListing(domain, degraded);
+            if (commitError) return commitError;
+            return { httpStatus: 200, body: publicListing(degraded) };
+          }
+          // Persisted past grace across backoff-spaced attempts: now
+          // it is a material, sustained failure — suspend.
+          const suspendedListing = { ...existing,
+            suspended: { at: iso(atMs), reason: result.error,
+              detail: clip(`${result.detail} (transient failure persisted past ` +
+                `${Math.round(reverifyTransientGraceMs / 1000)}s grace; ` +
+                `${(prior?.consecutive_transient_failures ?? 0) + 1} consecutive failures)`) },
+            history: [...existing.history,
+              { event: "suspended", at: iso(atMs), reason: result.error }].slice(-MAX_HISTORY_ENTRIES) };
+          const commitError = commitListing(domain, suspendedListing);
+          if (commitError) return commitError;
+          return { httpStatus: 200, body: publicListing(suspendedListing) };
+        }
         // Material failure on re-test: suspend immediately, badge withdrawn,
         // public incident note in history (DISCOVERY-AND-VERIFICATION §8).
         const suspendedListing = { ...existing,
@@ -1142,15 +1289,24 @@ export function createRegistry(options = {}) {
     const isReference = !listing && seedsForDomain(domain).length > 0;
     const status = listing ? statusOf(listing) : isReference ? "reference" : "unlisted";
     const label = "Merchant Agent Protocol";
+    // Environment is part of the claim (cycle 20): a badge earned
+    // against environment:"test" must say so in the image itself, not
+    // only in the signed record — "L4 verified" alone reads as
+    // production transactability. Degraded (transient reverify failure
+    // inside grace) is surfaced too, never hidden behind "verified".
+    const envLabel = listing?.environment === "test" ? "test"
+      : listing?.environment === "production" ? "production" : "undeclared";
+    const degraded = status === "verified" &&
+      (listing?.reverification?.consecutive_transient_failures ?? 0) > 0;
     const value = !listing ? (isReference ? "reference only" : "not listed")
-      : status === "verified" ? `${listing.level} verified`
+      : status === "verified" ? `${listing.level} verified (${envLabel}${degraded ? ", reverify degraded" : ""})`
       : status; // lapsed | suspended
     const color = status === "verified" ? "#1a7f37" : status === "suspended" ? "#cf222e"
       : isReference ? "#6e7781" : "#9e6a03";
     const esc = (s) => String(s).replace(/[<>&"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]));
     const w = 46 + value.length * 7;
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="20" role="img" aria-label="${esc(label)}: ${esc(value)}">` +
-      `<title>${esc(listing?.domain ?? domain ?? "")} — Merchant Agent Protocol ${esc(value)}${listing ? `, expires ${esc(listing.expires_at)}` : ""}` +
+      `<title>${esc(listing?.domain ?? domain ?? "")} — Merchant Agent Protocol ${esc(value)}${listing ? `, environment ${envLabel}, protocol ${esc(listing.merchant_agent_protocol_version ?? listing.badge?.merchant_agent_protocol_version ?? "undeclared")}, discovery sha256:${esc((listing.discovery_hash?.value ?? listing.badge?.discovery_hash?.value ?? "").slice(0, 16))}, expires ${esc(listing.expires_at)}` : ""}` +
       `${isReference ? ". Seeded reference/demo entry: not a verified listing, no badge issued" : ""}. ` +
       `A badge image proves nothing; check the live registry record.</title>` +
       `<rect width="46" height="20" fill="#24292f"/><rect x="46" width="${w - 46}" height="20" fill="${color}"/>` +
@@ -1280,10 +1436,15 @@ export function createRegistry(options = {}) {
             verification_rate_limit_per_hour_per_domain: verificationRateLimitPerDomain,
             environment,
             trusted_proxy_count: trustedProxies.length,
+            rate_limit_ip_bucket: "ipv4-exact/ipv6-/64",
             state_persistence: stateFile ? "file" : "in-memory (test/dev only)",
             state_lock: stateFile ? "single-writer (exclusive lock file)" : "none (in-memory)",
             key_source: keySet.source ?? "injected",
             max_concurrent_verifications: maxConcurrentVerifications,
+            reverify_transient_grace_ms: reverifyTransientGraceMs,
+            reverify_backoff_base_ms: reverifyBackoffBaseMs,
+            reverify_backoff_max_ms: MAX_REVERIFY_BACKOFF_MS,
+            reverify_transient_errors: TRANSIENT_REVERIFY_ERRORS,
             redirects_followed: false,
             ssrf_guard: allowLocalBaseUrls
               ? "public DNS + validated-IP pinning (loopback base_url overrides enabled by operator)"
@@ -1431,6 +1592,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     stateFile: process.env.REGISTRY_STATE_FILE,
     trustedProxies: (process.env.REGISTRY_TRUSTED_PROXIES ?? "")
       .split(",").map((h) => h.trim()).filter(Boolean),
+    reverifyTransientGraceMs: process.env.REGISTRY_REVERIFY_TRANSIENT_GRACE_MS
+      ? Number(process.env.REGISTRY_REVERIFY_TRANSIENT_GRACE_MS) : undefined,
+    reverifyBackoffBaseMs: process.env.REGISTRY_REVERIFY_BACKOFF_BASE_MS
+      ? Number(process.env.REGISTRY_REVERIFY_BACKOFF_BASE_MS) : undefined,
   });
   const { server, registryDomain } = registry;
   const port = Number(process.env.PORT ?? 8790);

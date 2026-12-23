@@ -126,6 +126,10 @@ import type { ErrorCategory, Hash, KeyPair, Money, Signature, SigningAlgorithm }
 // (tools/compile_manifest.mjs) — copying this directory standalone means
 // copying that file too and adjusting the import path.
 import { buildOpenApi } from "../../../tools/compile_manifest.mjs";
+// Shared abuse brakes (cycle 20): IPv6 /64 rate-limit buckets +
+// resource-weighted quote holds. Copying standalone means copying
+// identity/rate-limit.mjs too and adjusting the import path.
+import { quoteHoldWeight, rateLimitBucketKey } from "../../../identity/rate-limit.mjs";
 
 const PORT = Number(process.env.PORT ?? 8787);
 // MERCHANT_AGENT_PROTOCOL_QUOTE_TTL_MS is a test hook (conformance/adversarial.mjs spawns a
@@ -638,7 +642,10 @@ function applySnapshot(raw: Record<string, unknown>, where: string): void {
         typeof value.receipt_id !== "string" || !value.receipt_id) {
       throw new Error(`${where}: corrupt snapshot: idempotency entry ${key} is malformed`);
     }
-    newIdempotency.set(key, { payload_hash: value.payload_hash, receipt_id: value.receipt_id });
+    const snapReceipt = newReceipts.get(value.receipt_id);
+    newIdempotency.set(
+      storedIdempotencyKey(key, snapReceipt, newApprovals.get(String(snapReceipt?.approval_id))),
+      { payload_hash: value.payload_hash, receipt_id: value.receipt_id });
   }
   const newBookedSlots = new Set(snapshotStrings(state, "booked_slots", where).map(normalizeSlot));
   const newCancellations = new Map<string, Doc>();
@@ -794,15 +801,16 @@ function applyRecord(raw: unknown, where: string): void {
       if (!quotes.has(quoteId) || !approvals.has(approvalId)) {
         throw new Error(`${where}: execution for unknown quote/approval (${quoteId}/${approvalId})`);
       }
+      const storedKey = storedIdempotencyKey(idempotencyKey, receipt, approvals.get(approvalId));
       if (receipts.has(receiptId) || executedQuotes.has(quoteId) || consumedApprovals.has(approvalId) ||
-          idempotency.has(idempotencyKey) || bookedSlots.has(slot)) {
+          idempotency.has(storedKey) || bookedSlots.has(slot)) {
         throw new Error(`${where}: duplicate execution (receipt, quote, approval, idempotency key, or slot)`);
       }
       bookedSlots.add(slot);
       executedQuotes.add(quoteId);
       consumedApprovals.add(approvalId);
       receipts.set(receiptId, receipt);
-      idempotency.set(idempotencyKey, { payload_hash: payloadHash, receipt_id: receiptId });
+      idempotency.set(storedKey, { payload_hash: payloadHash, receipt_id: receiptId });
       for (const event of raw.events as Doc[]) applyEvent(event, receiptId, where);
       return;
     }
@@ -1460,6 +1468,12 @@ function handleEventReplay(req: IncomingMessage, res: ServerResponse, url: URL,
     const authError = replayAuthError(req, !receiptId && !quoteId && !businessSubject);
     if (authError) return fail(res, authError[0], authError[1] as ErrorCategory, authError[2], authError[3]);
   }
+  // Cycle 20: authenticated reads must not be bypassable via event
+  // replay (signed read proof, action "events.read", before existence).
+  if (receiptId && REQUIRE_AUTHENTICATED_READS && !EVENTS_TOKEN) {
+    const readIssue = authenticatedReadIssue(req, receipts.get(receiptId), "events.read", approvals);
+    if (readIssue) return fail(res, readIssue.status, readIssue.category, readIssue.code, readIssue.message);
+  }
   if (receiptId && !receiptExists(receiptId)) {
     return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   }
@@ -1787,13 +1801,16 @@ const challengeAgentLimiter = createTokenBucketLimiter(RATE_LIMITS.challenge);
 const ALL_LIMITERS = [...Object.values(inboundLimiters), agentLimiter,
   agentIpLimiter, signedIpLimiter, challengeEndpointLimiter, challengeAgentLimiter];
 
-function clientIp(req: IncomingMessage): string {
+// Bucket key for every per-IP brake (cycle 20): IPv4 exact, IPv6 /64
+// prefix -- rotating host addresses inside one /64 (privacy addresses
+// included) must not mint fresh buckets. Never the raw peer address:
+// trusted-proxy/SSRF decisions keep exact addresses elsewhere.
+function clientIpBucket(req: IncomingMessage): string {
   if (RATE_TRUST_PROXY) {
     const first = String(req.headers["x-forwarded-for"] ?? "").split(",").at(-1).trim();
-    if (isIP(first)) return first;
+    if (isIP(first)) return rateLimitBucketKey(first);
   }
-  const remote = req.socket.remoteAddress ?? "unknown";
-  return remote.startsWith("::ffff:") ? remote.slice(7) : remote;
+  return rateLimitBucketKey(req.socket.remoteAddress ?? "unknown");
 }
 /** 429 taxonomy error (TRUST-AND-IDENTITY §6.3): policy.rate_limited. */
 function rateLimited(res: ServerResponse, denial: RateDenial, scope: string, cfg: RateConfig): void {
@@ -1837,7 +1854,7 @@ function inboundRateLimited(req: IncomingMessage, res: ServerResponse, pathname:
   if (pathname === "/health") return false; // liveness probes stay cheap
   const cls = req.method === "POST" && pathname.endsWith("/merchant-agent-protocol/actions/quote") ? "quote"
     : req.method === "GET" || req.method === "HEAD" ? "read" : "write";
-  const denial = consumeToken(inboundLimiters[cls], clientIp(req));
+  const denial = consumeToken(inboundLimiters[cls], clientIpBucket(req));
   if (!denial) return false;
   rateLimited(res, denial, `${cls}_per_ip`, RATE_LIMITS[cls]);
   return true;
@@ -1852,7 +1869,7 @@ function inboundRateLimited(req: IncomingMessage, res: ServerResponse, pathname:
  *  does not refund earlier tokens (same non-atomicity as challenge). */
 function agentRateLimited(req: IncomingMessage, res: ServerResponse, agentPublicKey: string): boolean {
   const keyHash = createHash("sha256").update(agentPublicKey).digest("hex");
-  const ip = clientIp(req);
+  const ip = clientIpBucket(req);
   const byPair = consumeToken(agentIpLimiter, `${ip}|${keyHash}`);
   if (byPair) { rateLimited(res, byPair, "signed_write_per_ip_agent", RATE_LIMITS.agent_ip); return true; }
   const byAgent = consumeToken(agentLimiter, keyHash);
@@ -1923,8 +1940,15 @@ const quoteOwnerIp = new Map<string, string>();
 // unchanged. Legitimate agents sign (SDKs do by default) and are
 // unaffected; Sybil keys are still bounded per-IP across all keys and
 // by the unsigned sub-budget until they actually transact.
+// Cycle-20 (KNOWN-ISSUES #14): hold budgets are resource-weighted
+// units (identity/rate-limit.mjs quoteHoldWeight: quantity / slot
+// duration x party / catalog price), not quote counts, and per-IP
+// brakes bucket IPv6 by /64. Caps below are weighted units; a light
+// hold weighs 1, so light traffic is unchanged. The signed per-agent
+// default rises 16 -> 64 units so one legitimately heavy signed hold
+// (e.g. quantity 20) is not permanently over budget.
 const MAX_LIVE_UNSIGNED_QUOTES_PER_IP = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_UNSIGNED_QUOTES_PER_IP", 8, 1));
-const MAX_LIVE_SIGNED_QUOTES_PER_AGENT = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_SIGNED_QUOTES_PER_AGENT", 16, 1));
+const MAX_LIVE_SIGNED_QUOTES_PER_AGENT = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_MAX_LIVE_SIGNED_QUOTES_PER_AGENT", 64, 1));
 const UNSIGNED_QUOTE_TTL_MS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_UNSIGNED_QUOTE_TTL_MS", 300_000, 1));
 const UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT = Math.min(100, Math.max(1,
   envInt("MERCHANT_AGENT_PROTOCOL_UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT", 80, 1)));
@@ -1941,6 +1965,7 @@ const abusePolicyDeclaration = () => ({
   signed_hold_ttl_seconds: Math.round(QUOTE_TTL_MS / 1000),
   unsigned_global_hold_percent: UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT,
   contention_adaptive: true,
+  hold_weighting: "resource",
 });
 /** Resolve the abuse tier of a quote request. Returns {tier, agentKeyHash}
  *  or {error:{status,category,code,message}}. Unsigned = neither field
@@ -2003,37 +2028,54 @@ function quoteRequestTier(body, capabilityId, parameters, audience) {
  *  unexecuted) holds; quotes with no recorded owner (replayed state)
  *  count as unsigned. Returns {denial:{resource,limit}|null, ttlMs,
  *  contention}. */
-function abuseHoldTerms({ tier, liveQuotes, liveUnsignedQuotes, liveQuotesForIp,
+function abuseHoldTerms({ tier, weight = 1, liveQuotes, liveUnsignedQuotes, liveQuotesForIp,
     liveUnsignedForIp, liveForAgent, distinctSourceIps, globalCap }) {
+  // Cycle-20: every count below is weighted units (quoteHoldWeight),
+  // not quotes, and admission is live + weight <= cap -- so the signed
+  // reserve and the unsigned sub-budget are resource budgets, and one
+  // heavy hold cannot spend them at the light-hold price.
+  const w = Math.max(1, Math.floor(weight) || 1);
   const contention = liveQuotes >= QUOTE_CONTENTION_LIVE_HOLDS &&
     distinctSourceIps >= QUOTE_CONTENTION_SOURCE_IPS;
   if (tier === "unsigned") {
     let perIpCap = Math.min(MAX_LIVE_QUOTES_PER_IP, MAX_LIVE_UNSIGNED_QUOTES_PER_IP);
     if (contention) perIpCap = Math.max(1, Math.floor(perIpCap / 2));
-    if (liveUnsignedForIp >= perIpCap) {
-      return { denial: { resource: "live_unsigned_quotes_per_ip", limit: perIpCap }, ttlMs: 0, contention };
+    if (liveUnsignedForIp + w > perIpCap) {
+      return { denial: { resource: "live_unsigned_quotes_per_ip", limit: perIpCap }, ttlMs: 0, contention, weight: w };
     }
     const unsignedGlobalCap = Math.max(1, Math.floor(globalCap * UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT / 100));
-    if (liveUnsignedQuotes >= unsignedGlobalCap) {
-      return { denial: { resource: "live_unsigned_quotes", limit: unsignedGlobalCap }, ttlMs: 0, contention };
+    if (liveUnsignedQuotes + w > unsignedGlobalCap) {
+      return { denial: { resource: "live_unsigned_quotes", limit: unsignedGlobalCap }, ttlMs: 0, contention, weight: w };
     }
     let ttlMs = Math.min(QUOTE_TTL_MS, UNSIGNED_QUOTE_TTL_MS);
     if (contention) ttlMs = Math.max(1, Math.floor(ttlMs / 2));
-    if (liveQuotes >= globalCap) {
-      return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention };
+    if (liveQuotes + w > globalCap) {
+      return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention, weight: w };
     }
-    return { denial: null, ttlMs, contention };
+    return { denial: null, ttlMs, contention, weight: w };
   }
-  if (liveForAgent >= MAX_LIVE_SIGNED_QUOTES_PER_AGENT) {
-    return { denial: { resource: "live_signed_quotes_per_agent", limit: MAX_LIVE_SIGNED_QUOTES_PER_AGENT }, ttlMs: 0, contention };
+  if (liveForAgent + w > MAX_LIVE_SIGNED_QUOTES_PER_AGENT) {
+    return { denial: { resource: "live_signed_quotes_per_agent", limit: MAX_LIVE_SIGNED_QUOTES_PER_AGENT }, ttlMs: 0, contention, weight: w };
   }
-  if (liveQuotesForIp >= MAX_LIVE_QUOTES_PER_IP) {
-    return { denial: { resource: "live_quotes_per_ip", limit: MAX_LIVE_QUOTES_PER_IP }, ttlMs: 0, contention };
+  if (liveQuotesForIp + w > MAX_LIVE_QUOTES_PER_IP) {
+    return { denial: { resource: "live_quotes_per_ip", limit: MAX_LIVE_QUOTES_PER_IP }, ttlMs: 0, contention, weight: w };
   }
-  if (liveQuotes >= globalCap) {
-    return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention };
+  if (liveQuotes + w > globalCap) {
+    return { denial: { resource: "live_quotes", limit: globalCap }, ttlMs: 0, contention, weight: w };
   }
-  return { denial: null, ttlMs: QUOTE_TTL_MS, contention };
+  return { denial: null, ttlMs: QUOTE_TTL_MS, contention, weight: w };
+}
+
+// Weight of an already-issued quote, recomputed from its stored
+// parameters + catalog so replayed holds (no in-memory owner) still
+// spend weighted units against the global/unsigned budgets.
+function storedQuoteWeight(q) {
+  const params = isPlainObject(q.parameters) ? q.parameters : {};
+  const svc = typeof params.service_id === "string" && Object.hasOwn(SERVICES, params.service_id)
+    ? SERVICES[params.service_id] : undefined;
+  const party = Number.isInteger(params.party_size) ? params.party_size : 1;
+  return quoteHoldWeight({ units: party, durationMinutes: svc?.duration_minutes,
+    amountMinor: svc ? svc.price.amount_minor * party : q.price?.amount_minor });
 }
 
 // --- Cycle-3: signer authority, mandates, canonical-safe numbers, -------
@@ -2336,6 +2378,33 @@ function mandateIssue(body, quote, approver, cap, consented) {
     return invalid("Mandate hash or principal signature does not verify over the mandate scope.");
   }
   return null;
+}
+/** Cycle 20: execute idempotency keys are scoped per agent+capability.
+ * The stored key is a hash of (approver, agent public key, capability,
+ * client key), never the raw client key: a low-entropy key ("order-1")
+ * is neither a global oracle (409 reuse across agents) nor a receipt
+ * disclosure channel. Replay is looked up only after the presented
+ * quote+approval are known and bound to each other, so probing with a
+ * guessed key and unknown/mismatched ids reveals nothing about prior
+ * executions. The receipt still carries the raw client key (schema). */
+function scopedIdempotencyKey(approval, capabilityId, key) {
+  const agentKey = approval ? agentKeyOf(approval) : undefined;
+  const approver = isPlainObject(approval?.approver) ? approval.approver : {};
+  return "idem1:" + sha256Hash({
+    v: 1,
+    agent_public_key: typeof agentKey?.public_key === "string" ? agentKey.public_key : null,
+    approver_type: typeof approver.type === "string" ? approver.type : null,
+    approver_id: typeof approver.pseudonymous_id === "string" ? approver.pseudonymous_id : null,
+    approver_platform: typeof approver.platform === "string" ? approver.platform : null,
+    capability_id: String(capabilityId ?? ""),
+    key: String(key ?? ""),
+  }).value;
+}
+/** Migrate a pre-cycle-20 persisted raw key to its scoped form. */
+function storedIdempotencyKey(storedKey, receipt, approval) {
+  return typeof storedKey === "string" && storedKey.startsWith("idem1:")
+    ? storedKey
+    : scopedIdempotencyKey(approval, receipt?.capability_id, storedKey);
 }
 /** Authenticated receipt/status reads (option): when
  *  MERCHANT_AGENT_PROTOCOL_REQUIRE_AUTHENTICATED_READS=1, receipt_id alone is not enough.
@@ -4953,28 +5022,33 @@ async function handleQuote(req: IncomingMessage, res: ServerResponse): Promise<v
   // Cycle-4 quote-hold farming caps: live (unexpired, unexecuted) holds
   // per source IP and globally, plus the total retained-quotes cap.
   sweepState();
-  const ip = clientIp(req);
+  const ip = clientIpBucket(req);
+  // Weighted units, not quote counts (cycle 20).
   let liveQuotes = 0, liveUnsignedQuotes = 0, liveQuotesForIp = 0, liveUnsignedForIp = 0, liveForAgent = 0;
   const sourceIps = new Set<string>();
   for (const q of quotes.values()) {
     if (executedQuotes.has(String(q.quote_id)) || Date.parse(String(q.expires_at)) <= Date.now()) continue;
-    liveQuotes++;
+    const w = storedQuoteWeight(q);
+    liveQuotes += w;
     const ownerIp = quoteOwnerIp.get(String(q.quote_id));
     const ownerAgent = quoteOwnerAgent.get(String(q.quote_id));
     if (ownerIp) sourceIps.add(ownerIp);
-    if (!ownerAgent) liveUnsignedQuotes++;
+    if (!ownerAgent) liveUnsignedQuotes += w;
     if (ownerIp === ip) {
-      liveQuotesForIp++;
-      if (!ownerAgent) liveUnsignedForIp++;
+      liveQuotesForIp += w;
+      if (!ownerAgent) liveUnsignedForIp += w;
     }
-    if (tier.agentKeyHash && ownerAgent === tier.agentKeyHash) liveForAgent++;
+    if (tier.agentKeyHash && ownerAgent === tier.agentKeyHash) liveForAgent += w;
   }
-  const holdTerms = abuseHoldTerms({ tier: tier.tier, liveQuotes, liveUnsignedQuotes,
+  const holdWeight = quoteHoldWeight({ units: partySize,
+    durationMinutes: service.duration_minutes,
+    amountMinor: service.price.amount_minor * partySize });
+  const holdTerms = abuseHoldTerms({ tier: tier.tier, weight: holdWeight, liveQuotes, liveUnsignedQuotes,
     liveQuotesForIp, liveUnsignedForIp, liveForAgent,
     distinctSourceIps: sourceIps.size, globalCap: MAX_LIVE_QUOTES });
   if (holdTerms.denial) {
     return stateCapacityExceeded(res, holdTerms.denial.resource, holdTerms.denial.limit,
-      { tier: tier.tier, contention: holdTerms.contention,
+      { tier: tier.tier, contention: holdTerms.contention, hold_weight: holdTerms.weight,
         ...(tier.tier === "unsigned"
           ? { hint: "Unsigned quote requests have a smaller hold budget; sign the quote request (agent_signing_key + quote_request, see discovery policies.abuse_policy) for the signed tier." }
           : {}) });
@@ -5095,7 +5169,11 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
     return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
   const payloadHash = sha256Hash({ quote_id: body.quote_id, approval_id: body.approval_id }).value;
-  const prior = idempotency.get(idempotencyKey);
+  const replayQuote = quotes.get(String(body.quote_id));
+  const replayApproval = approvals.get(String(body.approval_id));
+  const scopedKey = replayQuote && replayApproval && replayApproval.quote_id === replayQuote.quote_id
+    ? scopedIdempotencyKey(replayApproval, replayQuote.capability_id, idempotencyKey) : null;
+  const prior = scopedKey ? idempotency.get(scopedKey) : undefined;
   if (prior) {
     if (prior.payload_hash !== payloadHash) {
       return fail(res, 409, "validation", "idempotency_key_reuse", "idempotency_key was already used with a different payload.");
@@ -5271,7 +5349,9 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
   // One transaction record for the whole execution: slot booking,
   // single-use consumption, receipt, idempotency, and events land together
   // or (on append failure) not at all.
-  commit({ type: "execution_completed", receipt, idempotency_key: idempotencyKey, payload_hash: payloadHash, slot, events });
+  commit({ type: "execution_completed", receipt,
+    idempotency_key: scopedIdempotencyKey(approval, quote.capability_id, idempotencyKey),
+    payload_hash: payloadHash, slot, events });
   enqueueEventDeliveries(events, receiptId); // async attempts; never blocks/fails execute
   send(res, 201, receipt);
 }
@@ -5286,12 +5366,14 @@ async function handleCancel(req: IncomingMessage, res: ServerResponse): Promise<
     return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
   const receipt = receipts.get(String(body.receipt_id));
-  if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
-  const existing = cancellations.get(String(receipt.receipt_id));
-  const ownership = receiptOwnershipIssue(body, receipt, "cancel", !!existing);
+  const existing = receipt ? cancellations.get(String(receipt.receipt_id)) : undefined;
+  // Cycle 20: ownership proof before existence disclosure (dummy receipt).
+  const ownership = receiptOwnershipIssue(body,
+    receipt ?? { receipt_id: String(body.receipt_id), approval_id: "\0none" }, "cancel", !!existing);
   if (ownership.issue) {
     return fail(res, ownership.issue.status, ownership.issue.category, ownership.issue.code, ownership.issue.message);
   }
+  if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   if (existing) {
     if (ownership.nonceKey) {
       receiptRequestNonces.set(ownership.nonceKey,
@@ -5391,14 +5473,16 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
     return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
   const receipt = receipts.get(String(body.receipt_id));
+  // Cycle 20: ownership proof before existence disclosure (dummy receipt).
+  const ownership = receiptOwnershipIssue(body,
+    receipt ?? { receipt_id: String(body.receipt_id), approval_id: "\0none" }, "dispute");
+  if (ownership.issue) {
+    return fail(res, ownership.issue.status, ownership.issue.category, ownership.issue.code, ownership.issue.message);
+  }
   if (!receipt) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   const quote = quotes.get(String(receipt.quote_id));
   const approval = approvals.get(String(receipt.approval_id));
   if (!quote || !approval) return fail(res, 404, "validation", "unknown_receipt", "Evidence for receipt_id not found.");
-  const ownership = receiptOwnershipIssue(body, receipt, "dispute");
-  if (ownership.issue) {
-    return fail(res, ownership.issue.status, ownership.issue.category, ownership.issue.code, ownership.issue.message);
-  }
   if (ownership.nonceKey) {
     receiptRequestNonces.set(ownership.nonceKey,
       { action: "dispute", receipt_id: String(receipt.receipt_id) });
