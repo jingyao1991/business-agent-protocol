@@ -158,6 +158,15 @@ jobs:
       - name: Cycle-17 secure defaults (sandbox-token by environment, production auth/persistence refusal, Sybil buckets, loopback bind)
         run: node conformance/cycle17-secure-defaults.mjs
 
+      - name: Cycle-18 abuse suite (signed quote tiers, distributed flood, registry lock/proxy, privacy oracles)
+        run: node conformance/cycle18-abuse.mjs
+
+      - name: Cycle-18 version skew drill (0.2 peer, closed signed objects, execute envelope)
+        run: node conformance/cycle18-version.mjs
+
+      - name: Cycle-19 signed_at tamper (body-timestamp key policy, valid_from)
+        run: node conformance/cycle19-signed-at.mjs
+
       - name: Inspector CLI (discover/capabilities/quote/dry-run, never approves)
         run: node tools/merchant-agent-protocol.test.mjs
 
@@ -197,6 +206,9 @@ jobs:
           node identity/guarded-fetch.test.mjs
           node conformance/agent-key-parity.mjs
           node conformance/validate.test.mjs
+
+      - name: Release readiness guard (lockstep versions, metadata, OIDC workflow shape)
+        run: node tools/check_release.mjs
 
       - name: Docs site build (internal links + served llms.txt links resolve, dead links fail)
         run: node site/build.mjs

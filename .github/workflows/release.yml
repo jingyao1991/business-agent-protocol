@@ -1,0 +1,196 @@
+# Manual SDK release via trusted publishing (OIDC). Prepared 2026-12-22,
+# cycle 19. NOT a publish authorization: this workflow only runs when a
+# maintainer manually dispatches it, defaults to dry-run, and the publish
+# jobs additionally sit behind GitHub environments (required reviewers +
+# deployment branch/tag rules, see docs/PUBLISHING.md section 1).
+#
+# Trusted-publisher registrations must match exactly:
+#   PyPI/TestPyPI pending publisher: project merchant-agent-protocol,
+#     owner jingyao1991, repository merchant-agent-protocol,
+#     workflow release.yml, environment pypi (or testpypi).
+#   npm trusted publisher (only configurable AFTER the package exists,
+#     so the first npm publish is manual): owner jingyao1991,
+#     repository merchant-agent-protocol, workflow release.yml,
+#     environment npm, allowed action: npm publish.
+# No NPM_TOKEN / PyPI API token secret is used anywhere in this file.
+name: Release SDKs (manual, trusted publishing)
+
+"on":
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "dry-run builds+checks only; testpypi is Python-only rehearsal; production requires the sdk-v<version> tag"
+        type: choice
+        options: [dry-run, testpypi, production]
+        default: dry-run
+        required: true
+      components:
+        description: "Which SDKs to publish (production only; testpypi forces python-only)"
+        type: choice
+        options: [both, python-only, npm-only]
+        default: both
+        required: true
+      confirm_version:
+        description: "Exact lockstep version to release, e.g. 0.1.0 (must match both SDKs)"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-release
+  cancel-in-progress: false
+
+jobs:
+  verify-and-build:
+    name: Verify versions, test, build artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Release guards (lockstep version, target rules, metadata)
+        env:
+          TARGET: ${{ inputs.target }}
+          COMPONENTS: ${{ inputs.components }}
+          CONFIRM_VERSION: ${{ inputs.confirm_version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          node tools/check_release.mjs
+          if [ "$TARGET" = "production" ]; then
+            if [ "$REF_TYPE" != "tag" ] || [ "$REF_NAME" != "sdk-v$CONFIRM_VERSION" ]; then
+              echo "::error::production publish must run from tag sdk-v$CONFIRM_VERSION (got $REF_TYPE $REF_NAME)"
+              exit 1
+            fi
+          fi
+          if [ "$TARGET" = "testpypi" ] && [ "$COMPONENTS" != "python-only" ]; then
+            echo "::error::testpypi rehearsal is Python-only; set components=python-only"
+            exit 1
+          fi
+
+      - name: TypeScript SDK tests + dist smoke test
+        working-directory: sdk/typescript
+        run: |
+          npm install --ignore-scripts
+          npm test
+          npm run test:dist
+
+      - name: Pack npm tarball (prepack rebuilds dist)
+        working-directory: sdk/typescript
+        run: |
+          mkdir -p "$RUNNER_TEMP/release/npm"
+          npm pack --pack-destination "$RUNNER_TEMP/release/npm"
+          ls -lh "$RUNNER_TEMP/release/npm"
+
+      - name: Python SDK tests
+        run: python sdk/python/tests/test_sdk.py
+
+      - name: Build Python sdist + wheel and twine-check them
+        run: |
+          python -m pip install build twine
+          python -m build --outdir "$RUNNER_TEMP/release/python" sdk/python
+          python -m twine check "$RUNNER_TEMP/release/python"/*.whl "$RUNNER_TEMP/release/python"/*.tar.gz
+          ls -lh "$RUNNER_TEMP/release/python"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-release-artifacts
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  publish-testpypi:
+    name: Publish Python SDK to TestPyPI (rehearsal)
+    needs: verify-and-build
+    if: inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/merchant-agent-protocol/
+    permissions:
+      contents: read
+      id-token: write # OIDC trusted publishing; no stored token
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-release-artifacts
+          path: release
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: release/python/
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish Python SDK to PyPI
+    needs: verify-and-build
+    if: inputs.target == 'production' && inputs.components != 'npm-only'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/merchant-agent-protocol/
+    permissions:
+      contents: read
+      id-token: write # OIDC trusted publishing; no stored token
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-release-artifacts
+          path: release
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: release/python/
+
+  publish-npm:
+    name: Publish TypeScript SDK to npm
+    needs: verify-and-build
+    if: inputs.target == 'production' && inputs.components != 'python-only'
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@merchant-agent-protocol/sdk
+    permissions:
+      contents: read
+      id-token: write # OIDC trusted publishing + provenance; no stored token
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-release-artifacts
+          path: release
+
+      - name: Set up Node.js 22 with npm registry
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Ensure npm supports trusted publishing (>= 11.5.1)
+        run: |
+          npm install -g "npm@^11.5.1"
+          npm --version
+
+      # NOTE: npm cannot trusted-publish a package that does not exist
+      # yet. The first publish is manual (docs/PUBLISHING.md section 1);
+      # this job works from the second publish onward, once the trusted
+      # publisher is configured on the package. No NODE_AUTH_TOKEN may
+      # be set here: a leftover token silently wins over OIDC.
+      - name: Publish to npm with provenance
+        run: npm publish release/npm/merchant-agent-protocol-sdk-*.tgz --access public --provenance
