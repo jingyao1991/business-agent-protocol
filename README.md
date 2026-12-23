@@ -75,7 +75,7 @@ seller, and appointments businesses locally in one command — see
 
 **SDKs:** not yet published — `npm install @merchant-agent-protocol/sdk`
 and `pip install merchant-agent-protocol` do **not** work yet (names
-unclaimed as of 2026-12-20, publish pending maintainer accounts; see
+unclaimed as of 2026-12-22, publish pending maintainer accounts; see
 [docs/PUBLISHING.md](docs/PUBLISHING.md)). Until then use the repo-local
 SDKs in [sdk/typescript/](sdk/typescript/) / [sdk/python/](sdk/python/)
 or a locally packed tarball/wheel.

@@ -8,6 +8,17 @@ name = "merchant-agent-protocol"
 # (see [tool.setuptools.dynamic] below); bump it there only, in lockstep
 # with sdk/typescript/package.json (docs/PUBLISHING.md).
 dynamic = ["version"]
+# Author/maintainer identity is a maintainer decision (docs/PUBLISHING.md
+# section 1, options A-C) and is intentionally ABSENT until Jing picks
+# one. Do not uncomment a template with placeholder values: whatever is
+# active here ships on the PyPI page forever for that version.
+#   Option A (GitHub identity, no personal email):
+# authors = [{ name = "jingyao1991" }]
+# maintainers = [{ name = "jingyao1991" }]
+#   Option B (personal identity Jing supplies at publish time):
+# authors = [{ name = "<full name>", email = "<email>" }]
+#   Option C (project identity, no person):
+# authors = [{ name = "Merchant Agent Protocol contributors" }]
 description = "Python SDK for the Merchant Agent Protocol: stdlib-only personal-agent client, canonicalization, commitment hashing, and Ed25519 signing/verification"
 readme = "README.md"
 license = "Apache-2.0"
