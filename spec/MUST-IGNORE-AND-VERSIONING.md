@@ -1,6 +1,8 @@
 # Must-Ignore and Versioning
 
 Status: Draft 0.1 normative. Companion: [CORE.md](CORE.md),
+[TRANSPORT-BINDING.md](TRANSPORT-BINDING.md) §3 (wire mechanics of
+the negotiation defined here),
 [PROFILES-AND-EXTENSIONS.md](PROFILES-AND-EXTENSIONS.md),
 [CANONICALIZATION.md](CANONICALIZATION.md), [../GOVERNANCE.md](../GOVERNANCE.md).
 
@@ -120,6 +122,19 @@ Merchant-Agent-Protocol-Extensions: org.example.loyalty;v=1, org.example.strict-
   them under grant/mandate rules; appointments and the shared kit
   refuse them with `consent.delegated_approval_not_supported` — never
   `unknown_critical_field`, which is reserved for truly unknown fields.
+- Cycle 21: the client half is implemented, not just specified — both
+  SDKs and all three adapters read `protocol_versions` from the
+  signature-verified discovery document, select the highest mutual
+  version, send it as the version header on every post-discovery
+  request (the discovery fetch itself carries none), stamp it into
+  signed bodies, and refuse with a clear
+  `unsupported_version` error naming both lists when there is no
+  mutual version — no further request is sent. A response version
+  header differing from the negotiated version, a signed instance
+  carrying a different `protocol_version`, and a mid-session
+  re-discovery that would change the negotiated version are likewise
+  refused. Wire mechanics: TRANSPORT-BINDING.md §3; evidence:
+  `conformance/cycle21-version-events.mjs` + SDK test suites.
 - A business that requires an extension for a capability MUST declare
   it `required: true` in discovery and in that capability; agents
   that do not support it must not attempt the capability.
@@ -248,6 +263,9 @@ and the conformance validator states which version it tests.
 ## 6. Conformance
 
 Validators check: unknown optional field/extension/event tolerated;
+client version negotiation from signed discovery (highest mutual
+version selected and sent, no-mutual-version refused before any
+further request, never a silent downgrade — cycle 21);
 unknown required extension refused; safety-critical unknown in a
 signed quote refused by SDK approval paths; version header echoed;
 discovery declares `extensions_supported`. Cycle 4 adds: signed

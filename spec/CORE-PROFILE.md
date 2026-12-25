@@ -400,8 +400,17 @@ and mutating follow-ups are not part of the Core Profile at all.
 Authenticated receipt/status reads are an extension-tier strengthening a
 business MAY add, advertised in `policies.authenticated_reads`
 (TRUST-AND-IDENTITY §4.5, including the `events.read` action for
-receipt-subject event replay, which MUST NOT bypass authenticated
-reads). A vertical profile MAY require them: the appointments profile
+receipt- and quote-subject event replay, which MUST NOT bypass
+authenticated reads, and — cycle 21 — the `execute` action: under
+authenticated reads, fresh execute and idempotent replay alike require
+the signed owner proof over `{quote_id, approval_id, idempotency_key}`,
+so quote+approval UUID possession neither triggers the commitment nor
+discloses the replayed receipt; clients SHOULD always sign execute,
+and businesses not requiring authenticated reads ignore the headers).
+Without authenticated reads, receipt read, quote-subject replay, and
+execute rest on unguessable-UUID possession: that bearer model is the
+test/guest posture only, declared as `authenticated_reads: false`,
+and MUST NOT be the production posture. A vertical profile MAY require them: the appointments profile
 does (its status capability is authenticated, so the core GET
 receipt/status routes and receipt-subject replay must not be a
 receipt-UUID bypass around it), and booking-bound quote capabilities
@@ -460,6 +469,10 @@ The Core Profile includes the binding, not the rails:
   provider is `merchant-agent-protocol.payment.payment_authorization_invalid`, not a sale.
 
 ### 5.5 Transport and abuse floor
+
+The normative wire rules are [TRANSPORT-BINDING.md](TRANSPORT-BINDING.md)
+(endpoints/methods, version negotiation, size limits, TLS/origins/
+redirects, headers); this section is the Core Profile checklist.
 
 HTTPS everywhere; mutating endpoints require `Content-Type:
 application/json` and reject cross-origin `Origin` (CSRF closure); request

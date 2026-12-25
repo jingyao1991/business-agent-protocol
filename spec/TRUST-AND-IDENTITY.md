@@ -75,7 +75,9 @@ property.
   base64url. `signed_at` is unauthenticated (inside the removed signature object;
   see CANONICALIZATION) and advisory only. Freshness and archival
   validity MUST be judged from the signed body timestamp
-  (`issued_at`/`approved_at`/`executed_at`), within ±5 minutes of
+  (`issued_at`/`approved_at`/`executed_at`/`requested_at` for signed
+  requests such as subscription registration and grant issuance,
+  cycle 21), within ±5 minutes of
   receipt time for live messages; archival verification (§7) uses that
   signed timestamp, never `signed_at` alone
   against key validity windows.
@@ -355,13 +357,46 @@ key, freshness within ±5 minutes, and nonce single-use. Missing proof is
 proof is `403 merchant-agent-protocol.consent.authenticated_read_invalid`. Businesses that
 do not require authenticated reads MUST still serve reads `no-store`.
 
+**Quote-subject replay and execute (cycle 21).** Under authenticated
+reads the same signed-proof shape also gates the two remaining
+UUID-possession paths, with the subject fields signed in place of
+`receipt_id`: quote-subject event replay signs
+`{action: "events.read", quote_id, requester, nonce, requested_at}`,
+and execute — fresh and idempotent replay alike — signs
+`{action: "execute", quote_id, approval_id, idempotency_key, requester,
+nonce, requested_at}`. Quote+approval UUID possession alone MUST
+neither trigger the commitment nor disclose the replayed receipt in
+this posture. A quote nobody approved yet is bound to its signed quote
+request instead of an approval: the caller additionally presents
+`Merchant-Agent-Protocol-Read-Public-Key` / `-Read-Algorithm`, and
+`sha256(public_key)` MUST equal the owner binding recorded at quote
+issuance (persisted with the quote, retained while its quote-subject
+events are retained); key possession is the binding and the requester
+identity is self-asserted in that branch (signed as
+`requester: {type: "user", pseudonymous_id, platform}`). An unsigned, unapproved
+quote has no owner and MUST NOT be replayable by UUID under
+authenticated reads (a configured events token still authorizes
+replay). Execute proof nonces are single-use except that an exact
+retry of the identical signed request (same nonce, same
+quote/approval/idempotency-key) MAY repeat so unknown-outcome
+resolution stays idempotent; the same nonce under a different
+idempotency key MUST be refused. Businesses not requiring
+authenticated reads ignore these headers, so clients SHOULD always
+sign execute (the validator and both SDKs do). Bearer-UUID receipt,
+quote-replay, and execute access therefore remains only in the test
+posture (`authenticated_reads: false` in discovery); production
+deployments MUST require authenticated reads (the reference profile
+refuses to start in production without them, plus signer authority
+and an events token).
+
 **Existence-oracle rule (cycle 18; extended cycle 20).** Where a read or
 management endpoint requires proof (authenticated reads, management
 token, ownership signature), the proof check MUST run before any
 existence disclosure. This includes cancel/dispute (ownership proof
 against a dummy record for unknown receipts — never `unknown_receipt`
-before proof), receipt-subject event replay under authenticated reads
-(action `events.read`; the receipt UUID is not a bypass), and
+before proof), receipt- and quote-subject event replay under
+authenticated reads (action `events.read`; neither UUID is a bypass),
+execute fresh/replay under authenticated reads (action `execute`), and
 booking-bound quote capabilities such as appointment cancel/reschedule
 (signed quote request from the booking owner's agent key before any
 booking/refund disclosure):

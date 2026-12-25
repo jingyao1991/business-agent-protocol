@@ -153,7 +153,15 @@ and replayable (§8) — there is no second-class event path:
 Reserved core types (specified, not yet emitted by the Draft 0.1
 servers because no corresponding transition exists in them; emit
 exactly these names when the transition exists — never fake-emit a
-reserved type for a transition that did not happen):
+reserved type for a transition that did not happen). Cycle 21: each
+reserved type's required `payload` below is schema-enforced by a
+per-type conditional in `schemas/lifecycle-event.schema.json`
+(including the subject identifier each type needs), with receiver
+fixtures in `conformance/fixtures/reserved-events.json` proven by
+`conformance/cycle21-version-events.mjs` — the shape is pinned before
+any producer exists, so the first emitter cannot drift from the table.
+Extra payload fields remain allowed (canonical values, must-ignore);
+unknown event types remain unconstrained beyond the envelope.
 
 | Type | When | Required `payload` | Why still reserved in Draft 0.1 |
 |------|------|--------------------|---------------------------------|
@@ -164,7 +172,7 @@ reserved type for a transition that did not happen):
 | `receipt.delivered` | Goods/service delivered | `delivered_at`, `proof_ref` if any | No delivery/completion transition |
 | `receipt.price_changed` | Price of a *future/recurring* charge changed, or a quoted-but-unexecuted price is withdrawn | `previous_price`, `new_price`, `effective_at`, `requires_approval` (bool) | No repricing transition; quoted prices bind until expiry |
 | `receipt.modified` | Terms changed via an approved modify action | `modifying_receipt_id`, `changed_fields` | No modify action; changes go through a new quote |
-| `payment.failed` | A scheduled/recurring charge failed | `amount`, `reason_code`, `retry_at` if any, `action_required` | No scheduled/recurring charge and no processor capture attempt that can fail; an invalid authorization at execute is a rejected request, not a failed charge |
+| `payment.failed` | A scheduled/recurring charge failed | `amount`, `reason_code`, `retry_at` if any, `action_required` (bool: true when the user must act, e.g. update the payment method; `reason_code` says why) | No scheduled/recurring charge and no processor capture attempt that can fail; an invalid authorization at execute is a rejected request, not a failed charge |
 | `subscription.renewing` | Renewal charge upcoming (lead time per profile/policy) | `renews_at`, `price` | No commercial (paid) subscription or renewal charge; event-subscription expiry/renewal is a registration lifetime, not a charge |
 | `business.policy_changed` | Material policy change affecting existing receipts/grants | `policy`, `effective_at`, `summary_url` | No policy-mutation operation; policies are static server configuration |
 
@@ -234,6 +242,19 @@ POST /merchant-agent-protocol/events/subscriptions
   existing receipts during the dispute window.
 - A PA MAY register multiple endpoints (e.g. phone + server); each is an
   independent subscription with independent retry state.
+
+- **Registration freshness (cycle 21):** the signed registration body
+  MUST carry `requested_at` inside the signed body, within ±5 minutes
+  of business time; stale/future/missing is refused
+  (`invalid_subscription_signature`). `signature.signed_at` is
+  unauthenticated advisory (KNOWN-ISSUES #5) and MUST NOT be consulted —
+  rewriting it cannot resurrect a captured registration, and a stale
+  `signed_at` does not reject a fresh signed request. Draft 0.1
+  wire-tightening (zero adopters; CHANGELOG): pre-cycle-21 bodies
+  without `requested_at` are refused; SDK
+  `buildSubscriptionRequest`/`build_subscription_request` stamp it.
+  List/renew/delete are management-token bearer calls, not signed
+  requests, and carry no `requested_at`.
 
 ### 4.2 Managing
 
@@ -348,7 +369,8 @@ hour per business (anti-amplification).
 ### 6.4 PA → Business (subscription management, replay requests)
 
 Authenticated under the connection/grant (CORE §4–5): signed requests or
-the session mechanism of the transport binding (PAP session, OAuth bearer +
+the session mechanism of the transport binding
+([TRANSPORT-BINDING.md](TRANSPORT-BINDING.md); PAP session, OAuth bearer +
 DPoP, etc.). Replay/status requests for a receipt MUST be authorized for
 that receipt's user — event history is personal data.
 
@@ -392,13 +414,20 @@ quote subject only — `quote.expired`, not the receipt events of an
 executed quote), `subscription:<subscription_id>`, `grant:<grant_id>`,
 and `business` (business-subject events such as
 `business.key_rotated`). Authorization follows the subject (§6.4):
-receipt/quote ids are unguessable capabilities in the guest flow,
-subscription/grant replay requires that record's management token (a
-deleted subscription's token still authorizes reading its
-`subscription.cancelled` event), and business-subject events carry no
-personal data (key ids are already in the public discovery document).
-A configured events token + `events.read` scope authorizes any
-subject and is required for cross-subject `since` replay.
+receipt/quote ids are unguessable capabilities only in the guest/test
+flow (authenticated reads off, declared in discovery); under
+authenticated reads (TRUST-AND-IDENTITY §4.5, cycle 21) receipt- and
+quote-subject replay require the signed owner proof (`events.read`
+over `receipt_id` / `quote_id`; an unapproved quote binds to its
+signed quote-request key, an unsigned unapproved quote is not
+replayable by UUID), subscription/grant replay requires that record's
+management token (a deleted subscription's token still authorizes
+reading its `subscription.cancelled` event), and business-subject
+events carry no personal data (key ids are already in the public
+discovery document). A configured events token + `events.read` scope
+authorizes any subject and is required for cross-subject `since`
+replay. Missing/invalid proof MUST mask subject existence (same
+401/403 for existent-but-not-yours and nonexistent ids).
 
 - Returns retained events (§5: ≥30 days / dispute window) for subjects the
   grant owns. Cursor pagination; `after_sequence` is exclusive.
@@ -425,7 +454,8 @@ subject and is required for cross-subject `since` replay.
   already applied. Businesses SHOULD restate this in the replay response
   so a fresh PA implementation cannot get it wrong.
 - Authorization (§6.4): subject-scoped replay is authorized for that
-  receipt's user (guest flow: receipt ID + capability token); cross-subject
+  subject's owner (guest/test flow: unguessable ID; authenticated
+  reads: signed owner proof per TRUST-AND-IDENTITY §4.5); cross-subject
   `since` replay MUST require a grant-scoped credential carrying an
   events-read scope (default vocabulary: `events.read`, SCOPES.md) and
   MUST fail closed when none is configured — it must never enumerate

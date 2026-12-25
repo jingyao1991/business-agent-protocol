@@ -504,8 +504,8 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
     },
     SubscriptionRequest: {
       type: "object", additionalProperties: false,
-      required: ["endpoint", "event_types", "scopes", "subscriber", "nonce", "signature"],
-      description: "Signed event-subscription registration; the business challenges the endpoint before activation. scopes must include events.read. A grant-bound subscription stops when the grant is revoked.",
+      required: ["endpoint", "event_types", "scopes", "subscriber", "nonce", "requested_at", "signature"],
+      description: "Signed event-subscription registration; the business challenges the endpoint before activation. scopes must include events.read. A grant-bound subscription stops when the grant is revoked. Freshness is the signed requested_at (required, ±5 minutes); signature.signed_at is advisory only (cycle 21).",
       properties: {
         endpoint: { type: "string", format: "uri", pattern: "^https://" },
         event_types: { type: "array", minItems: 1, uniqueItems: true, items: { type: "string" } },
@@ -523,6 +523,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         subscription_secret: { type: "string", minLength: 16, maxLength: 256 },
         grant_id: { type: "string" },
         nonce: { type: "string", minLength: 16, maxLength: 256 },
+        requested_at: { type: "string", format: "date-time", description: "Signed-body freshness timestamp (required, ±5 minutes; cycle 21). signature.signed_at is advisory only." },
         protocol_version: { type: "string", enum: ["0.1"] },
         extensions: { type: "object" },
         signature: ref("Signature"),
@@ -545,8 +546,8 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
     },
     GrantRequest: {
       type: "object", additionalProperties: false,
-      required: ["grantor", "business", "scopes", "purpose", "expires_at", "nonce", "consent", "signature"],
-      description: "Signed standing-grant issuance with user-consent proof: consent.terms_hash binds the exact terms shown to the user. A grant bounds standing permission; it never replaces hash-bound per-transaction approval.",
+      required: ["grantor", "business", "scopes", "purpose", "expires_at", "nonce", "requested_at", "consent", "signature"],
+      description: "Signed standing-grant issuance with user-consent proof: consent.terms_hash binds the exact terms shown to the user. A grant bounds standing permission; it never replaces hash-bound per-transaction approval. Freshness is the signed requested_at (required, ±5 minutes); signature.signed_at is advisory only (cycle 21).",
       properties: {
         grantor: {
           type: "object", additionalProperties: false,
@@ -566,6 +567,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         consent: { $ref: `${SCHEMA_BASE}/common.schema.json#/$defs/grant_consent` },
         signer: { $ref: `${SCHEMA_BASE}/common.schema.json#/$defs/signer_authority` },
         nonce: { type: "string", minLength: 16, maxLength: 256 },
+        requested_at: { type: "string", format: "date-time", description: "Signed-body freshness timestamp (required, ±5 minutes; cycle 21). signature.signed_at is advisory only." },
         protocol_version: { type: "string", enum: ["0.1"] },
         extensions: { type: "object" },
         signature: ref("Signature"),
@@ -617,7 +619,8 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
     "/merchant-agent-protocol/actions/execute": { post: {
       operationId: "executeQuote", tags: ["lifecycle"],
       summary: "Execute an approved quote idempotently; returns the signed receipt",
-      description: "There is no execute-without-approval path. Unknown outcome is a first-class state: query status rather than retrying blindly with a new key.",
+      description: "There is no execute-without-approval path. Under authenticated reads (discovery policies.authenticated_reads), fresh execute and idempotent replay require the signed execute owner proof (Merchant-Agent-Protocol-Read-* headers, TRUST-AND-IDENTITY 4.5); quote+approval ids alone neither trigger nor disclose. Unknown outcome is a first-class state: query status rather than retrying blindly with a new key.",
+      parameters: [{ $ref: "#/components/parameters/ReadSignature" }],
       requestBody: { required: true, content: json(ref("ExecuteRequest")) },
       responses: {
         "201": { description: "Executed; signed receipt", content: json(ref("Receipt")) },
@@ -663,9 +666,10 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
     "/merchant-agent-protocol/events": { get: {
       operationId: "replayEvents", tags: ["events"],
       summary: "Replay signed lifecycle events (subject-scoped or since)",
-      description: "Cross-subject since replay requires bearer auth with the events.read scope; subject-scoped replay follows the business's advertised policy. Events are hash-chained per subject.",
+      description: "Cross-subject since replay requires the events.read scope credential; receipt/quote subject replay under authenticated reads requires the signed owner proof (Merchant-Agent-Protocol-Read-* headers; unapproved quotes also present Read-Public-Key/Read-Algorithm). Events are hash-chained per subject.",
       parameters: [
-        { name: "subject", in: "query", schema: { type: "string", pattern: "^(receipt|grant):.+$" } },
+        { $ref: "#/components/parameters/ReadSignature" },
+        { name: "subject", in: "query", schema: { type: "string", pattern: "^(receipt|quote|subscription|grant):.+$|^business$" } },
         { name: "since", in: "query", schema: { type: "string", format: "date-time" } },
         { name: "after_sequence", in: "query", schema: { type: "integer" } },
         { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 500, default: 100 } },
@@ -846,7 +850,7 @@ export function buildOpenApi(m, caps, { base, ep, displayName, capHashes }) {
         ReceiptId: { name: "receipt_id", in: "path", required: true,
           schema: { type: "string", format: "uuid" } },
         ReadSignature: { name: "Merchant-Agent-Protocol-Read-Signature", in: "header", required: false,
-          description: "Authenticated reads (when discovery policies.authenticated_reads): signature by the approval agent key over canonical {action, receipt_id, requester, nonce, requested_at}, with Merchant-Agent-Protocol-Read-* companion headers. receipt_id alone is not a capability.",
+          description: "Authenticated reads (when discovery policies.authenticated_reads): signature by the approval agent key over canonical {action, subject fields, requester, nonce, requested_at} (receipt.read/status.read/events.read/execute), with Merchant-Agent-Protocol-Read-* companion headers (plus Read-Public-Key/Read-Algorithm for unapproved-quote replay). IDs alone are not capabilities in that posture.",
           schema: { type: "string" } },
         ProtocolVersion: { name: "Merchant-Agent-Protocol-Protocol-Version", in: "header", required: false,
           description: "Negotiated protocol version; servers echo it on every response. No mutual version -> merchant-agent-protocol.validation.unsupported_version.",

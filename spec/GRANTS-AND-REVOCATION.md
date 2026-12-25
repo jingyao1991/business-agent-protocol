@@ -61,8 +61,18 @@ DELETE /merchant-agent-protocol/grants/:id             same as revoke
 
 - **Issue** is a signed request, like subscription registration: the
   agent signing key travels with the request, the signature covers the
-  canonical body, `signed_at` within ±5 minutes, and a nonce is
-  replay-rejected per grantor + key. Issuance additionally requires a
+  canonical body, and a nonce is replay-rejected per grantor + key.
+  Freshness (cycle 21) is the **signed body `requested_at`** — required,
+  within ±5 minutes of business time, stale/future/missing refused
+  (`invalid_grant_signature`). `signature.signed_at` is unauthenticated
+  advisory (KNOWN-ISSUES #5) and MUST NOT be consulted: rewriting it
+  cannot resurrect a captured issuance request, and a stale `signed_at`
+  does not reject a fresh signed request. This is a Draft 0.1
+  wire-tightening (zero adopters; recorded in CHANGELOG): pre-cycle-21
+  bodies without `requested_at` are refused, migration is to stamp it
+  inside the signed body (SDK `buildGrantRequest`/`build_grant_request`).
+  List/audit/revoke are management-token bearer calls, not signed
+  requests, and carry no `requested_at`. Issuance additionally requires a
   **consent proof** (cycle 3): the request names the `business` it is
   for and carries `consent: {method, consented_at, terms_hash}` where
   `method` is `explicit_confirmation|biometric|passkey`, `consented_at`
