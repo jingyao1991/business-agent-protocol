@@ -706,6 +706,30 @@
    ]
   },
   {
+   "code": "merchant-agent-protocol.consent.domain_mismatch",
+   "category": "consent",
+   "name": "domain_mismatch",
+   "http_status": 403,
+   "http_status_default": 403,
+   "http_status_observed": [
+    403
+   ],
+   "http_status_variable": false,
+   "retryable": false,
+   "retryable_default": false,
+   "meaning": "Signed discovery business.domain does not match the serving host; client refuses to trust its keys or endpoints (loopback dev exempt).",
+   "introduced": "0.1",
+   "status": "active",
+   "sources": [
+    "adapters/a2a/server.mjs",
+    "adapters/mcp/server.mjs",
+    "adapters/pap/server.mjs",
+    "conformance/cycle22-clients.mjs",
+    "sdk/python/src/merchant_agent_protocol/client.py",
+    "sdk/typescript/src/client.ts"
+   ]
+  },
+  {
    "code": "merchant-agent-protocol.consent.event_replay_scope_required",
    "category": "consent",
    "name": "event_replay_scope_required",
@@ -1756,6 +1780,25 @@
    "notes": "Declared in capability error_codes examples; no emitter found in repo. http_status is an assigned default, not observed."
   },
   {
+   "code": "merchant-agent-protocol.policy.booking_changed",
+   "category": "policy",
+   "name": "booking_changed",
+   "http_status": 409,
+   "http_status_default": 409,
+   "http_status_observed": [
+    409
+   ],
+   "http_status_variable": false,
+   "retryable": false,
+   "retryable_default": false,
+   "meaning": "The booking changed after a cancel/reschedule quote was issued; the stale quote cannot execute. Request a fresh quote.",
+   "introduced": "0.1",
+   "status": "active",
+   "sources": [
+    "examples/appointments/server.mjs"
+   ]
+  },
+  {
    "code": "merchant-agent-protocol.policy.booking_not_active",
    "category": "policy",
    "name": "booking_not_active",
@@ -2296,6 +2339,28 @@
     "examples/independent-seller/server.mjs",
     "gateway/server.mjs",
     "reference/typescript/src/server.ts"
+   ]
+  },
+  {
+   "code": "merchant-agent-protocol.validation.dispute_already_open",
+   "category": "validation",
+   "name": "dispute_already_open",
+   "http_status": 409,
+   "http_status_default": 409,
+   "http_status_observed": [
+    409
+   ],
+   "http_status_variable": false,
+   "retryable": false,
+   "retryable_default": false,
+   "meaning": "A dispute is already open for this receipt; replay with the original idempotency_key returns it, a second dispute under a new key is refused.",
+   "introduced": "0.1",
+   "status": "active",
+   "sources": [
+    "reference/typescript/src/server.ts",
+    "examples/independent-seller/server.mjs",
+    "examples/appointments/server.mjs",
+    "gateway/server.mjs"
    ]
   },
   {

@@ -28,8 +28,25 @@ export function canonicalize(value: unknown): string {
     return JSON.stringify(value);
   }
   if (typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return "[" + value.map(canonicalize).join(",") + "]";
+  if (Array.isArray(value)) {
+    // Holes / extra properties are not JSON values: map() would skip a
+    // hole and emit invalid canonical text, and named properties would
+    // be silently dropped from the signed bytes.
+    if (Object.keys(value).length !== value.length ||
+        Object.getOwnPropertySymbols(value).length !== 0) {
+      throw new Error("array is not a plain JSON array in signed/hashed object");
+    }
+    return "[" + value.map(canonicalize).join(",") + "]";
+  }
   if (typeof value === "object") {
+    // Only plain JSON objects canonicalize. A Date/Map/Set/class
+    // instance has no (or partial) enumerable entries and would
+    // otherwise collapse to "{}" -- silently dropping signed terms.
+    const proto = Object.getPrototypeOf(value);
+    if ((proto !== Object.prototype && proto !== null) ||
+        Object.getOwnPropertySymbols(value).length !== 0) {
+      throw new Error("value is not a plain JSON object in signed/hashed object");
+    }
     const entries = Object.entries(value)
       .filter(([, v]) => v !== undefined)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -87,7 +104,8 @@ export function hashesEqual(a: unknown, b: unknown): boolean {
     Object.prototype.hasOwnProperty.call(h, "value");
   return Boolean(ha && hb && closed(ha) && closed(hb) &&
     ha.algorithm === "sha-256" && hb.algorithm === "sha-256" &&
-    typeof ha.value === "string" && ha.value === hb.value);
+    typeof ha.value === "string" && /^[0-9a-f]{64}$/.test(ha.value) &&
+    ha.value === hb.value);
 }
 
 export type { SigningAlgorithm };
@@ -172,8 +190,15 @@ function publicKeyObject(algorithm: SigningAlgorithm, public_key: string): KeyOb
     }
   } else {
     const bits = key.asymmetricKeyDetails?.modulusLength ?? 0;
-    if (key.asymmetricKeyType !== "rsa" || bits < 2048) {
-      throw new Error("RS256 public_key must be an RSA SPKI with modulus >= 2048 bits");
+    const exponent = key.asymmetricKeyDetails?.publicExponent;
+    if (key.asymmetricKeyType !== "rsa" || bits < 2048 ||
+        typeof exponent !== "bigint" || exponent < 3n || exponent % 2n === 0n) {
+      throw new Error("RS256 public_key must be an RSA SPKI with modulus >= 2048 bits and odd exponent >= 3");
+    }
+    const n = decodeBase64UrlStrict(
+      (key.export({ format: "jwk" }) as { n?: string }).n ?? "");
+    if (!n || n.length === 0 || n[n.length - 1] % 2 === 0) {
+      throw new Error("RS256 public_key modulus must be odd");
     }
   }
   return key;
@@ -220,7 +245,15 @@ export const signDocument = sign;
  */
 export function verify(doc: Record<string, unknown>, public_key: string): boolean {
   const sig = doc.signature as Signature | undefined;
-  if (!sig || typeof sig.value !== "string") return false;
+  // Closed signature object: fields outside {algorithm,key_id,value,
+  // signed_at} are unsigned (the whole signature object is removed
+  // before hashing) and must never ride along as mutable terms.
+  if (!sig || typeof sig !== "object" || Array.isArray(sig) ||
+      Object.keys(sig).some((k) =>
+        !["algorithm", "key_id", "value", "signed_at"].includes(k)) ||
+      typeof sig.key_id !== "string" || !sig.key_id ||
+      (sig.signed_at !== undefined && typeof sig.signed_at !== "string") ||
+      typeof sig.value !== "string") return false;
   if (sig.algorithm !== "Ed25519" && sig.algorithm !== "ES256" && sig.algorithm !== "RS256") return false;
   const sigBytes = decodeBase64UrlStrict(sig.value);
   if (!sigBytes) return false;

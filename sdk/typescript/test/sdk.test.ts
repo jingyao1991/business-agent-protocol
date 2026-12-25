@@ -166,7 +166,7 @@ function unitChecks(): void {
       expires_at: "2026-06-01T00:15:00.000Z",
       parameters: { payment_plan: "full" },
       price: { amount_minor: 4500, currency: "USD" },
-      line_items: [],
+      line_items: [{ description: "Item", quantity: 1, amount: { amount_minor: 4500, currency: "USD" } }],
       commitment_hash: { algorithm: "sha-256", value: "0".repeat(64) },
       terms: { summary: "s", cancellation_policy: "c" },
       data_required: [],
@@ -184,6 +184,7 @@ function unitChecks(): void {
   assert(quoteTermsViolation(quoteLike({
     approval_requirement: "none",
     price: { amount_minor: 0, currency: "USD" },
+    line_items: [{ description: "Free", quantity: 1, amount: { amount_minor: 0, currency: "USD" } }],
     payment: { required: false, methods: ["none"], amount_cap: { amount_minor: 0, currency: "USD" }, timing: "on_execute" },
   })) === null, "quote terms: approval_requirement none on a genuinely free quote passes");
   assert(quoteTermsViolation(quoteLike({

@@ -16,6 +16,7 @@ export {
   moneyEqual,
   paymentPurposeForQuote,
   quoteTermsViolation,
+  sanitizeApprovalText,
 } from "./client.ts";
 export type {
   ApprovalPreview,

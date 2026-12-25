@@ -164,6 +164,7 @@ export interface Quote {
   terms: {
     summary: string;
     cancellation_policy: string;
+    cancellation_deadline?: string;
     refund_policy?: string;
     terms_url?: string;
     [key: string]: unknown;
