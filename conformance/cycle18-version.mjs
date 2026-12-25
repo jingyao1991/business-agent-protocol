@@ -34,6 +34,22 @@ function makeAgent(id) {
   return { key, signDoc };
 }
 const ext = (agent) => ({ "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: { ...agent.key } } });
+/** Signed execute owner proof (cycle 21; ignored where auth reads off). */
+function executeHeaders(agent, approver, body) {
+  const nonce = `nonce-${randomUUID()}`;
+  const requestedAt = new Date().toISOString();
+  const signed = agent.signDoc({ action: "execute", quote_id: body.quote_id,
+    approval_id: body.approval_id, idempotency_key: body.idempotency_key,
+    requester: approver, nonce, requested_at: requestedAt });
+  return {
+    "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+    "merchant-agent-protocol-read-platform": approver.platform,
+    "merchant-agent-protocol-read-nonce": nonce,
+    "merchant-agent-protocol-read-requested-at": requestedAt,
+    "merchant-agent-protocol-read-key-id": agent.key.key_id,
+    "merchant-agent-protocol-read-signature": signed.signature.value,
+  };
+}
 function buildApproval(agent, approver, quote, capabilityId, mutate) {
   const cap = quote.payment.amount_cap;
   const doc = {
@@ -229,8 +245,9 @@ async function exercise(cfg) {
         idempotency_key: key, protocol_version: "0.2" });
     check(`${label}: execute protocol_version 0.2 refused`,
       v02.status === 400 && v02.json?.code === UNSUPPORTED, `${v02.status} ${v02.json?.code}`);
+    const execBody = { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: key };
     const exec = await api.call("POST", "/merchant-agent-protocol/actions/execute",
-      { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: key });
+      execBody, executeHeaders(agent, approver, execBody));
     check(`${label}: refused executes consume neither approval nor idempotency key`,
       exec.ok, `${exec.status}`);
     if (label === "seller" || label === "gateway" || label === "appointments") {

@@ -74,7 +74,7 @@ function buildApproval(agent, approver, quote, capabilityId) {
 function buildSubscription(agent, subscriber, endpoint) {
   return agent.signDoc({
     endpoint, scopes: ["events.read"], event_types: ["cancellation.*"],
-    subscriber, nonce: `subnonce-${randomUUID()}`, extensions: ext(agent),
+    subscriber, nonce: `subnonce-${randomUUID()}`, requested_at: new Date().toISOString(), extensions: ext(agent),
   });
 }
 

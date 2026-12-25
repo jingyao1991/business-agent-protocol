@@ -373,9 +373,24 @@ async function exerciseProduction(cfg) {
   const approved = await api("POST", "/merchant-agent-protocol/actions/approve", approval);
   check(`${label}: production platform-bound approval with provider token accepted`,
     approved.ok, `${approved.status} ${approved.json?.code ?? ""}`);
-  const exec = await api("POST", "/merchant-agent-protocol/actions/execute",
-    { quote_id: q.quote_id, approval_id: approval.approval_id,
-      idempotency_key: `cycle17_${randomUUID()}` });
+  const execBody = { quote_id: q.quote_id, approval_id: approval.approval_id,
+    idempotency_key: `cycle17_${randomUUID()}` };
+  // Cycle 21: production (authenticated reads forced) requires the
+  // signed execute owner proof.
+  const execNonce = `nonce-${randomUUID()}`;
+  const execRequestedAt = new Date().toISOString();
+  const execDoc = { action: "execute", ...execBody,
+    requester: { type: approver.type, pseudonymous_id: approver.pseudonymous_id,
+      platform: approver.platform },
+    nonce: execNonce, requested_at: execRequestedAt };
+  const exec = await api("POST", "/merchant-agent-protocol/actions/execute", execBody, {
+    "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+    "merchant-agent-protocol-read-platform": approver.platform,
+    "merchant-agent-protocol-read-nonce": execNonce,
+    "merchant-agent-protocol-read-requested-at": execRequestedAt,
+    "merchant-agent-protocol-read-key-id": agent.key.key_id,
+    "merchant-agent-protocol-read-signature": agent.signValue(execDoc),
+  });
   check(`${label}: production execute succeeds`, exec.ok && !!exec.json?.receipt_id,
     exec.json?.code ?? "");
   const receiptId = exec.json.receipt_id;

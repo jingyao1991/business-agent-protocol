@@ -184,7 +184,7 @@ async function exercise(label, base, prefix, capabilityId, parameters, grantScop
     return agent.signDoc({ ...bodyTerms, protocol_version: version,
       consent: { method: "explicit_confirmation", consented_at: new Date().toISOString(),
         terms_hash: sha256Hash(terms) },
-      nonce: `grantnonce-${randomUUID()}`, extensions: ext(agent) });
+      nonce: `grantnonce-${randomUUID()}`, requested_at: new Date().toISOString(), extensions: ext(agent) });
   };
   const badGrant = await call(base, "POST", `${prefix}/merchant-agent-protocol/grants`, grantBody("9.9"));
   check(`${label}: grant with unsupported protocol_version refused`,

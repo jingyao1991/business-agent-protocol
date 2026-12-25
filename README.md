@@ -413,12 +413,13 @@ right now.
 | [spec/OVERVIEW.md](spec/OVERVIEW.md) | Actors and end-to-end flow at a glance |
 | [spec/POSITIONING-VS-PAP.md](spec/POSITIONING-VS-PAP.md) | How Merchant Agent Protocol relates to PAP/Poppy — interoperate, don't fork |
 | [spec/GRANTS-AND-REVOCATION.md](spec/GRANTS-AND-REVOCATION.md) | Scoped expiring grants, binding rules, spending-cap accounting, revocation cascade + audit |
+| [spec/TRANSPORT-BINDING.md](spec/TRANSPORT-BINDING.md) | Normative HTTPS/JSON transport binding: endpoints/methods, version negotiation on the wire, size limits, TLS/origins/redirects, headers, idempotency |
 | [schemas/](schemas/) | JSON Schemas: capability, quote/commitment, approval, receipt, lifecycle, dispute bundle |
 | [reference/typescript/](reference/typescript/) | Reference implementation — business server + agent client |
 | [conformance/](conformance/) | Public conformance test suite and validator (L1–L4) |
 | [kit/](kit/) | Agent-executable implementation skill, checklist, report template |
-| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (94/94 checks, Ed25519/ES256/RS256) |
-| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (172/172 checks incl. vector suites) |
+| [sdk/typescript/](sdk/typescript/) | Zero-dependency TypeScript SDK (123/123 checks, Ed25519/ES256/RS256) |
+| [sdk/python/](sdk/python/) | Stdlib-only Python SDK (196/196 checks incl. vector suites) |
 | [docs/MANIFEST.md](docs/MANIFEST.md) | Capability manifest: describe a business once, compile Merchant Agent Protocol/PAP/A2A/MCP discovery documents |
 | [gateway/](gateway/) | Hosted-gateway prototype: multi-tenant pass-through so small brands onboard once instead of implementing Merchant Agent Protocol |
 | [adapters/](adapters/) | PAP/Poppy live guest surface (79/79 local checks, loop 11; no HTTPS/live validator/sign-in/real PAP host yet), A2A bridge (58/58; official SDK client interop 2026-12-20) and MCP bridges (stdio 35/35, streamable HTTP 57/57; no real MCP host run yet) |

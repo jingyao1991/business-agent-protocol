@@ -573,6 +573,8 @@ async function main() {
         res.writeHead(200, { "content-type": "application/json" });
         if (req.url.startsWith("/.well-known/")) {
           const unsigned = {
+            merchant_agent_protocol_version: "0.1",
+            protocol_versions: ["0.1"],
             business: { domain, display_name: `${algorithm} Biz`, legal_name: `${algorithm} Biz LLC` },
             endpoints: { capabilities: `${stubBase}/merchant-agent-protocol/capabilities`,
                          actions: `${stubBase}/merchant-agent-protocol/actions` },

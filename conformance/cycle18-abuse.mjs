@@ -52,6 +52,22 @@ function signedQuoteFields(agent, capabilityId, parameters, audience, over = {})
     quote_request: { nonce, requested_at, audience: over.audience ?? audience,
       signature: signed.signature } };
 }
+/** Signed execute owner proof (cycle 21; ignored where auth reads off). */
+function executeHeaders(agent, approver, body) {
+  const nonce = `nonce-${randomUUID()}`;
+  const requestedAt = new Date().toISOString();
+  const signed = agent.signDoc({ action: "execute", quote_id: body.quote_id,
+    approval_id: body.approval_id, idempotency_key: body.idempotency_key,
+    requester: approver, nonce, requested_at: requestedAt });
+  return {
+    "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+    "merchant-agent-protocol-read-platform": approver.platform,
+    "merchant-agent-protocol-read-nonce": nonce,
+    "merchant-agent-protocol-read-requested-at": requestedAt,
+    "merchant-agent-protocol-read-key-id": agent.key.key_id,
+    "merchant-agent-protocol-read-signature": signed.signature.value,
+  };
+}
 function buildApproval(agent, approver, quote, capabilityId) {
   const cap = quote.payment.amount_cap;
   return agent.signDoc({
@@ -165,9 +181,10 @@ async function startInstance(cfg, env) {
       const quote = (await api.quote("198.51.100.250", agent)).json;
       const approval = buildApproval(agent, approver, quote, cfg.capabilityId);
       const approved = await api.call("POST", "/merchant-agent-protocol/actions/approve", approval);
+      const execBody = { quote_id: quote.quote_id, approval_id: approval.approval_id,
+        idempotency_key: `cycle18_${randomUUID()}` };
       const exec = await api.call("POST", "/merchant-agent-protocol/actions/execute",
-        { quote_id: quote.quote_id, approval_id: approval.approval_id,
-          idempotency_key: `cycle18_${randomUUID()}` });
+        execBody, executeHeaders(agent, approver, execBody));
       return { quote, approval, approved, exec };
     },
   };

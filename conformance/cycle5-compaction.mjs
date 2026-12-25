@@ -101,7 +101,7 @@ function makeGrantRequest(fields) {
       method: "explicit_confirmation", consented_at: new Date().toISOString(),
       terms_hash: sha256Hash(terms),
     },
-    nonce: `grantnonce-${randomUUID()}`,
+    nonce: `grantnonce-${randomUUID()}`, requested_at: new Date().toISOString(),
     extensions: ext,
   });
 }
@@ -277,7 +277,7 @@ async function scenario(cfg) {
       endpoint: `${recvBase}/good`,
       scopes: ["events.read"], event_types: ["cancellation.*"],
       subscriber: { pseudonymous_id: alice.pseudonymous_id, platform: alice.platform },
-      nonce: `subnonce-${randomUUID()}`, grant_id: grantId, extensions: ext,
+      nonce: `subnonce-${randomUUID()}`, requested_at: new Date().toISOString(), grant_id: grantId, extensions: ext,
     }));
     check(label, "grant-bound subscription activates",
       subRes.status === 201 && subRes.json?.subscription_id, subRes.text.slice(0, 200));

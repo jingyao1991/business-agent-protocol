@@ -92,6 +92,21 @@ const receiptAction = (agent, approver, action, receiptId, extra = {}) => agent.
   requester: approver, nonce: `nonce-${randomUUID()}`,
   requested_at: new Date().toISOString(), ...extra, extensions: ext(agent),
 });
+function executeHeaders(agent, approver, body) {
+  const nonce = `nonce-${randomUUID()}`;
+  const requestedAt = new Date().toISOString();
+  const signed = agent.signDoc({ action: "execute", quote_id: body.quote_id,
+    approval_id: body.approval_id, idempotency_key: body.idempotency_key,
+    requester: approver, nonce, requested_at: requestedAt });
+  return {
+    "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+    "merchant-agent-protocol-read-platform": approver.platform,
+    "merchant-agent-protocol-read-nonce": nonce,
+    "merchant-agent-protocol-read-requested-at": requestedAt,
+    "merchant-agent-protocol-read-key-id": agent.key.key_id,
+    "merchant-agent-protocol-read-signature": signed.signature.value,
+  };
+}
 function readHeaders(agent, approver, action, receiptId) {
   const nonce = `nonce-${randomUUID()}`;
   const requestedAt = new Date().toISOString();
@@ -200,8 +215,9 @@ async function startInstance(cfg, env = {}) {
       await api.call("POST", "/merchant-agent-protocol/actions/approve", approval);
       const execBody = { quote_id: quote.quote_id, approval_id: approval.approval_id,
         idempotency_key: idempotencyKey };
-      const exec = await api.call("POST", "/merchant-agent-protocol/actions/execute", execBody);
-      return { quote, approval, execBody, exec };
+      const exec = await api.call("POST", "/merchant-agent-protocol/actions/execute", execBody,
+        executeHeaders(agent, approver, execBody));
+      return { quote, approval, execBody, exec, agent, approver };
     },
   };
   return api;
@@ -220,7 +236,8 @@ async function exerciseServer(cfg) {
   const receiptId = first.exec.json?.receipt_id;
   check(`${label}: setup buy with low-entropy key executed`, first.exec.ok && Boolean(receiptId),
     `exec=${first.exec.status}`);
-  const replay = await api.call("POST", "/merchant-agent-protocol/actions/execute", first.execBody);
+  const replay = await api.call("POST", "/merchant-agent-protocol/actions/execute", first.execBody,
+    executeHeaders(agentA, approverA, first.execBody));
   check(`${label}: same agent+capability+key+payload replays original receipt`,
     replay.ok && replay.json?.receipt_id === receiptId);
 
@@ -237,8 +254,9 @@ async function exerciseServer(cfg) {
 
   const probeUnknown = await api.call("POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: randomUUID(), approval_id: randomUUID(), idempotency_key: LOW });
-  check(`${label}: guessed key + unknown ids reveals no reuse/receipt`,
-    probeUnknown.json?.code === "merchant-agent-protocol.validation.unknown_quote" &&
+  check(`${label}: guessed key + unknown ids reveals no reuse/receipt (cycle 21: proof masks existence)`,
+    probeUnknown.status === 401 &&
+    probeUnknown.json?.code === "merchant-agent-protocol.consent.authenticated_read_required" &&
     !probeUnknown.json?.receipt_id, `${probeUnknown.status} ${probeUnknown.json?.code}`);
   const probeMismatch = await api.call("POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: first.quote.quote_id, approval_id: randomUUID(), idempotency_key: LOW });
@@ -435,7 +453,8 @@ async function exercisePersistence() {
     await new Promise((r) => api.proc.on("exit", r));
 
     api = await startInstance(cfg, { MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile });
-    const replay = await api.call("POST", "/merchant-agent-protocol/actions/execute", bought.execBody);
+    const replay = await api.call("POST", "/merchant-agent-protocol/actions/execute", bought.execBody,
+      executeHeaders(agent, approver, bought.execBody));
     check("persistence: scoped idempotency replay survives restart",
       replay.ok && replay.json?.receipt_id === receiptId, `${replay.status}`);
     api.proc.kill("SIGKILL");
@@ -447,7 +466,8 @@ async function exercisePersistence() {
       raw.includes('"idem1:') && !raw.includes('"key":"order-01"'));
     writeFileSync(stateFile, raw.replace(/"key":"idem1:[0-9a-f]{64}"/, '"key":"order-01"'));
     api = await startInstance(cfg, { MERCHANT_AGENT_PROTOCOL_STATE_FILE: stateFile });
-    const legacyReplay = await api.call("POST", "/merchant-agent-protocol/actions/execute", bought.execBody);
+    const legacyReplay = await api.call("POST", "/merchant-agent-protocol/actions/execute", bought.execBody,
+      executeHeaders(agent, approver, bought.execBody));
     check("persistence: legacy raw idempotency key migrates to scoped form on load",
       legacyReplay.ok && legacyReplay.json?.receipt_id === receiptId, `${legacyReplay.status}`);
     api.proc.kill("SIGKILL");

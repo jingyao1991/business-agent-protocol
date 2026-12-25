@@ -132,7 +132,7 @@ function makeSubscription(identity, fields) {
     event_types: ["payment.*", "quote.*", "subscription.*", "business.*",
       "cancellation.*", "receipt.*", "refund.*"],
     subscriber: { pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
-    nonce: `subnonce-${randomUUID()}`,
+    nonce: `subnonce-${randomUUID()}`, requested_at: new Date().toISOString(),
     extensions: ext(identity),
     ...fields,
   });
@@ -150,7 +150,7 @@ function makeGrantRequest(identity, business) {
     consent: { method: "explicit_confirmation",
       consented_at: new Date().toISOString(),
       terms_hash: { algorithm: "sha-256", value: sha256Hex(terms) } },
-    nonce: `grantnonce-${randomUUID()}`,
+    nonce: `grantnonce-${randomUUID()}`, requested_at: new Date().toISOString(),
     extensions: ext(identity),
   });
 }

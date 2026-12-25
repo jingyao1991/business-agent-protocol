@@ -107,7 +107,7 @@ function makeSubscription(identity, fields) {
   return signWith(identity, {
     scopes: ["events.read"], event_types: ["cancellation.*"],
     subscriber: { pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
-    nonce: `subnonce-${randomUUID()}`,
+    nonce: `subnonce-${randomUUID()}`, requested_at: new Date().toISOString(),
     extensions: { "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: identity.agentKey } },
     ...fields,
   });

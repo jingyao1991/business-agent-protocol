@@ -1,0 +1,1909 @@
+{
+  "description": "Receiver fixtures for the reserved lifecycle event types (spec/EVENTS-AND-LIFECYCLE.md section 3, cycle 21). Every valid event must validate against schemas/lifecycle-event.schema.json; every invalid event must fail it for the stated reason. Reserved types are specified, not emitted by the Draft 0.1 servers; these fixtures pin the payload shape before any producer exists. Signatures/hashes are shape-only placeholders, not verifiable.",
+  "valid": [
+    {
+      "name": "quote.expiring valid #1",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "quote.expiring",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "expires_at": "2026-12-20T15:09:05Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.status_changed valid #2",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.status_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "status": "confirmed",
+          "previous_status": "processing"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.delayed valid #3",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.delayed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_starts_at": "2026-12-20T19:00:00Z",
+          "new_starts_at": "2026-12-20T20:00:00Z",
+          "reason_code": "capacity"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.delayed valid #4",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.delayed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_starts_at": "2026-12-20T19:00:00Z",
+          "new_eta": "2026-12-20T20:30:00Z",
+          "reason_code": "weather"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.shipped valid #5",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.shipped",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "carrier": "Example Post",
+          "tracking_ref": "trk_123",
+          "eta": "2026-12-23T12:00:00Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.shipped valid #6",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.shipped",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "carrier": "Example Post",
+          "tracking_ref": "trk_124"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.delivered valid #7",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.delivered",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "delivered_at": "2026-12-23T11:58:00Z",
+          "proof_ref": null
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.price_changed valid #8",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.price_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_price": {
+            "amount_minor": 4500,
+            "currency": "USD"
+          },
+          "new_price": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "effective_at": "2027-01-01T00:00:00Z",
+          "requires_approval": true
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.modified valid #9",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.modified",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "modifying_receipt_id": "55555555-5555-4555-8555-555555555555",
+          "changed_fields": [
+            "starts_at",
+            "party_size"
+          ]
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "payment.failed valid #10",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "payment.failed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "amount": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "reason_code": "payment",
+          "retry_at": "2026-12-21T15:04:05Z",
+          "action_required": true
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "subscription.renewing valid #11",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "subscription.renewing",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "subscription_id": "sub_01J9example"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "renews_at": "2027-01-20T00:00:00Z",
+          "price": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          }
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "business.policy_changed valid #12",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "business.policy_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          }
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "policy": "cancellation",
+          "effective_at": "2027-01-01T00:00:00Z",
+          "summary_url": "https://bistro.example.com/policies/cancellation"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "travel.flight_delayed valid #13",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "travel.flight_delayed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "detail": "gate change"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.issued valid #14",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.issued",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "status": "completed"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "quote.expiring missing payload.expires_at",
+      "why": "required payload field expires_at absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "quote.expiring",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {},
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.status_changed missing payload.status",
+      "why": "required payload field status absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.status_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_status": "processing"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.status_changed missing payload.previous_status",
+      "why": "required payload field previous_status absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.status_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "status": "confirmed"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.delayed missing payload.previous_starts_at",
+      "why": "required payload field previous_starts_at absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.delayed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "new_starts_at": "2026-12-20T20:00:00Z",
+          "reason_code": "capacity"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.delayed missing payload.new_starts_at",
+      "why": "required payload field new_starts_at absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.delayed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_starts_at": "2026-12-20T19:00:00Z",
+          "reason_code": "capacity"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.delayed missing payload.reason_code",
+      "why": "required payload field reason_code absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.delayed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_starts_at": "2026-12-20T19:00:00Z",
+          "new_starts_at": "2026-12-20T20:00:00Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.shipped missing payload.carrier",
+      "why": "required payload field carrier absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.shipped",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "tracking_ref": "trk_123",
+          "eta": "2026-12-23T12:00:00Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.shipped missing payload.tracking_ref",
+      "why": "required payload field tracking_ref absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.shipped",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "carrier": "Example Post",
+          "eta": "2026-12-23T12:00:00Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.delivered missing payload.delivered_at",
+      "why": "required payload field delivered_at absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.delivered",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "proof_ref": null
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.price_changed missing payload.previous_price",
+      "why": "required payload field previous_price absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.price_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "new_price": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "effective_at": "2027-01-01T00:00:00Z",
+          "requires_approval": true
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.price_changed missing payload.new_price",
+      "why": "required payload field new_price absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.price_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_price": {
+            "amount_minor": 4500,
+            "currency": "USD"
+          },
+          "effective_at": "2027-01-01T00:00:00Z",
+          "requires_approval": true
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.price_changed missing payload.effective_at",
+      "why": "required payload field effective_at absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.price_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_price": {
+            "amount_minor": 4500,
+            "currency": "USD"
+          },
+          "new_price": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "requires_approval": true
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.price_changed missing payload.requires_approval",
+      "why": "required payload field requires_approval absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.price_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_price": {
+            "amount_minor": 4500,
+            "currency": "USD"
+          },
+          "new_price": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "effective_at": "2027-01-01T00:00:00Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.modified missing payload.modifying_receipt_id",
+      "why": "required payload field modifying_receipt_id absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.modified",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "changed_fields": [
+            "starts_at",
+            "party_size"
+          ]
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.modified missing payload.changed_fields",
+      "why": "required payload field changed_fields absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.modified",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "modifying_receipt_id": "55555555-5555-4555-8555-555555555555"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "payment.failed missing payload.amount",
+      "why": "required payload field amount absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "payment.failed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "reason_code": "payment",
+          "retry_at": "2026-12-21T15:04:05Z",
+          "action_required": true
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "payment.failed missing payload.reason_code",
+      "why": "required payload field reason_code absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "payment.failed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "amount": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "retry_at": "2026-12-21T15:04:05Z",
+          "action_required": true
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "payment.failed missing payload.action_required",
+      "why": "required payload field action_required absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "payment.failed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "amount": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "reason_code": "payment",
+          "retry_at": "2026-12-21T15:04:05Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "subscription.renewing missing payload.renews_at",
+      "why": "required payload field renews_at absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "subscription.renewing",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "subscription_id": "sub_01J9example"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "price": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          }
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "subscription.renewing missing payload.price",
+      "why": "required payload field price absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "subscription.renewing",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "subscription_id": "sub_01J9example"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "renews_at": "2027-01-20T00:00:00Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "business.policy_changed missing payload.policy",
+      "why": "required payload field policy absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "business.policy_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          }
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "effective_at": "2027-01-01T00:00:00Z",
+          "summary_url": "https://bistro.example.com/policies/cancellation"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "business.policy_changed missing payload.effective_at",
+      "why": "required payload field effective_at absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "business.policy_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          }
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "policy": "cancellation",
+          "summary_url": "https://bistro.example.com/policies/cancellation"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "business.policy_changed missing payload.summary_url",
+      "why": "required payload field summary_url absent",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "business.policy_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          }
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "policy": "cancellation",
+          "effective_at": "2027-01-01T00:00:00Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.delayed with neither new_starts_at nor new_eta",
+      "why": "one of new_starts_at/new_eta is required",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.delayed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_starts_at": "2026-12-20T19:00:00Z",
+          "reason_code": "capacity"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.price_changed requires_approval as string",
+      "why": "requires_approval must be boolean",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.price_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_price": {
+            "amount_minor": 4500,
+            "currency": "USD"
+          },
+          "new_price": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "effective_at": "2027-01-01T00:00:00Z",
+          "requires_approval": "yes"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.price_changed new_price float amount",
+      "why": "money amount_minor must be an integer",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.price_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "previous_price": {
+            "amount_minor": 4500,
+            "currency": "USD"
+          },
+          "new_price": {
+            "amount_minor": 49.5,
+            "currency": "USD"
+          },
+          "effective_at": "2027-01-01T00:00:00Z",
+          "requires_approval": true
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "payment.failed action_required as string",
+      "why": "action_required must be boolean",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "payment.failed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "amount": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          },
+          "reason_code": "payment",
+          "retry_at": "2026-12-21T15:04:05Z",
+          "action_required": "update_card"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.shipped eta not a date-time",
+      "why": "eta, when present, must be a date-time",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.shipped",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "carrier": "Example Post",
+          "tracking_ref": "trk_123",
+          "eta": "soon"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.modified changed_fields empty",
+      "why": "changed_fields must name at least one field",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.modified",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "modifying_receipt_id": "55555555-5555-4555-8555-555555555555",
+          "changed_fields": []
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.status_changed status not a lifecycle code",
+      "why": "status must be a snake_case lifecycle code",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.status_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "receipt_id": "33333333-3333-4333-8333-333333333333",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "status": "In Transit",
+          "previous_status": "processing"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "business.policy_changed summary_url not https",
+      "why": "summary_url must be https",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "business.policy_changed",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          }
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "policy": "cancellation",
+          "effective_at": "2027-01-01T00:00:00Z",
+          "summary_url": "http://bistro.example.com/policies"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "quote.expiring subject without quote_id",
+      "why": "quote subject must carry quote_id",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "quote.expiring",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          }
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "expires_at": "2026-12-20T15:09:05Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "subscription.renewing subject without subscription_id",
+      "why": "subscription subject must carry subscription_id",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "subscription.renewing",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          }
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "renews_at": "2027-01-20T00:00:00Z",
+          "price": {
+            "amount_minor": 4900,
+            "currency": "USD"
+          }
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    },
+    {
+      "name": "receipt.shipped subject without receipt_id",
+      "why": "receipt subject must carry receipt_id",
+      "event": {
+        "event_id": "44444444-4444-4444-8444-444444444444",
+        "event_type": "receipt.shipped",
+        "occurred_at": "2026-12-20T15:04:05Z",
+        "sequence": 7,
+        "actor": {
+          "type": "business",
+          "id": "bistro.example.com"
+        },
+        "subject": {
+          "business": {
+            "domain": "bistro.example.com",
+            "legal_name": "Example Bistro LLC"
+          },
+          "quote_id": "11111111-1111-4111-8111-111111111111",
+          "capability_id": "restaurant.reserve_table"
+        },
+        "previous_event_hash": null,
+        "event_hash": {
+          "algorithm": "sha-256",
+          "value": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+        },
+        "payload": {
+          "carrier": "Example Post",
+          "tracking_ref": "trk_123",
+          "eta": "2026-12-23T12:00:00Z"
+        },
+        "protocol_version": "0.1",
+        "signature": {
+          "algorithm": "Ed25519",
+          "key_id": "bistro-2026-01",
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "signed_at": "2026-12-20T15:04:05Z"
+        }
+      }
+    }
+  ]
+}

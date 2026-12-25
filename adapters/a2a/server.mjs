@@ -204,6 +204,55 @@ class MerchantAgentProtocolError extends Error {
   }
 }
 
+// --- Merchant Agent Protocol version negotiation (cycle 21) ------------------
+// Read protocol_versions from the signature-verified discovery document,
+// select the highest mutually supported version, and send it as the
+// Merchant-Agent-Protocol-Protocol-Version header on every later request
+// (spec/MUST-IGNORE-AND-VERSIONING.md section 4, spec/TRANSPORT-BINDING.md
+// section 3). No mutual version is a clear refusal, never a silent
+// downgrade to a version the business did not declare. The discovery
+// fetch itself carries no version header: negotiation reads the signed
+// document first.
+const MERCHANT_AGENT_PROTOCOL_SUPPORTED_VERSIONS = ["0.1"];
+let negotiatedProtocolVersion = null;
+
+function negotiateProtocolVersion(discovery) {
+  const versions = discovery?.protocol_versions;
+  if (!Array.isArray(versions) || versions.length === 0 ||
+      versions.some((v) => typeof v !== "string" || !/^[0-9]+\.[0-9]+$/.test(v)) ||
+      new Set(versions).size !== versions.length) {
+    throw new MerchantAgentProtocolError(
+      `Discovery protocol_versions must be a non-empty list of unique "major.minor" versions, got ${JSON.stringify(versions)}; ` +
+      "refusing to guess which semantics the business speaks (merchant-agent-protocol.validation.unsupported_version).");
+  }
+  const preferred = discovery?.merchant_agent_protocol_version;
+  if (preferred !== undefined && !versions.includes(preferred)) {
+    throw new MerchantAgentProtocolError(
+      `Discovery merchant_agent_protocol_version ${JSON.stringify(preferred)} is not a member of protocol_versions [${versions.join(", ")}]; ` +
+      "the signed declaration is inconsistent, refusing to negotiate.");
+  }
+  const mutual = versions.filter((v) => MERCHANT_AGENT_PROTOCOL_SUPPORTED_VERSIONS.includes(v))
+    .sort((a, b) => {
+      const [aMajor, aMinor] = a.split(".").map(Number);
+      const [bMajor, bMinor] = b.split(".").map(Number);
+      return aMajor - bMajor || aMinor - bMinor;
+    });
+  if (mutual.length === 0) {
+    throw new MerchantAgentProtocolError(
+      `No mutually supported Merchant Agent Protocol version: the business speaks [${versions.join(", ")}], ` +
+      `this adapter supports [${MERCHANT_AGENT_PROTOCOL_SUPPORTED_VERSIONS.join(", ")}] ` +
+      "(merchant-agent-protocol.validation.unsupported_version); refusing rather than silently downgrading.");
+  }
+  const negotiated = mutual[mutual.length - 1];
+  if (negotiatedProtocolVersion !== null && negotiated !== negotiatedProtocolVersion) {
+    throw new MerchantAgentProtocolError(
+      `Discovery now negotiates protocol version ${negotiated}, but this adapter already negotiated ` +
+      `${negotiatedProtocolVersion} with this business; refusing a mid-session version switch.`);
+  }
+  negotiatedProtocolVersion = negotiated;
+  return negotiated;
+}
+
 /** Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1. */
 function isLoopbackHost(hostname) {
   const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
@@ -304,6 +353,9 @@ async function merchantAgentProtocolRequest(method, url, body) {
         "content-type": "application/json",
         accept: "application/json",
         ...(BEARER_TOKEN ? { authorization: `Bearer ${BEARER_TOKEN}` } : {}),
+        ...(negotiatedProtocolVersion
+          ? { "merchant-agent-protocol-protocol-version": negotiatedProtocolVersion }
+          : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -312,6 +364,15 @@ async function merchantAgentProtocolRequest(method, url, body) {
     throw new MerchantAgentProtocolError(`Merchant Agent Protocol request failed: ${method} ${url} — ${reason}`);
   } finally {
     clearTimeout(timer);
+  }
+  // A present response version header differing from the negotiated
+  // version is a silent downgrade/switch: refuse the document. Absent
+  // is tolerated in Draft 0.1 (servers MUST send it).
+  const echoedVersion = res.headers.get("merchant-agent-protocol-protocol-version");
+  if (negotiatedProtocolVersion && echoedVersion !== null && echoedVersion !== negotiatedProtocolVersion) {
+    throw new MerchantAgentProtocolError(
+      `Merchant Agent Protocol business answered ${method} ${url} with Merchant-Agent-Protocol-Protocol-Version: ${echoedVersion}, ` +
+      `but ${negotiatedProtocolVersion} was negotiated; refusing a silent version switch.`);
   }
   const text = await res.text();
   let json;
@@ -341,6 +402,7 @@ async function business() {
   if (!verifyBusinessDoc(discovery, discovery.signing_keys)) {
     throw new MerchantAgentProtocolError("Discovery document signature does not verify against its published signing keys; refusing to bridge an unverifiable business.");
   }
+  negotiateProtocolVersion(discovery);
   const eps = discovery?.endpoints ?? {};
   if (!eps.capabilities || !eps.actions) {
     throw new MerchantAgentProtocolError("Discovery document does not declare endpoints.capabilities and endpoints.actions.");
@@ -666,7 +728,7 @@ function buildApproval(task, payload) {
   }
   task.approver = { pseudonymous_id: approver.pseudonymous_id, platform: approver.platform };
   return signDoc({
-    protocol_version: "0.1",
+    protocol_version: negotiatedProtocolVersion ?? "0.1",
     approval_id: randomUUID(),
     quote_id: quote.quote_id,
     capability_id: quote.capability_id,
@@ -737,7 +799,9 @@ async function startTask(message) {
     const capability_id = requireString(payload, "capability_id");
     const parameters = requireObject(payload, "parameters");
     transition(task, "working", `Requesting a signed, binding quote for ${capability_id}…`);
-    const quote = await merchantAgentProtocolRequest("POST", `${actionsUrl}/quote`, { capability_id, parameters });
+    const quote = await merchantAgentProtocolRequest("POST", `${actionsUrl}/quote`, {
+      capability_id, parameters, protocol_version: negotiatedProtocolVersion ?? "0.1",
+    });
     if (!verifyBusinessDoc(quote, discovery.signing_keys)) {
       transition(task, "failed", "Quote signature does not verify against the business signing keys; refusing to present it as binding.", {
         merchant_agent_protocol: { phase: "verification_failed", quote_id: quote.quote_id ?? null },

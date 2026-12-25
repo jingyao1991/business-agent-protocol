@@ -5,6 +5,67 @@ wire-tightening changes are recorded here per
 spec/MUST-IGNORE-AND-VERSIONING.md; no tagged release exists yet
 (tagging remains a maintainer decision, KNOWN-ISSUES #20).
 
+## Unreleased — cycle 21 (2026-12-23)
+
+### Changed (tightening)
+- Quote-subject event replay and execute require the signed owner
+  proof under authenticated reads (KNOWN-ISSUES #13 narrowed):
+  `events.read` over `{quote_id}` (approval owner, or the
+  signed-quote-request key presented via
+  `Merchant-Agent-Protocol-Read-Public-Key`/`-Read-Algorithm` and
+  matched to the persisted `sha256(public_key)` owner binding;
+  unsigned unapproved quotes are not replayable by UUID) and
+  `execute` over `{quote_id, approval_id, idempotency_key}` for fresh
+  and idempotent-replay execute alike, on
+  reference/seller/gateway/appointments, existence-masked.
+  Bearer-UUID access remains only in the test posture
+  (`authenticated_reads: false`; production startup refuses it).
+  Validator and both SDKs sign execute always.
+  `conformance/cycle21-replay.mjs` (80 checks) wired into CI.
+- Subscription registration + grant issuance freshness is the **signed
+  body `requested_at`** (required, ±5 minutes; stale/future/missing
+  refused `invalid_subscription_signature`/`invalid_grant_signature`)
+  in reference, independent seller, and gateway. Unauthenticated
+  `signature.signed_at` is advisory only and never consulted:
+  rewriting it cannot resurrect a captured request, and a stale
+  `signed_at` does not reject a fresh signed request. Pre-cycle-21
+  bodies without `requested_at` are refused (Draft 0.1 tightening,
+  zero adopters; migration: stamp it inside the signed body). TS/Python
+  SDK `buildSubscriptionRequest`/`buildGrantRequest`
+  (`build_subscription_request`/`build_grant_request`) emit it; kit
+  `signedRequestFreshnessIssue` checks it for server implementers.
+  Management calls (list/renew/delete/revoke/audit) remain
+  management-token bearer, not signed requests.
+  `conformance/cycle21-freshness.mjs` (45 checks) wired into CI.
+- Client-side version negotiation implemented (KNOWN-ISSUES #11
+  narrowed): both SDKs and all three adapters (MCP/A2A/PAP) read
+  `protocol_versions` from the signature-verified discovery document,
+  select the highest mutual version, send it as the
+  `Merchant-Agent-Protocol-Protocol-Version` header on every
+  post-discovery request (discovery itself carries none), stamp it as
+  `protocol_version` in signed bodies, and refuse with a clear
+  `unsupported_version` error naming both lists — sending nothing
+  further — when there is no mutual version. Response-echo mismatch,
+  signed-instance version mismatch, malformed/inconsistent version
+  declarations, and mid-session renegotiation are likewise refused;
+  never a silent downgrade. New SDK surface:
+  `negotiateProtocolVersion`/`negotiate_protocol_version`,
+  `SUPPORTED_PROTOCOL_VERSIONS`, `MerchantAgentProtocolVersionError`,
+  `supportedProtocolVersions` option, `negotiatedProtocolVersion`.
+- Reserved lifecycle event types are schema-conditional
+  (KNOWN-ISSUES #17 narrowed): per-type payload conditionals for all
+  10 reserved types in `schemas/lifecycle-event.schema.json`
+  (required fields, money/date-time/boolean types, subject
+  identifiers), receiver fixtures in
+  `conformance/fixtures/reserved-events.json` (14 valid / 34 invalid).
+  Still not emitted — no corresponding transitions exist.
+- `spec/TRANSPORT-BINDING.md` is the normative HTTPS/JSON binding
+  (KNOWN-ISSUES #19 narrowed): endpoints/methods, version negotiation
+  on the wire, 256 KiB body cap, TLS/origin/redirect rules, headers,
+  idempotency/unknown outcomes. Linked from README, llms.txt,
+  MUST-IGNORE-AND-VERSIONING, CORE-PROFILE, EVENTS-AND-LIFECYCLE.
+  `conformance/cycle21-version-events.mjs` (29 checks) wired into CI.
+
 ## Unreleased — cycle 20 (2026-12-22)
 
 ### Changed (tightening)
