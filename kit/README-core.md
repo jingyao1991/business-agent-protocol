@@ -68,6 +68,7 @@ with `hashOf(quote)` *before* adding `commitment_hash` and signing.
 | `canonicalize(v)`, `assertNoLoneSurrogate(s)` | Canonical JSON (spec/CANONICALIZATION.md JCS subset): safe integers only, UTF-16 code-unit key sort, lone surrogates rejected. Throws on non-canonical input. |
 | `sha256hex(s)`, `hashOf(obj)` (= `commitmentHash`), `nowISO()` | Commitment hash `{algorithm: "sha-256", value}` over the canonical form. |
 | `createSigner({privateKey, keyId})`, `signObject(obj, {...})`, `generateEd25519KeyPair()` | Ed25519 signing with the wire envelope `{algorithm, key_id, value, signed_at}`; strips any prior `signature`. |
+| `signedRequestFreshnessIssue(body, nowMs?)` | Cycle-21 signed-request freshness: issue string unless signed-body `requested_at` is present within ±5m; `signature.signed_at` never consulted (subscription/grant handlers). |
 | `verifyEd25519(obj, publicKeyB64url)` | Strict verify: algorithm exactly `Ed25519`, value exactly 86 unpadded base64url chars. Returns `false` (never throws) on tampering, wrong key, or non-canonical content. |
 | `isObj`, `moneyEq`, `findNonCanonical(v, path)` | Predicates. `moneyEq` is exact amount+currency (a cap is an equality, not a ceiling). `findNonCanonical` returns the dotted path of the first unsafe number / lone-surrogate string, or `null`. |
 | `send(res, status, obj, headers?)`, `err(res, status, code, message, opts?)` | JSON response with `Merchant-Agent-Protocol-Protocol-Version: 0.1`; error envelope with category derived from the code. |

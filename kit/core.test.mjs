@@ -19,6 +19,7 @@ import {
   isObj, moneyEq, findNonCanonical, send, err, readBody, originRejected,
   parseJsonStrict, isDuplicateJsonKeyError,
   createRateLimiter, verifyApproval, recordApproval, verifyExecuteBinding,
+  signedRequestFreshnessIssue,
 } from "./core.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -464,5 +465,18 @@ refused("agent key_id != signature key_id -> 403 signer_authority_unverifiable",
   }
 }
 
+// Cycle 21 signed-request freshness: signed requested_at, never signed_at.
+{
+  const now = Date.now();
+  check("freshness: fresh requested_at ok",
+    signedRequestFreshnessIssue({ requested_at: new Date(now).toISOString() }, now) === null);
+  check("freshness: missing requested_at refused (fresh signed_at cannot substitute)",
+    signedRequestFreshnessIssue({ signature: { signed_at: new Date(now).toISOString() } }, now) !== null);
+  check("freshness: stale requested_at refused despite fresh signed_at",
+    signedRequestFreshnessIssue({ requested_at: new Date(now - 3600_000).toISOString(),
+      signature: { signed_at: new Date(now).toISOString() } }, now) !== null);
+  check("freshness: future requested_at beyond skew refused",
+    signedRequestFreshnessIssue({ requested_at: new Date(now + 3600_000).toISOString() }, now) !== null);
+}
 console.log(`\n${passed} passed, ${failed} failed (kit/core).`);
 process.exit(failed ? 1 : 0);

@@ -87,7 +87,7 @@ function makeGrantRequest(identity, fields) {
     ...(terms.capability_ids.length ? { capability_ids: terms.capability_ids } : {}),
     consent: { method: "explicit_confirmation",
       consented_at: new Date().toISOString(), terms_hash: sha256Hash(terms) },
-    nonce: `grantnonce-${randomUUID()}`,
+    nonce: `grantnonce-${randomUUID()}`, requested_at: new Date().toISOString(),
     extensions: ext(identity),
   });
 }
@@ -338,7 +338,7 @@ async function runSuite(cfg) {
   const subscribe = (identity, fields) => call("POST", "/merchant-agent-protocol/events/subscriptions", signWith(identity, {
     scopes: ["events.read"], event_types: ["cancellation.*"],
     subscriber: { pseudonymous_id: identity.pseudonymous_id, platform: identity.platform },
-    nonce: `subnonce-${randomUUID()}`, extensions: ext(identity), ...fields,
+    nonce: `subnonce-${randomUUID()}`, requested_at: new Date().toISOString(), extensions: ext(identity), ...fields,
   }));
   r = await subscribe(alice, {
     endpoint: `${recvBase}/good`, grant_id: narrowId, scopes: ["events.read", "receipts.read"],

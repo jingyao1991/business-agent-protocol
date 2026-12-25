@@ -981,7 +981,25 @@ async function main() {
       approval_id: approval.approval_id,
       idempotency_key: `validator_${randomUUID()}`,
     };
-    const execRes = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody) : { json: null };
+    // Cycle 21: sign the execute owner proof (required under
+    // authenticated reads; ignored by businesses that do not require it).
+    const executeHeaders = () => {
+      const nonce = `nonce-${randomUUID()}`;
+      const requested_at = new Date().toISOString();
+      const signed = signDoc({ action: "execute", quote_id: executeBody.quote_id,
+        approval_id: executeBody.approval_id, idempotency_key: executeBody.idempotency_key,
+        requester: { type: "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+        nonce, requested_at }, "validator-1", privateKey);
+      return {
+        "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+        "merchant-agent-protocol-read-platform": approver.platform,
+        "merchant-agent-protocol-read-nonce": nonce,
+        "merchant-agent-protocol-read-requested-at": requested_at,
+        "merchant-agent-protocol-read-key-id": "validator-1",
+        "merchant-agent-protocol-read-signature": signed.signature.value,
+      };
+    };
+    const execRes = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody, executeHeaders()) : { json: null };
     receipt = execRes.json ?? {};
     check("L3", "execute succeeds with approval + payment authorization",
       execRes.ok && UUID.test(receipt.receipt_id ?? "") && receipt.status === "completed",
@@ -991,7 +1009,7 @@ async function main() {
       receipt.amount_charged?.amount_minor === quote.price?.amount_minor &&
       hashesEqual(receipt.commitment_hash, quote.commitment_hash) &&
       Boolean(receipt.dispute?.window_ends_at && receipt.dispute?.route_url));
-    const replay = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody) : { json: null };
+    const replay = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody, executeHeaders()) : { json: null };
     check("L3", "idempotent execute replay returns same receipt",
       replay.ok && replay.json?.receipt_id === receipt.receipt_id);
     const fetched = actionsPath && receipt.receipt_id

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/lifecycle-event.schema.json",
   "title": "Merchant Agent Protocol Lifecycle Event",
-  "description": "Signed lifecycle event envelope (spec/EVENTS-AND-LIFECYCLE.md §2, normative). Every event is signed by a business key: signature is REQUIRED, never optional; receivers MUST verify before acting and MUST reject unsigned events. Events form a hash chain per subject (previous_event_hash/event_hash) so gaps/tampering are detectable, under a single global per-business sequence.",
+  "description": "Signed lifecycle event envelope (spec/EVENTS-AND-LIFECYCLE.md §2, normative). Every event is signed by a business key: signature is REQUIRED, never optional; receivers MUST verify before acting and MUST reject unsigned events. Events form a hash chain per subject (previous_event_hash/event_hash) so gaps/tampering are detectable, under a single global per-business sequence. Cycle 21: the reserved core types (quote.expiring, receipt.status_changed, receipt.delayed, receipt.shipped, receipt.delivered, receipt.price_changed, receipt.modified, payment.failed, subscription.renewing, business.policy_changed) carry per-type payload conditionals (allOf) mirroring EVENTS-AND-LIFECYCLE.md section 3, so a producer cannot emit them with a missing or mistyped required payload field; extra payload fields remain allowed (canonical values, must-ignore), and unknown event types are unconstrained beyond the envelope (store/ignore, never reject).",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -110,7 +110,7 @@
       "additionalProperties": {
         "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/canonical_value"
       },
-      "description": "Event-type-specific data (EVENTS-AND-LIFECYCLE.md §3). Canonical-safe values only (integers, never floats) because the envelope is signed/hashed."
+      "description": "Event-type-specific data (EVENTS-AND-LIFECYCLE.md section 3). Canonical-safe values only (integers, never floats) because the envelope is signed/hashed. Reserved core types have schema-enforced required payload fields (allOf conditionals, cycle 21); emitted types' required payloads are table-defined in EVENTS-AND-LIFECYCLE.md section 3."
     },
     "correlation_id": {
       "type": "string"
@@ -126,6 +126,468 @@
       "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/extensions"
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "quote.expiring"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "expires_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+              }
+            },
+            "required": [
+              "expires_at"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "quote_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "receipt.status_changed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$"
+              },
+              "previous_status": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$"
+              }
+            },
+            "required": [
+              "status",
+              "previous_status"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "receipt_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "receipt.delayed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "previous_starts_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+              },
+              "new_starts_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+              },
+              "new_eta": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+              },
+              "reason_code": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "description": "Lifecycle reason code (EVENTS-AND-LIFECYCLE.md section 3): error-taxonomy name or capacity/weather/carrier/user_request/payment/policy/force_majeure/other. Free-text reason may accompany, never replace, the code."
+              }
+            },
+            "required": [
+              "previous_starts_at",
+              "reason_code"
+            ],
+            "anyOf": [
+              {
+                "required": [
+                  "new_starts_at"
+                ]
+              },
+              {
+                "required": [
+                  "new_eta"
+                ]
+              }
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "receipt_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "receipt.shipped"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "carrier": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tracking_ref": {
+                "type": "string",
+                "minLength": 1
+              },
+              "eta": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "carrier",
+              "tracking_ref"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "receipt_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "receipt.delivered"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "delivered_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+              },
+              "proof_ref": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "delivered_at"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "receipt_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "receipt.price_changed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "previous_price": {
+                "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
+              },
+              "new_price": {
+                "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
+              },
+              "effective_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+              },
+              "requires_approval": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "previous_price",
+              "new_price",
+              "effective_at",
+              "requires_approval"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "receipt_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "receipt.modified"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "modifying_receipt_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "changed_fields": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$"
+                }
+              }
+            },
+            "required": [
+              "modifying_receipt_id",
+              "changed_fields"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "receipt_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "payment.failed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "amount": {
+                "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
+              },
+              "reason_code": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "description": "Lifecycle reason code (EVENTS-AND-LIFECYCLE.md section 3): error-taxonomy name or capacity/weather/carrier/user_request/payment/policy/force_majeure/other. Free-text reason may accompany, never replace, the code."
+              },
+              "retry_at": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "action_required": {
+                "type": "boolean",
+                "description": "True when the user must act (e.g. update the payment method); reason_code says why."
+              }
+            },
+            "required": [
+              "amount",
+              "reason_code",
+              "action_required"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "receipt_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "subscription.renewing"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "renews_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+              },
+              "price": {
+                "$ref": "https://jingyao1991.github.io/merchant-agent-protocol/schemas/0.1/common.schema.json#/$defs/money"
+              }
+            },
+            "required": [
+              "renews_at",
+              "price"
+            ]
+          },
+          "subject": {
+            "type": "object",
+            "required": [
+              "subscription_id"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_type": {
+            "const": "business.policy_changed"
+          }
+        },
+        "required": [
+          "event_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "properties": {
+              "policy": {
+                "type": "string",
+                "minLength": 1
+              },
+              "effective_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+              },
+              "summary_url": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https://"
+              }
+            },
+            "required": [
+              "policy",
+              "effective_at",
+              "summary_url"
+            ]
+          }
+        }
+      }
+    }
+  ],
   "required": [
     "event_id",
     "event_type",

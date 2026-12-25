@@ -109,7 +109,8 @@ replaces hash-bound per-transaction approval.
 
 Issuance is a signed request like subscription registration (agent key in
 the `io.github.jingyao1991.merchant-agent-protocol.reference` extension, signature over the
-canonical body, `signed_at` within ±5 minutes, nonce replay-rejected per
+canonical body, signed `requested_at` within ±5 minutes (cycle 21;
+`signature.signed_at` advisory only), nonce replay-rejected per
 grantor + agent key): `POST /merchant-agent-protocol/grants` with `grantor
 {pseudonymous_id, platform}`, `scopes` (non-empty, unique, subset of
 `bookings.create`, `bookings.cancel`, `messages.send`, `events.read`,

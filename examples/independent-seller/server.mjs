@@ -356,6 +356,7 @@ const publicSigningKeys = (keys, use) => keys.map((k) => ({
 
 // ------------------------------------------------------------------ state
 const quotes = new Map(); // quote_id -> signed quote (holds inventory until expiry)
+const quoteOwnerAgent = new Map(); // quote_id -> sha256(agent public_key), signed tier only (cycle 21: persisted owner binding)
 const approvals = new Map(); // approval_id -> approval as presented by the PA
 const approvalNonces = new Set(); // replay protection (recorded approvals only)
 const approvalByQuote = new Map(); // quote_id -> approval_id (one approval per quote)
@@ -932,6 +933,7 @@ function buildSnapshotRecord() {
     idempotency: [...idempotency.entries()],
     events_by_receipt: [...eventsByReceipt.entries()],
     events_by_quote: [...eventsByQuote.entries()],
+    quote_owner_agents: [...quoteOwnerAgent.entries()].filter(([quoteId]) => quotes.has(quoteId) || eventsByQuote.has(quoteId)),
     events_by_subscription: [...eventsBySubscription.entries()],
     subscriptions: [...eventSubscriptions.entries()],
     deliveries: [...eventDeliveries.entries()],
@@ -1059,6 +1061,14 @@ function validateSnapshotRecord(record) {
   if (state.events_by_subscription !== undefined) {
     snapshotEventEntries(state, "events_by_subscription", sequences, state.event_sequence);
   }
+  // Optional for snapshots written before cycle 21 owner binding.
+  if (state.quote_owner_agents !== undefined) {
+    for (const [, hash] of snapshotEntries(state, "quote_owner_agents")) {
+      if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) {
+        throw new Error("corrupt snapshot: quote_owner_agents values must be sha256 hex");
+      }
+    }
+  }
   const subNonceSet = new Set(snapshotStrings(state, "subscription_nonces"));
   for (const [subId, subscription] of snapshotEntries(state, "subscriptions")) {
     validateStateRecord({ v: 1, type: "event_subscription", subscription });
@@ -1112,6 +1122,9 @@ function applySnapshotRecord(record) {
   fill(eventsByReceipt, "events_by_receipt");
   if (state.events_by_quote !== undefined) fill(eventsByQuote, "events_by_quote");
   else eventsByQuote.clear();
+  // Optional pre-cycle-21 snapshots have no owner binding.
+  if (state.quote_owner_agents !== undefined) fill(quoteOwnerAgent, "quote_owner_agents");
+  else quoteOwnerAgent.clear();
   if (state.events_by_subscription !== undefined) fill(eventsBySubscription, "events_by_subscription");
   else eventsBySubscription.clear();
   fill(eventSubscriptions, "subscriptions");
@@ -1599,6 +1612,10 @@ function replayStateRecord(record) {
       return;
     case "quote":
       if (!quotes.has(record.quote.quote_id)) quotes.set(record.quote.quote_id, record.quote);
+      if (typeof record.owner_agent_key_hash === "string" &&
+          /^[0-9a-f]{64}$/.test(record.owner_agent_key_hash)) {
+        quoteOwnerAgent.set(record.quote.quote_id, record.owner_agent_key_hash);
+      }
       return;
     case "approval": {
       const approval = record.approval;
@@ -2015,6 +2032,16 @@ function handleEventReplay(req, res, url, allEvents, receiptExists) {
   // (action "events.read"), checked before existence disclosure.
   if (subjectKind === "receipt" && REQUIRE_AUTHENTICATED_READS && !EVENTS_TOKEN) {
     const readIssue = authenticatedReadIssue(req, receipts.get(subjectId), "events.read", approvals);
+    if (readIssue) return fail(res, readIssue.status, readIssue.category, readIssue.code, readIssue.message);
+  }
+  // Cycle 21: quote-subject replay is not a quote-UUID capability under
+  // authenticated reads either (signed owner proof, before existence).
+  if (subjectKind === "quote" && REQUIRE_AUTHENTICATED_READS && !EVENTS_TOKEN) {
+    const approvalId = approvalByQuote.get(subjectId);
+    const readIssue = signedOwnerProofIssue(req, { action: "events.read",
+      fields: { quote_id: subjectId },
+      approval: approvalId ? approvals.get(approvalId) : undefined,
+      ownerKeyHash: quoteOwnerAgent.get(subjectId) });
     if (readIssue) return fail(res, readIssue.status, readIssue.category, readIssue.code, readIssue.message);
   }
   if (subjectKind === "receipt" && !receiptExists(subjectId)) {
@@ -2477,7 +2504,6 @@ const UNSIGNED_LIVE_QUOTE_GLOBAL_PERCENT = Math.min(100, Math.max(1,
 const QUOTE_CONTENTION_LIVE_HOLDS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_QUOTE_CONTENTION_LIVE_HOLDS", 64, 1));
 const QUOTE_CONTENTION_SOURCE_IPS = Math.max(1, envInt("MERCHANT_AGENT_PROTOCOL_QUOTE_CONTENTION_SOURCE_IPS", 16, 1));
 const QUOTE_REQUEST_MAX_SKEW_MS = 5 * 60_000;
-const quoteOwnerAgent = new Map(); // quote_id -> sha256(agent public_key), signed tier only
 const quoteRequestNonces = new Map(); // `${agentKeyHash}|${nonce}` -> expiry ms
 const abusePolicyDeclaration = () => ({
   signed_quote_requests: "optional",
@@ -2587,6 +2613,92 @@ function abuseHoldTerms({ tier, weight = 1, liveQuotes, liveUnsignedQuotes, live
   }
   return { denial: null, ttlMs: QUOTE_TTL_MS, contention, weight: w };
 }
+/** Cycle 21 (KNOWN-ISSUES #13): signed owner proof for quote-subject
+ *  event replay and for execute (fresh + idempotent replay) whenever
+ *  authenticated reads are required. Quote/approval UUID possession
+ *  alone no longer authorizes either: the caller signs
+ *  {action, ...subject fields, requester, nonce, requested_at} with the
+ *  approval's agent key (requester = approver), sent in the same
+ *  Merchant-Agent-Protocol-Read-* headers as authenticated reads. A quote
+ *  nobody approved yet is bound to its signed quote request instead:
+ *  the caller additionally presents Merchant-Agent-Protocol-Read-Public-Key
+ *  / -Read-Algorithm and sha256(public_key) must equal the stored
+ *  signed-quote owner hash (key possession is the binding; the
+ *  requester identity is self-asserted in that branch). An unsigned
+ *  quote with no approval has no owner and cannot be replayed by UUID
+ *  in this posture (the events token still authorizes). Missing proof
+ *  is 401 and invalid/wrong/unknown-subject proof is the same 403, so
+ *  existence is masked exactly as for receipt reads. Nonces are
+ *  single-use, except an execute exact-retry (same nonce + same
+ *  quote/approval/idempotency-key fingerprint) may repeat so a
+ *  network retry of the identical signed request still resolves the
+ *  unknown outcome idempotently instead of failing on nonce replay. */
+function signedOwnerProofIssue(req, opts) {
+  const required = problem(401, "consent", "authenticated_read_required",
+    "This business requires authenticated reads: sign the request with the approval agent key (Merchant-Agent-Protocol-Read-* headers); quote/approval ids alone are not a capability.");
+  const invalid = problem(403, "consent", "authenticated_read_invalid",
+    "Signed request does not match the quote/approval owner's approver/agent key, or is stale/replayed.");
+  const requesterId = req.headers["merchant-agent-protocol-read-requester"];
+  const platform = req.headers["merchant-agent-protocol-read-platform"];
+  const nonce = req.headers["merchant-agent-protocol-read-nonce"];
+  const requestedAt = req.headers["merchant-agent-protocol-read-requested-at"];
+  const signatureValue = req.headers["merchant-agent-protocol-read-signature"];
+  const keyId = req.headers["merchant-agent-protocol-read-key-id"];
+  if (!requesterId || !platform || !nonce || !requestedAt || !signatureValue || !keyId) {
+    return required;
+  }
+  if (typeof nonce !== "string" || nonce.length < 16 || nonce.length > 256 ||
+      Math.abs(Date.now() - Date.parse(String(requestedAt))) > 5 * 60_000) {
+    return invalid;
+  }
+  const approval = opts.approval;
+  const approver = isPlainObject(approval?.approver) ? approval.approver : undefined;
+  const agentKey = approval ? agentKeyOf(approval) : undefined;
+  let verifiedPublicKey = null;
+  if (approver && agentKey && requesterId === approver.pseudonymous_id &&
+      platform === approver.platform && keyId === agentKey.key_id) {
+    const doc = { action: opts.action, ...opts.fields,
+      requester: { type: approver.type, pseudonymous_id: requesterId, platform },
+      nonce, requested_at: requestedAt,
+      signature: { algorithm: agentKey.algorithm, key_id: keyId,
+        value: signatureValue, signed_at: requestedAt } };
+    if (verifyDoc(doc, agentKey)) verifiedPublicKey = agentKey.public_key;
+  }
+  if (!verifiedPublicKey && opts.ownerKeyHash) {
+    const publicKey = req.headers["merchant-agent-protocol-read-public-key"];
+    const algorithm = req.headers["merchant-agent-protocol-read-algorithm"];
+    if (typeof publicKey === "string" && publicKey &&
+        SIGNING_ALGORITHMS.includes(algorithm) &&
+        createHash("sha256").update(publicKey).digest("hex") === opts.ownerKeyHash) {
+      const doc = { action: opts.action, ...opts.fields,
+        requester: { type: "user", pseudonymous_id: requesterId, platform },
+        nonce, requested_at: requestedAt,
+        signature: { algorithm, key_id: keyId, value: signatureValue, signed_at: requestedAt } };
+      if (verifyDoc(doc, { key_id: keyId, algorithm, public_key: publicKey, status: "active" })) {
+        verifiedPublicKey = publicKey;
+      }
+    }
+  }
+  if (!verifiedPublicKey) return invalid;
+  const nonceKey = [requesterId, platform, verifiedPublicKey, nonce].join("|");
+  const seen = receiptReadNonces.get(nonceKey);
+  if (seen !== undefined) {
+    const seenFingerprint = isPlainObject(seen) ? seen.fingerprint : null;
+    if (!opts.reuseFingerprint || seenFingerprint !== opts.reuseFingerprint) return invalid;
+    return null; // execute exact-retry: identical signed request, idempotent
+  }
+  if (receiptReadNonces.size >= 10000) {
+    const cutoff = Date.now() - 10 * 60_000;
+    for (const [k, v] of receiptReadNonces) {
+      const at = isPlainObject(v) ? v.at : v;
+      if (typeof at !== "number" || at < cutoff) receiptReadNonces.delete(k);
+    }
+  }
+  receiptReadNonces.set(nonceKey,
+    opts.reuseFingerprint ? { at: Date.now(), fingerprint: opts.reuseFingerprint } : Date.now());
+  return null;
+}
+
 /**
  * Read a JSON object body with a hard size cap. Oversized, malformed, and
  * non-object bodies are taxonomy errors, never 500s or unbounded reads.
@@ -2652,7 +2764,8 @@ async function readJson(req) {
 // Registration is signed by the PA's agent key exactly like an approval:
 // extensions["io.github.jingyao1991.merchant-agent-protocol.reference"].agent_signing_key names
 // the key and signature verifies over the canonical body minus signature,
-// with signed_at within ±5 minutes and a single-use nonce (persisted with
+// with signed requested_at within ±5 minutes (cycle 21; signature.signed_at
+// advisory only) and a single-use nonce (persisted with
 // the subscription, so replay is rejected across restarts too). Scopes are
 // limited to events.read (+ receipts.read); event-type patterns to the
 // quote/approval/execution/receipt/cancellation/order/business namespaces.
@@ -2693,7 +2806,7 @@ const SUBSCRIPTION_EVENT_NAMESPACES = new Set(
    "payment", "subscription", "order", "business"]);
 const SUBSCRIPTION_FIELDS = new Set([
   "endpoint", "event_types", "subject_filter", "scopes", "subscriber",
-  "expires_at", "subscription_secret", "nonce", "signature", "extensions",
+  "expires_at", "subscription_secret", "nonce", "requested_at", "signature", "extensions",
   "grant_id", "protocol_version",
 ]);
 
@@ -3335,19 +3448,22 @@ async function handleCreateSubscription(req, res) {
   const agentKey = isPlainObject(body.extensions)
     ? (body.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key ?? {})
     : {};
-  const signedAt = Date.parse(body.signature?.signed_at ?? "");
+  // Cycle 21: freshness from SIGNED body requested_at (required, ±5m);
+  // signature.signed_at is unauthenticated advisory, never consulted.
+  const requestedAt = typeof body.requested_at === "string" ? Date.parse(body.requested_at) : NaN;
   if (!SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
       typeof agentKey.key_id !== "string" || !agentKey.key_id ||
       typeof agentKey.public_key !== "string" || !agentKey.public_key ||
       body.signature?.algorithm !== agentKey.algorithm ||
       body.signature?.key_id !== agentKey.key_id ||
       typeof body.signature?.value !== "string" ||
-      !Number.isFinite(signedAt) || Math.abs(Date.now() - signedAt) > 5 * 60_000 ||
+      typeof body.signature?.signed_at !== "string" ||
+      !Number.isFinite(requestedAt) || Math.abs(Date.now() - requestedAt) > 5 * 60_000 ||
       !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_subscription_signature",
       "Subscription signature does not verify against the agent signing key " +
       "(extensions[\"io.github.jingyao1991.merchant-agent-protocol.reference\"].agent_signing_key), " +
-      "or signed_at is outside the ±5 minute window.");
+      "or signed requested_at is missing/outside the ±5 minute window (signature.signed_at is advisory only).");
   }
   if (subscriptionNonces.has(body.nonce) || subscriptionNonceReservations.has(body.nonce)) {
     return fail(res, 409, "consent", "subscription_replay",
@@ -3680,7 +3796,7 @@ const GRANT_SCOPES = new Set([
 ]);
 const GRANT_FIELDS = new Set([
   "grantor", "business", "scopes", "capability_ids", "data_fields", "spending_cap",
-  "purpose", "expires_at", "nonce", "signature", "extensions", "consent", "signer", "protocol_version",
+  "purpose", "expires_at", "nonce", "requested_at", "signature", "extensions", "consent", "signer", "protocol_version",
 ]);
 const grantAgentKey = (grant) => grant.agent_key ?? grant.agent_signing_key;
 const grantStatus = (grant, now = Date.now()) =>
@@ -3927,19 +4043,22 @@ async function handleCreateGrant(req, res) {
   const agentKey = isPlainObject(body.extensions)
     ? (body.extensions["io.github.jingyao1991.merchant-agent-protocol.reference"]?.agent_signing_key ?? {})
     : {};
-  const signedAt = Date.parse(body.signature?.signed_at ?? "");
+  // Cycle 21: freshness from SIGNED body requested_at (required, ±5m);
+  // signature.signed_at is unauthenticated advisory, never consulted.
+  const requestedAt = typeof body.requested_at === "string" ? Date.parse(body.requested_at) : NaN;
   if (!SIGNING_ALGORITHMS.includes(agentKey.algorithm) ||
       typeof agentKey.key_id !== "string" || !agentKey.key_id ||
       typeof agentKey.public_key !== "string" || !agentKey.public_key ||
       body.signature?.algorithm !== agentKey.algorithm ||
       body.signature?.key_id !== agentKey.key_id ||
       typeof body.signature?.value !== "string" ||
-      !Number.isFinite(signedAt) || Math.abs(Date.now() - signedAt) > 5 * 60_000 ||
+      typeof body.signature?.signed_at !== "string" ||
+      !Number.isFinite(requestedAt) || Math.abs(Date.now() - requestedAt) > 5 * 60_000 ||
       !verifyDoc(body, agentKey)) {
     return fail(res, 403, "consent", "invalid_grant_signature",
       "Grant signature does not verify against the agent signing key " +
       "(extensions[\"io.github.jingyao1991.merchant-agent-protocol.reference\"].agent_signing_key), " +
-      "or signed_at is outside the ±5 minute window.");
+      "or signed requested_at is missing/outside the ±5 minute window (signature.signed_at is advisory only).");
   }
   // Nonce replay is scoped per grantor + agent key: the same nonce under
   // a different grantor or a different agent key is a different grant.
@@ -5246,7 +5365,8 @@ async function handleQuote(req, res) {
   quote.commitment_hash = commitmentHash(quote);
   const signed = signDoc(quote);
   // Persist before committing: a failed append holds no inventory.
-  if (!persistMutation(res, { v: 1, type: "quote", quote: signed })) return;
+  if (!persistMutation(res, { v: 1, type: "quote", quote: signed,
+    ...(tier.agentKeyHash ? { owner_agent_key_hash: tier.agentKeyHash } : {}) })) return;
   quotes.set(signed.quote_id, signed); // issuing the quote holds the inventory
   quoteOwnerIp.set(signed.quote_id, ip);
   if (tier.agentKeyHash) quoteOwnerAgent.set(signed.quote_id, tier.agentKeyHash);
@@ -5340,6 +5460,21 @@ async function handleExecute(req, res) {
   if (!idempotencyKey) return fail(res, 400, "validation", "missing_idempotency_key", "idempotency_key is required.");
   if (!IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
     return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
+  }
+  // Cycle 21: under authenticated reads, execute (fresh and idempotent
+  // replay alike) requires the signed owner proof; quote+approval UUID
+  // possession must neither trigger the commitment nor disclose the
+  // replayed receipt. Checked before replay/existence disclosure.
+  if (REQUIRE_AUTHENTICATED_READS) {
+    const proofApproval = approvals.get(String(body.approval_id));
+    const proofIssue = signedOwnerProofIssue(req, { action: "execute",
+      fields: { quote_id: String(body.quote_id), approval_id: String(body.approval_id),
+        idempotency_key: idempotencyKey },
+      approval: proofApproval && proofApproval.quote_id === String(body.quote_id)
+        ? proofApproval : undefined,
+      reuseFingerprint: sha256Hash({ action: "execute", quote_id: String(body.quote_id),
+        approval_id: String(body.approval_id), idempotency_key: idempotencyKey }).value });
+    if (proofIssue) return fail(res, proofIssue.status, proofIssue.category, proofIssue.code, proofIssue.message);
   }
   const payloadHash = sha256Hash({ quote_id: body.quote_id, approval_id: body.approval_id }).value;
   const replayQuote = quotes.get(String(body.quote_id));
@@ -5753,8 +5888,9 @@ function sweepState(force = false) {
   lastSweepAt = now;
   emitExpiredQuotes(now); // before any quote eviction below
   for (const limiter of ALL_LIMITERS) limiter.prune();
-  for (const [nonceKey, at] of receiptReadNonces) {
-    if (now - at > 10 * 60_000) receiptReadNonces.delete(nonceKey);
+  for (const [nonceKey, seen] of receiptReadNonces) {
+    const at = isPlainObject(seen) ? seen.at : seen;
+    if (typeof at !== "number" || now - at > 10 * 60_000) receiptReadNonces.delete(nonceKey);
   }
   // Receipts past retention, with everything that exists only for them.
   for (const [receiptId, receipt] of receipts) {
@@ -5797,14 +5933,14 @@ function sweepState(force = false) {
     if (!Number.isFinite(expiresMs) || now - expiresMs <= QUOTE_RETENTION_MS) continue;
     if (approvalByQuote.has(quoteId)) continue;
     quotes.delete(quoteId);
-    quoteOwnerIp.delete(quoteId); quoteOwnerAgent.delete(quoteId);
+    quoteOwnerIp.delete(quoteId);
+    if (!eventsByQuote.has(quoteId)) quoteOwnerAgent.delete(quoteId); // cycle 21: binding outlives quote while events retained
   }
   for (const quoteId of quoteOwnerIp.keys()) {
     const quote = quotes.get(quoteId);
     if (!quote || quote.executed ||
         Date.parse(String(quote.expires_at)) <= now) {
-      quoteOwnerIp.delete(quoteId);
-      quoteOwnerAgent.delete(quoteId);
+      quoteOwnerIp.delete(quoteId); // owner-agent binding retained (cycle 21)
     }
   }
   // Subscriptions: deleted / challenge_failed / expired past retention.
@@ -5860,6 +5996,7 @@ function sweepState(force = false) {
       if (quote && !quote.executed) continue;
       if (events.every((e) => now - Date.parse(e.occurred_at) > EVENT_RETENTION_MS)) {
         eventsByQuote.delete(quoteId);
+        if (!quotes.has(quoteId)) quoteOwnerAgent.delete(quoteId);
       }
     }
     for (const [subId, events] of eventsBySubscription) {

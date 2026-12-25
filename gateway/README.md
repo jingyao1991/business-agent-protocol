@@ -259,7 +259,8 @@ limiter, and a failing PA endpoint never blocks or fails execute/cancel.
 at `/brands/:domain/merchant-agent-protocol/events/subscriptions`, advertised as
 `endpoints.webhooks` in the brand's discovery document): registration is
 signed like an approval (agent key in the reference extension, canonical
-body, `signed_at` ±5 min, single-use nonce per tenant), scoped
+body, signed `requested_at` ±5 min (cycle 21; `signature.signed_at`
+advisory only), single-use nonce per tenant), scoped
 (`events.read` required, `receipts.read` optional, nothing else),
 pattern-filtered (`*`, `<namespace>.*`, or exact type in the
 quote/approval/execution/receipt/cancellation/order/business
@@ -294,7 +295,8 @@ exactly like the action routes.
 advertised as `endpoints.grants` in the brand's discovery document, with
 `orders.read` and `payments.authorize` in `scopes_supported`): issuance is
 signed like event-subscription registration (agent key in the reference
-extension, canonical body, `signed_at` ±5 min, single-use nonce per
+extension, canonical body, signed `requested_at` ±5 min (cycle 21),
+single-use nonce per
 tenant + grantor + agent key). The signed grant document
 (`schemas/grant.schema.json`, re-signed with current status/usage on every
 read) bounds standing permission — scopes (subset of `orders.read`,

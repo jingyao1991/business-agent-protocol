@@ -124,6 +124,27 @@ export function verifyEd25519(obj, pubB64) {
   }]);
 }
 
+// Signed-request freshness (cycle 21): subscription registration and
+// grant issuance (and any signed request like them) carry `requested_at`
+// INSIDE the signed body; the business requires it within ±5 minutes.
+// `signature.signed_at` is unauthenticated (inside the removed signature
+// object) and must never be the freshness basis — rewriting it cannot
+// resurrect a captured request. Returns an issue string, or null when
+// fresh. Callers still verify the signature itself (verifySignedDocument)
+// and the nonce; this checks only the signed timestamp. Management
+// calls (list/renew/delete/revoke/audit) are management-token bearer,
+// not signed requests, and have no requested_at.
+export function signedRequestFreshnessIssue(body, nowMs = Date.now()) {
+  if (!isObj(body) || typeof body.requested_at !== "string") {
+    return "signed requested_at is required";
+  }
+  const requestedMs = Date.parse(body.requested_at);
+  if (!Number.isFinite(requestedMs) || Math.abs(nowMs - requestedMs) > 5 * 60_000) {
+    return "signed requested_at is outside ±5 minutes";
+  }
+  return null;
+}
+
 // ---------- small predicates ----------
 export const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 // Money equality is exact: same minor units AND same currency. A cap

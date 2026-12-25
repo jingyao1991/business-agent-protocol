@@ -66,6 +66,9 @@ Propose → Quote → Approve → Execute → Receipt → Follow-up
   extension-tier table for everything deferred, Core-vs-L1–L4 claim rules,
   implementation checklist, honest time estimate.
 - [Overview](spec/OVERVIEW.md): actors and end-to-end flow at a glance.
+- [Transport binding](spec/TRANSPORT-BINDING.md): normative HTTPS/JSON binding —
+  endpoints/methods, version negotiation on the wire, 256 KiB body cap,
+  TLS/origin/redirect rules, headers, idempotency/unknown outcomes.
 - [Error registry](spec/ERROR-REGISTRY.md) + [error-registry.json](spec/error-registry.json): normative registry of all merchant-agent-protocol.<category>.<name> error codes (197 active), registration/deprecation, unknown-code behaviour, retry semantics; CI-checked by tools/check_error_registry.mjs.
 - [Grants and revocation](spec/GRANTS-AND-REVOCATION.md): scoped expiring
   standing consent, approval/subscription/payment binding, spending-cap

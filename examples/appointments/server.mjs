@@ -2130,6 +2130,92 @@ function authenticatedReadIssue(req, booking, receiptId, action) {
   return null;
 }
 
+/** Cycle 21 (KNOWN-ISSUES #13): signed owner proof for quote-subject
+ *  event replay and for execute (fresh + idempotent replay) whenever
+ *  authenticated reads are required. Quote/approval UUID possession
+ *  alone no longer authorizes either: the caller signs
+ *  {action, ...subject fields, requester, nonce, requested_at} with the
+ *  approval's agent key (requester = approver), sent in the same
+ *  Merchant-Agent-Protocol-Read-* headers as authenticated reads. A quote
+ *  nobody approved yet is bound to its signed quote request instead:
+ *  the caller additionally presents Merchant-Agent-Protocol-Read-Public-Key
+ *  / -Read-Algorithm and sha256(public_key) must equal the stored
+ *  signed-quote owner hash (key possession is the binding; the
+ *  requester identity is self-asserted in that branch). An unsigned
+ *  quote with no approval has no owner and cannot be replayed by UUID
+ *  in this posture (the events token still authorizes). Missing proof
+ *  is 401 and invalid/wrong/unknown-subject proof is the same 403, so
+ *  existence is masked exactly as for receipt reads. Nonces are
+ *  single-use, except an execute exact-retry (same nonce + same
+ *  quote/approval/idempotency-key fingerprint) may repeat so a
+ *  network retry of the identical signed request still resolves the
+ *  unknown outcome idempotently instead of failing on nonce replay. */
+function signedOwnerProofIssue(req, opts) {
+  const required = problem(401, "consent", "authenticated_read_required",
+    "This business requires authenticated reads: sign the request with the approval agent key (Merchant-Agent-Protocol-Read-* headers); quote/approval ids alone are not a capability.");
+  const invalid = problem(403, "consent", "authenticated_read_invalid",
+    "Signed request does not match the quote/approval owner's approver/agent key, or is stale/replayed.");
+  const requesterId = req.headers["merchant-agent-protocol-read-requester"];
+  const platform = req.headers["merchant-agent-protocol-read-platform"];
+  const nonce = req.headers["merchant-agent-protocol-read-nonce"];
+  const requestedAt = req.headers["merchant-agent-protocol-read-requested-at"];
+  const signatureValue = req.headers["merchant-agent-protocol-read-signature"];
+  const keyId = req.headers["merchant-agent-protocol-read-key-id"];
+  if (!requesterId || !platform || !nonce || !requestedAt || !signatureValue || !keyId) {
+    return required;
+  }
+  if (typeof nonce !== "string" || nonce.length < 16 || nonce.length > 256 ||
+      Math.abs(Date.now() - Date.parse(String(requestedAt))) > 5 * 60_000) {
+    return invalid;
+  }
+  const approval = opts.approval;
+  const approver = isPlainObject(approval?.approver) ? approval.approver : undefined;
+  const agentKey = approval ? agentKeyOf(approval) : undefined;
+  let verifiedPublicKey = null;
+  if (approver && agentKey && requesterId === approver.pseudonymous_id &&
+      platform === approver.platform && keyId === agentKey.key_id) {
+    const doc = { action: opts.action, ...opts.fields,
+      requester: { type: approver.type, pseudonymous_id: requesterId, platform },
+      nonce, requested_at: requestedAt,
+      signature: { algorithm: agentKey.algorithm, key_id: keyId,
+        value: signatureValue, signed_at: requestedAt } };
+    if (verifyDoc(doc, agentKey)) verifiedPublicKey = agentKey.public_key;
+  }
+  if (!verifiedPublicKey && opts.ownerKeyHash) {
+    const publicKey = req.headers["merchant-agent-protocol-read-public-key"];
+    const algorithm = req.headers["merchant-agent-protocol-read-algorithm"];
+    if (typeof publicKey === "string" && publicKey &&
+        SIGNING_ALGORITHMS.includes(algorithm) &&
+        createHash("sha256").update(publicKey).digest("hex") === opts.ownerKeyHash) {
+      const doc = { action: opts.action, ...opts.fields,
+        requester: { type: "user", pseudonymous_id: requesterId, platform },
+        nonce, requested_at: requestedAt,
+        signature: { algorithm, key_id: keyId, value: signatureValue, signed_at: requestedAt } };
+      if (verifyDoc(doc, { key_id: keyId, algorithm, public_key: publicKey, status: "active" })) {
+        verifiedPublicKey = publicKey;
+      }
+    }
+  }
+  if (!verifiedPublicKey) return invalid;
+  const nonceKey = [requesterId, platform, verifiedPublicKey, nonce].join("|");
+  const seen = receiptReadNonces.get(nonceKey);
+  if (seen !== undefined) {
+    const seenFingerprint = isPlainObject(seen) ? seen.fingerprint : null;
+    if (!opts.reuseFingerprint || seenFingerprint !== opts.reuseFingerprint) return invalid;
+    return null; // execute exact-retry: identical signed request, idempotent
+  }
+  if (receiptReadNonces.size >= 10000) {
+    const cutoff = Date.now() - 10 * 60_000;
+    for (const [k, v] of receiptReadNonces) {
+      const at = isPlainObject(v) ? v.at : v;
+      if (typeof at !== "number" || at < cutoff) receiptReadNonces.delete(k);
+    }
+  }
+  receiptReadNonces.set(nonceKey,
+    opts.reuseFingerprint ? { at: Date.now(), fingerprint: opts.reuseFingerprint } : Date.now());
+  return null;
+}
+
 function handleQuoteBody(req, res, body) {
   const versionIssue = protocolVersionIssue(body);
   if (versionIssue) return failProblem(res, versionIssue);
@@ -2783,6 +2869,21 @@ async function handleExecute(req, res) {
     return fail(res, 400, "validation", "invalid_idempotency_key",
       "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
+  // Cycle 21: execute (fresh and idempotent replay alike) requires the
+  // signed owner proof, as authenticated reads always apply here;
+  // quote+approval UUID possession neither triggers the commitment nor
+  // discloses the replayed receipt. Before replay/existence disclosure.
+  {
+    const proofApproval = approvals.get(String(body.approval_id));
+    const proofIssue = signedOwnerProofIssue(req, { action: "execute",
+      fields: { quote_id: String(body.quote_id), approval_id: String(body.approval_id),
+        idempotency_key: idempotencyKey },
+      approval: proofApproval && proofApproval.quote_id === String(body.quote_id)
+        ? proofApproval : undefined,
+      reuseFingerprint: sha256Hash({ action: "execute", quote_id: String(body.quote_id),
+        approval_id: String(body.approval_id), idempotency_key: idempotencyKey }).value });
+    if (proofIssue) return failProblem(res, proofIssue);
+  }
   const payloadHash = sha256Hash({ quote_id: body.quote_id, approval_id: body.approval_id }).value;
   // Cycle 20: scoped replay lookup only once quote+approval are known
   // and bound; guessed keys with unknown/mismatched ids reveal nothing.
@@ -3113,8 +3214,9 @@ function handleInvokeBody(res, body) {
 // GET /merchant-agent-protocol/events?subject=quote:<id>
 // Cycle 20: receipt-subject replay requires the authenticated read
 // proof (action "events.read") — receipt_id alone is not a capability,
-// matching appointment.status. Quote-subject replay (quote.expired
-// only) still treats the unguessable quote id as a capability.
+// matching appointment.status. Cycle 21: quote-subject replay
+// (quote.expired only) likewise requires the signed owner proof;
+// the quote id alone is not a capability.
 // Cross-subject replay fails closed. Retention 30 days, gap reporting.
 function handleEventReplay(req, res, url) {
   sweepExpiredQuotes();
@@ -3133,6 +3235,12 @@ function handleEventReplay(req, res, url) {
     if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
     subjectEvents = eventsByBooking.get(found.booking.booking_reference) ?? [];
   } else {
+    const approvalId = approvalByQuote.get(id);
+    const readIssue = signedOwnerProofIssue(req, { action: "events.read",
+      fields: { quote_id: id },
+      approval: approvalId ? approvals.get(approvalId) : undefined,
+      ownerKeyHash: quotes.get(id)?.ownerAgentHash ?? undefined });
+    if (readIssue) return failProblem(res, readIssue);
     if (!quotes.has(id) && !eventsByQuote.has(id)) {
       return fail(res, 404, "validation", "unknown_quote", "quote_id not found.");
     }

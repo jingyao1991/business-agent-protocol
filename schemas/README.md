@@ -13,7 +13,7 @@ URIs and resolve locally in the validator (no network needed).
 | `grant.schema.json` | Scoped, expiring, revocable standing consent: scopes, capabilities, data fields, spending cap, purpose (signed; revocation cascades) |
 | `approval.schema.json` | User approval/mandate bound to one `commitment_hash`; single-use; payment authorization separate but hash- and cap-bound (token references only, never raw credentials) |
 | `receipt.schema.json` | Signed record of what happened; follow-ups reference `receipt_id` |
-| `lifecycle-event.schema.json` | Hash-chained lifecycle events (quote → approval → execution → receipt → modify/cancel/refund/dispute) |
+| `lifecycle-event.schema.json` | Hash-chained lifecycle events (quote → approval → execution → receipt → modify/cancel/refund/dispute); reserved core types carry per-type payload conditionals (cycle 21, fixtures in `conformance/fixtures/reserved-events.json`) |
 | `error.schema.json` | Standard error taxonomy: validation, consent, payment, capacity, policy, transient, business_fault, agent_fault |
 | `support-message.schema.json` | Conversation/support turn with human/AI participant disclosure and handoff state |
 | `dispute-evidence.schema.json` | Evidence bundle: discovery version relied on + embedded signed quote, approval, receipt, events |

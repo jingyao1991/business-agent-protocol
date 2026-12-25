@@ -134,6 +134,41 @@ function signedQuoteBody(capabilityId, parameters, extra = {}) {
     quote_request: { nonce, requested_at: requestedAt, audience, signature: signed.signature } };
 }
 /** Authenticated read headers (cycle 20, TRUST-AND-IDENTITY 4.5). */
+/** Signed execute owner proof (cycle 21: execute requires it here). */
+function executeHeaders(body) {
+  const nonce = `nonce-${randomUUID()}`;
+  const requestedAt = new Date().toISOString();
+  const signed = signAsAgent({ action: "execute", quote_id: body.quote_id,
+    approval_id: body.approval_id, idempotency_key: body.idempotency_key,
+    requester: { type: "user", pseudonymous_id: "user_test_1", platform: "test-agent" },
+    nonce, requested_at: requestedAt });
+  return {
+    "merchant-agent-protocol-read-requester": "user_test_1",
+    "merchant-agent-protocol-read-platform": "test-agent",
+    "merchant-agent-protocol-read-nonce": nonce,
+    "merchant-agent-protocol-read-requested-at": requestedAt,
+    "merchant-agent-protocol-read-key-id": agentKey.key_id,
+    "merchant-agent-protocol-read-signature": signed.signature.value,
+  };
+}
+/** Signed quote-subject replay owner proof (cycle 21). */
+function quoteProofHeaders(quoteId) {
+  const nonce = `nonce-${randomUUID()}`;
+  const requestedAt = new Date().toISOString();
+  const signed = signAsAgent({ action: "events.read", quote_id: quoteId,
+    requester: { type: "user", pseudonymous_id: "user_test_1", platform: "test-agent" },
+    nonce, requested_at: requestedAt });
+  return {
+    "merchant-agent-protocol-read-requester": "user_test_1",
+    "merchant-agent-protocol-read-platform": "test-agent",
+    "merchant-agent-protocol-read-nonce": nonce,
+    "merchant-agent-protocol-read-requested-at": requestedAt,
+    "merchant-agent-protocol-read-key-id": agentKey.key_id,
+    "merchant-agent-protocol-read-signature": signed.signature.value,
+    "merchant-agent-protocol-read-public-key": agentKey.public_key,
+    "merchant-agent-protocol-read-algorithm": agentKey.algorithm,
+  };
+}
 function readHeaders(action, receiptId) {
   const nonce = `nonce-${randomUUID()}`;
   const requestedAt = new Date().toISOString();
@@ -160,7 +195,7 @@ async function transact(call, capabilityId, parameters) {
   const approveRes = await call("POST", "/merchant-agent-protocol/actions/approve", approval);
   const execBody = { quote_id: quote.quote_id, approval_id: approval.approval_id,
     idempotency_key: `exec_${randomUUID()}` };
-  const execRes = await call("POST", "/merchant-agent-protocol/actions/execute", execBody);
+  const execRes = await call("POST", "/merchant-agent-protocol/actions/execute", execBody, executeHeaders(execBody));
   return { quoteRes, quote, approval, approveRes, execBody, execRes, receipt: execRes.json };
 }
 
@@ -259,7 +294,7 @@ try {
   check("hash-bound approval accepted", approved.ok && verifyDoc(approved.json, agentKey.public_key));
   const execBody = { quote_id: quote.quote_id, approval_id: approval.approval_id,
     idempotency_key: `exec_${randomUUID()}` };
-  const exec = await call("POST", "/merchant-agent-protocol/actions/execute", execBody);
+  const exec = await call("POST", "/merchant-agent-protocol/actions/execute", execBody, executeHeaders(execBody));
   const receipt = exec.json;
   check("execute captures deposit only (<= declared deposit, <= cap)",
     exec.status === 201 && receipt.status === "completed" && verifyDoc(receipt, businessKey) &&
@@ -268,12 +303,15 @@ try {
     receipt.outcome.details.booking_reference.startsWith("NW-"),
     receipt.outcome.details.booking_reference);
   const bookingRef = receipt.outcome.details.booking_reference;
-  const replay = await call("POST", "/merchant-agent-protocol/actions/execute", execBody);
+  const replay = await call("POST", "/merchant-agent-protocol/actions/execute", execBody, executeHeaders(execBody));
   check("idempotent execute replay returns same receipt", replay.json.receipt_id === receipt.receipt_id);
+  const reuseBody = { quote_id: quote.quote_id, approval_id: randomUUID(),
+    idempotency_key: execBody.idempotency_key };
   const reuse = await call("POST", "/merchant-agent-protocol/actions/execute",
-    { quote_id: quote.quote_id, approval_id: randomUUID(), idempotency_key: execBody.idempotency_key });
-  check("idempotency key with unknown approval reveals no reuse/receipt (cycle 20 scoping)",
-    reuse.status === 409 && reuse.json.code === "merchant-agent-protocol.consent.approval_already_used" &&
+    reuseBody, executeHeaders(reuseBody));
+  check("idempotency key with unknown approval reveals no reuse/receipt (cycle 20 scoping, cycle 21 proof masks)",
+    reuse.status === 403 &&
+    reuse.json.code === "merchant-agent-protocol.consent.authenticated_read_invalid" &&
     !reuse.json.receipt_id);
   const noKey = await call("POST", "/merchant-agent-protocol/actions/execute",
     { quote_id: quote.quote_id, approval_id: approval.approval_id });
@@ -422,10 +460,12 @@ try {
     verifyDoc(rq.json.quote, businessKey));
   const rqApproval = makeApproval(rq.json.quote);
   await call("POST", "/merchant-agent-protocol/actions/approve", rqApproval);
-  const rqExec = await call("POST", "/merchant-agent-protocol/actions/execute", {
+  const rqExecBody = {
     quote_id: rq.json.quote.quote_id, approval_id: rqApproval.approval_id,
     idempotency_key: `exec_${randomUUID()}`,
-  });
+  };
+  const rqExec = await call("POST", "/merchant-agent-protocol/actions/execute",
+    rqExecBody, executeHeaders(rqExecBody));
   check("request_quote quote executes into a booking (deposit captured)",
     rqExec.status === 201 && rqExec.json.amount_charged.amount_minor === 3000 &&
     rqExec.json.outcome.details.booking_reference.startsWith("NW-"));
@@ -490,7 +530,7 @@ try {
   const call = client(short.base);
   const params = { service_id: "haircut", starts_at: at(5 * DAY), provider_id: "provider_ada" };
   const first = await call("POST", "/merchant-agent-protocol/actions/quote",
-    { capability_id: "appointment.reserve", parameters: params });
+    signedQuoteBody("appointment.reserve", params));
   check("short-TTL quote issued with hold", first.ok && Boolean(first.json.hold));
   const blocked = await call("POST", "/merchant-agent-protocol/actions/quote",
     { capability_id: "appointment.reserve", parameters: params });
@@ -502,7 +542,8 @@ try {
   const second = await call("POST", "/merchant-agent-protocol/actions/quote",
     { capability_id: "appointment.reserve", parameters: params });
   check("lapsed hold frees the slot for a new quote", second.ok && second.json.quote_id !== first.json.quote_id);
-  const quoteEvents = await call("GET", `/merchant-agent-protocol/events?subject=quote:${first.json.quote_id}`);
+  const quoteEvents = await call("GET", `/merchant-agent-protocol/events?subject=quote:${first.json.quote_id}`,
+    undefined, quoteProofHeaders(first.json.quote_id));
   check("quote.expired event signed and replayable",
     quoteEvents.ok && quoteEvents.json.events.length === 1 &&
     quoteEvents.json.events[0].event_type === "quote.expired");

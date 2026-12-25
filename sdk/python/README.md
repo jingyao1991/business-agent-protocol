@@ -6,6 +6,13 @@ signed binding quote, record a user approval bound to the quote's
 `commitment_hash`, execute idempotently, and verify the signed receipt.
 Every business signature and the commitment hash are verified before an
 object is trusted ([spec/CANONICALIZATION.md](https://github.com/jingyao1991/merchant-agent-protocol/blob/main/spec/CANONICALIZATION.md)).
+Version negotiation is built in: `discover()` reads `protocol_versions`
+from the signature-verified discovery document, selects the highest
+mutual version (`client.negotiated_protocol_version`), sends it as the
+`Merchant-Agent-Protocol-Protocol-Version` header on later requests,
+and raises `MerchantAgentProtocolVersionError` — sending nothing
+further — when there is no mutual version. Never a silent downgrade
+(spec/TRANSPORT-BINDING.md §3).
 
 No runtime dependencies. Python ≥ 3.9.
 
