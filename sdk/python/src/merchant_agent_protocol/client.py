@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,13 +26,17 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
-from .canonical import DuplicateKeyError, capability_hash, commitment_hash, hashes_equal, parse_json_strict, sign_document, verify_document, verify_with_signing_key
+from .canonical import DuplicateKeyError, capability_hash, commitment_hash, hashes_equal, parse_json_strict, sha256_hash, sign_document, verify_document, verify_with_signing_key
 from .ed25519 import Ed25519KeyPair
 
 __all__ = [
     "MerchantAgentProtocolClient",
     "MerchantAgentProtocolError",
     "MerchantAgentProtocolVerificationError",
+    "MerchantAgentProtocolVersionError",
+    "SUPPORTED_PROTOCOL_VERSIONS",
+    "PROTOCOL_VERSION_HEADER",
+    "negotiate_protocol_version",
     "is_key_usable_for_document",
     "key_policy_violation",
     "money_equal",
@@ -40,6 +45,8 @@ __all__ = [
     "format_money",
     "approval_preview",
     "simulated_payment_authorization",
+    "build_subscription_request",
+    "build_grant_request",
 ]
 
 #: Document classes for the signing-key status policy. "discovery" and
@@ -68,6 +75,107 @@ class MerchantAgentProtocolError(Exception):
 
 class MerchantAgentProtocolVerificationError(Exception):
     """A received object failed signature or commitment_hash verification."""
+
+
+#: Protocol versions this SDK speaks, highest first. Draft 0.1 only.
+SUPPORTED_PROTOCOL_VERSIONS = ("0.1",)
+
+#: Version-negotiation header (spec/TRANSPORT-BINDING.md section 3).
+PROTOCOL_VERSION_HEADER = "Merchant-Agent-Protocol-Protocol-Version"
+
+_VERSION_PATTERN = re.compile(r"^[0-9]+\.[0-9]+$")
+
+
+class MerchantAgentProtocolVersionError(MerchantAgentProtocolVerificationError):
+    """Version negotiation failed (cycle 21).
+
+    The business's signed discovery ``protocol_versions`` and this
+    client's supported versions have no mutual entry, the discovery
+    version declaration is malformed, or the business answered in a
+    different version than the one negotiated. The client refuses
+    rather than silently downgrading or guessing semantics
+    (spec/MUST-IGNORE-AND-VERSIONING.md section 4,
+    spec/TRANSPORT-BINDING.md section 3). ``code`` is the wire
+    taxonomy code a business would send for the same refusal.
+    """
+
+    code = "merchant-agent-protocol.validation.unsupported_version"
+
+    def __init__(self, message, business_versions=(), supported_versions=()):
+        super().__init__(message)
+        self.business_versions = list(business_versions)
+        self.supported_versions = list(supported_versions)
+
+
+def _validate_version_list(versions, label, supported):
+    if (
+        not isinstance(versions, (list, tuple))
+        or len(versions) == 0
+        or any(not isinstance(v, str) or not _VERSION_PATTERN.match(v) for v in versions)
+    ):
+        raise MerchantAgentProtocolVersionError(
+            f"{label} must be a non-empty list of 'major.minor' protocol "
+            f"versions, got {versions!r}; refusing to guess which semantics "
+            "the business speaks "
+            "(merchant-agent-protocol.validation.unsupported_version)",
+            [str(v) for v in versions] if isinstance(versions, (list, tuple)) else [],
+            list(supported),
+        )
+    if len(set(versions)) != len(versions):
+        raise MerchantAgentProtocolVersionError(
+            f"{label} lists a protocol version more than once "
+            f"({', '.join(versions)}); the declaration is malformed and "
+            "negotiation refuses rather than guessing",
+            list(versions),
+            list(supported),
+        )
+    return list(versions)
+
+
+def negotiate_protocol_version(business, supported=SUPPORTED_PROTOCOL_VERSIONS):
+    """Select the highest mutually supported protocol version.
+
+    ``business`` is the signed discovery document (its
+    ``protocol_versions`` list is read, and
+    ``merchant_agent_protocol_version``, when present, must be a member
+    of it) or a bare version list. ``supported`` defaults to
+    :data:`SUPPORTED_PROTOCOL_VERSIONS`. There is no silent downgrade:
+    no mutual version, or a malformed declaration, raises
+    :class:`MerchantAgentProtocolVersionError` naming both lists -- the
+    caller offers the business's human fallback or upgrades, it never
+    transacts under guessed semantics
+    (spec/MUST-IGNORE-AND-VERSIONING.md section 4, cycle 21).
+    """
+    supported_list = _validate_version_list(
+        supported, "supported protocol versions", supported)
+    is_doc = isinstance(business, Mapping)
+    business_list = _validate_version_list(
+        business.get("protocol_versions") if is_doc else business,
+        "discovery protocol_versions",
+        supported_list,
+    )
+    preferred = business.get("merchant_agent_protocol_version") if is_doc else None
+    if preferred is not None and preferred not in business_list:
+        raise MerchantAgentProtocolVersionError(
+            f"discovery merchant_agent_protocol_version {preferred!r} is not "
+            f"a member of protocol_versions [{', '.join(business_list)}]; "
+            "the signed declaration is inconsistent, refusing to negotiate",
+            business_list,
+            supported_list,
+        )
+    mutual = [v for v in business_list if v in supported_list]
+    if not mutual:
+        raise MerchantAgentProtocolVersionError(
+            "no mutually supported Merchant Agent Protocol version: the "
+            f"business speaks [{', '.join(business_list)}], this client "
+            f"supports [{', '.join(supported_list)}] "
+            "(merchant-agent-protocol.validation.unsupported_version); "
+            "refusing rather than silently downgrading -- use the "
+            "business's human fallback or upgrade the client",
+            business_list,
+            supported_list,
+        )
+    return max(mutual, key=lambda v: tuple(int(part) for part in v.split(".")))
 
 
 def _now_iso() -> str:
@@ -356,6 +464,63 @@ def simulated_payment_authorization() -> dict:
     }
 
 
+def build_subscription_request(fields: Mapping[str, Any], keypair: Ed25519KeyPair,
+                               key_id: str) -> dict:
+    """Signed subscription-registration body (cycle 21).
+
+    Freshness is the SIGNED body ``requested_at`` (required, +/-5 minutes
+    at the business); ``signature.signed_at`` is unauthenticated advisory
+    and must never be the freshness basis (KNOWN-ISSUES #5). Stamps a
+    fresh nonce + ``requested_at`` inside the signed body and returns it
+    for the caller to POST to the discovery events subscriptions route,
+    retaining the one-time management token from the 201 response.
+    """
+    body = {"scopes": ["events.read"], **dict(fields)}
+    body["nonce"] = f"subnonce-{uuid.uuid4()}"
+    body["requested_at"] = _now_iso()
+    body["protocol_version"] = "0.1"
+    body["extensions"] = {
+        "io.github.jingyao1991.merchant-agent-protocol.reference": {
+            "agent_signing_key": keypair.signing_key(key_id)}}
+    return sign_document(body, keypair, key_id)
+
+
+def build_grant_request(fields: Mapping[str, Any], keypair: Ed25519KeyPair,
+                        key_id: str) -> dict:
+    """Signed grant-issuance body (cycle 21; see build_subscription_request).
+
+    ``fields`` carries grantor/business/scopes/purpose/expires_at plus
+    optional capability_ids/data_fields/spending_cap/consent_method. The
+    consent terms_hash is computed over the normalized exact terms and
+    ``requested_at``/``consented_at`` are stamped inside the signed body.
+    """
+    terms = {
+        "business": fields["business"], "grantor": fields["grantor"],
+        "scopes": fields["scopes"],
+        "capability_ids": fields.get("capability_ids") or [],
+        "data_fields": fields.get("data_fields") or [],
+        "spending_cap": fields.get("spending_cap"),
+        "purpose": fields["purpose"], "expires_at": fields["expires_at"],
+    }
+    now = _now_iso()
+    body = {
+        "business": terms["business"], "grantor": terms["grantor"],
+        "scopes": terms["scopes"], "data_fields": terms["data_fields"],
+        "spending_cap": terms["spending_cap"], "purpose": terms["purpose"],
+        "expires_at": terms["expires_at"],
+        "consent": {"method": fields.get("consent_method", "explicit_confirmation"),
+                    "consented_at": now, "terms_hash": sha256_hash(terms)},
+        "nonce": f"grantnonce-{uuid.uuid4()}", "requested_at": now,
+        "protocol_version": "0.1",
+        "extensions": {
+            "io.github.jingyao1991.merchant-agent-protocol.reference": {
+                "agent_signing_key": keypair.signing_key(key_id)}},
+    }
+    if terms["capability_ids"]:
+        body["capability_ids"] = terms["capability_ids"]
+    return sign_document(body, keypair, key_id)
+
+
 def _is_loopback_host(hostname: Optional[str]) -> bool:
     """Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1."""
     host = (hostname or "").lower().rstrip(".")
@@ -442,6 +607,7 @@ class MerchantAgentProtocolClient:
         platform: str = "merchant-agent-protocol-python",
         timeout: float = 10.0,
         headers: Optional[Mapping[str, str]] = None,
+        supported_protocol_versions=None,
     ):
         self._base = _validate_base_url(base_url)
         self.base_url = base_url.rstrip("/")
@@ -451,6 +617,24 @@ class MerchantAgentProtocolClient:
         self.platform = platform
         self.timeout = timeout
         self.headers = dict(headers or {})
+        #: Versions this client may negotiate, highest first. The
+        #: negotiated version is the highest entry also present in the
+        #: business's signed discovery ``protocol_versions``; with no
+        #: mutual entry discover() raises
+        #: MerchantAgentProtocolVersionError and no further request is
+        #: made -- never a silent downgrade.
+        self.supported_protocol_versions = _validate_version_list(
+            supported_protocol_versions
+            if supported_protocol_versions is not None
+            else SUPPORTED_PROTOCOL_VERSIONS,
+            "supported_protocol_versions option",
+            SUPPORTED_PROTOCOL_VERSIONS,
+        )
+        #: Version negotiated from signed discovery, or None before
+        #: discover(). Sent as the Merchant-Agent-Protocol-Protocol-Version
+        #: header on every post-discovery request and as
+        #: ``protocol_version`` in signed bodies.
+        self.negotiated_protocol_version: Optional[str] = None
         self.discovery: Optional[dict] = None
         self._business_keys: dict[str, str] = {}
         # Full signing_keys entries by key_id: status/valid_until/
@@ -469,6 +653,40 @@ class MerchantAgentProtocolClient:
         # resent byte-identically on idempotent replay.
         self._receipt_action_bodies: dict[tuple, dict] = {}
 
+    # -- version negotiation -------------------------------------------------
+
+    def _body_version(self) -> str:
+        """Version stamped into signed bodies; discovery has run by then."""
+        return self.negotiated_protocol_version or self.supported_protocol_versions[0]
+
+    def _check_document_version(self, doc: Mapping[str, Any], label: str) -> None:
+        """A signed instance must carry the negotiated version.
+
+        Absent means 0.1, tolerated only when 0.1 is what was
+        negotiated; anything else is a silent version switch and is
+        refused.
+        """
+        negotiated = self.negotiated_protocol_version or "0.1"
+        present = doc.get("protocol_version")
+        if present is None:
+            if negotiated != "0.1":
+                raise MerchantAgentProtocolVersionError(
+                    f"{label} carries no protocol_version (which means 0.1) "
+                    f"but {negotiated} was negotiated; refusing a silent downgrade",
+                    ["0.1"],
+                    self.supported_protocol_versions,
+                )
+            return
+        if present != negotiated:
+            raise MerchantAgentProtocolVersionError(
+                f"{label} protocol_version {present!r} does not match the "
+                f"negotiated version {negotiated}; refusing rather than "
+                "guessing its semantics "
+                "(merchant-agent-protocol.validation.unsupported_version)",
+                [str(present)],
+                self.supported_protocol_versions,
+            )
+
     # -- transport ---------------------------------------------------------
 
     def _request(self, method: str, url: str, body: Optional[Mapping[str, Any]] = None, extra_headers: Optional[Mapping[str,str]] = None) -> Any:
@@ -482,16 +700,46 @@ class MerchantAgentProtocolClient:
                 f"only {self._base.scheme}://{self._base.netloc} is allowed and "
                 "auth is never sent cross-origin"
             )
+        # The negotiated version header is authoritative: a
+        # caller-supplied header of the same name (any casing) must not
+        # override it, or the wire version could silently differ from
+        # the negotiated one. The discovery fetch itself carries no
+        # version header -- negotiation reads the signed discovery
+        # document first (TRANSPORT-BINDING section 3).
+        caller_headers = {
+            name: value
+            for name, value in {**self.headers, **(extra_headers or {})}.items()
+            if name.lower() != PROTOCOL_VERSION_HEADER.lower()
+        }
         request = urllib.request.Request(
             url,
             method=method,
             data=None if body is None else json.dumps(body).encode("utf-8"),
             headers={"content-type": "application/json", "accept": "application/json",
-                     **self.headers, **(extra_headers or {})},
+                     **caller_headers,
+                     **({PROTOCOL_VERSION_HEADER: self.negotiated_protocol_version}
+                        if self.negotiated_protocol_version else {})},
         )
         opener = urllib.request.build_opener(_RefuseRedirects())
         try:
             with opener.open(request, timeout=self.timeout) as response:
+                # A present response version header that differs from
+                # the negotiated version is a silent downgrade/switch:
+                # refuse the document. An absent header is tolerated in
+                # Draft 0.1 (servers MUST send it; TRANSPORT-BINDING
+                # section 3) so pre-cycle-21 peers still work at the
+                # negotiated 0.1.
+                echoed = response.headers.get(PROTOCOL_VERSION_HEADER)
+                if (self.negotiated_protocol_version and echoed is not None
+                        and echoed != self.negotiated_protocol_version):
+                    raise MerchantAgentProtocolVersionError(
+                        f"business answered {method} {url} with "
+                        f"{PROTOCOL_VERSION_HEADER}: {echoed}, but "
+                        f"{self.negotiated_protocol_version} was negotiated; "
+                        "refusing a silent version switch",
+                        [echoed],
+                        self.supported_protocol_versions,
+                    )
                 # Strict: duplicate keys at any depth reject before
                 # any signature/hash check reads the document
                 # (KNOWN-ISSUES #9); never present it for approval.
@@ -618,6 +866,27 @@ class MerchantAgentProtocolClient:
             )
         # Discovery is a live document: its signer must be active.
         self._verify_business_doc(doc, "discovery document", "discovery")
+        # Version negotiation (cycle 21): read protocol_versions from
+        # the signature-verified document and select the highest mutual
+        # version before any further request. No mutual version raises
+        # MerchantAgentProtocolVersionError here -- never a silent
+        # downgrade, and a re-discovery that would change the
+        # negotiated version mid-session is refused the same way
+        # (start a new client).
+        negotiated = negotiate_protocol_version(
+            doc, self.supported_protocol_versions)
+        if (self.negotiated_protocol_version is not None
+                and negotiated != self.negotiated_protocol_version):
+            raise MerchantAgentProtocolVersionError(
+                f"discovery now negotiates protocol version {negotiated}, "
+                f"but this client already negotiated "
+                f"{self.negotiated_protocol_version} with this business; "
+                "refusing a mid-session version switch -- create a new "
+                "client to renegotiate",
+                doc.get("protocol_versions") or [],
+                self.supported_protocol_versions,
+            )
+        self.negotiated_protocol_version = negotiated
         endpoints = doc.get("endpoints") or {}
         if not endpoints.get("capabilities") or not endpoints.get("actions"):
             raise MerchantAgentProtocolVerificationError("discovery document lacks capabilities/actions endpoints")
@@ -663,7 +932,8 @@ class MerchantAgentProtocolClient:
         """
         self._ensure_discovered()
         body: dict = {"capability_id": capability_id,
-                      "parameters": dict(parameters), "protocol_version": "0.1"}
+                      "parameters": dict(parameters),
+                      "protocol_version": self._body_version()}
         audience = ((self.discovery or {}).get("business") or {}).get("domain")
         if audience:
             nonce = f"qr-{uuid.uuid4()}"
@@ -696,9 +966,7 @@ class MerchantAgentProtocolClient:
         violation = quote_terms_violation(quote)
         if violation is not None:
             raise MerchantAgentProtocolVerificationError(violation)
-        if quote.get("protocol_version") not in (None, "0.1"):
-            raise MerchantAgentProtocolVerificationError(
-                f"quote protocol_version {quote.get('protocol_version')} is not supported")
+        self._check_document_version(quote, "quote")
         listed = next((c for c in (self.discovery or {}).get("capabilities") or []
                        if c.get("capability_id") == quote.get("capability_id")), None)
         if listed is not None and (
@@ -821,7 +1089,7 @@ class MerchantAgentProtocolClient:
             payment.setdefault("status", "authorized")
         approval = sign_document(
             {
-                "protocol_version": "0.1",
+                "protocol_version": self._body_version(),
                 "approval_id": str(uuid.uuid4()),
                 "quote_id": quote["quote_id"],
                 "capability_id": quote["capability_id"],
@@ -867,14 +1135,18 @@ class MerchantAgentProtocolClient:
     ) -> dict:
         """Execute an approved quote idempotently; verifies the receipt."""
         self._ensure_discovered()
+        key = idempotency_key or f"exec_{uuid.uuid4()}"
+        # Cycle 21: sign the execute owner proof when the approver is
+        # known (required under authenticated reads; ignored otherwise).
         receipt = self._request(
             "POST",
             f"{self._actions_url}/execute",
             {
                 "quote_id": quote_id,
                 "approval_id": approval_id,
-                "idempotency_key": idempotency_key or f"exec_{uuid.uuid4()}",
+                "idempotency_key": key,
             },
+            extra_headers=self._execute_headers(quote_id, approval_id, key),
         )
         self._verify_receipt(receipt, expected_commitment_hash or self._quote_hashes.get(quote_id))
         approver = self._approver_by_approval.get(approval_id)
@@ -885,6 +1157,7 @@ class MerchantAgentProtocolClient:
     def _verify_receipt(self, receipt: Any, expected_hash: Optional[Mapping[str, Any]]) -> None:
         if not isinstance(receipt, Mapping):
             raise MerchantAgentProtocolVerificationError("receipt is not a JSON object")
+        self._check_document_version(receipt, "receipt")
         self._verify_business_doc(receipt, "receipt", "receipt")
         if expected_hash is not None and not hashes_equal(
             receipt.get("commitment_hash"), expected_hash
@@ -892,6 +1165,29 @@ class MerchantAgentProtocolClient:
             raise MerchantAgentProtocolVerificationError(
                 "receipt commitment_hash does not match the approved quote"
             )
+
+    def _execute_headers(self, quote_id: str, approval_id: str, idempotency_key: str) -> dict:
+        approver = self._approver_by_approval.get(approval_id) or self._last_approver
+        if not approver:
+            return {}
+        nonce = f"nonce-{uuid.uuid4()}"
+        requested_at = _now_iso()
+        signed = sign_document(
+            {"action": "execute", "quote_id": quote_id, "approval_id": approval_id,
+             "idempotency_key": idempotency_key,
+             "requester": {"type": approver.get("type", "user"),
+                           "pseudonymous_id": approver["pseudonymous_id"],
+                           "platform": approver["platform"]},
+             "nonce": nonce, "requested_at": requested_at},
+            self.keypair, self.agent_key_id)
+        return {
+            "merchant-agent-protocol-read-requester": approver["pseudonymous_id"],
+            "merchant-agent-protocol-read-platform": approver["platform"],
+            "merchant-agent-protocol-read-nonce": nonce,
+            "merchant-agent-protocol-read-requested-at": requested_at,
+            "merchant-agent-protocol-read-key-id": self.agent_key_id,
+            "merchant-agent-protocol-read-signature": signed["signature"]["value"],
+        }
 
     def _read_headers(self, action: str, receipt_id: str) -> dict:
         approver = self._approver_by_receipt.get(receipt_id) or self._last_approver
@@ -942,6 +1238,8 @@ class MerchantAgentProtocolClient:
                         f"{event.get('event_type') if isinstance(event, Mapping) else '?'}"
                         " is unsigned; event signature is required"
                     )
+                self._check_document_version(
+                    event, f"lifecycle event {event.get('event_type')}")
                 self._verify_business_doc(
                     event,
                     f"lifecycle event {event.get('event_type')}",
@@ -981,7 +1279,7 @@ class MerchantAgentProtocolClient:
             )
         body = sign_document(
             {
-                "protocol_version": "0.1",
+                "protocol_version": self._body_version(),
                 "receipt_id": receipt_id,
                 "idempotency_key": key,
                 "action": action,

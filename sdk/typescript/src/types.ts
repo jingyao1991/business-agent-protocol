@@ -97,7 +97,9 @@ export type ActionType =
 export type ApprovalRequirement = "none" | "user_approval" | "strong_approval";
 
 export interface Discovery {
-  merchant_agent_protocol_version: "0.1";
+  /** Preferred/default version; must be a member of protocol_versions. */
+  merchant_agent_protocol_version: string;
+  /** Every version the business speaks; negotiation selects the highest mutual entry. */
   protocol_versions: string[];
   /** Deployment environment (additive in 0.1). "test" = sandbox: no real
    * bookings/charges, sandbox tokens accepted, validator mutating probes

@@ -27,3 +27,26 @@ export class MerchantAgentProtocolVerificationError extends Error {
         this.name = "MerchantAgentProtocolVerificationError";
     }
 }
+/**
+ * Version negotiation failed (cycle 21): the business's signed discovery
+ * `protocol_versions` and this client's supported versions have no
+ * mutual entry, the discovery version declaration is malformed, or the
+ * business answered in a different version than the one negotiated.
+ * The client refuses rather than silently downgrading or guessing
+ * semantics (spec/MUST-IGNORE-AND-VERSIONING.md §4,
+ * spec/TRANSPORT-BINDING.md §3). `code` is the wire taxonomy code a
+ * business would send for the same refusal.
+ */
+export class MerchantAgentProtocolVersionError extends MerchantAgentProtocolVerificationError {
+    code = "merchant-agent-protocol.validation.unsupported_version";
+    /** Versions the business declared, as read from signed discovery. */
+    businessVersions;
+    /** Versions this client supports. */
+    supportedVersions;
+    constructor(message, businessVersions = [], supportedVersions = []) {
+        super(message);
+        this.name = "MerchantAgentProtocolVersionError";
+        this.businessVersions = businessVersions;
+        this.supportedVersions = supportedVersions;
+    }
+}

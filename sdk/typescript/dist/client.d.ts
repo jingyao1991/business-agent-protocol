@@ -1,5 +1,26 @@
-import type { KeyPair } from "./crypto.ts";
-import type { Approval, Approver, BusinessRef, Capability, Discovery, Hash, Money, PaymentPurpose, Quote, Receipt, SigningKey, Status } from "./types.ts";
+import type { KeyPair } from "./crypto.js";
+import type { Approval, Approver, BusinessRef, Capability, Discovery, Hash, Money, PaymentPurpose, Quote, Receipt, SigningKey, Status } from "./types.js";
+/** Protocol versions this SDK speaks, highest first. Draft 0.1 only. */
+export declare const SUPPORTED_PROTOCOL_VERSIONS: readonly string[];
+/** Version-negotiation header (spec/TRANSPORT-BINDING.md §3). */
+export declare const PROTOCOL_VERSION_HEADER = "Merchant-Agent-Protocol-Protocol-Version";
+/**
+ * Select the highest mutually supported protocol version
+ * (spec/MUST-IGNORE-AND-VERSIONING.md §4, cycle 21).
+ *
+ * `business` is the signed discovery document (its `protocol_versions`
+ * list is read, and `merchant_agent_protocol_version`, when present,
+ * must be a member of it) or a bare version list. `supported` defaults
+ * to {@link SUPPORTED_PROTOCOL_VERSIONS}. There is no silent downgrade:
+ * no mutual version, or a malformed declaration, throws
+ * {@link MerchantAgentProtocolVersionError} naming both lists — the
+ * caller offers the business's human fallback or upgrades, it never
+ * transacts under guessed semantics.
+ */
+export declare function negotiateProtocolVersion(business: {
+    protocol_versions?: unknown;
+    merchant_agent_protocol_version?: unknown;
+} | readonly string[], supported?: readonly string[]): string;
 /**
  * Which class of signed business document is being verified.
  * "discovery" and "quote" are live documents; "receipt" and "lifecycle"
@@ -55,6 +76,51 @@ export declare function paymentPurposeForQuote(quote: Quote): PaymentPurpose;
  *   never authorize the quoted deal.
  */
 export declare function quoteTermsViolation(quote: Quote): string | null;
+/**
+ * Signed subscription-registration / grant-issuance request builders
+ * (cycle 21). Freshness is the SIGNED body `requested_at` (required,
+ * ±5 minutes at the business); `signature.signed_at` is unauthenticated
+ * advisory and must never be the freshness basis (KNOWN-ISSUES #5), so
+ * these builders stamp `requested_at` + a fresh nonce inside the signed
+ * body. They return the signed body only: POST it to the discovery
+ * `endpoints.events` subscriptions route / `endpoints.grants` route and
+ * retain the one-time management token from the 201 response (list /
+ * renew / delete / revoke / audit are management-token bearer calls,
+ * not signed requests). A captured body cannot be refreshed by
+ * rewriting `signature.signed_at` — after ±5 minutes it is dead.
+ */
+export interface SubscriptionRequestInput {
+    endpoint: string;
+    event_types: string[];
+    scopes?: string[];
+    subscriber: {
+        pseudonymous_id: string;
+        platform: string;
+    };
+    expires_at?: string;
+    subscription_secret?: string;
+    subject_filter?: {
+        receipt_ids: string[];
+    };
+    grant_id?: string;
+}
+export declare function buildSubscriptionRequest(input: SubscriptionRequestInput, agentKey: KeyPair): Record<string, unknown>;
+export interface GrantRequestInput {
+    grantor: {
+        pseudonymous_id: string;
+        platform: string;
+    };
+    business: BusinessRef;
+    scopes: string[];
+    capability_ids?: string[];
+    data_fields?: string[];
+    spending_cap?: Money | null;
+    purpose: string;
+    expires_at: string;
+    /** Consent method the user actually completed; default explicit_confirmation. */
+    consentMethod?: "explicit_confirmation" | "biometric" | "passkey";
+}
+export declare function buildGrantRequest(input: GrantRequestInput, agentKey: KeyPair): Record<string, unknown>;
 /**
  * Human-readable money from integer minor units, e.g. {4500,"USD"} ->
  * "USD 45.00". Assumes a 2-decimal currency (true for USD/EUR/GBP…);
@@ -116,6 +182,15 @@ export interface MerchantAgentProtocolClientOptions {
     fetch?: typeof fetch;
     /** Per-request timeout in milliseconds (default 15000). */
     timeoutMs?: number;
+    /**
+     * Protocol versions this client may negotiate, highest first
+     * (default {@link SUPPORTED_PROTOCOL_VERSIONS}). The negotiated
+     * version is the highest entry also present in the business's signed
+     * discovery `protocol_versions`; with no mutual entry discover()
+     * throws MerchantAgentProtocolVersionError and no further request
+     * is made — never a silent downgrade.
+     */
+    supportedProtocolVersions?: readonly string[];
 }
 export interface ApproveOptions {
     /** The verified quote being approved. */
@@ -211,12 +286,30 @@ export declare class MerchantAgentProtocolClient {
     private readonly headers;
     private readonly fetchFn;
     private readonly timeoutMs;
+    /** Versions this client may negotiate (see options). */
+    readonly supportedProtocolVersions: readonly string[];
+    private negotiated;
     private discoveryDoc;
     private readonly approverByApproval;
     private readonly approverByReceipt;
     private lastApprover;
     private readonly receiptActionBodies;
     constructor(options: MerchantAgentProtocolClientOptions);
+    /**
+     * The protocol version negotiated with this business from its signed
+     * discovery `protocol_versions`, or null before discover(). Sent as
+     * the Merchant-Agent-Protocol-Protocol-Version header on every
+     * post-discovery request and as `protocol_version` in signed bodies.
+     */
+    get negotiatedProtocolVersion(): string | null;
+    /** Version stamped into signed bodies; discovery has run by then. */
+    private bodyVersion;
+    /**
+     * A signed instance must carry the negotiated version (absent means
+     * 0.1, tolerated only when 0.1 is what was negotiated). Anything
+     * else is a silent version switch and is refused.
+     */
+    private checkDocumentVersion;
     /** Fetch and verify the signed discovery document. Cached after first call. */
     discover(force?: boolean): Promise<Discovery>;
     /** List the business's typed capabilities. */
@@ -275,6 +368,7 @@ export declare class MerchantAgentProtocolClient {
     private receiptActionBody;
     /** Verify a quote's signature, commitment hash, and expiry. Throws on failure. */
     verifyQuote(quote: Quote): Promise<void>;
+    private executeHeaders;
     private readHeaders;
     private verifyReceipt;
     /**

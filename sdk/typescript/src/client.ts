@@ -3,9 +3,13 @@
 // verifying every business signature and the commitment hash locally.
 // Zero dependencies: Node builtins + global fetch.
 import { randomUUID } from "node:crypto";
-import { canonicalize, capabilityHash, commitmentHash, generateKeyPair, hashesEqual, sign, signingKey, verify, verifyWithSigningKey } from "./crypto.ts";
+import { canonicalize, capabilityHash, commitmentHash, generateKeyPair, hashesEqual, sha256Hash, sign, signingKey, verify, verifyWithSigningKey } from "./crypto.ts";
 import type { KeyPair } from "./crypto.ts";
-import { MerchantAgentProtocolError, MerchantAgentProtocolVerificationError } from "./errors.ts";
+import {
+  MerchantAgentProtocolError,
+  MerchantAgentProtocolVerificationError,
+  MerchantAgentProtocolVersionError,
+} from "./errors.ts";
 import { DuplicateJsonKeyError, parseJsonStrict } from "./strict-json.ts";
 import type {
   Approval,
@@ -23,6 +27,98 @@ import type {
   SigningKey,
   Status,
 } from "./types.ts";
+
+
+/** Protocol versions this SDK speaks, highest first. Draft 0.1 only. */
+export const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = ["0.1"];
+
+/** Version-negotiation header (spec/TRANSPORT-BINDING.md §3). */
+export const PROTOCOL_VERSION_HEADER = "Merchant-Agent-Protocol-Protocol-Version";
+
+const VERSION_PATTERN = /^[0-9]+\.[0-9]+$/;
+
+function validateVersionList(
+  versions: unknown,
+  label: string,
+  supported: readonly string[],
+): string[] {
+  if (!Array.isArray(versions) || versions.length === 0 ||
+      versions.some((v) => typeof v !== "string" || !VERSION_PATTERN.test(v))) {
+    throw new MerchantAgentProtocolVersionError(
+      `${label} must be a non-empty list of "major.minor" protocol versions, got ${JSON.stringify(versions)}; ` +
+      "refusing to guess which semantics the business speaks " +
+      "(merchant-agent-protocol.validation.unsupported_version)",
+      Array.isArray(versions) ? versions.map(String) : [],
+      [...supported],
+    );
+  }
+  if (new Set(versions).size !== versions.length) {
+    throw new MerchantAgentProtocolVersionError(
+      `${label} lists a protocol version more than once (${versions.join(", ")}); ` +
+      "the declaration is malformed and negotiation refuses rather than guessing",
+      [...versions],
+      [...supported],
+    );
+  }
+  return [...versions];
+}
+
+function compareVersions(a: string, b: string): number {
+  const [aMajor, aMinor] = a.split(".").map(Number);
+  const [bMajor, bMinor] = b.split(".").map(Number);
+  return aMajor - bMajor || aMinor - bMinor;
+}
+
+/**
+ * Select the highest mutually supported protocol version
+ * (spec/MUST-IGNORE-AND-VERSIONING.md §4, cycle 21).
+ *
+ * `business` is the signed discovery document (its `protocol_versions`
+ * list is read, and `merchant_agent_protocol_version`, when present,
+ * must be a member of it) or a bare version list. `supported` defaults
+ * to {@link SUPPORTED_PROTOCOL_VERSIONS}. There is no silent downgrade:
+ * no mutual version, or a malformed declaration, throws
+ * {@link MerchantAgentProtocolVersionError} naming both lists — the
+ * caller offers the business's human fallback or upgrades, it never
+ * transacts under guessed semantics.
+ */
+export function negotiateProtocolVersion(
+  business: { protocol_versions?: unknown; merchant_agent_protocol_version?: unknown } | readonly string[],
+  supported: readonly string[] = SUPPORTED_PROTOCOL_VERSIONS,
+): string {
+  const supportedList = validateVersionList(supported, "supported protocol versions", supported);
+  const isDoc = !Array.isArray(business);
+  const businessList = validateVersionList(
+    isDoc ? (business as { protocol_versions?: unknown }).protocol_versions : business,
+    "discovery protocol_versions",
+    supportedList,
+  );
+  const preferred = isDoc
+    ? (business as { merchant_agent_protocol_version?: unknown }).merchant_agent_protocol_version
+    : undefined;
+  if (preferred !== undefined && !businessList.includes(preferred as string)) {
+    throw new MerchantAgentProtocolVersionError(
+      `discovery merchant_agent_protocol_version ${JSON.stringify(preferred)} is not a member of ` +
+      `protocol_versions [${businessList.join(", ")}]; the signed declaration is inconsistent, refusing to negotiate`,
+      businessList,
+      supportedList,
+    );
+  }
+  const mutual = businessList
+    .filter((v) => supportedList.includes(v))
+    .sort(compareVersions);
+  if (mutual.length === 0) {
+    throw new MerchantAgentProtocolVersionError(
+      `no mutually supported Merchant Agent Protocol version: the business speaks ` +
+      `[${businessList.join(", ")}], this client supports [${supportedList.join(", ")}] ` +
+      "(merchant-agent-protocol.validation.unsupported_version); refusing rather than silently " +
+      "downgrading — use the business's human fallback or upgrade the client",
+      businessList,
+      supportedList,
+    );
+  }
+  return mutual[mutual.length - 1];
+}
 
 /**
  * Which class of signed business document is being verified.
@@ -237,6 +333,82 @@ export function quoteTermsViolation(quote: Quote): string | null {
 }
 
 /**
+ * Signed subscription-registration / grant-issuance request builders
+ * (cycle 21). Freshness is the SIGNED body `requested_at` (required,
+ * ±5 minutes at the business); `signature.signed_at` is unauthenticated
+ * advisory and must never be the freshness basis (KNOWN-ISSUES #5), so
+ * these builders stamp `requested_at` + a fresh nonce inside the signed
+ * body. They return the signed body only: POST it to the discovery
+ * `endpoints.events` subscriptions route / `endpoints.grants` route and
+ * retain the one-time management token from the 201 response (list /
+ * renew / delete / revoke / audit are management-token bearer calls,
+ * not signed requests). A captured body cannot be refreshed by
+ * rewriting `signature.signed_at` — after ±5 minutes it is dead.
+ */
+export interface SubscriptionRequestInput {
+  endpoint: string;
+  event_types: string[];
+  scopes?: string[];
+  subscriber: { pseudonymous_id: string; platform: string };
+  expires_at?: string;
+  subscription_secret?: string;
+  subject_filter?: { receipt_ids: string[] };
+  grant_id?: string;
+}
+export function buildSubscriptionRequest(
+  input: SubscriptionRequestInput, agentKey: KeyPair,
+): Record<string, unknown> {
+  const { grant_id, ...rest } = input;
+  return sign({
+    scopes: ["events.read"], ...rest,
+    ...(grant_id ? { grant_id } : {}),
+    nonce: `subnonce-${randomUUID()}`,
+    requested_at: new Date().toISOString(),
+    protocol_version: "0.1",
+    extensions: {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: signingKey(agentKey) },
+    },
+  }, agentKey) as Record<string, unknown>;
+}
+export interface GrantRequestInput {
+  grantor: { pseudonymous_id: string; platform: string };
+  business: BusinessRef;
+  scopes: string[];
+  capability_ids?: string[];
+  data_fields?: string[];
+  spending_cap?: Money | null;
+  purpose: string;
+  expires_at: string;
+  /** Consent method the user actually completed; default explicit_confirmation. */
+  consentMethod?: "explicit_confirmation" | "biometric" | "passkey";
+}
+export function buildGrantRequest(
+  input: GrantRequestInput, agentKey: KeyPair,
+): Record<string, unknown> {
+  const terms = {
+    business: input.business, grantor: input.grantor, scopes: input.scopes,
+    capability_ids: input.capability_ids ?? [], data_fields: input.data_fields ?? [],
+    spending_cap: input.spending_cap ?? null, purpose: input.purpose,
+    expires_at: input.expires_at,
+  };
+  const now = new Date().toISOString();
+  return sign({
+    business: terms.business, grantor: terms.grantor, scopes: terms.scopes,
+    ...(terms.capability_ids.length ? { capability_ids: terms.capability_ids } : {}),
+    data_fields: terms.data_fields, spending_cap: terms.spending_cap,
+    purpose: terms.purpose, expires_at: terms.expires_at,
+    consent: { method: input.consentMethod ?? "explicit_confirmation",
+      consented_at: now, terms_hash: sha256Hash(terms) },
+    nonce: `grantnonce-${randomUUID()}`,
+    requested_at: now,
+    protocol_version: "0.1",
+    extensions: {
+      "io.github.jingyao1991.merchant-agent-protocol.reference": { agent_signing_key: signingKey(agentKey) },
+    },
+  }, agentKey) as Record<string, unknown>;
+}
+
+/**
  * Human-readable money from integer minor units, e.g. {4500,"USD"} ->
  * "USD 45.00". Assumes a 2-decimal currency (true for USD/EUR/GBP…);
  * zero/three-decimal currencies (JPY, KWD) are rendered with the raw
@@ -350,6 +522,15 @@ export interface MerchantAgentProtocolClientOptions {
   fetch?: typeof fetch;
   /** Per-request timeout in milliseconds (default 15000). */
   timeoutMs?: number;
+  /**
+   * Protocol versions this client may negotiate, highest first
+   * (default {@link SUPPORTED_PROTOCOL_VERSIONS}). The negotiated
+   * version is the highest entry also present in the business's signed
+   * discovery `protocol_versions`; with no mutual entry discover()
+   * throws MerchantAgentProtocolVersionError and no further request
+   * is made — never a silent downgrade.
+   */
+  supportedProtocolVersions?: readonly string[];
 }
 
 export interface ApproveOptions {
@@ -486,6 +667,9 @@ export class MerchantAgentProtocolClient {
   private readonly headers: Record<string, string>;
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
+  /** Versions this client may negotiate (see options). */
+  readonly supportedProtocolVersions: readonly string[];
+  private negotiated: string | null = null;
   private discoveryDoc: Discovery | null = null;
   // Approver remembered from approve() so cancel()/dispute() can sign
   // the ownership proof for the same approver: by approval, then by
@@ -505,6 +689,56 @@ export class MerchantAgentProtocolClient {
     this.headers = options.headers ?? {};
     this.fetchFn = options.fetch ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 15000;
+    this.supportedProtocolVersions = validateVersionList(
+      options.supportedProtocolVersions ?? SUPPORTED_PROTOCOL_VERSIONS,
+      "supportedProtocolVersions option",
+      SUPPORTED_PROTOCOL_VERSIONS,
+    );
+  }
+
+  /**
+   * The protocol version negotiated with this business from its signed
+   * discovery `protocol_versions`, or null before discover(). Sent as
+   * the Merchant-Agent-Protocol-Protocol-Version header on every
+   * post-discovery request and as `protocol_version` in signed bodies.
+   */
+  get negotiatedProtocolVersion(): string | null {
+    return this.negotiated;
+  }
+
+  /** Version stamped into signed bodies; discovery has run by then. */
+  private bodyVersion(): string {
+    return this.negotiated ?? this.supportedProtocolVersions[0];
+  }
+
+  /**
+   * A signed instance must carry the negotiated version (absent means
+   * 0.1, tolerated only when 0.1 is what was negotiated). Anything
+   * else is a silent version switch and is refused.
+   */
+  private checkDocumentVersion(doc: Record<string, unknown>, label: string): void {
+    const negotiated = this.negotiated ?? "0.1";
+    const present = doc.protocol_version;
+    if (present === undefined) {
+      if (negotiated !== "0.1") {
+        throw new MerchantAgentProtocolVersionError(
+          `${label} carries no protocol_version (which means 0.1) but ${negotiated} was negotiated; ` +
+          "refusing a silent downgrade",
+          ["0.1"],
+          [...this.supportedProtocolVersions],
+        );
+      }
+      return;
+    }
+    if (present !== negotiated) {
+      throw new MerchantAgentProtocolVersionError(
+        `${label} protocol_version ${JSON.stringify(present)} does not match the negotiated ` +
+        `version ${negotiated}; refusing rather than guessing its semantics ` +
+        "(merchant-agent-protocol.validation.unsupported_version)",
+        [String(present)],
+        [...this.supportedProtocolVersions],
+      );
+    }
   }
 
   /** Fetch and verify the signed discovery document. Cached after first call. */
@@ -515,6 +749,24 @@ export class MerchantAgentProtocolClient {
     if (!verifyWithSigningKey(doc as unknown as Record<string, unknown>, key)) {
       throw new MerchantAgentProtocolVerificationError("discovery document signature does not verify");
     }
+    // Version negotiation (cycle 21): read protocol_versions from the
+    // signature-verified document and select the highest mutual
+    // version before any further request. No mutual version throws
+    // MerchantAgentProtocolVersionError here — the client never
+    // silently downgrades to a version the business did not declare,
+    // and a re-discovery that would change the negotiated version
+    // mid-session is refused the same way (start a new client).
+    const negotiated = negotiateProtocolVersion(doc, this.supportedProtocolVersions);
+    if (this.negotiated !== null && negotiated !== this.negotiated) {
+      throw new MerchantAgentProtocolVersionError(
+        `discovery now negotiates protocol version ${negotiated}, but this client already ` +
+        `negotiated ${this.negotiated} with this business; refusing a mid-session version ` +
+        "switch — create a new client to renegotiate",
+        [...doc.protocol_versions],
+        [...this.supportedProtocolVersions],
+      );
+    }
+    this.negotiated = negotiated;
     if (!doc.endpoints?.capabilities || !doc.endpoints?.actions) {
       throw new MerchantAgentProtocolVerificationError("discovery document does not declare endpoints.capabilities and endpoints.actions");
     }
@@ -577,7 +829,7 @@ export class MerchantAgentProtocolClient {
     const quote = (await this.request("POST", `${actions}/quote`, {
       capability_id: capabilityId,
       parameters,
-      protocol_version: "0.1",
+      protocol_version: this.bodyVersion(),
       ...signedRequest,
     })) as Quote;
     await this.verifyQuote(quote);
@@ -651,7 +903,7 @@ export class MerchantAgentProtocolClient {
       .map((d) => d.field))];
     const approval = sign(
       {
-        protocol_version: "0.1",
+        protocol_version: this.bodyVersion(),
         approval_id: randomUUID(),
         quote_id: quote.quote_id,
         capability_id: quote.capability_id,
@@ -702,11 +954,15 @@ export class MerchantAgentProtocolClient {
    */
   async execute(options: ExecuteOptions): Promise<Receipt> {
     const actions = await this.actionsBase();
+    const idempotencyKey = options.idempotencyKey ?? `exec_${randomUUID()}`;
+    // Cycle 21: sign the execute owner proof when the approver is known
+    // (required under authenticated reads; ignored otherwise). A fresh
+    // nonce per call keeps idempotent replay working.
     const receipt = (await this.request("POST", `${actions}/execute`, {
       quote_id: options.quoteId,
       approval_id: options.approvalId,
-      idempotency_key: options.idempotencyKey ?? `exec_${randomUUID()}`,
-    })) as Receipt;
+      idempotency_key: idempotencyKey,
+    }, this.executeHeaders(options.quoteId, options.approvalId, idempotencyKey))) as Receipt;
     await this.verifyReceipt(receipt, options.expectedCommitmentHash);
     const approver = this.approverByApproval.get(options.approvalId);
     if (approver) this.approverByReceipt.set(receipt.receipt_id, approver);
@@ -743,6 +999,7 @@ export class MerchantAgentProtocolClient {
         );
       }
       const doc = event as unknown as Record<string, unknown>;
+      this.checkDocumentVersion(doc, `lifecycle event ${event.event_type}`);
       const key = this.keyFor(discovery, doc, "lifecycle");
       if (!verifyWithSigningKey(doc, key)) {
         throw new MerchantAgentProtocolVerificationError(
@@ -820,6 +1077,7 @@ export class MerchantAgentProtocolClient {
     }
     const body = sign(
       {
+        protocol_version: this.bodyVersion(),
         receipt_id: receiptId,
         idempotency_key: key,
         action,
@@ -859,13 +1117,31 @@ export class MerchantAgentProtocolClient {
     }
     const violation = quoteTermsViolation(quote);
     if (violation) throw new MerchantAgentProtocolVerificationError(violation);
-    if (quote.protocol_version !== undefined && quote.protocol_version !== "0.1")
-      throw new MerchantAgentProtocolVerificationError(`quote protocol_version ${quote.protocol_version} is not supported`);
+    this.checkDocumentVersion(quote as unknown as Record<string, unknown>, "quote");
     const listed = (discovery.capabilities ?? []).find((c) => c.capability_id === quote.capability_id);
     if (listed && (!hashesEqual(quote.capability_hash, listed.capability_hash) ||
         quote.capability_version !== listed.version))
       throw new MerchantAgentProtocolVerificationError(
         "quote capability_hash/version does not match signed discovery; capability semantics changed since discovery");
+  }
+
+  private executeHeaders(quoteId: string, approvalId: string, idempotencyKey: string): Record<string,string> {
+    const approver = this.approverByApproval.get(approvalId) ?? this.lastApprover;
+    if (!approver) return {};
+    const nonce = `nonce-${randomUUID()}`;
+    const requested_at = new Date().toISOString();
+    const signed = sign({ action: "execute", quote_id: quoteId, approval_id: approvalId,
+      idempotency_key: idempotencyKey,
+      requester: { type: approver.type ?? "user", pseudonymous_id: approver.pseudonymous_id, platform: approver.platform },
+      nonce, requested_at }, this.agentKey);
+    return {
+      "merchant-agent-protocol-read-requester": approver.pseudonymous_id,
+      "merchant-agent-protocol-read-platform": approver.platform,
+      "merchant-agent-protocol-read-nonce": nonce,
+      "merchant-agent-protocol-read-requested-at": requested_at,
+      "merchant-agent-protocol-read-key-id": this.agentKey.key_id,
+      "merchant-agent-protocol-read-signature": signed.signature.value,
+    };
   }
 
   private readHeaders(action: string, receiptId: string): Record<string,string> {
@@ -888,6 +1164,7 @@ export class MerchantAgentProtocolClient {
 
   private async verifyReceipt(receipt: Receipt, expectedCommitmentHash?: Hash): Promise<void> {
     const discovery = await this.discover();
+    this.checkDocumentVersion(receipt as unknown as Record<string, unknown>, "receipt");
     const key = this.keyFor(discovery, receipt as unknown as Record<string, unknown>, "receipt");
     if (!verifyWithSigningKey(receipt as unknown as Record<string, unknown>, key)) {
       throw new MerchantAgentProtocolVerificationError("receipt signature does not verify");
@@ -992,18 +1269,41 @@ export class MerchantAgentProtocolClient {
         `refusing cross-origin Merchant Agent Protocol request to ${target.origin}; only ${this.base.origin} is allowed and auth is never sent cross-origin`,
       );
     }
+    // The negotiated version header is authoritative: a caller-supplied
+    // header of the same name (any casing) must not override it, or the
+    // wire version could silently differ from the negotiated one. The
+    // discovery fetch itself carries no version header — negotiation
+    // reads the signed discovery document first (TRANSPORT-BINDING §3).
+    const callerHeaders = Object.fromEntries(
+      Object.entries({ ...this.headers, ...extraHeaders })
+        .filter(([name]) => name.toLowerCase() !== PROTOCOL_VERSION_HEADER.toLowerCase()),
+    );
     const res = await this.fetchFn(url, {
       method,
       redirect: "error",
       headers: {
         "content-type": "application/json",
         ...(this.bearerToken ? { authorization: `Bearer ${this.bearerToken}` } : {}),
-        ...this.headers,
-        ...extraHeaders,
+        ...callerHeaders,
+        ...(this.negotiated ? { [PROTOCOL_VERSION_HEADER]: this.negotiated } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(this.timeoutMs),
     });
+    // A present response version header that differs from the
+    // negotiated version is a silent downgrade/switch: refuse the
+    // document. An absent header is tolerated in Draft 0.1 (servers
+    // MUST send it; TRANSPORT-BINDING §3) so pre-cycle-21 peers that
+    // omit it still work at the negotiated 0.1.
+    const echoedVersion = res.headers.get(PROTOCOL_VERSION_HEADER);
+    if (this.negotiated && echoedVersion !== null && echoedVersion !== this.negotiated) {
+      throw new MerchantAgentProtocolVersionError(
+        `business answered ${method} ${url} with ${PROTOCOL_VERSION_HEADER}: ${echoedVersion}, ` +
+        `but ${this.negotiated} was negotiated; refusing a silent version switch`,
+        [echoedVersion],
+        [...this.supportedProtocolVersions],
+      );
+    }
     const text = await res.text();
     let json: Record<string, unknown>;
     try {

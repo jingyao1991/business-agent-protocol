@@ -8,7 +8,11 @@ import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   MerchantAgentProtocolClient,
+  MerchantAgentProtocolVersionError,
+  negotiateProtocolVersion,
   approvalPreview,
+  buildGrantRequest,
+  buildSubscriptionRequest,
   formatMoney,
   simulatedPaymentAuthorization,
   MerchantAgentProtocolVerificationError,
@@ -107,6 +111,26 @@ function unitChecks(): void {
     assert(!verifyWithSigningKey(mislabelled, signingKey(k)), `algorithm mismatch rejected (${algorithm})`);
     assert(!verify(signed, key.public_key), `${algorithm} signature does not verify under an Ed25519 key`);
   }
+  // Cycle 21: sub/grant builders stamp signed requested_at + nonce.
+  const subReq = buildSubscriptionRequest({
+    endpoint: "https://agent.example/events", event_types: ["receipt.*"],
+    subscriber: { pseudonymous_id: "u1", platform: "test" },
+  }, key);
+  assert(typeof subReq.requested_at === "string" &&
+    Math.abs(Date.now() - Date.parse(subReq.requested_at as string)) < 60_000 &&
+    verify(subReq, key.public_key),
+    "buildSubscriptionRequest stamps fresh signed requested_at, signature verifies");
+  assert(!verify({ ...subReq, requested_at: new Date(0).toISOString() }, key.public_key),
+    "rewriting requested_at breaks the subscription signature");
+  const grantReq = buildGrantRequest({
+    grantor: { pseudonymous_id: "u1", platform: "test" },
+    business: { domain: "shop.example" }, scopes: ["events.read"],
+    purpose: "test", expires_at: new Date(Date.now() + 86400_000).toISOString(),
+  }, key);
+  assert(typeof grantReq.requested_at === "string" &&
+    Math.abs(Date.now() - Date.parse(grantReq.requested_at as string)) < 60_000 &&
+    verify(grantReq, key.public_key),
+    "buildGrantRequest stamps fresh signed requested_at + consent, signature verifies");
   const noneDoc = { hello: "world", signature: { algorithm: "none", key_id: "k", value: "", signed_at: "" } };
   assert(!verify(noneDoc as never, key.public_key), "algorithm none rejected");
   // Strict JSON parsing (KNOWN-ISSUES #9): duplicates reject at any
@@ -348,6 +372,144 @@ async function endpointContainmentChecks(): Promise<void> {
   }
 }
 
+
+async function versionNegotiationChecks(): Promise<void> {
+  console.log("Unit: version negotiation (cycle 21, fake fetch, no server)");
+  // Pure selection: highest mutual version, numeric (0.10 > 0.9).
+  assert(negotiateProtocolVersion(["0.2", "0.1"]) === "0.1",
+    "negotiate: business [0.2, 0.1] + client [0.1] selects 0.1");
+  assert(negotiateProtocolVersion(["0.9", "0.10", "0.2"], ["0.9", "0.10"]) === "0.10",
+    "negotiate: highest mutual version wins, compared numerically");
+  assert(negotiateProtocolVersion(
+    { protocol_versions: ["0.2", "0.1"], merchant_agent_protocol_version: "0.2" }) === "0.1",
+    "negotiate: business preference does not force a version the client lacks");
+  const versionError = (fn: () => unknown): MerchantAgentProtocolVersionError | null => {
+    try { fn(); return null; }
+    catch (err) { return err instanceof MerchantAgentProtocolVersionError ? err : null; }
+  };
+  const noMutual = versionError(() => negotiateProtocolVersion(["0.2"]));
+  assert(noMutual !== null && noMutual.code === "merchant-agent-protocol.validation.unsupported_version" &&
+    noMutual.businessVersions.join() === "0.2" && noMutual.supportedVersions.join() === "0.1" &&
+    noMutual.message.includes("human fallback"),
+    "negotiate: no mutual version is a clear unsupported_version error naming both lists");
+  assert(versionError(() => negotiateProtocolVersion([])) !== null,
+    "negotiate: empty protocol_versions is refused, not guessed");
+  assert(versionError(() => negotiateProtocolVersion(["0.1", "0.1"])) !== null,
+    "negotiate: duplicated protocol_versions is refused");
+  assert(versionError(() => negotiateProtocolVersion(
+    { protocol_versions: ["0.1"], merchant_agent_protocol_version: "0.2" })) !== null,
+    "negotiate: preferred version outside protocol_versions is refused");
+  assert(versionError(() => new MerchantAgentProtocolClient(
+    { baseUrl: "https://shop.example", supportedProtocolVersions: [] })) !== null,
+    "negotiate: empty supportedProtocolVersions option is refused at construction");
+
+  const bizKey = generateKeyPair("biz-version-1");
+  const discoveryWith = (versions: unknown, preferred: unknown) =>
+    sign(
+      {
+        merchant_agent_protocol_version: preferred,
+        protocol_versions: versions,
+        business: { legal_name: "Version Test LLC", domain: "shop.example" },
+        signing_keys: [signingKey(bizKey)],
+        endpoints: {
+          capabilities: "https://shop.example/merchant-agent-protocol/capabilities",
+          actions: "https://shop.example/merchant-agent-protocol/actions",
+        },
+        supported_action_types: ["order"],
+        conformance_level: "L4",
+        policies: {},
+        human_fallback: { url: "https://shop.example/book" },
+        updated_at: "2026-06-01T00:00:00.000Z",
+      },
+      bizKey,
+    );
+  type Call = { url: string; versionHeader?: string };
+  const fakeFetch = (doc: unknown, calls: Call[], echoVersion?: string): typeof fetch =>
+    (async (url: string, init: RequestInit = {}) => {
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      const versionEntry = Object.entries(headers)
+        .find(([name]) => name.toLowerCase() === "merchant-agent-protocol-protocol-version");
+      calls.push({ url: String(url), versionHeader: versionEntry?.[1] });
+      const body = String(url).includes("/.well-known/")
+        ? doc
+        : { capabilities: [{ capability_id: "product.order" }] };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          ...(echoVersion ? { "merchant-agent-protocol-protocol-version": echoVersion } : {}),
+        },
+      });
+    }) as typeof fetch;
+  const rejectsVersion = async (fn: () => Promise<unknown>): Promise<boolean> => {
+    try { await fn(); return false; }
+    catch (err) { return err instanceof MerchantAgentProtocolVersionError; }
+  };
+
+  // Mutual version: discovery fetch carries no version header (negotiation
+  // reads the signed document first); later requests carry the negotiated
+  // one, and a caller-supplied header cannot override it.
+  {
+    const calls: Call[] = [];
+    const client = new MerchantAgentProtocolClient({
+      baseUrl: "https://shop.example",
+      headers: { "Merchant-Agent-Protocol-Protocol-Version": "0.2" },
+      fetch: fakeFetch(discoveryWith(["0.2", "0.1"], "0.2"), calls),
+    });
+    assert(client.negotiatedProtocolVersion === null, "negotiate: nothing negotiated before discover()");
+    await client.capabilities();
+    assert(client.negotiatedProtocolVersion === "0.1",
+      "negotiate: highest mutual version recorded on the client");
+    assert(calls[0].versionHeader === undefined,
+      "negotiate: discovery fetch sends no version header");
+    assert(calls[1].versionHeader === "0.1",
+      "negotiate: post-discovery requests send the negotiated version header (caller header cannot override)");
+  }
+
+  // A client that speaks 0.2 negotiates 0.2 with a 0.2-capable business.
+  {
+    const calls: Call[] = [];
+    const client = new MerchantAgentProtocolClient({
+      baseUrl: "https://shop.example",
+      supportedProtocolVersions: ["0.2", "0.1"],
+      fetch: fakeFetch(discoveryWith(["0.2", "0.1"], "0.2"), calls),
+    });
+    await client.capabilities();
+    assert(client.negotiatedProtocolVersion === "0.2" && calls[1].versionHeader === "0.2",
+      "negotiate: 0.2-capable client + business negotiate 0.2");
+  }
+
+  // No mutual version / malformed declaration: discover() refuses and no
+  // further request is sent (never a silent downgrade).
+  for (const [label, doc] of [
+    ["0.2-only business", discoveryWith(["0.2"], "0.2")],
+    ["missing protocol_versions", discoveryWith(undefined, "0.1")],
+    ["malformed protocol_versions", discoveryWith(["v1"], "0.1")],
+  ] as const) {
+    const calls: Call[] = [];
+    const client = new MerchantAgentProtocolClient({
+      baseUrl: "https://shop.example",
+      fetch: fakeFetch(doc, calls),
+    });
+    assert(await rejectsVersion(() => client.capabilities()),
+      `negotiate: ${label} is refused with a version error`);
+    assert(calls.length === 1 && client.negotiatedProtocolVersion === null,
+      `negotiate: ${label} — only discovery was fetched, nothing negotiated`);
+  }
+
+  // Response echo mismatch: the business answers in another version than
+  // the one negotiated — refuse the document.
+  {
+    const calls: Call[] = [];
+    const client = new MerchantAgentProtocolClient({
+      baseUrl: "https://shop.example",
+      fetch: fakeFetch(discoveryWith(["0.1"], "0.1"), calls, "0.2"),
+    });
+    assert(await rejectsVersion(() => client.capabilities()),
+      "negotiate: response version header differing from negotiated is refused");
+  }
+}
+
 async function lifecycle(base: string): Promise<void> {
   console.log("Lifecycle: MerchantAgentProtocolClient against the reference server");
   const client = new MerchantAgentProtocolClient({ baseUrl: base });
@@ -489,6 +651,7 @@ async function main(): Promise<void> {
   unitChecks();
   keyPolicyChecks();
   await endpointContainmentChecks();
+  await versionNegotiationChecks();
   const port = 20000 + Math.floor(Math.random() * 20000);
   const base = `http://127.0.0.1:${port}`;
   const serverPath = fileURLToPath(new URL("../../../reference/typescript/src/server.ts", import.meta.url));

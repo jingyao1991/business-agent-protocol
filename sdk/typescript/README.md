@@ -5,6 +5,13 @@ discover a business, read its typed capabilities, get a signed binding quote,
 approve the exact commitment, execute idempotently, and verify the signed
 receipt. Every business signature and the quote's `commitment_hash` are
 verified locally before anything is presented for approval or acted on.
+Version negotiation is built in: `discover()` reads `protocol_versions`
+from the signature-verified discovery document, selects the highest
+mutual version (`client.negotiatedProtocolVersion`), sends it as the
+`Merchant-Agent-Protocol-Protocol-Version` header on later requests,
+and throws `MerchantAgentProtocolVersionError` — sending nothing
+further — when there is no mutual version. Never a silent downgrade
+(spec/TRANSPORT-BINDING.md §3).
 
 Node ≥ 18, zero runtime dependencies — `node:crypto` and global `fetch`
 only. The package ships a compiled `dist/` (ESM JavaScript + `.d.ts`);

@@ -35,6 +35,8 @@ sys.path.insert(0, str(SDK_ROOT / "src"))
 from merchant_agent_protocol import (  # noqa: E402
     MerchantAgentProtocolClient,
     MerchantAgentProtocolVerificationError,
+    MerchantAgentProtocolVersionError,
+    negotiate_protocol_version,
     DuplicateKeyError,
     parse_json_strict,
     Ed25519KeyPair,
@@ -49,6 +51,8 @@ from merchant_agent_protocol import (  # noqa: E402
     approval_preview,
     format_money,
     simulated_payment_authorization,
+    build_grant_request,
+    build_subscription_request,
     sign_document,
     verify_document,
     verify_with_signing_key,
@@ -391,6 +395,139 @@ def test_endpoint_containment():
         redirector.shutdown()
 
 
+def test_version_negotiation():
+    """Cycle 21: negotiate from signed discovery, send the version
+    header, never silently downgrade (parity with the TS SDK)."""
+    check("negotiate: business [0.2, 0.1] + client [0.1] selects 0.1",
+          negotiate_protocol_version(["0.2", "0.1"]) == "0.1")
+    check("negotiate: highest mutual version wins, compared numerically",
+          negotiate_protocol_version(["0.9", "0.10", "0.2"], ["0.9", "0.10"]) == "0.10")
+    check("negotiate: business preference does not force an unsupported version",
+          negotiate_protocol_version(
+              {"protocol_versions": ["0.2", "0.1"],
+               "merchant_agent_protocol_version": "0.2"}) == "0.1")
+
+    def version_error(fn):
+        try:
+            fn()
+        except MerchantAgentProtocolVersionError as err:
+            return err
+        return None
+
+    err = version_error(lambda: negotiate_protocol_version(["0.2"]))
+    check("negotiate: no mutual version is a clear unsupported_version error",
+          err is not None
+          and err.code == "merchant-agent-protocol.validation.unsupported_version"
+          and err.business_versions == ["0.2"]
+          and err.supported_versions == ["0.1"]
+          and "human fallback" in str(err))
+    check("negotiate: empty protocol_versions is refused, not guessed",
+          version_error(lambda: negotiate_protocol_version([])) is not None)
+    check("negotiate: duplicated protocol_versions is refused",
+          version_error(lambda: negotiate_protocol_version(["0.1", "0.1"])) is not None)
+    check("negotiate: preferred version outside protocol_versions is refused",
+          version_error(lambda: negotiate_protocol_version(
+              {"protocol_versions": ["0.1"],
+               "merchant_agent_protocol_version": "0.2"})) is not None)
+    check("negotiate: empty supported_protocol_versions is refused at construction",
+          version_error(lambda: MerchantAgentProtocolClient(
+              "https://shop.example", supported_protocol_versions=[])) is not None)
+
+    biz_key = Ed25519KeyPair.generate()
+
+    def discovery_with(versions, preferred, port):
+        return sign_document(
+            {
+                "merchant_agent_protocol_version": preferred,
+                "protocol_versions": versions,
+                "business": {"legal_name": "Version Test LLC", "domain": "shop.example"},
+                "signing_keys": [biz_key.signing_key("biz-version-1")],
+                "endpoints": {
+                    "capabilities": f"http://127.0.0.1:{port}/merchant-agent-protocol/capabilities",
+                    "actions": f"http://127.0.0.1:{port}/merchant-agent-protocol/actions",
+                },
+                "supported_action_types": ["order"],
+                "conformance_level": "L4",
+                "policies": {},
+                "human_fallback": {"url": "https://shop.example/book"},
+                "updated_at": "2026-06-01T00:00:00Z",
+            },
+            biz_key,
+            "biz-version-1",
+        )
+
+    def serve(doc_holder, calls, echo=None):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append((self.path,
+                              self.headers.get("Merchant-Agent-Protocol-Protocol-Version")))
+                body = (doc_holder[0] if "/.well-known/" in self.path
+                        else {"capabilities": [{"capability_id": "product.order"}]})
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if echo:
+                    self.send_header("Merchant-Agent-Protocol-Protocol-Version", echo)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    # Mutual version: discovery fetch carries no version header; later
+    # requests carry the negotiated one; a caller header cannot override.
+    calls, holder = [], [None]
+    server = serve(holder, calls)
+    try:
+        port = server.server_address[1]
+        holder[0] = discovery_with(["0.2", "0.1"], "0.2", port)
+        client = MerchantAgentProtocolClient(
+            f"http://127.0.0.1:{port}",
+            headers={"Merchant-Agent-Protocol-Protocol-Version": "0.2"})
+        check("negotiate: nothing negotiated before discover()",
+              client.negotiated_protocol_version is None)
+        client.capabilities()
+        check("negotiate: highest mutual version recorded on the client",
+              client.negotiated_protocol_version == "0.1")
+        check("negotiate: discovery fetch sends no version header",
+              calls[0][1] is None)
+        check("negotiate: post-discovery requests send the negotiated header",
+              calls[1][1] == "0.1")
+    finally:
+        server.shutdown()
+
+    # No mutual version: discover() refuses, no further request is sent.
+    calls, holder = [], [None]
+    server = serve(holder, calls)
+    try:
+        port = server.server_address[1]
+        holder[0] = discovery_with(["0.2"], "0.2", port)
+        client = MerchantAgentProtocolClient(f"http://127.0.0.1:{port}")
+        check("negotiate: 0.2-only business is refused with a version error",
+              version_error(client.capabilities) is not None)
+        check("negotiate: 0.2-only business — only discovery was fetched",
+              len(calls) == 1 and client.negotiated_protocol_version is None)
+    finally:
+        server.shutdown()
+
+    # Response echo mismatch: refuse the document.
+    calls, holder = [], [None]
+    server = serve(holder, calls, echo="0.2")
+    try:
+        port = server.server_address[1]
+        holder[0] = discovery_with(["0.1"], "0.1", port)
+        client = MerchantAgentProtocolClient(f"http://127.0.0.1:{port}")
+        check("negotiate: response version header differing from negotiated is refused",
+              version_error(client.capabilities) is not None)
+    finally:
+        server.shutdown()
+
+
 def _free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -633,6 +770,7 @@ def main():
     test_strict_json()
     test_key_policy()
     test_endpoint_containment()
+    test_version_negotiation()
     test_quote_terms()
     # Cycle-6 ergonomics helpers (parity with TypeScript SDK).
     check("format_money USD", format_money({"amount_minor": 4500, "currency": "USD"}) == "USD 45.00")
@@ -647,6 +785,27 @@ def main():
           "commitment_hash": {"algorithm": "sha-256", "value": "a" * 64}}
     _p = approval_preview(_q)
     check("approval_preview price/cap/hash", _p["price"] == "USD 45.00" and _p["commitment_hash"]["value"] == "a" * 64 and "USD 45.00" in _p["text"])
+    # Cycle 21: sub/grant builders stamp signed requested_at + nonce.
+    _kp = Ed25519KeyPair.generate()
+    _sub = build_subscription_request(
+        {"endpoint": "https://agent.example/events", "event_types": ["receipt.*"],
+         "subscriber": {"pseudonymous_id": "u1", "platform": "test"}}, _kp, "k1")
+    check("build_subscription_request stamps fresh signed requested_at",
+          abs((datetime.now(timezone.utc) - datetime.fromisoformat(
+              _sub["requested_at"].replace("Z", "+00:00"))).total_seconds()) < 60
+          and verify_document(_sub, _kp.public_key_b64url))
+    check("rewriting requested_at breaks subscription signature",
+          not verify_document({**_sub, "requested_at": "2020-01-01T00:00:00Z"},
+                              _kp.public_key_b64url))
+    _grant = build_grant_request(
+        {"grantor": {"pseudonymous_id": "u1", "platform": "test"},
+         "business": {"domain": "shop.example"}, "scopes": ["events.read"],
+         "purpose": "test",
+         "expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()},
+        _kp, "k1")
+    check("build_grant_request stamps fresh signed requested_at + consent",
+          _grant["requested_at"] == _grant["consent"]["consented_at"]
+          and verify_document(_grant, _kp.public_key_b64url))
     check("simulated_payment_authorization clearly simulated",
           simulated_payment_authorization()["token_reference"] == "tok_test_simulated_only")
     test_lifecycle_against_reference_server()

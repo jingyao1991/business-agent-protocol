@@ -3,7 +3,12 @@
 // in-repo source also runs directly on Node >= 22.6 (type stripping).
 export {
   MerchantAgentProtocolClient,
+  SUPPORTED_PROTOCOL_VERSIONS,
+  PROTOCOL_VERSION_HEADER,
+  negotiateProtocolVersion,
   approvalPreview,
+  buildGrantRequest,
+  buildSubscriptionRequest,
   formatMoney,
   isKeyUsableForDocument,
   simulatedPaymentAuthorization,
@@ -17,7 +22,9 @@ export type {
   ApproveOptions,
   MerchantAgentProtocolClientOptions,
   ExecuteOptions,
+  GrantRequestInput,
   PaymentAuthorizationInput,
+  SubscriptionRequestInput,
   SignedDocumentKind,
 } from "./client.ts";
 export {
@@ -38,7 +45,11 @@ export {
   verifyWithSigningKey,
 } from "./crypto.ts";
 export type { KeyPair, SigningAlgorithm } from "./crypto.ts";
-export { MerchantAgentProtocolError, MerchantAgentProtocolVerificationError } from "./errors.ts";
+export {
+  MerchantAgentProtocolError,
+  MerchantAgentProtocolVerificationError,
+  MerchantAgentProtocolVersionError,
+} from "./errors.ts";
 export { DuplicateJsonKeyError, parseJsonStrict } from "./strict-json.ts";
 export type {
   ActionType,
