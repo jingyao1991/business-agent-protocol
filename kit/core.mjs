@@ -284,14 +284,18 @@ export function createApprovalGate({
     for (const [k, at] of declines) if (at <= t - declineCooldownMs) declines.delete(k);
   };
   const declineKey = ({ businessDomain, capabilityId, amountMinor, currency }) =>
-    `${businessDomain}|${capabilityId}|${amountMinor ?? ""}|${currency ?? ""}`;
+    JSON.stringify([businessDomain, capabilityId, amountMinor ?? null, currency ?? null]);
   return {
     /** May the PA prompt for this quote now? Records the presentation
      *  when allowed (so a second identical quote dedupes). */
     check(quote) {
       const t = now();
       prune(t);
-      const { businessDomain, commitmentHash } = quote;
+      const { businessDomain, commitmentHash } = quote ?? {};
+      if (typeof businessDomain !== "string" || !businessDomain ||
+          typeof commitmentHash !== "string" || !/^[0-9a-f]{64}$/.test(commitmentHash)) {
+        return { allowed: false, reason: "invalid_commitment" };
+      }
       const prior = presented.get(commitmentHash);
       if (prior && prior.decision === "declined") {
         return { allowed: false, reason: "identical_commitment_declined" };
@@ -319,6 +323,9 @@ export function createApprovalGate({
     },
     /** Record the user's decision for a presented commitment. */
     recordDecision(quote, decision) {
+      if (!["approved", "declined"].includes(decision) ||
+          typeof quote?.commitmentHash !== "string" ||
+          !/^[0-9a-f]{64}$/.test(quote.commitmentHash)) return;
       const t = now();
       prune(t);
       if (!presented.has(quote.commitmentHash) && presented.size >= maxEntries) return;
@@ -365,6 +372,8 @@ export function verifyApproval(a, q, state, opts = {}) {
   requireApprovalState(state);
   const { approvals, seenNonces, usedAuthIds } = state;
   const now = nowMsOf(opts);
+  if (!isObj(a))
+    return fail(400, "merchant-agent-protocol.validation.invalid_approval", "approval must be an object");
   // Cycle 18 (KNOWN-ISSUES #11): version first (negotiation signal),
   // then the full closed-keys matrix — nested consent/payment/identity
   // objects are refused on unknown fields, never ignore-and-approve
@@ -416,6 +425,10 @@ export function verifyApproval(a, q, state, opts = {}) {
   if (a.grant_id !== undefined || a.mandate !== undefined || a.approval_method === "delegated_mandate" || a.approver?.type === "delegate")
     return fail(403, "merchant-agent-protocol.consent.delegated_approval_not_supported", "Grant/mandate/delegate approval is extension-tier; explicit user approval required");
   if (!q) return fail(404, "merchant-agent-protocol.validation.unknown_quote", "Unknown quote_id");
+  if (a.quote_id !== q.quote_id)
+    return fail(403, "merchant-agent-protocol.consent.commitment_hash_mismatch", "quote_id does not match the quote");
+  if (a.business?.legal_name !== undefined && a.business.legal_name !== q.business.legal_name)
+    return fail(403, "merchant-agent-protocol.consent.commitment_hash_mismatch", "business legal_name does not match the quote");
   if (Date.parse(q.expires_at) <= now) return fail(410, "merchant-agent-protocol.consent.quote_expired", "Quote expired");
   if (!isObj(a.commitment_hash) || a.commitment_hash.algorithm !== "sha-256" || a.commitment_hash.value !== q.commitment_hash.value)
     return fail(403, "merchant-agent-protocol.consent.commitment_hash_mismatch", "commitment_hash does not match the quote");
@@ -426,12 +439,17 @@ export function verifyApproval(a, q, state, opts = {}) {
     return fail(400, "merchant-agent-protocol.validation.invalid_approval", "approval_id and nonce (>=16 chars) required");
   if (approvals.has(a.approval_id)) return fail(409, "merchant-agent-protocol.consent.approval_already_recorded", "approval_id already recorded");
   if (seenNonces.has(a.nonce)) return fail(409, "merchant-agent-protocol.consent.approval_replay", "nonce already seen");
-  const approvedAt = Date.parse(a.approved_at), expiresAt = Date.parse(a.expires_at);
+  const isoMs = (v) => (typeof v === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(v)
+    ? Date.parse(v) : NaN);
+  const approvedAt = isoMs(a.approved_at), expiresAt = isoMs(a.expires_at);
   if (!approvedAt || Math.abs(now - approvedAt) > 5 * 60 * 1000)
     return fail(403, "merchant-agent-protocol.consent.approval_expired", "approved_at outside ±5 minute tolerance");
   if (!expiresAt || expiresAt <= now) return fail(410, "merchant-agent-protocol.consent.approval_expired", "Approval expired");
   if (expiresAt > Date.parse(q.expires_at)) return fail(403, "merchant-agent-protocol.consent.approval_expired", "Approval expires after quote");
-  if (!isObj(a.approver) || a.approver.type !== "user" || !a.approver.pseudonymous_id || !a.approver.platform ||
+  if (!isObj(a.approver) || a.approver.type !== "user" ||
+      typeof a.approver.pseudonymous_id !== "string" || !a.approver.pseudonymous_id ||
+      typeof a.approver.platform !== "string" || !a.approver.platform ||
       Object.keys(a.approver).some((k) => !["type", "pseudonymous_id", "platform"].includes(k)))
     return fail(403, "merchant-agent-protocol.consent.invalid_approver", "approver must be {type:\"user\",pseudonymous_id,platform}");
   if (!["explicit_confirmation", "biometric", "passkey"].includes(a.approval_method))
@@ -444,8 +462,12 @@ export function verifyApproval(a, q, state, opts = {}) {
     return fail(403, "merchant-agent-protocol.consent.strong_approval_required", "Strong approval required");
   if (!moneyEq(a.scope?.max_amount, q.payment.amount_cap))
     return fail(403, "merchant-agent-protocol.consent.cap_mismatch", "scope.max_amount must exactly equal quote payment.amount_cap");
+  if (a.scope?.purpose !== undefined && typeof a.scope.purpose !== "string")
+    return fail(400, "merchant-agent-protocol.validation.invalid_approval", "scope.purpose must be a string");
   const consented = a.scope?.data_fields_consented;
-  if (!Array.isArray(consented)) return fail(400, "merchant-agent-protocol.validation.invalid_approval", "scope.data_fields_consented required");
+  if (!Array.isArray(consented) || consented.some((f) => typeof f !== "string") ||
+      new Set(consented).size !== consented.length)
+    return fail(400, "merchant-agent-protocol.validation.invalid_approval", "scope.data_fields_consented must be unique data-field strings");
   const declared = new Set(q.data_required.map((d) => d.field));
   for (const d of q.data_required) if (d.required && !consented.includes(d.field))
     return fail(403, "merchant-agent-protocol.consent.required_data_not_consented", `Required field ${d.field} not consented`);
@@ -469,6 +491,15 @@ export function verifyApproval(a, q, state, opts = {}) {
       return fail(403, "merchant-agent-protocol.payment.cap_mismatch", "payment_authorization amount_cap must exactly equal quote cap");
     if (!q.payment.methods.includes(pa.method))
       return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid", "method not among quote payment.methods");
+    // Cycle 22: status/purpose were unchecked in the kit floor — a
+    // voided/captured authorization or a hold/no_show_fee/subscription
+    // purpose funded a full capture. Purpose is bound to quote timing.
+    if (pa.status !== "authorized")
+      return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid", "payment_authorization status must claim authorized");
+    const expectedPurpose = q.payment.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+    if (pa.purpose !== expectedPurpose)
+      return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid",
+        `payment_authorization.purpose must be ${expectedPurpose} for this quote`);
     if (!pa.valid_until || Date.parse(pa.valid_until) > expiresAt || Date.parse(pa.valid_until) > Date.parse(q.expires_at))
       return fail(403, "merchant-agent-protocol.payment.authorization_expired", "valid_until must be <= approval and quote expiry");
     if (Date.parse(pa.valid_until) <= now)
@@ -477,7 +508,10 @@ export function verifyApproval(a, q, state, opts = {}) {
       return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "payment_authorization quote_id mismatch");
     if (pa.business !== undefined && pa.business?.domain !== q.business.domain)
       return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "payment_authorization payee mismatch");
-    if (pa.payer !== undefined && pa.payer?.pseudonymous_id !== a.approver.pseudonymous_id)
+    if (pa.payer !== undefined &&
+        (pa.payer?.pseudonymous_id !== a.approver.pseudonymous_id ||
+         (pa.payer?.type !== undefined && pa.payer.type !== "user") ||
+         (pa.payer?.platform !== undefined && pa.payer.platform !== a.approver.platform)))
       return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "payment_authorization payer mismatch");
     if (pa.grant_id !== undefined || pa.mandate_ref !== undefined)
       return fail(403, "merchant-agent-protocol.payment.binding_mismatch", "Grant/mandate-backed authorization is extension-tier");
@@ -487,7 +521,9 @@ export function verifyApproval(a, q, state, opts = {}) {
     // payments), so only sandbox tokens succeed; arbitrary tokens refuse.
     if (!/^tok_(test|sandbox)_[A-Za-z0-9_-]+$/.test(pa.token_reference))
       return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid", "test environment accepts only sandbox payment tokens (tok_test_*/tok_sandbox_*)");
-    if (!pa.authorization_id || usedAuthIds.has(pa.authorization_id))
+    if (typeof pa.authorization_id !== "string" || !pa.authorization_id ||
+        (pa.provider !== undefined && typeof pa.provider !== "string") ||
+        usedAuthIds.has(pa.authorization_id))
       return fail(409, "merchant-agent-protocol.payment.authorization_reused", "payment_authorization already used");
   }
   // Signer floor: self-asserted agent key in the reference extension,
@@ -534,7 +570,16 @@ export function verifyApproval(a, q, state, opts = {}) {
 // Returns the stored record (approval plus _consumed: false).
 export function recordApproval(a, state) {
   requireApprovalState(state);
-  const record = { ...a, _consumed: false };
+  if (!isObj(a) || state.approvals.has(a.approval_id) ||
+      state.seenNonces.has(a.nonce) ||
+      (a.payment_authorization?.authorization_id &&
+        state.usedAuthIds.has(a.payment_authorization.authorization_id))) {
+    throw new Error("recordApproval: approval_id/nonce/payment authorization already recorded; refusing to overwrite replay state");
+  }
+  // Deep-copy: a shallow copy leaves scope/payment_authorization
+  // aliased to the caller's objects, so post-approval mutation could
+  // widen the stored cap/hash before execute.
+  const record = { ...structuredClone(a), _consumed: false };
   state.approvals.set(a.approval_id, record);
   state.seenNonces.add(a.nonce);
   if (a.payment_authorization?.authorization_id) state.usedAuthIds.add(a.payment_authorization.authorization_id);
@@ -549,10 +594,35 @@ export function recordApproval(a, state) {
 // this passes and any capacity check passes, before side effects.
 export function verifyExecuteBinding(a, q, opts = {}) {
   const now = nowMsOf(opts);
+  if (!isObj(a) || !isObj(q) || !isObj(q.payment) || !isObj(q.commitment_hash))
+    return fail(400, "merchant-agent-protocol.validation.invalid_approval", "stored approval/quote malformed");
   if (a._consumed) return fail(409, "merchant-agent-protocol.consent.approval_replay", "Approval already consumed by a different idempotency key");
-  if (Date.parse(q.expires_at) <= now) return fail(410, "merchant-agent-protocol.consent.quote_expired", "Quote expired");
-  if (Date.parse(a.expires_at) <= now) return fail(410, "merchant-agent-protocol.consent.approval_expired", "Approval expired");
-  if (a.commitment_hash.value !== q.commitment_hash.value || !moneyEq(a.scope.max_amount, q.payment.amount_cap))
+  if (a.quote_id !== q.quote_id || a.capability_id !== q.capability_id ||
+      a.business?.domain !== q.business?.domain || a.single_use !== true)
+    return fail(403, "merchant-agent-protocol.consent.cap_mismatch", "Approval does not bind this quote/capability/business");
+  if (!(Date.parse(q.expires_at) > now)) return fail(410, "merchant-agent-protocol.consent.quote_expired", "Quote expired or has invalid expiry");
+  if (!(Date.parse(a.expires_at) > now)) return fail(410, "merchant-agent-protocol.consent.approval_expired", "Approval expired or has invalid expiry");
+  if (a.commitment_hash?.value !== q.commitment_hash.value ||
+      a.commitment_hash?.algorithm !== "sha-256" ||
+      !moneyEq(a.scope?.max_amount, q.payment.amount_cap))
     return fail(403, "merchant-agent-protocol.consent.cap_mismatch", "Approval no longer binds this quote");
+  // Cycle 22: re-check the payment binding at execute, not just the
+  // scope cap — the authorization may have expired (valid_until can
+  // precede approval expiry) or the stored record may have been
+  // mutated since approval (recordApproval is a shallow copy).
+  if (q.payment.required) {
+    const pa = a.payment_authorization;
+    const expectedPurpose = q.payment.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+    if (!isObj(pa) || pa.commitment_hash?.value !== q.commitment_hash.value ||
+        pa.commitment_hash?.algorithm !== "sha-256" ||
+        !moneyEq(pa.amount_cap, q.payment.amount_cap) ||
+        pa.status !== "authorized" || pa.purpose !== expectedPurpose ||
+        !q.payment.methods.includes(pa.method) ||
+        !(Date.parse(pa.valid_until ?? "") > now) ||
+        Date.parse(pa.valid_until) > Date.parse(a.expires_at) ||
+        Date.parse(pa.valid_until) > Date.parse(q.expires_at))
+      return fail(403, "merchant-agent-protocol.payment.payment_authorization_invalid",
+        "Payment authorization no longer binds this quote (hash/cap/status/purpose/method/valid_until)");
+  }
   return { ok: true };
 }

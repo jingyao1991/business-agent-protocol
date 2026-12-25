@@ -194,8 +194,21 @@ function canonical(value) {
     return JSON.stringify(value);
   }
   if (typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (Array.isArray(value)) {
+    if (Object.keys(value).length !== value.length ||
+        Object.getOwnPropertySymbols(value).length) {
+      throw new Error("sparse array / array with extra properties is not canonicalizable");
+    }
+    return "[" + value.map(canonical).join(",") + "]";
+  }
   if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error("only plain JSON objects are canonicalizable");
+    }
+    if (Object.getOwnPropertySymbols(value).length) {
+      throw new Error("symbol-keyed properties are not canonicalizable");
+    }
     const entries = Object.entries(value)
       .filter(([, v]) => v !== undefined)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -245,7 +258,12 @@ const commitmentHash = (quote) => {
   const { signature, commitment_hash, ...rest } = quote ?? {};
   return { algorithm: "sha-256", value: sha256Hex(rest) };
 };
-const hashesEqual = (a, b) => Boolean(a && b && a.algorithm === "sha-256" && b.algorithm === "sha-256" && a.value === b.value);
+const hashesEqual = (a, b) => {
+  const closed = (h) => h && typeof h === "object" && !Array.isArray(h) &&
+    Object.keys(h).length === 2 && h.algorithm === "sha-256" &&
+    typeof h.value === "string" && /^[0-9a-f]{64}$/.test(h.value);
+  return Boolean(closed(a) && closed(b) && a.value === b.value);
+};
 // Strict unpadded base64url (spec/CANONICALIZATION.md section 2.1):
 // padding, foreign alphabets, impossible lengths, and non-canonical
 // trailing bits all reject -- Buffer's decoder alone accepts them.
@@ -262,7 +280,11 @@ function decodeB64UrlStrict(value) {
 // different algorithm than it was published with.
 function verifyDoc(doc, keyEntry) {
   const sig = doc?.signature;
-  if (!sig?.value || typeof sig.key_id !== "string") return false;
+  if (!sig || typeof sig !== "object" || Array.isArray(sig) ||
+      Object.keys(sig).some((k) =>
+        !["algorithm", "key_id", "value", "signed_at"].includes(k)) ||
+      (sig.signed_at !== undefined && typeof sig.signed_at !== "string")) return false;
+  if (!sig?.value || typeof sig.key_id !== "string" || !sig.key_id) return false;
   if (!["Ed25519", "ES256", "RS256"].includes(sig.algorithm)) return false;
   if (!keyEntry || keyEntry.algorithm !== sig.algorithm || keyEntry.key_id !== sig.key_id) return false;
   const sigBytes = decodeB64UrlStrict(sig.value);
@@ -285,6 +307,15 @@ function verifyDoc(doc, keyEntry) {
         const bits = key.asymmetricKeyDetails?.modulusLength ?? 0;
         if (key.asymmetricKeyType !== "rsa" || bits < 2048) return false;
         if (sigBytes.length !== Math.ceil(bits / 8)) return false;
+        // Identity-verifier parity: odd modulus, odd exponent >= 3
+        // (an even modulus/exponent is never a legitimate RSA key).
+        const jwk = key.export({ format: "jwk" });
+        const n = decodeB64UrlStrict(jwk.n), e = decodeB64UrlStrict(jwk.e);
+        if (!n?.length || !e?.length || n[n.length - 1] % 2 === 0 ||
+            e[e.length - 1] % 2 === 0) return false;
+        let exponent = 0n;
+        for (const byte of e) exponent = (exponent << 8n) | BigInt(byte);
+        if (exponent < 3n) return false;
       }
     }
     const message = Buffer.from(canonical(unsigned), "utf8");
@@ -316,7 +347,11 @@ function keyUsableFor(key, doc, kind) {
   const signedMs = governingMs(doc);
   if (key?.valid_from !== undefined) { const fromMs = Date.parse(key.valid_from); if (Number.isNaN(fromMs) || Number.isNaN(signedMs) || signedMs < fromMs) return false; }
   switch (key?.status) {
-    case "active": return true;
+    case "active": {
+      if (key.valid_until === undefined) return true;
+      const untilMs = Date.parse(key.valid_until);
+      return !Number.isNaN(untilMs) && !Number.isNaN(signedMs) && signedMs <= untilMs;
+    }
     case "retiring":
     case "retired": {
       if (kind !== "archival") return false;
@@ -333,10 +368,13 @@ function keyUsableFor(key, doc, kind) {
   }
 }
 function verifyBusinessDoc(signingKeys, doc, kind) {
-  const matches = (signingKeys ?? []).filter((k) => k.key_id === doc?.signature?.key_id);
+  const matches = (signingKeys ?? []).filter((k) => k?.key_id === doc?.signature?.key_id);
   if (matches.length !== 1) return false; // unpublished or ambiguous key_id
   const key = matches[0];
-  return keyUsableFor(key, doc, kind) && verifyDoc(doc, key);
+  if (kind === "discovery" &&
+      key.use !== undefined && key.use !== "discovery") return false;
+  return keyUsableFor(key, doc, kind === "discovery" ? "live" : kind) &&
+    verifyDoc(doc, key);
 }
 function signDoc(doc, keyId, privateKey) {
   const { signature, ...unsigned } = doc;
@@ -657,6 +695,11 @@ const isError = (r) =>
   r.json && ERROR_CATEGORIES.has(r.json.category) &&
   typeof r.json.code === "string" && r.json.code.startsWith(`merchant-agent-protocol.${r.json.category}.`) &&
   typeof r.json.message === "string" && typeof r.json.retryable === "boolean" &&
+  // Retryable only where a retry can change the outcome; a consent or
+  // validation error claiming retryable:true invites approval loops.
+  (r.json.retryable !== true ||
+    ["transient", "capacity", "policy"].includes(r.json.category)) &&
+  (r.json.http_status === undefined || r.json.http_status === r.status) &&
   typeof r.json.occurred_at === "string";
 
 // --- cycle-18 abuse tiers (pure; exported for cycle20 tests) ---------------
@@ -766,7 +809,7 @@ async function main() {
     d.scopes_supported.every((x) => x.id && x.change && x.reversibility && x.personal_data));
   check("L1", "conversation policy: AI disclosure + human handoff",
     d.conversation_policy?.ai_disclosure_required === true && d.conversation_policy?.human_handoff_available === true);
-  const discoverySignatureValid = verifyBusinessDoc(signingKeys, d, "live");
+  const discoverySignatureValid = verifyBusinessDoc(signingKeys, d, "discovery");
   check("L1", "discovery signature verifies against the published, active key matching signature.key_id",
     discoverySignatureValid,
     d.signature?.key_id ?? "");
@@ -866,7 +909,24 @@ async function main() {
     quote = quoteRes.json ?? {};
     check("L2", "quote issued for example parameters", quoteRes.ok && UUID.test(quote.quote_id ?? ""), quote.quote_id ?? JSON.stringify(quote).slice(0, 120));
     check("L2", "quote carries parameters, exact price, line_items, terms, future expiry",
-      Boolean(quote.parameters && Number.isInteger(quote.price?.amount_minor) && Array.isArray(quote.line_items) && quote.terms?.summary && quote.terms?.cancellation_policy && Date.parse(quote.expires_at) > Date.now()),
+      Boolean(quote.parameters && Number.isSafeInteger(quote.price?.amount_minor) &&
+        quote.price.amount_minor >= 0 && typeof quote.price.currency === "string" &&
+        Array.isArray(quote.line_items) && quote.line_items.length > 0 &&
+        quote.line_items.every((li) => li && typeof li === "object" &&
+          Number.isSafeInteger(li.amount?.amount_minor) &&
+          li.amount.amount_minor >= 0 &&
+          li.amount.currency === quote.price.currency) &&
+        quote.line_items.reduce((sum, li) => sum + li.amount.amount_minor, 0) ===
+          quote.price.amount_minor &&
+        quote.capability_id === cap.capability_id &&
+        quote.business?.domain === d.business?.domain &&
+        quote.status === "quoted" &&
+        Number.isSafeInteger(quote.payment?.amount_cap?.amount_minor) &&
+        quote.payment.amount_cap.amount_minor >= quote.price.amount_minor &&
+        quote.payment.amount_cap.currency === quote.price.currency &&
+        quote.terms?.summary && quote.terms?.cancellation_policy &&
+        Date.parse(quote.issued_at) <= Date.now() &&
+        Date.parse(quote.expires_at) > Date.now()),
       quote.price ? `${quote.price.amount_minor} ${quote.price.currency}, expires ${quote.expires_at}` : "");
     check("L2", "commitment_hash = {sha-256, SHA-256 of canonical quote minus signature/commitment_hash}",
       hashesEqual(quote.commitment_hash, commitmentHash(quote)));

@@ -409,6 +409,7 @@ const idempotency = new Map(); // scoped execute key (cycle 20) -> {payload_hash
 const eventsByBooking = new Map(); // booking_reference -> signed events (hash-chained)
 const eventsByQuote = new Map(); // quote_id -> quote-subject events (quote.expired)
 const receiptRequestNonces = new Map(); // nonceKey -> {action, receipt_id}
+const disputes = new Map(); // Cycle 22: receipt_id -> {idempotency_key, bundle}
 const quoteRequestIds = new WeakMap(); // signed quote doc -> quote_request_id (request_quote)
 let eventSequence = 0;
 
@@ -1837,6 +1838,10 @@ function quoteReschedule(res, req, params) {
       slot: { provider_id: slot.providerId, starts_ms: startsMs, ends_ms: slot.endsMs },
       provider_id: slot.providerId, starts_ms: startsMs, ends_ms: slot.endsMs,
       previous_starts_ms: booking.starts_ms, fee_minor: feeMinor,
+      // Cycle 22 snapshot: execute refuses if the booking moved/was
+      // captured/refunded since this quote (stale-quote state change).
+      snapshot: { starts_ms: booking.starts_ms, captured_minor: booking.captured_minor,
+        refunded_minor: booking.refunded_minor, current_receipt_id: booking.current_receipt_id },
     },
   });
   if (signed) send(res, 200, signed);
@@ -1917,6 +1922,8 @@ function quoteCancel(res, req, params) {
     meta: {
       kind: "cancel", booking_reference: booking.booking_reference, slot: null,
       fee_minor: feeMinor, refund_minor: refundMinor, additional_capture_minor: additionalCaptureMinor,
+      snapshot: { starts_ms: booking.starts_ms, captured_minor: booking.captured_minor,
+        refunded_minor: booking.refunded_minor, current_receipt_id: booking.current_receipt_id },
     },
   });
   if (signed) send(res, 200, signed);
@@ -2497,7 +2504,9 @@ function validateApproval(body, quote, meta) {
       return problem(402, "payment", "payment_authorization_invalid",
         "Test environment accepts only sandbox payment tokens matching ^tok_(test|sandbox)_[A-Za-z0-9_-]+$; arbitrary tokens are refused.");
     }
-    if (!PAYMENT_METHODS.has(payment.method) || payment.status !== "authorized" ||
+    if (!PAYMENT_METHODS.has(payment.method) ||
+        (paymentRequired && !(quote.payment.methods ?? []).includes(payment.method)) ||
+        payment.status !== "authorized" ||
         typeof payment.authorization_id !== "string" || !payment.authorization_id ||
         !hashesEqual(payment.commitment_hash, quote.commitment_hash)) {
       return problem(402, "payment", "payment_authorization_invalid",
@@ -2730,6 +2739,13 @@ function executeReschedule(res, record, approval, idempotencyKey) {
     return fail(res, 409, "capacity", "slot_unavailable",
       "The new slot is no longer available; the original booking is unchanged.");
   }
+  if (meta.snapshot && (booking.starts_ms !== meta.snapshot.starts_ms ||
+      booking.captured_minor !== meta.snapshot.captured_minor ||
+      booking.refunded_minor !== meta.snapshot.refunded_minor ||
+      booking.current_receipt_id !== meta.snapshot.current_receipt_id)) {
+    return fail(res, 409, "policy", "booking_changed",
+      "The booking changed after this reschedule quote was issued; request a fresh quote. Nothing was captured.");
+  }
   const previousStartsMs = booking.starts_ms;
   const feeMinor = meta.fee_minor;
   const receipt = receiptDoc({
@@ -2785,8 +2801,12 @@ function executeReschedule(res, record, approval, idempotencyKey) {
 }
 
 /** Create the cancellation receipt + events and mark the booking cancelled. */
-function performCancellation(booking, { quote, approval, idempotencyKey, cancelledBy }) {
-  const { feeMinor, refundMinor, additionalCaptureMinor } = cancellationTerms(booking);
+function performCancellation(booking, { quote, approval, idempotencyKey, cancelledBy, quotedTerms }) {
+  // Cycle 22: a quote-first cancel honours the QUOTED fee/refund/
+  // additional-capture (the commitment the user approved), never a
+  // recomputation at execute time that could capture above the
+  // cancel quote's amount_cap after the free-cancel deadline passes.
+  const { feeMinor, refundMinor, additionalCaptureMinor } = quotedTerms ?? cancellationTerms(booking);
   const service = byService.get(booking.service_id);
   const receipt = receiptDoc({
     quote, approval, idempotencyKey,
@@ -2846,8 +2866,18 @@ function executeCancel(res, record, approval, idempotencyKey) {
   if (booking.status !== "confirmed") {
     return fail(res, 409, "policy", "booking_not_active", `Booking is ${booking.status}.`);
   }
+  const meta = record.meta;
+  if (meta.snapshot && (booking.starts_ms !== meta.snapshot.starts_ms ||
+      booking.captured_minor !== meta.snapshot.captured_minor ||
+      booking.refunded_minor !== meta.snapshot.refunded_minor ||
+      booking.current_receipt_id !== meta.snapshot.current_receipt_id)) {
+    return fail(res, 409, "policy", "booking_changed",
+      "The booking changed after this cancel quote was issued; request a fresh quote. No refund or capture was made.");
+  }
   return performCancellation(booking, {
     quote: record.doc, approval, idempotencyKey, cancelledBy: "user",
+    quotedTerms: { feeMinor: meta.fee_minor, refundMinor: meta.refund_minor,
+      additionalCaptureMinor: meta.additional_capture_minor },
   });
 }
 
@@ -2928,6 +2958,24 @@ async function handleExecute(req, res) {
     return fail(res, 403, "consent", "cap_mismatch",
       "Approval/payment caps must exactly equal the quote payment amount_cap.");
   }
+  // Cycle 22: re-check the payment authorization at execute (status,
+  // purpose, rail, hash, valid_until) — approval-time checks do not
+  // cover an authorization that expires before execute.
+  if (quote.payment?.required === true || isPlainObject(approval.payment_authorization)) {
+    const payment = approval.payment_authorization;
+    const expectedPurpose = quote.payment.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+    if (!isPlainObject(payment) || payment.status !== "authorized" ||
+        payment.purpose !== expectedPurpose ||
+        (quote.payment?.required === true &&
+          !(quote.payment.methods ?? []).includes(payment.method)) ||
+        !hashesEqual(payment.commitment_hash, quote.commitment_hash) ||
+        !(Date.parse(payment.valid_until ?? "") > Date.now()) ||
+        Date.parse(payment.valid_until ?? "") > Date.parse(approval.expires_at) ||
+        Date.parse(payment.valid_until ?? "") > Date.parse(quote.expires_at)) {
+      return fail(res, 402, "payment", "payment_authorization_invalid",
+        "Payment authorization must claim authorized status, carry the quote-bound purpose/method/hash, and be unexpired at execute.");
+    }
+  }
   let receipt;
   if (record.meta.kind === "booking") receipt = executeBooking(res, record, approval, idempotencyKey);
   else if (record.meta.kind === "reschedule") receipt = executeReschedule(res, record, approval, idempotencyKey);
@@ -2989,7 +3037,7 @@ function receiptOwnershipIssue(body, booking, action, alreadyCancelled = false) 
   }
   const nonceKey = [requester.pseudonymous_id, requester.platform, agentKey.public_key, body.nonce].join("|");
   const seen = receiptRequestNonces.get(nonceKey);
-  const replay = action === "cancel" && alreadyCancelled && seen?.action === "cancel" &&
+  const replay = alreadyCancelled && seen?.action === action &&
     seen.receipt_id === String(body.receipt_id);
   if (seen && !replay) {
     return { issue: problem(409, "consent", "nonce_replay",
@@ -3052,11 +3100,19 @@ async function handleDispute(req, res) {
   if (typeof body.receipt_id !== "string" || !body.receipt_id) {
     return fail(res, 400, "validation", "missing_receipt_id", "receipt_id is required.");
   }
+  if (body.idempotency_key !== undefined &&
+      (typeof body.idempotency_key !== "string" || !IDEMPOTENCY_KEY_RE.test(body.idempotency_key))) {
+    return fail(res, 400, "validation", "invalid_idempotency_key",
+      "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
+  }
   const found = findBookingByReceipt(body.receipt_id);
+  const disputeKey = String(body.idempotency_key ?? `dispute_${String(body.receipt_id)}`);
+  const existingDispute = found ? disputes.get(String(body.receipt_id)) : undefined;
   // Cycle 20: ownership proof before existence disclosure (dummy owner).
   const ownership = receiptOwnershipIssue(body, found?.booking ?? { owner: {
     pseudonymous_id: "\0none", platform: "\0none",
-    agent_algorithm: "Ed25519", agent_public_key: "\0none" } }, "dispute");
+    agent_algorithm: "Ed25519", agent_public_key: "\0none" } }, "dispute",
+    !!existingDispute && existingDispute.idempotency_key === disputeKey);
   if (ownership.issue) return failProblem(res, ownership.issue);
   if (!found) return fail(res, 404, "validation", "unknown_receipt", "receipt_id not found.");
   const { receipt: receiptRecord, booking } = found;
@@ -3065,8 +3121,15 @@ async function handleDispute(req, res) {
   const approval = approvals.get(String(receipt.approval_id));
   if (!quote || !approval) return fail(res, 404, "validation", "unknown_receipt", "Evidence for receipt_id not found.");
   recordNonce(ownership, "dispute", body.receipt_id);
+  if (existingDispute) {
+    if (existingDispute.idempotency_key === disputeKey) return send(res, 200, existingDispute.bundle);
+    return fail(res, 409, "validation", "dispute_already_open",
+      "A dispute is already open for this receipt; a second dispute (new idempotency_key) is refused.");
+  }
   const discovery = discoveryDoc();
-  send(res, 201, {
+  // Claim net of refunds already issued for this booking.
+  const claimAmount = money(Math.max(0, booking.captured_minor - booking.refunded_minor));
+  const bundle = {
     dispute_id: randomUUID(),
     status: "opened",
     opened_at: new Date().toISOString(),
@@ -3074,7 +3137,7 @@ async function handleDispute(req, res) {
     reason: DISPUTE_REASONS.has(String(body.reason)) ? String(body.reason) : "other",
     description: String(body.description ?? "Dispute opened."),
     receipt_id: receipt.receipt_id,
-    claim_amount: receipt.amount_charged,
+    claim_amount: claimAmount,
     requested_resolution: "refund",
     evidence: {
       discovery: {
@@ -3091,7 +3154,9 @@ async function handleDispute(req, res) {
       lifecycle_events: eventsByBooking.get(booking.booking_reference) ?? [],
       payment_references: [String(receipt.references?.payment_reference ?? "")].filter(Boolean),
     },
-  });
+  };
+  disputes.set(String(body.receipt_id), { idempotency_key: disputeKey, bundle });
+  send(res, 201, bundle);
 }
 
 // ------------------------------------------------- status / handoff invoke

@@ -147,6 +147,7 @@ import { buildOpenApi } from "../tools/compile_manifest.mjs";
 // identity/rate-limit.mjs too and adjusting the import path.
 import { quoteHoldWeight, rateLimitBucketKey } from "../identity/rate-limit.mjs";
 import { SIGNING_ALGORITHMS, verifyDocument, verifyWithSigningKey } from "../identity/verify.mjs";
+import { guardedFetch } from "../identity/guarded-fetch.mjs";
 import { isDuplicateJsonKeyError, parseJsonStrict } from "../identity/strict-json.mjs";
 
 const PORT = Number(process.env.PORT ?? 8792);
@@ -716,13 +717,13 @@ function buildTenant(config, keys, delegation) {
     receipts: new Map(),
     orders: new Map(),
     cancellations: new Map(),
+    disputes: new Map(), // Cycle 22: receipt_id -> {idempotency_key, bundle}
     idempotency: new Map(),
     eventsByReceipt: new Map(),
     eventSequence: 0,
     webhookLog: [], // order webhook deliveries (and would-be deliveries)
     subscriptions: new Map(), // PA event subscriptions (EVENTS §4), by id
     deliveries: new Map(), // subscription deliveries, by `${subscription_id}:${event_id}`
-    subscriptionNonceReservations: new Set(), // in-flight registration nonces
     grants: new Map(), // standing consent grants, by grant_id
     invalidatedApprovals: new Set(), // approval_ids invalidated by grant revocation
     voidedPaymentAuthorizations: new Set(), // authorization_ids voided by grant revocation
@@ -1571,6 +1572,14 @@ function applyStateRecord(record) {
         throw new Error(`corrupt state file: bad subscription_cancelled record for ${t.domain}`);
       }
       t.subscriptions.set(sub.subscription_id, sub);
+      // Delivery cancellations staged with the tombstone (cycle 22;
+      // absent in pre-cycle-22 records, whose pending entries the
+      // startup resume dead-letters as before).
+      for (const deliverySnapshot of record.deliveries ?? []) {
+        const entry = validateDeliverySnapshot(
+          { domain: record.domain, delivery: deliverySnapshot });
+        t.deliveries.set(deliveryKey(entry.subscription_id, entry.event_id), entry);
+      }
       applySubjectEvents(t, t.eventsBySubscription, sub.subscription_id, [record.event]);
       break;
     }
@@ -1889,7 +1898,11 @@ async function attemptWebhookDelivery(t, entry) {
     entry.last_deferred_at = new Date().toISOString();
     entry.deferral_reason = `rate_limited (${denial.reason})`;
     entry.next_attempt_at = new Date(Date.now() + Math.max(denial.retryAfterMs, 10)).toISOString();
-    persistWebhookOutcome(t, entry);
+    // Deferrals are NOT persisted (cycle 22): outcome records are
+    // cap-exempt safety records, so persisting every deferral let a
+    // saturated endpoint append+fsync unboundedly past the state-file
+    // byte cap. A restart reverts next_attempt_at to the last
+    // persisted attempt schedule and the limiter simply defers again.
     scheduleWebhookDelivery(t, entry, Math.max(denial.retryAfterMs, 10));
     return;
   }
@@ -2056,6 +2069,14 @@ const SUBSCRIPTION_STATUSES = new Set(["pending", "active", "challenge_failed", 
 const DELIVERY_STATUSES = new Set(["pending", "delivered", "dead_letter", "cancelled"]);
 const subscriptionTimers = new Map(); // `${domain}:${subscription_id}:${event_id}` -> Timeout
 const subscriptionInFlight = new Set();
+// In-flight registration nonces, gateway-wide (cycle 22): the signed
+// registration body carries no audience/business binding, so a nonce
+// burned at one tenant must burn at every tenant on this gateway or a
+// captured body replays verbatim cross-tenant and returns that
+// tenant's management token to the replayer. Persisted burns are the
+// subscription records themselves (scanned across tenants); this set
+// only closes the concurrent-registration race.
+const subscriptionNonceReservations = new Set();
 const subscriptionEndpointLimiter = createEndpointRateLimiter({
   limit: EVENT_DELIVERY_RATE_LIMIT, windowMs: EVENT_DELIVERY_RATE_WINDOW_MS,
   burst: EVENT_DELIVERY_RATE_BURST, maxConcurrent: EVENT_DELIVERY_MAX_CONCURRENT,
@@ -2543,18 +2564,22 @@ async function handleCreateEventSubscription(t, req, res) {
     return fail(res, 400, "validation", "invalid_nonce",
       "nonce must be a replay-protection string of 16-256 characters.");
   }
-  // Replay protection per tenant, persisted via the subscription
-  // snapshot (pending/challenge_failed/deleted subscriptions still burn
-  // their nonce). The in-memory reservation closes the concurrent-
-  // registration race across the async endpoint validation + challenge;
-  // it is released if validation fails before anything is persisted, so
-  // a corrected registration may reuse the nonce.
-  if (t.subscriptionNonceReservations.has(body.nonce) ||
-      [...t.subscriptions.values()].some((sub) => sub.nonce === body.nonce)) {
+  // Replay protection gateway-wide (cycle 22), persisted via the
+  // subscription snapshot (pending/challenge_failed/deleted
+  // subscriptions still burn their nonce, at every tenant: the signed
+  // body has no audience binding, so per-tenant burns allowed a
+  // captured registration to replay cross-tenant). The in-memory
+  // reservation closes the concurrent-registration race across the
+  // async endpoint validation + challenge; it is released if
+  // validation fails before anything is persisted, so a corrected
+  // registration may reuse the nonce.
+  if (subscriptionNonceReservations.has(body.nonce) ||
+      [...tenants.values()].some((tenant) =>
+        [...tenant.subscriptions.values()].some((sub) => sub.nonce === body.nonce))) {
     return fail(res, 409, "consent", "subscription_replay",
-      "Subscription nonce was already recorded for this brand; registrations are single-use.");
+      "Subscription nonce was already recorded on this gateway; registrations are single-use.");
   }
-  t.subscriptionNonceReservations.add(body.nonce);
+  subscriptionNonceReservations.add(body.nonce);
   try {
     const scopeIssue = validateSubscriptionScopes(body.scopes);
     if (scopeIssue) return fail(res, scopeIssue.status, scopeIssue.category, scopeIssue.code, scopeIssue.message);
@@ -2737,7 +2762,7 @@ async function handleCreateEventSubscription(t, req, res) {
       management_token: managementToken, // shown once; only its hash is stored
     });
   } finally {
-    t.subscriptionNonceReservations.delete(body.nonce);
+    subscriptionNonceReservations.delete(body.nonce);
   }
 }
 
@@ -2857,24 +2882,44 @@ async function handleRenewEventSubscription(t, req, res, subscriptionId) {
 }
 
 async function handleDeleteEventSubscription(t, req, res, subscriptionId) {
-  const sub = subscriptionForToken(t, subscriptionId, managementToken(req));
   await readJson(req).catch((err) => { // body optional; drain if present
     if (err instanceof RequestError &&
         (err.code === "cross_origin_request" || err.code === "unsupported_content_type")) throw err;
     return {};
   });
+  // Read the subscription only after the body drain (cycle 22): a
+  // concurrent delete/revoke landing during the drain must win, not
+  // emit a second subscription.cancelled for the same tombstone.
+  const sub = subscriptionForToken(t, subscriptionId, managementToken(req));
   if (!sub || sub.status !== "active") return invalidManagementToken(res);
   const effectiveAt = new Date().toISOString();
   const deleted = { ...sub, status: "deleted", deleted_at: effectiveAt };
   const event = buildSubscriptionCancelledEvent(t, sub, "subscriber", effectiveAt, t.eventSequence);
-  // Tombstone + subscription.cancelled in one atomic record, then cancel
-  // timers: a restart must never resurrect delivery to a deleted
-  // subscription, and its nonce and token stay burned.
+  // Pending deliveries cancel in the same atomic record (cycle 22,
+  // grant-cascade parity): timers alone left entries "pending"
+  // forever, and only a restart dead-lettered them. An in-flight
+  // attempt holding the old entry object sees the cancelled snapshot
+  // in the map and does not overwrite it.
+  const cancelledDeliveries = [...t.deliveries.values()]
+    .filter((entry) =>
+      entry.subscription_id === subscriptionId && entry.status === "pending")
+    .map((entry) => ({
+      ...entry, status: "cancelled", error: "subscription_deleted",
+      last_error: "subscription_deleted", next_attempt_at: null,
+      cancelled_at: effectiveAt, cancellation_reason: "subscription_deleted",
+    }));
+  // Tombstone + subscription.cancelled + delivery cancellations in one
+  // atomic record, then cancel timers: a restart must never resurrect
+  // delivery to a deleted subscription, and its nonce/token stay burned.
   persistState({
     type: "subscription_cancelled", domain: t.domain, recorded_at: effectiveAt,
     subscription: cloneJson(deleted), event,
+    deliveries: cloneJson(cancelledDeliveries),
   });
   t.subscriptions.set(deleted.subscription_id, deleted);
+  for (const entry of cancelledDeliveries) {
+    t.deliveries.set(deliveryKey(entry.subscription_id, entry.event_id), entry);
+  }
   commitSubjectEvents(t, t.eventsBySubscription, deleted.subscription_id, [event]);
   cancelSubscriptionDeliveryTimers(t, deleted.subscription_id);
   enqueueEventSubscriptionDeliveries(t, [event]);
@@ -3091,7 +3136,8 @@ async function attemptEventDelivery(t, entry) {
     entry.last_deferred_at = new Date().toISOString();
     entry.deferral_reason = `rate_limited (${grant.reason})`;
     entry.next_attempt_at = new Date(Date.now() + Math.max(grant.retryAfterMs, 10)).toISOString();
-    persistDeliveryOutcome(t, entry);
+    // Not persisted (cycle 22, same disk-fill bound as brand webhooks):
+    // a restart reverts to the last persisted schedule and re-defers.
     scheduleEventDelivery(t, entry, Math.max(grant.retryAfterMs, 10));
     return;
   }
@@ -3217,6 +3263,16 @@ function resumeEventSubscriptionDeliveries() {
     for (const sub of t.subscriptions.values()) {
       if (sub.status !== "active") continue;
       for (const event of events) {
+        // Retention-expired events are never (re)created (cycle 22):
+        // a terminal delivery swept past retention (and folded out of
+        // a compaction snapshot) must not be recreated from the
+        // longer-retained receipt events and redelivered on restart.
+        // The crash-window this scan exists for is recent by
+        // construction; older events are replay-gap territory (§8).
+        if (EVENT_RETENTION_MS > 0 &&
+            Date.now() - Date.parse(event.occurred_at) > EVENT_RETENTION_MS) {
+          continue;
+        }
         if (subscriptionMatchesEvent(t, sub, event)) {
           createDeliveryIfMissing(t, sub, event);
         }
@@ -5253,7 +5309,10 @@ function receiptOwnershipIssue(t, body, receipt, action, alreadyCancelled = fals
   const nonceKey = [requester.pseudonymous_id, requester.platform,
     agentKey.public_key, body.nonce].join("|");
   const seen = receiptRequestNonces.get(nonceKey);
-  const replay = action === "cancel" && alreadyCancelled && seen?.action === "cancel" &&
+  // Cycle 22: exact signed replay is idempotent for cancel AND
+  // dispute (same action + receipt, already resolved) — the SDK
+  // resends the cached signed body byte-identically on retry.
+  const replay = alreadyCancelled && seen?.action === action &&
     seen.receipt_id === String(receipt.receipt_id);
   if (seen && !replay) {
     return { issue: problem(409, "consent", "nonce_replay",
@@ -5427,7 +5486,14 @@ function validateApproval(t, body, quote) {
     }
     // status is a claim only: it must claim "authorized"; the business
     // records authoritative state (voided/captured) itself.
-    if (!PAYMENT_METHODS.has(payment.method) || payment.status !== "authorized" ||
+    // Cycle 22: purpose and rail are bound to THIS quote — a hold /
+    // no_show_fee / subscription authorization, or a method the quote
+    // never offered (invoice/escrow/bank), must not fund a capture.
+    const expectedPurpose = quote.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+    const offeredMethods = Array.isArray(quote.payment?.methods) ? quote.payment.methods : [];
+    if (!PAYMENT_METHODS.has(payment.method) ||
+        (paymentRequired && !offeredMethods.includes(payment.method)) ||
+        payment.status !== "authorized" ||
         typeof payment.authorization_id !== "string" || !payment.authorization_id ||
         !hashesEqual(payment.commitment_hash, quote.commitment_hash)) {
       return problem(402, "payment", "payment_authorization_invalid",
@@ -5441,11 +5507,11 @@ function validateApproval(t, body, quote) {
         "payment_authorization.amount_cap must exactly equal the quote payment amount_cap (amount and currency).");
     }
     const validUntil = Date.parse(payment.valid_until ?? "");
-    if (!PAYMENT_PURPOSES.has(payment.purpose) ||
+    if (!PAYMENT_PURPOSES.has(payment.purpose) || payment.purpose !== expectedPurpose ||
         Number.isNaN(validUntil) || validUntil <= now ||
         validUntil > expiresAt || validUntil > Date.parse(quote.expires_at)) {
       return problem(402, "payment", "payment_authorization_invalid",
-        "payment_authorization.purpose must be full_payment|deposit|hold|no_show_fee|subscription and valid_until must be in the future, no later than the approval and quote expiries.");
+        `payment_authorization.purpose must be ${expectedPurpose} for this quote and valid_until must be in the future, no later than the approval and quote expiries.`);
     }
     if (payment.quote_id !== undefined && payment.quote_id !== quote.quote_id) {
       return problem(402, "payment", "payment_authorization_invalid",
@@ -5511,12 +5577,19 @@ function requireAdmin(req, res) {
   fail(res, 401, "consent", "admin_unauthorized", "x-admin-token header required for /admin/*.");
   return false;
 }
-function requireActiveTenant(res, domain) {
+function requireActiveTenant(res, domain, { revocationManagement = false } = {}) {
   const t = tenants.get(domain);
   if (!t) {
     fail(res, 404, "validation", "unknown_brand", `No onboarded brand for domain: ${domain}`);
     return null;
   }
+  // Revocation management (cycle 22): token-authenticated grant
+  // revoke/list/audit and subscription delete/list stay available on
+  // a suspended tenant or one whose domain proof lapsed. Suspension
+  // must stop transacting, never the user's ability to withdraw
+  // consent — deliveries otherwise keep running with no off switch.
+  // Create/renew/transact/discovery remain gated below.
+  if (revocationManagement) return t;
   if (t.status !== "active") {
     fail(res, 410, "business_fault", "brand_suspended", `${t.name} is suspended on this gateway.`);
     return null;
@@ -5925,7 +5998,10 @@ async function dnsTxtEvidence(challenge) {
   const mock = loadDomainMock();
   if (mock) return mockTxtValues(mock, host);
   try {
-    const records = await resolveTxt(host);
+    // Time-bounded (cycle 22): a hanging resolver must not park the
+    // verify request (and its admin rate-limit slot) indefinitely.
+    const records = await withTimeout(resolveTxt(host), 5_000,
+      `DNS TXT lookup for ${host} timed out`);
     return records.map((chunks) => chunks.join(""));
   } catch (err) {
     if (["ENOTFOUND", "ENODATA", "NXDOMAIN"].includes(err.code)) return [];
@@ -5933,21 +6009,6 @@ async function dnsTxtEvidence(challenge) {
   }
 }
 
-// Same public-address policy as outbound callbacks (gateway/outbound.mjs):
-// anything not globally routable unicast is refused.
-const isPrivateIp = (ip) => !isPublicIp(ip);
-async function assertPublicWellKnownHost(domain) {
-  const results = await Promise.allSettled([resolve4(domain), resolve6(domain)]);
-  const addresses = results.flatMap((r) => r.status === "fulfilled" ? r.value : []);
-  if (!addresses.length) throw new Error(`no A/AAAA records resolved for ${domain}`);
-  // Any private answer poisons the set: a rebinding domain must not get a
-  // second chance through fetch's own resolution. (Residual TOCTOU between
-  // this check and fetch remains; production should pin the validated IP
-  // with SNI/Host preserved — see docs/GATEWAY.md §4.8.)
-  if (addresses.some(isPrivateIp)) {
-    throw new Error(`${domain} resolves to a non-public address; refusing well-known fetch`);
-  }
-}
 async function wellKnownEvidence(challenge) {
   const url = domainChallengeUrl(challenge.domain);
   const mock = loadDomainMock();
@@ -5959,31 +6020,30 @@ async function wellKnownEvidence(challenge) {
     if (status !== 200) throw new Error(`well-known challenge returned HTTP ${status}`);
     return [body];
   }
-  await assertPublicWellKnownHost(challenge.domain);
-  const res = await fetch(url, {
-    redirect: "manual", // proof must be served by the claimed domain itself
-    signal: AbortSignal.timeout(5_000),
-    headers: { accept: "text/plain", "user-agent": `merchant-agent-protocol-gateway/${PROTOCOL_VERSION}` },
+  // Pinned fetch (cycle 22): DNS is resolved by the gateway, every
+  // answer must be globally routable, and the socket is pinned to
+  // exactly those addresses with SNI/cert verification against the
+  // claimed domain. The previous check-then-fetch shape re-resolved
+  // inside fetch(), so a rebinding domain could steer the proof
+  // fetch to a private/metadata address after passing the check.
+  // Redirects are returned, never followed: proof must be served by
+  // the claimed domain itself.
+  const res = await guardedFetch(url, {
+    mode: "public",
+    label: "well-known challenge",
+    headers: { accept: "text/plain" },
+    timeoutMs: 5_000,
+    maxBytes: 16 * 1024,
+    userAgent: `merchant-agent-protocol-gateway/${PROTOCOL_VERSION}`,
+  }).catch((err) => {
+    throw new Error(err?.code === "response_too_large"
+      ? "well-known challenge body exceeds 16 KiB"
+      : err?.code ? `${err.code}: ${err.message}` : err.message);
   });
   if (res.status !== 200) {
-    await res.body?.cancel().catch(() => {});
     throw new Error(`well-known challenge returned HTTP ${res.status}`);
   }
-  const reader = res.body?.getReader();
-  if (!reader) return [await res.text()];
-  const chunks = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > 16 * 1024) {
-      await reader.cancel().catch(() => {});
-      throw new Error("well-known challenge body exceeds 16 KiB");
-    }
-    chunks.push(value);
-  }
-  return [Buffer.concat(chunks).toString("utf8")];
+  return [res.body.toString("utf8")];
 }
 function evidenceContainsToken(values, challenge) {
   const expected = Buffer.from(challenge.token_hash, "hex");
@@ -6300,6 +6360,16 @@ async function handleOnboard(req, res) {
         "webhook_url failed outbound-callback validation.",
         [{ field: "webhook_url", code: err.code ?? "invalid_url", issue: err.message }]);
     }
+  }
+  // Re-check after the webhook-validation await (cycle 22): a
+  // concurrent onboarding of the same domain may have registered
+  // while DNS was resolving. Without this, both persisted
+  // tenant_onboarded records (restart then failed on the duplicate)
+  // and the second silently overwrote the first tenant + keys. From
+  // here to tenants.set there is no await, so check-and-register is
+  // atomic within the event loop.
+  if (tenants.has(domain)) {
+    return fail(res, 409, "validation", "brand_already_onboarded", `${domain} is already onboarded on this gateway.`);
   }
   sweepState();
   if (tenants.size >= MAX_TENANTS) {
@@ -6786,9 +6856,12 @@ async function handleExecute(t, req, res) {
     return fail(res, 403, "consent", "cap_mismatch",
       "scope.max_amount must exactly equal the quote payment amount_cap (amount and currency).");
   }
+  const expectedPurpose = quote.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+  const offeredMethods = Array.isArray(quote.payment?.methods) ? quote.payment.methods : [];
   if (!hashesEqual(payment.commitment_hash, quote.commitment_hash) ||
       payment.status !== "authorized" ||
-      !PAYMENT_PURPOSES.has(payment.purpose) ||
+      !PAYMENT_PURPOSES.has(payment.purpose) || payment.purpose !== expectedPurpose ||
+      (quote.payment?.required === true && !offeredMethods.includes(payment.method)) ||
       !(Date.parse(payment.valid_until ?? "") > Date.now()) ||
       Date.parse(payment.valid_until ?? "") > Date.parse(approval.expires_at) ||
       Date.parse(payment.valid_until ?? "") > Date.parse(quote.expires_at)) {
@@ -7012,9 +7085,12 @@ async function handleDispute(t, req, res) {
     return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
   const receipt = t.receipts.get(String(body.receipt_id));
+  const disputeKey = String(body.idempotency_key ?? `dispute_${String(body.receipt_id)}`);
+  const existingDispute = receipt ? (t.disputes ??= new Map()).get(String(receipt.receipt_id)) : undefined;
   // Cycle 20: ownership proof before existence disclosure (dummy receipt).
   const ownership = receiptOwnershipIssue(t, body,
-    receipt ?? { receipt_id: String(body.receipt_id), approval_id: "\0none" }, "dispute");
+    receipt ?? { receipt_id: String(body.receipt_id), approval_id: "\0none" }, "dispute",
+    !!existingDispute && existingDispute.idempotency_key === disputeKey);
   if (ownership.issue) {
     return fail(res, ownership.issue.status, ownership.issue.category, ownership.issue.code, ownership.issue.message);
   }
@@ -7026,9 +7102,19 @@ async function handleDispute(t, req, res) {
     (t.receiptRequestNonces ??= new Map()).set(ownership.nonceKey,
       { action: "dispute", receipt_id: String(receipt.receipt_id) });
   }
+  if (existingDispute) {
+    if (existingDispute.idempotency_key === disputeKey) return send(res, 200, existingDispute.bundle);
+    return fail(res, 409, "validation", "dispute_already_open",
+      "A dispute is already open for this receipt; a second dispute (new idempotency_key) is refused.");
+  }
   const { executed: _held, ...quoteEvidence } = quote;
   const discovery = discoveryDoc(t);
-  send(res, 201, {
+  const refundedMinor = t.cancellations.get(String(receipt.receipt_id))
+    ?.outcome?.details?.refund?.amount_minor ?? 0;
+  const claimAmount = { amount_minor: Math.max(0,
+    receipt.amount_charged.amount_minor - refundedMinor),
+    currency: receipt.amount_charged.currency };
+  const bundle = {
     dispute_id: randomUUID(),
     status: "opened",
     opened_at: new Date().toISOString(),
@@ -7036,7 +7122,7 @@ async function handleDispute(t, req, res) {
     reason: DISPUTE_REASONS.has(String(body.reason)) ? String(body.reason) : "other",
     description: String(body.description ?? "Dispute opened."),
     receipt_id: receipt.receipt_id,
-    claim_amount: receipt.amount_charged,
+    claim_amount: claimAmount,
     requested_resolution: "refund",
     evidence: {
       discovery: {
@@ -7053,7 +7139,9 @@ async function handleDispute(t, req, res) {
       lifecycle_events: t.eventsByReceipt.get(receipt.receipt_id) ?? [],
       payment_references: [String(receipt.references?.payment_reference ?? "")].filter(Boolean),
     },
-  });
+  };
+  (t.disputes ??= new Map()).set(String(receipt.receipt_id), { idempotency_key: disputeKey, bundle });
+  send(res, 201, bundle);
 }
 
 async function handleSupport(t, req, res) {
@@ -7428,7 +7516,17 @@ const server = createServer((req, res) => {
       if (brandMatch) {
         const domain = decodeURIComponent(brandMatch[1]).toLowerCase();
         const rest = brandMatch[2] ?? "/";
-        const t = requireActiveTenant(res, domain);
+        const revocationManagement =
+          (req.method === "GET" && rest === "/merchant-agent-protocol/grants") ||
+          (req.method === "GET" && rest === "/merchant-agent-protocol/events/subscriptions") ||
+          ((req.method === "POST" || req.method === "DELETE") &&
+            /^\/merchant-agent-protocol\/grants\/[^/]+(\/revoke)?$/.test(rest) &&
+            !(req.method === "POST" && !rest.endsWith("/revoke"))) ||
+          (req.method === "GET" &&
+            /^\/merchant-agent-protocol\/grants\/[^/]+\/audit$/.test(rest)) ||
+          (req.method === "DELETE" &&
+            /^\/merchant-agent-protocol\/events\/subscriptions\/[^/]+$/.test(rest));
+        const t = requireActiveTenant(res, domain, { revocationManagement });
         if (!t) return;
         const route = `${req.method} ${rest}`;
         if (!negotiateExtensions(req, res)) return;

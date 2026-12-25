@@ -364,6 +364,7 @@ const consumedApprovals = new Set(); // single-use: an approval executes at most
 const receipts = new Map(); // receipt_id -> signed receipt (orders + cancellations)
 const orders = new Map(); // receipt_id -> {items, status, ...} fulfillment state
 const cancellations = new Map(); // order receipt_id -> cancellation receipt
+const disputes = new Map(); // Cycle 22: receipt_id -> {idempotency_key, bundle} (one open dispute per receipt)
 const idempotency = new Map(); // key -> {payload_hash, receipt_id}
 const eventsByReceipt = new Map();
 const eventsByQuote = new Map(); // quote_id -> quote-subject events (quote.expired)
@@ -4600,7 +4601,10 @@ function receiptOwnershipIssue(body, receipt, action, alreadyCancelled = false) 
   const nonceKey = [requester.pseudonymous_id, requester.platform,
     agentKey.public_key, body.nonce].join("|");
   const seen = receiptRequestNonces.get(nonceKey);
-  const replay = action === "cancel" && alreadyCancelled && seen?.action === "cancel" &&
+  // Cycle 22: exact signed replay is idempotent for cancel AND
+  // dispute (same action + receipt, already resolved) — the SDK
+  // resends the cached signed body byte-identically on retry.
+  const replay = alreadyCancelled && seen?.action === action &&
     seen.receipt_id === String(receipt.receipt_id);
   if (seen && !replay) {
     return { issue: problem(409, "consent", "nonce_replay",
@@ -4774,7 +4778,14 @@ function validateApproval(body, quote) {
     }
     // status is a claim only: it must claim "authorized"; the business
     // records authoritative state (voided/captured) itself.
-    if (!PAYMENT_METHODS.has(payment.method) || payment.status !== "authorized" ||
+    // Cycle 22: purpose and rail are bound to THIS quote — a hold /
+    // no_show_fee / subscription authorization, or a method the quote
+    // never offered (invoice/escrow/bank), must not fund a capture.
+    const expectedPurpose = quote.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+    const offeredMethods = Array.isArray(quote.payment?.methods) ? quote.payment.methods : [];
+    if (!PAYMENT_METHODS.has(payment.method) ||
+        (paymentRequired && !offeredMethods.includes(payment.method)) ||
+        payment.status !== "authorized" ||
         typeof payment.authorization_id !== "string" || !payment.authorization_id ||
         !hashesEqual(payment.commitment_hash, quote.commitment_hash)) {
       return problem(402, "payment", "payment_authorization_invalid",
@@ -4788,11 +4799,11 @@ function validateApproval(body, quote) {
         "payment_authorization.amount_cap must exactly equal the quote payment amount_cap (amount and currency).");
     }
     const validUntil = Date.parse(payment.valid_until ?? "");
-    if (!PAYMENT_PURPOSES.has(payment.purpose) ||
+    if (!PAYMENT_PURPOSES.has(payment.purpose) || payment.purpose !== expectedPurpose ||
         Number.isNaN(validUntil) || validUntil <= now ||
         validUntil > expiresAt || validUntil > Date.parse(quote.expires_at)) {
       return problem(402, "payment", "payment_authorization_invalid",
-        "payment_authorization.purpose must be full_payment|deposit|hold|no_show_fee|subscription and valid_until must be in the future, no later than the approval and quote expiries.");
+        `payment_authorization.purpose must be ${expectedPurpose} for this quote and valid_until must be in the future, no later than the approval and quote expiries.`);
     }
     if (payment.quote_id !== undefined && payment.quote_id !== quote.quote_id) {
       return problem(402, "payment", "payment_authorization_invalid",
@@ -5579,9 +5590,12 @@ async function handleExecute(req, res) {
     return fail(res, 403, "consent", "cap_mismatch",
       "scope.max_amount must exactly equal the quote payment amount_cap (amount and currency).");
   }
+  const expectedPurpose = quote.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+  const offeredMethods = Array.isArray(quote.payment?.methods) ? quote.payment.methods : [];
   if (!hashesEqual(payment.commitment_hash, quote.commitment_hash) ||
       payment.status !== "authorized" ||
-      !PAYMENT_PURPOSES.has(payment.purpose) ||
+      !PAYMENT_PURPOSES.has(payment.purpose) || payment.purpose !== expectedPurpose ||
+      (quote.payment?.required === true && !offeredMethods.includes(payment.method)) ||
       !(Date.parse(payment.valid_until ?? "") > Date.now()) ||
       Date.parse(payment.valid_until ?? "") > Date.parse(approval.expires_at) ||
       Date.parse(payment.valid_until ?? "") > Date.parse(quote.expires_at)) {
@@ -5784,9 +5798,12 @@ async function handleDispute(req, res) {
     return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
   const receipt = receipts.get(String(body.receipt_id));
+  const disputeKey = String(body.idempotency_key ?? `dispute_${String(body.receipt_id)}`);
+  const existingDispute = receipt ? disputes.get(String(receipt.receipt_id)) : undefined;
   // Cycle 20: ownership proof before existence disclosure (dummy receipt).
   const ownership = receiptOwnershipIssue(body,
-    receipt ?? { receipt_id: String(body.receipt_id), approval_id: "\0none" }, "dispute");
+    receipt ?? { receipt_id: String(body.receipt_id), approval_id: "\0none" }, "dispute",
+    !!existingDispute && existingDispute.idempotency_key === disputeKey);
   if (ownership.issue) {
     return fail(res, ownership.issue.status, ownership.issue.category, ownership.issue.code, ownership.issue.message);
   }
@@ -5798,9 +5815,20 @@ async function handleDispute(req, res) {
     receiptRequestNonces.set(ownership.nonceKey,
       { action: "dispute", receipt_id: String(receipt.receipt_id) });
   }
+  if (existingDispute) {
+    if (existingDispute.idempotency_key === disputeKey) return send(res, 200, existingDispute.bundle);
+    return fail(res, 409, "validation", "dispute_already_open",
+      "A dispute is already open for this receipt; a second dispute (new idempotency_key) is refused.");
+  }
   const { executed: _held, ...quoteEvidence } = quote;
   const discovery = discoveryDoc();
-  send(res, 201, {
+  // Claim net of refund already issued (no re-claiming refunded money).
+  const refundedMinor = cancellations.get(String(receipt.receipt_id))
+    ?.outcome?.details?.refund?.amount_minor ?? 0;
+  const claimAmount = { amount_minor: Math.max(0,
+    receipt.amount_charged.amount_minor - refundedMinor),
+    currency: receipt.amount_charged.currency };
+  const bundle = {
     dispute_id: randomUUID(),
     status: "opened",
     opened_at: new Date().toISOString(),
@@ -5808,7 +5836,7 @@ async function handleDispute(req, res) {
     reason: DISPUTE_REASONS.has(String(body.reason)) ? String(body.reason) : "other",
     description: String(body.description ?? "Dispute opened."),
     receipt_id: receipt.receipt_id,
-    claim_amount: receipt.amount_charged,
+    claim_amount: claimAmount,
     requested_resolution: "refund",
     evidence: {
       discovery: {
@@ -5825,7 +5853,9 @@ async function handleDispute(req, res) {
       lifecycle_events: eventsByReceipt.get(receipt.receipt_id) ?? [],
       payment_references: [String(receipt.references?.payment_reference ?? "")].filter(Boolean),
     },
-  });
+  };
+  disputes.set(String(receipt.receipt_id), { idempotency_key: disputeKey, bundle });
+  send(res, 201, bundle);
 }
 
 async function handleSupport(req, res) {

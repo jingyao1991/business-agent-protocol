@@ -206,21 +206,35 @@ function normalizeAddresses(raw, hostname) {
 // Full validation: shape + DNS. Every resolved address must be public
 // (unless dev mode) — a mixed answer set is a rebinding attempt, not a
 // partially usable endpoint. Returns {url, addresses}; delivery pins
-// the connection to exactly these addresses.
+// the connection to exactly these addresses. DNS is time-bounded
+// (timeoutMs, cycle 22): a hanging resolver must not hold a delivery
+// attempt — and its rate-limiter concurrency slot — forever.
 export async function validateOutboundUrl(raw, {
   resolver = defaultResolver,
   label = "callback URL",
+  timeoutMs = 10_000,
   ...shapeOptions
 } = {}) {
   const url = parseOutboundUrl(raw, { label, ...shapeOptions });
   const host = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname;
   if (isIP(host)) return { url, addresses: [{ address: host, family: isIP(host) }] };
   let resolved;
+  let timer;
   try {
-    resolved = await resolver(host);
+    resolved = await Promise.race([
+      Promise.resolve().then(() => resolver(host)),
+      new Promise((_, rejectPromise) => {
+        timer = setTimeout(() => rejectPromise(new OutboundUrlError(
+          "dns_resolution_failed",
+          `${label} host ${host} DNS lookup timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
   } catch (err) {
     if (err instanceof OutboundUrlError) throw err;
     reject("dns_resolution_failed", `${label} host ${host} did not resolve (${err.code ?? err.message})`);
+  } finally {
+    clearTimeout(timer);
   }
   const addresses = normalizeAddresses(resolved, host);
   if (!shapeOptions.allowPrivateAddresses) {
@@ -248,7 +262,10 @@ export async function postOutboundJson(raw, {
   userAgent = "merchant-agent-protocol-gateway/0.1",
   ...validateOptions
 } = {}) {
-  const { url, addresses } = await validateOutboundUrl(raw, validateOptions);
+  // One overall deadline: DNS consumes part of the budget and the
+  // transport gets only what remains (cycle 22).
+  const startedAt = Date.now();
+  const { url, addresses } = await validateOutboundUrl(raw, { ...validateOptions, timeoutMs });
   const host = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname;
   const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
   const transport = url.protocol === "https:" ? httpsRequest : httpRequest;
@@ -294,7 +311,7 @@ export async function postOutboundJson(raw, {
     });
     const deadline = setTimeout(() => {
       req.destroy(new Error(`callback delivery timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+    }, Math.max(1, timeoutMs - (Date.now() - startedAt)));
     deadline.unref?.();
     req.on("error", (err) => settle(rejectPromise, err));
     req.end(payload);

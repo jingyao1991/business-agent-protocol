@@ -434,9 +434,10 @@ challenge, writes the evidence a brand would publish
 well_known: {"example.com": "…"}}`), then verifies. Mock mode is refused
 under `NODE_ENV=production`.
 
-Residual production hardening: pin the validated public IP for the
-well-known fetch (SNI/Host preserved) to close the DNS-rebinding TOCTOU
-window between address check and fetch; add challenge-issuance rate
+The well-known fetch is IP-pinned via `identity/guarded-fetch.mjs`
+(validated public addresses, SNI/cert against the claimed domain,
+redirects refused — cycle 22 closed the check-then-fetch TOCTOU).
+Residual production hardening: add challenge-issuance rate
 limits/audit log per operator; alert before `reverify_by`; and treat a
 domain transfer or DNS-provider change as a re-verification trigger.
 

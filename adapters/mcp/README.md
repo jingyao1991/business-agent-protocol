@@ -230,10 +230,13 @@ treats it that way:
   batching, no MCP OAuth flow (static `MCP_AUTH_TOKEN` only) — see
   "Remote (HTTP) transport" for the full list. Tools are all the Merchant Agent Protocol
   lifecycle needs; the rest is deliberately not claimed.
-- **Discovery signature is verified by the adapter** (active signer,
-  exactly one matching key) before its endpoints are trusted or
-  followed. Quote/receipt signatures are passed through: the
-  host/agent should verify them against the discovery `signing_keys`
-  before trusting them (the reference client and conformance validator
-  show how). The business verifies the approval signature and
-  commitment hash on its side.
+- **Signatures are verified by the adapter** before anything is
+  presented or signed against: discovery (active signer, exactly one
+  matching key, `use: "discovery"`, signed domain bound to the
+  serving host for non-loopback bases), capability semantics hashes
+  against signed discovery, and every quote / receipt / lifecycle
+  event (signature, commitment/event hash, payee and capability
+  binding, closed terms). Approval is only signed against a quote
+  this adapter itself fetched and verified — caller-supplied
+  business/cap/hash for an unknown quote is refused. The business
+  verifies the approval signature and commitment hash on its side.

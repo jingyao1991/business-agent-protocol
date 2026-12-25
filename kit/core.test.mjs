@@ -212,7 +212,8 @@ function makeApproval(q, mutate) {
     scope: { max_amount: { ...CAP }, data_fields_consented: ["user.pseudonymous_id", "service.address"] },
     payment_authorization: {
       authorization_id: "auth-1", commitment_hash: { ...q.commitment_hash },
-      amount_cap: { ...CAP }, method: "card_wallet", valid_until: iso(NOW + 10 * 60000),
+      amount_cap: { ...CAP }, method: "card_wallet", status: "authorized",
+      purpose: "full_payment", valid_until: iso(NOW + 10 * 60000),
       token_reference: "tok_test_simulated_123",
     },
     protocol_version: "0.1",

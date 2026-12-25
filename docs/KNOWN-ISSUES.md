@@ -181,6 +181,15 @@ C = live money / real users, D = 1.0.
   unchanged: zero adopters, simulated payments, SDKs unpublished,
   nobody contacted.
 
+- **2026-12-24 — Cycle 22: payments/gateway/clients adversarial**
+  (issues #2/#7/#13/#14 narrowed, not closed): cap-aliasing,
+  dispute replay, cross-tenant subscription replay, MCP
+  blind-approve, discovery domain binding, unrendered terms —
+  see `docs/reviews/cycle-22.md`. Residuals: dispute state
+  in-memory, cross-business subscription audience, key-use split.
+  Gates unchanged: zero adopters, simulated payments, SDKs
+  unpublished, nobody contacted.
+
 ## What "resolved" means here
 
 An issue leaves this list only with dated evidence (test, drill,

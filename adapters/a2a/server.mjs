@@ -98,7 +98,10 @@ const A2A_AUTH_TOKEN = process.env.A2A_AUTH_TOKEN ?? "";
 const BASE_URL = (process.env.MERCHANT_AGENT_PROTOCOL_BASE_URL ?? "").replace(/\/$/, "");
 const PUBLIC_URL = (process.env.A2A_PUBLIC_URL ?? `http://127.0.0.1:${PORT}`).replace(/\/$/, "");
 const BEARER_TOKEN = process.env.MERCHANT_AGENT_PROTOCOL_BEARER_TOKEN ?? "";
-const TIMEOUT_MS = Number(process.env.MERCHANT_AGENT_PROTOCOL_TIMEOUT_MS ?? 15000);
+const TIMEOUT_MS = (() => {
+  const n = Number(process.env.MERCHANT_AGENT_PROTOCOL_TIMEOUT_MS ?? 15000);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 120000) : 15000;
+})();
 const MAX_BODY_BYTES = 256 * 1024;
 
 // --- Adapter agent signing key (approval signatures) -----------------------
@@ -131,8 +134,19 @@ function canonical(value) {
     return JSON.stringify(value);
   }
   if (typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (Array.isArray(value)) {
+    if (Object.keys(value).length !== value.length ||
+        Object.getOwnPropertySymbols(value).length !== 0) {
+      throw new Error("array is not a plain JSON array in signed/hashed object");
+    }
+    return "[" + value.map(canonical).join(",") + "]";
+  }
   if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if ((proto !== Object.prototype && proto !== null) ||
+        Object.getOwnPropertySymbols(value).length !== 0) {
+      throw new Error("value is not a plain JSON object in signed/hashed object");
+    }
     const entries = Object.entries(value)
       .filter(([, v]) => v !== undefined)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -153,8 +167,14 @@ function signDoc(doc) {
 const agentSigningKey = () => ({
   key_id: agentKeyId, algorithm: "Ed25519", public_key: agentPublicKeyB64Url, status: "active",
 });
-const moneyEqual = (a, b) =>
-  Boolean(a && b && a.amount_minor === b.amount_minor && a.currency === b.currency);
+const moneyEqual = (a, b) => {
+  const closed = (m) => Boolean(m && typeof m === "object" && !Array.isArray(m) &&
+    Object.keys(m).length === 2 && Number.isSafeInteger(m.amount_minor) &&
+    m.amount_minor >= 0 && typeof m.currency === "string" &&
+    /^[A-Z]{3}$/.test(m.currency));
+  return Boolean(closed(a) && closed(b) &&
+    a.amount_minor === b.amount_minor && a.currency === b.currency);
+};
 const paymentPurposeForQuote = (quote) =>
   quote?.parameters?.payment_plan === "deposit" || quote?.payment?.timing === "deposit_then_balance"
     ? "deposit"
@@ -186,13 +206,375 @@ function signedReceiptAction(action, receiptId, idempotencyKey, approver, reason
  * retiring/retired within valid_until, and revoked only when signed
  * before revocation. Mirrors the SDK verifier policy.
  */
-function verifyBusinessDoc(doc, signingKeys, { archival = false } = {}) {
+function verifyBusinessDoc(doc, signingKeys, { archival = false, use } = {}) {
+  // Closed signature + discovery-use + active valid_until (cycle 22):
+  // signature extras are unsigned mutable terms; a quote/receipt/event
+  // key must not mint discovery; an expired active key signs nothing.
+  const sig = doc?.signature;
+  if (!sig || typeof sig !== "object" || Array.isArray(sig) ||
+      Object.keys(sig).some((k) =>
+        !["algorithm", "key_id", "value", "signed_at"].includes(k))) return false;
+  const matches = (Array.isArray(signingKeys) ? signingKeys : [])
+    .filter((k) => k && typeof k === "object" && k.key_id === sig.key_id);
+  if (matches.length !== 1) return false;
+  const key = matches[0];
+  if (use === "discovery" && key.use !== undefined && key.use !== "discovery") return false;
+  if (key.status === "active" && key.valid_until !== undefined) {
+    const bodyTs = ["updated_at", "issued_at", "executed_at", "occurred_at", "approved_at"]
+      .map((f) => doc?.[f]).find((v) => typeof v === "string");
+    const signedMs = Date.parse(bodyTs), untilMs = Date.parse(key.valid_until);
+    if (!Number.isFinite(signedMs) || !Number.isFinite(untilMs) || signedMs > untilMs) {
+      return false;
+    }
+  }
   return verifyDocument(doc, signingKeys, { archival });
 }
 
 function commitmentHashOf(quote) {
   const { signature: _sig, commitment_hash: _hash, ...unsigned } = quote;
   return createHash("sha256").update(canonical(unsigned), "utf8").digest("hex");
+}
+
+// --- Cycle-22 client verification helpers ---------------------------------
+// Mirrors the SDKs: discovery domain binding, capability-hash binding,
+// closed-object quote terms, receipt binding, approval-input validation,
+// and single-line sanitized money/terms rendering. A signature alone is
+// not consent safety: the adapter signs approvals, so it must verify
+// exactly what the user was shown before signing (confused-deputy floor).
+const isObj22 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+function hashesEqualClosed(a, b) {
+  const closed = (h) => isObj22(h) && Object.keys(h).length === 2 &&
+    h.algorithm === "sha-256" && typeof h.value === "string" &&
+    /^[0-9a-f]{64}$/.test(h.value);
+  return closed(a) && closed(b) && a.value === b.value;
+}
+const CAPABILITY_SEMANTIC_FIELDS22 = [
+  "capability_id", "version", "action_type", "business", "input_schema",
+  "output_schema", "pricing", "commitment", "approval_requirement",
+  "data_required", "idempotency", "scopes", "vertical_profiles",
+  "error_codes", "deprecated", "deprecation_date",
+];
+function capabilityHashOf(capability) {
+  const projection = Object.fromEntries(
+    CAPABILITY_SEMANTIC_FIELDS22.filter((k) => capability?.[k] !== undefined)
+      .map((k) => [k, capability[k]]));
+  return { algorithm: "sha-256",
+    value: createHash("sha256").update(canonical(projection), "utf8").digest("hex") };
+}
+function verifyCapabilitiesBinding(discovery, caps) {
+  if (!Array.isArray(caps) || caps.some((c) => !isObj22(c) ||
+      typeof c.capability_id !== "string")) {
+    throw new MerchantAgentProtocolError(
+      "Capabilities response does not carry a well-formed capabilities array.");
+  }
+  if (new Set(caps.map((c) => c.capability_id)).size !== caps.length) {
+    throw new MerchantAgentProtocolError(
+      "Capabilities response lists a capability_id more than once.");
+  }
+  const listed = discovery?.capabilities ?? [];
+  if (!Array.isArray(listed) ||
+      new Set(listed.map((c) => c?.capability_id)).size !== listed.length) {
+    throw new MerchantAgentProtocolError(
+      "Signed discovery lists a capability_id more than once.");
+  }
+  if (!listed.length) return caps;
+  const listedIds = new Set(listed.map((c) => c.capability_id));
+  const extra = caps.find((c) => !listedIds.has(c.capability_id));
+  if (extra) {
+    throw new MerchantAgentProtocolError(
+      `Capabilities endpoint serves ${extra.capability_id}, which signed discovery does not list; refusing unsigned capability semantics.`);
+  }
+  for (const entry of listed) {
+    const served = caps.find((c) => c.capability_id === entry.capability_id);
+    if (!served || served.version !== entry.version ||
+        !hashesEqualClosed(served.capability_hash, entry.capability_hash) ||
+        !hashesEqualClosed(capabilityHashOf(served), entry.capability_hash)) {
+      throw new MerchantAgentProtocolError(
+        `Capability ${entry.capability_id} semantics hash does not match signed discovery; refusing to transact.`);
+    }
+  }
+  return caps;
+}
+const isMoneyClosed22 = (m) => isObj22(m) && Object.keys(m).length === 2 &&
+  Number.isSafeInteger(m.amount_minor) && m.amount_minor >= 0 &&
+  typeof m.currency === "string" && /^[A-Z]{3}$/.test(m.currency);
+function quoteTermsViolation22(quote) {
+  if (!isObj22(quote)) return "quote is not an object";
+  const unknown = (obj, known) => isObj22(obj)
+    ? Object.keys(obj).filter((k) => !known.includes(k)) : ["<missing>"];
+  const QUOTE_FIELDS = ["quote_id", "capability_id", "business", "status",
+    "issued_at", "expires_at", "parameters", "price", "line_items",
+    "taxes_included", "commitment_hash", "terms", "hold", "data_required",
+    "payment", "approval_requirement", "signature", "extensions",
+    "protocol_version", "capability_version", "capability_hash"];
+  let bad = unknown(quote, QUOTE_FIELDS);
+  if (bad.length) return `quote carries unknown critical field(s): ${bad.join(", ")}`;
+  bad = unknown(quote.payment, ["required", "methods", "amount_cap", "timing",
+    "amount_due_on_execute", "balance_due_on_fulfillment"]);
+  if (bad.length) return `quote.payment carries unknown critical field(s): ${bad.join(", ")}`;
+  bad = unknown(quote.business, ["domain", "legal_name"]);
+  if (bad.length) return `quote.business carries unknown critical field(s): ${bad.join(", ")}`;
+  bad = unknown(quote.terms, ["summary", "cancellation_policy",
+    "cancellation_deadline", "refund_policy", "terms_url"]);
+  if (bad.length) return `quote.terms carries unknown critical field(s): ${bad.join(", ")}`;
+  if (quote.hold !== undefined) {
+    bad = unknown(quote.hold, ["hold_id", "expires_at"]);
+    if (bad.length) return `quote.hold carries unknown critical field(s): ${bad.join(", ")}`;
+  }
+  if (!isMoneyClosed22(quote.price) || !isMoneyClosed22(quote.payment?.amount_cap)) {
+    return "quote price/payment.amount_cap is not valid closed money";
+  }
+  const price = quote.price, cap = quote.payment.amount_cap;
+  if (cap.currency !== price.currency) return "quote cap currency does not match price currency";
+  if (cap.amount_minor < price.amount_minor) return "quote cap is below the price";
+  let dueTotal = 0;
+  for (const field of ["amount_due_on_execute", "balance_due_on_fulfillment"]) {
+    const leg = quote.payment[field];
+    if (leg === undefined) continue;
+    if (!isMoneyClosed22(leg) || leg.currency !== cap.currency) {
+      return `quote.payment.${field} is not valid closed money in the cap currency`;
+    }
+    dueTotal += leg.amount_minor;
+  }
+  if (dueTotal > cap.amount_minor) return "quote payment charge split exceeds the amount_cap";
+  if (quote.status !== "quoted") return `quote status ${String(quote.status)} is not "quoted"`;
+  if (typeof quote.business?.domain !== "string" ||
+      !/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(quote.business.domain)) {
+    return "quote.business.domain is not a valid business domain";
+  }
+  if (!quote.terms?.summary || !quote.terms?.cancellation_policy) {
+    return "quote.terms.summary and cancellation_policy are required";
+  }
+  if (quote.terms.terms_url !== undefined &&
+      !String(quote.terms.terms_url).startsWith("https://")) {
+    return "quote.terms.terms_url must be an https URL";
+  }
+  if (!Array.isArray(quote.line_items) || !quote.line_items.length) {
+    return "quote.line_items must be a non-empty array";
+  }
+  let lineTotal = 0;
+  for (const item of quote.line_items) {
+    bad = unknown(item, ["description", "quantity", "unit_amount", "amount"]);
+    if (bad.length) return `quote.line_items[] carries unknown critical field(s): ${bad.join(", ")}`;
+    if (!item.description || !Number.isSafeInteger(item.quantity) || item.quantity < 1 ||
+        !isMoneyClosed22(item.amount) || item.amount.currency !== price.currency ||
+        (item.unit_amount !== undefined &&
+          (!isMoneyClosed22(item.unit_amount) || item.unit_amount.currency !== price.currency))) {
+      return "quote.line_items[] carries invalid description/quantity/money";
+    }
+    lineTotal += item.amount.amount_minor;
+  }
+  if (lineTotal !== price.amount_minor) {
+    return `quote.line_items total ${lineTotal} does not equal the price`;
+  }
+  if (!Array.isArray(quote.data_required)) return "quote.data_required must be an array";
+  const fields = new Set();
+  for (const entry of quote.data_required) {
+    bad = unknown(entry, ["field", "purpose", "required", "retention_days"]);
+    if (bad.length) return `quote.data_required[] carries unknown critical field(s): ${bad.join(", ")}`;
+    if (typeof entry.field !== "string" ||
+        !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$/.test(entry.field) ||
+        !entry.purpose || typeof entry.required !== "boolean" || fields.has(entry.field)) {
+      return "quote.data_required[] carries an invalid or duplicate field";
+    }
+    fields.add(entry.field);
+  }
+  const payment = quote.payment;
+  if (typeof payment.required !== "boolean" || !Array.isArray(payment.methods) ||
+      !payment.methods.length ||
+      payment.methods.some((m) => !["card_wallet", "card", "bank", "invoice", "escrow", "none"].includes(m)) ||
+      new Set(payment.methods).size !== payment.methods.length ||
+      !["on_execute", "on_fulfillment", "deposit_then_balance"].includes(payment.timing)) {
+    return "quote.payment required/methods/timing are not recognized values";
+  }
+  if (payment.required && payment.methods.includes("none")) {
+    return "quote.payment.required is true but methods includes \"none\"";
+  }
+  if (quote.extensions !== undefined && (!isObj22(quote.extensions) ||
+      Object.keys(quote.extensions).some((k) => !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k)))) {
+    return "quote.extensions must be an object with namespaced keys";
+  }
+  if (!["none", "user_approval", "strong_approval"].includes(quote.approval_requirement)) {
+    return `quote approval_requirement ${String(quote.approval_requirement)} is not recognized`;
+  }
+  if (quote.approval_requirement === "none" &&
+      (price.amount_minor > 0 || cap.amount_minor > 0 || payment.required)) {
+    return "quote claims approval_requirement \"none\" but carries a price/cap or requires payment (silent commitment)";
+  }
+  return null;
+}
+function verifyQuoteDoc22(quote, discovery, capabilityId) {
+  if (!isObj22(quote)) return "quote is not an object";
+  if (capabilityId !== undefined && quote.capability_id !== capabilityId) {
+    return `quote capability_id ${String(quote.capability_id)} does not match the requested ${capabilityId}`;
+  }
+  if (!verifyBusinessDoc(quote, discovery?.signing_keys)) {
+    return "quote signature does not verify against the business signing keys";
+  }
+  let recomputed = null;
+  try {
+    recomputed = { algorithm: "sha-256", value: commitmentHashOf(quote) };
+  } catch { /* non-canonical quote */ }
+  if (!hashesEqualClosed(quote.commitment_hash, recomputed)) {
+    return "quote commitment_hash does not recompute from the quote";
+  }
+  const termsIssue = quoteTermsViolation22(quote);
+  if (termsIssue) return termsIssue;
+  const issuedMs = Date.parse(quote.issued_at), expiresMs = Date.parse(quote.expires_at);
+  if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) ||
+      expiresMs <= issuedMs || expiresMs < Date.now()) {
+    return "quote has invalid or expired issued_at/expires_at";
+  }
+  if (quote.business?.domain !== discovery?.business?.domain) {
+    return "quote business.domain does not match signed discovery (payee substitution)";
+  }
+  const listed = discovery?.capabilities ?? [];
+  const entry = Array.isArray(listed)
+    ? listed.find((c) => c?.capability_id === quote.capability_id) : undefined;
+  if (Array.isArray(listed) && listed.length && !entry) {
+    return "quote capability is not in signed discovery";
+  }
+  if (entry && (!hashesEqualClosed(quote.capability_hash, entry.capability_hash) ||
+      quote.capability_version !== entry.version)) {
+    return "quote capability_hash/version does not match signed discovery";
+  }
+  if (quote.protocol_version !== undefined &&
+      negotiatedProtocolVersion && quote.protocol_version !== negotiatedProtocolVersion) {
+    return "quote protocol_version does not match the negotiated version";
+  }
+  return null;
+}
+function verifyReceiptDoc22(receipt, discovery, { quote } = {}) {
+  if (!isObj22(receipt) || typeof receipt.receipt_id !== "string" || !receipt.receipt_id) {
+    return "receipt is not an object with a receipt_id";
+  }
+  if (!verifyBusinessDoc(receipt, discovery?.signing_keys, { archival: true })) {
+    return "receipt signature does not verify against the business signing keys";
+  }
+  if (receipt.business?.domain !== discovery?.business?.domain) {
+    return "receipt business.domain does not match signed discovery";
+  }
+  if (receipt.amount_charged !== undefined && !isMoneyClosed22(receipt.amount_charged)) {
+    return "receipt amount_charged is not valid closed money";
+  }
+  if (quote && (receipt.quote_id !== quote.quote_id ||
+      !hashesEqualClosed(receipt.commitment_hash, quote.commitment_hash))) {
+    return "receipt does not bind the approved quote/commitment_hash";
+  }
+  if (receipt.protocol_version !== undefined &&
+      negotiatedProtocolVersion && receipt.protocol_version !== negotiatedProtocolVersion) {
+    return "receipt protocol_version does not match the negotiated version";
+  }
+  return null;
+}
+function sanitizeText22(value) {
+  return String(value ?? "").replace(
+    /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g,
+    (ch) => `\\u{${ch.codePointAt(0).toString(16)}}`);
+}
+function moneyText22(money) {
+  if (!isMoneyClosed22(money)) return "invalid money";
+  const ZERO = ["BIF","CLP","DJF","GNF","ISK","JPY","KMF","KRW","PYG","RWF","UGX","VND","VUV","XAF","XOF","XPF"];
+  const THREE = ["BHD","IQD","JOD","KWD","LYD","OMR","TND"];
+  const exponent = ZERO.includes(money.currency) ? 0
+    : THREE.includes(money.currency) ? 3 : 2;
+  if (exponent === 0) return `${money.amount_minor} ${money.currency}`;
+  const scale = 10 ** exponent;
+  return `${Math.floor(money.amount_minor / scale)}.` +
+    `${String(money.amount_minor % scale).padStart(exponent, "0")} ${money.currency}`;
+}
+function validateApprovalInputs22({ quote, approver, scope, approvalMethod, payment }) {
+  if (approver?.type !== "user") {
+    fail("Refusing to sign a delegate approval: this adapter carries no mandate, and an unbacked delegation is not user consent.");
+  }
+  if (approvalMethod === "delegated_mandate") {
+    fail("Refusing delegated_mandate approval: this adapter carries no mandate.");
+  }
+  if (quote.approval_requirement === "strong_approval" &&
+      !["biometric", "passkey"].includes(approvalMethod)) {
+    fail("Quote requires strong_approval (biometric/passkey); refusing a silent downgrade.");
+  }
+  const declared = new Set((quote.data_required ?? []).map((d) => d.field));
+  declared.add("user.pseudonymous_id");
+  const consented = scope?.data_fields_consented;
+  if (!Array.isArray(consented) ||
+      consented.some((f) => typeof f !== "string" || !declared.has(f)) ||
+      new Set(consented).size !== consented.length) {
+    fail("\"scope.data_fields_consented\" must list each consented field once and only fields the quote declares; refusing over-collection.");
+  }
+  if (payment !== undefined) {
+    if (!isObj22(payment) ||
+        Object.keys(payment).some((k) => !["authorization_id", "quote_id",
+          "business", "payer", "purpose", "valid_until", "method", "provider",
+          "token_reference", "amount_cap", "commitment_hash", "status",
+          "grant_id", "mandate_ref"].includes(k)) ||
+        typeof payment.authorization_id !== "string" || !payment.authorization_id ||
+        typeof payment.token_reference !== "string" || !payment.token_reference ||
+        /^[0-9 -]{13,25}$/.test(payment.token_reference) ||
+        payment.status !== "authorized" ||
+        !(quote.payment?.methods ?? []).includes(payment.method) ||
+        (payment.provider !== undefined && typeof payment.provider !== "string")) {
+      fail("Payment authorization must be an authorized token reference (never a raw credential) by a method the quote offers, with no unknown fields.");
+    }
+  }
+}
+function assertDiscoveryDomain22(discovery, base) {
+  if (isLoopbackHost(base.hostname)) return;
+  let domain = "";
+  try {
+    domain = new URL(`https://${String(discovery?.business?.domain ?? "")}`)
+      .hostname.toLowerCase().replace(/\.$/, "");
+  } catch { /* handled below */ }
+  if (!domain || domain !== base.hostname.toLowerCase().replace(/\.$/, "")) {
+    throw new MerchantAgentProtocolError(
+      `Discovery business.domain ${JSON.stringify(discovery?.business?.domain ?? null)} does not match the serving host ${base.hostname} (merchant-agent-protocol.consent.domain_mismatch); refusing to trust its keys or endpoints.`);
+  }
+}
+async function readBoundedText22(res, url) {
+  const MAX = 1024 * 1024;
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX) {
+        await reader.cancel().catch(() => undefined);
+        throw new MerchantAgentProtocolError(
+          `Merchant Agent Protocol business response from ${url} exceeds ${MAX} bytes; refusing the document.`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+    } catch {
+      throw new MerchantAgentProtocolError(
+        `Merchant Agent Protocol business response from ${url} is not UTF-8 JSON.`);
+    }
+  }
+  const text = await res.text();
+  if (text.length > MAX) {
+    throw new MerchantAgentProtocolError(
+      `Merchant Agent Protocol business response from ${url} exceeds ${MAX} bytes; refusing the document.`);
+  }
+  return text;
+}
+function normalizeErrorBody22(body, status) {
+  if (!isObj22(body)) return body;
+  const match = typeof body.code === "string"
+    ? /^merchant-agent-protocol\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault|dispute)\.[a-z_]+$/.exec(body.code)
+    : null;
+  const consistent = Boolean(match && body.category === match[1] &&
+    (body.http_status === undefined || body.http_status === status));
+  if (!consistent) {
+    return { ...body, code: "merchant-agent-protocol.transient.unknown",
+      category: "transient", retryable: false };
+  }
+  return { ...body,
+    retryable: body.retryable === true &&
+      ["transient", "capacity", "policy"].includes(match[1]) };
 }
 
 // --- Merchant Agent Protocol HTTP bridge --------------------------------------------------------
@@ -374,7 +756,7 @@ async function merchantAgentProtocolRequest(method, url, body) {
       `Merchant Agent Protocol business answered ${method} ${url} with Merchant-Agent-Protocol-Protocol-Version: ${echoedVersion}, ` +
       `but ${negotiatedProtocolVersion} was negotiated; refusing a silent version switch.`);
   }
-  const text = await res.text();
+  const text = await readBoundedText22(res, url);
   let json;
   try {
     json = parseJsonStrict(text);
@@ -385,7 +767,12 @@ async function merchantAgentProtocolRequest(method, url, body) {
     throw new MerchantAgentProtocolError(`Merchant Agent Protocol business returned non-JSON (HTTP ${res.status}) for ${method} ${url}: ${text.slice(0, 200)}`);
   }
   if (!res.ok) {
-    throw new MerchantAgentProtocolError(json?.message ?? `Merchant Agent Protocol business returned HTTP ${res.status} for ${method} ${url}`, json);
+    const errorBody = normalizeErrorBody22(json, res.status);
+    throw new MerchantAgentProtocolError(errorBody?.message ?? `Merchant Agent Protocol business returned HTTP ${res.status} for ${method} ${url}`, errorBody);
+  }
+  if (!json || typeof json !== "object" || Array.isArray(json)) {
+    throw new MerchantAgentProtocolError(
+      `Merchant Agent Protocol business response from ${url} is not a JSON object; refusing the document.`);
   }
   return json;
 }
@@ -399,7 +786,8 @@ async function business() {
   if (businessCache && Date.now() - businessCache.at < CACHE_MS) return businessCache;
   const base = requireBaseUrl();
   const discovery = await merchantAgentProtocolRequest("GET", `${base.origin}${base.pathname.replace(/\/$/, "")}/.well-known/merchant-agent-protocol.json`);
-  if (!verifyBusinessDoc(discovery, discovery.signing_keys)) {
+  assertDiscoveryDomain22(discovery, base);
+  if (!verifyBusinessDoc(discovery, discovery.signing_keys, { use: "discovery" })) {
     throw new MerchantAgentProtocolError("Discovery document signature does not verify against its published signing keys; refusing to bridge an unverifiable business.");
   }
   negotiateProtocolVersion(discovery);
@@ -410,7 +798,7 @@ async function business() {
   const capabilitiesUrl = resolveEndpoint(eps.capabilities);
   const actionsUrl = resolveEndpoint(eps.actions);
   const capsDoc = await merchantAgentProtocolRequest("GET", capabilitiesUrl);
-  const capabilities = Array.isArray(capsDoc?.capabilities) ? capsDoc.capabilities : [];
+  const capabilities = verifyCapabilitiesBinding(discovery, capsDoc?.capabilities);
   businessCache = { at: Date.now(), discovery, capabilities, capabilitiesUrl, actionsUrl };
   return businessCache;
 }
@@ -642,7 +1030,7 @@ function requireHash(args, field) {
 
 function requireMoney(args, field) {
   const money = requireObject(args, field);
-  if (!Number.isInteger(money.amount_minor) || money.amount_minor < 0 || typeof money.currency !== "string" || !/^[A-Z]{3}$/.test(money.currency)) {
+  if (!Number.isSafeInteger(money.amount_minor) || money.amount_minor < 0 || typeof money.currency !== "string" || !/^[A-Z]{3}$/.test(money.currency)) {
     fail(`"${field}" must be {"amount_minor":<integer>,"currency":"<ISO 4217, e.g. USD>"}.`);
   }
   return { amount_minor: money.amount_minor, currency: money.currency };
@@ -691,6 +1079,8 @@ function buildApproval(task, payload) {
   if (!["explicit_confirmation", "biometric", "passkey", "delegated_mandate"].includes(approval_method)) {
     fail('"approval_method" is not a recognized approval method.');
   }
+  validateApprovalInputs22({ quote, approver, scope, approvalMethod: approval_method,
+    payment: payload.payment_authorization });
   let payment_authorization;
   if (payload.payment_authorization !== undefined) {
     const payment = requireObject(payload, "payment_authorization");
@@ -755,8 +1145,7 @@ function buildApproval(task, payload) {
 // --- Task operations ----------------------------------------------------------
 
 function moneyText(money) {
-  if (!money) return "";
-  return `${(money.amount_minor / 100).toFixed(2)} ${money.currency}`;
+  return moneyText22(money);
 }
 
 async function startTask(message) {
@@ -802,14 +1191,9 @@ async function startTask(message) {
     const quote = await merchantAgentProtocolRequest("POST", `${actionsUrl}/quote`, {
       capability_id, parameters, protocol_version: negotiatedProtocolVersion ?? "0.1",
     });
-    if (!verifyBusinessDoc(quote, discovery.signing_keys)) {
-      transition(task, "failed", "Quote signature does not verify against the business signing keys; refusing to present it as binding.", {
-        merchant_agent_protocol: { phase: "verification_failed", quote_id: quote.quote_id ?? null },
-      });
-      return task;
-    }
-    if (commitmentHashOf(quote) !== quote.commitment_hash?.value) {
-      transition(task, "failed", "Quote commitment_hash does not recompute from the quote; refusing to present it as binding.", {
+    const quoteIssue = verifyQuoteDoc22(quote, discovery, capability_id);
+    if (quoteIssue) {
+      transition(task, "failed", `Quote verification failed (${quoteIssue}); refusing to present it as binding.`, {
         merchant_agent_protocol: { phase: "verification_failed", quote_id: quote.quote_id ?? null },
       });
       return task;
@@ -819,7 +1203,7 @@ async function startTask(message) {
       name: "quote",
       description: "Signed, binding Merchant Agent Protocol quote. Approval must bind to its commitment_hash; nothing is charged yet.",
       data: { merchant_agent_protocol: { phase: "quote", quote } },
-      text: `Quote ${quote.quote_id}: ${moneyText(quote.price)} — ${quote.terms?.summary ?? ""} Expires ${quote.expires_at}.`,
+      text: `Quote ${quote.quote_id} from ${sanitizeText22(quote.business?.legal_name ?? "")} (${sanitizeText22(quote.business?.domain ?? "")}): ${moneyText(quote.price)} (max charge ${moneyText(quote.payment?.amount_cap)}) — ${sanitizeText22(quote.terms?.summary ?? "")} Cancellation: ${sanitizeText22(quote.terms?.cancellation_policy ?? "")} Expires ${quote.expires_at}.`,
     });
     transition(
       task,
@@ -890,14 +1274,9 @@ async function continueTask(task, message) {
         approval_id: task.approval.approval_id,
         idempotency_key,
       });
-      if (!verifyBusinessDoc(receipt, discovery.signing_keys, { archival: true })) {
-        transition(task, "failed", "Receipt signature does not verify against the business signing keys.", {
-          merchant_agent_protocol: { phase: "verification_failed", receipt_id: receipt.receipt_id ?? null },
-        });
-        return task;
-      }
-      if (receipt.commitment_hash?.value !== task.quote.commitment_hash.value) {
-        transition(task, "failed", "Receipt commitment_hash does not match the approved quote.", {
+      const receiptIssue = verifyReceiptDoc22(receipt, discovery, { quote: task.quote });
+      if (receiptIssue) {
+        transition(task, "failed", `Receipt verification failed (${receiptIssue}).`, {
           merchant_agent_protocol: { phase: "verification_failed", receipt_id: receipt.receipt_id ?? null },
         });
         return task;
@@ -955,6 +1334,12 @@ async function cancelTask(task, params) {
     }
     const approver =
       params?.metadata?.approver ?? params?.approver ?? task.approver ?? task.approval?.approver;
+    const recordedApprover = task.approver ?? task.approval?.approver;
+    if (recordedApprover && approver &&
+        (approver.pseudonymous_id !== recordedApprover.pseudonymous_id ||
+         approver.platform !== recordedApprover.platform)) {
+      fail("Refusing to cancel for a different approver than the one who approved this task; the adapter will not sign an ownership proof for another identity.");
+    }
     if (!approver?.pseudonymous_id || !approver?.platform) {
       fail(
         "Refusing to cancel without the approver who approved this task: cancel requires a signed " +
@@ -969,8 +1354,9 @@ async function cancelTask(task, params) {
       approver,
       params?.metadata?.reason ?? params?.reason,
     ));
-    if (!verifyBusinessDoc(cancellation, discovery.signing_keys, { archival: true })) {
-      fail("Cancellation receipt signature does not verify against the business signing keys.");
+    const cancellationIssue = verifyReceiptDoc22(cancellation, discovery, { quote: task.quote });
+    if (cancellationIssue || cancellation.status !== "cancelled") {
+      fail(`Cancellation receipt verification failed (${cancellationIssue ?? "status is not cancelled"}).`);
     }
     task.cancellation = cancellation;
     task.artifacts.push({
@@ -994,8 +1380,26 @@ async function cancelTask(task, params) {
 async function refreshTask(task) {
   if (!task.receipt || task.cancellation) return task;
   try {
-    const { actionsUrl } = await business();
+    const { discovery, actionsUrl } = await business();
     const status = await merchantAgentProtocolRequest("GET", `${actionsUrl}/status/${encodeURIComponent(task.receipt.receipt_id)}`);
+    if ((status.receipt_id !== undefined && status.receipt_id !== task.receipt.receipt_id) ||
+        (status.lifecycle_events !== undefined && !Array.isArray(status.lifecycle_events))) {
+      return task;
+    }
+    for (const event of status.lifecycle_events ?? []) {
+      const { signature: _sig, event_hash: eventHash, ...unsigned } = event ?? {};
+      const subject = event?.subject;
+      if (!event?.signature ||
+          !verifyBusinessDoc(event, discovery.signing_keys, { archival: true }) ||
+          !hashesEqualClosed(eventHash,
+            { algorithm: "sha-256",
+              value: createHash("sha256").update(canonical(unsigned), "utf8").digest("hex") }) ||
+          (subject?.receipt_id !== undefined && subject.receipt_id !== task.receipt.receipt_id) ||
+          (subject?.business?.domain !== undefined &&
+            subject.business.domain !== discovery.business?.domain)) {
+        return task; // unverified status is never stored/presented
+      }
+    }
     task.statusData = { ...(task.statusData ?? {}), merchant_agent_protocol_status: status };
   } catch {
     // Status refresh is best-effort; GetTask still returns the task.

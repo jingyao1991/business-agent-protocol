@@ -523,19 +523,19 @@ function exerciseKit() {
     ({ businessDomain: domain, capabilityId: "product.order",
        commitmentHash: hash, amountMinor: amount, currency: "USD" });
   check("kit gate: first prompt allowed, identical commitment deduped",
-    gate.check(q("h1")).allowed === true &&
-    gate.check(q("h1")).reason === "identical_commitment_already_presented");
-  gate.recordDecision(q("h1"), "declined");
+    gate.check(q("1111111111111111111111111111111111111111111111111111111111111111")).allowed === true &&
+    gate.check(q("1111111111111111111111111111111111111111111111111111111111111111")).reason === "identical_commitment_already_presented");
+  gate.recordDecision(q("1111111111111111111111111111111111111111111111111111111111111111"), "declined");
   check("kit gate: declined commitment never re-prompted; near-identical in cooldown",
-    gate.check(q("h1")).reason === "identical_commitment_declined" &&
-    gate.check(q("h2")).reason === "decline_cooldown");
+    gate.check(q("1111111111111111111111111111111111111111111111111111111111111111")).reason === "identical_commitment_declined" &&
+    gate.check(q("2222222222222222222222222222222222222222222222222222222222222222")).reason === "decline_cooldown");
   check("kit gate: different amount after decline allowed within budget",
-    gate.check(q("h3", "shop.example.com", 6000)).allowed === true);
+    gate.check(q("3333333333333333333333333333333333333333333333333333333333333333", "shop.example.com", 6000)).allowed === true);
   check("kit gate: per-business prompt budget binds",
-    gate.check(q("h4", "shop.example.com", 7000)).reason === "business_prompt_budget");
+    gate.check(q("4444444444444444444444444444444444444444444444444444444444444444", "shop.example.com", 7000)).reason === "business_prompt_budget");
   now += 3600_001;
   check("kit gate: budgets/cooldown expire after window",
-    gate.check(q("h5")).allowed === true);
+    gate.check(q("5555555555555555555555555555555555555555555555555555555555555555")).allowed === true);
 }
 
 try {

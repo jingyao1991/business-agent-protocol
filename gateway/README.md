@@ -363,7 +363,8 @@ can't starve others; defaults 60/min sustained, burst 10, 4 concurrent;
 `GATEWAY_WEBHOOK_RATE_BURST`,
 `GATEWAY_WEBHOOK_MAX_CONCURRENT_PER_ENDPOINT`). Deferral reschedules
 without consuming a retry attempt (`deferrals`/`deferral_reason` in the
-webhook log). Explicit `GATEWAY_DEV_MODE=1` relaxes scheme/port/address
+webhook log; deferral state is in-memory only, never appended to the
+state file — cycle 22 disk-fill bound). Explicit `GATEWAY_DEV_MODE=1` relaxes scheme/port/address
 rules for local `http://127.0.0.1:<port>` fixtures only; redirect
 refusal and rate limiting still apply. Tests inject DNS via
 `GATEWAY_OUTBOUND_DNS_MOCK=1` + `GATEWAY_OUTBOUND_DNS_MOCK_FILE`
@@ -396,8 +397,8 @@ What stands between this prototype and a real gateway business:
    `docs/GATEWAY.md`); still missing: brand countersignature on the
    delegation, KYC/legal-entity and trademark checks, a signed delegation
    contract (liability, fees, termination, key handover), challenge
-   issuance rate limits/audit, reverify-by alerting, and IP-pinned
-   well-known fetching to close the DNS-rebinding TOCTOU window.
+   issuance rate limits/audit and reverify-by alerting. (IP-pinned
+   well-known fetching landed in cycle 22.)
 2. **Key custody.** Ephemeral in-process keys → KMS/HSM per tenant,
    rotation/revocation per `spec/TRUST-AND-IDENTITY.md`, key-history
    retention for the dispute window, break-glass and offboarding (brand

@@ -5,6 +5,20 @@ wire-tightening changes are recorded here per
 spec/MUST-IGNORE-AND-VERSIONING.md; no tagged release exists yet
 (tagging remains a maintainer decision, KNOWN-ISSUES #20).
 
+## Unreleased — cycle 22 (2026-12-24)
+
+### Changed (tightening)
+- Payments: mock-provider cap aliasing + unbound idempotency fixed;
+  purpose timing-derived, rail must be quote-offered; dispute replay
+  idempotent (one open dispute per receipt, claim net of refunds);
+  appointments honours quoted cancel terms. `cycle22-payments.mjs` 64/64.
+- Gateway/registry: cross-tenant subscription replay, revocation vs
+  suspension, onboarding race, deferral disk-fill, proof SSRF TOCTOU,
+  registry submit reverify bypass fixed. `cycle22-gateway-registry.mjs` 37/37.
+- Clients: discovery domain/host binding, unrendered-terms refusal,
+  full approval preview, MCP blind-approve closed, error-taxonomy
+  spoofing refused. `cycle22-clients.mjs` 47/47. Error registry 202 codes.
+
 ## Unreleased — cycle 21 (2026-12-23)
 
 ### Changed (tightening)
