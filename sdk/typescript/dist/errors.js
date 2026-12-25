@@ -6,14 +6,28 @@ export class MerchantAgentProtocolError extends Error {
     category;
     retryable;
     constructor(status, body) {
-        const message = typeof body.message === "string" ? body.message : `Merchant Agent Protocol request failed with HTTP ${status}`;
+        const safeBody = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+        const message = typeof safeBody.message === "string" && safeBody.message
+            ? safeBody.message.slice(0, 2000)
+            : `Merchant Agent Protocol request failed with HTTP ${status}`;
         super(message);
         this.name = "MerchantAgentProtocolError";
         this.status = status;
-        this.body = body;
-        this.code = typeof body.code === "string" ? body.code : "merchant-agent-protocol.transient.unknown";
-        this.category = typeof body.category === "string" ? body.category : "transient";
-        this.retryable = body.retryable === true;
+        this.body = safeBody;
+        // Never let a malformed/spoofed error object steer retry or
+        // consent behaviour (ERROR-REGISTRY section 3): code/category are
+        // trusted only as a consistent taxonomy pair, http_status (when
+        // present) must match the transport status, and retryable is
+        // honoured only for transient/capacity/policy categories. A consent or
+        // validation refusal claiming retryable:true is not retried.
+        const code = typeof safeBody.code === "string" ? safeBody.code : "";
+        const match = /^merchant-agent-protocol\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault|dispute)\.[a-z_]+$/.exec(code);
+        const consistent = Boolean(match && safeBody.category === match[1] &&
+            (safeBody.http_status === undefined || safeBody.http_status === status));
+        this.code = consistent ? code : "merchant-agent-protocol.transient.unknown";
+        this.category = consistent ? match[1] : "transient";
+        this.retryable = consistent && safeBody.retryable === true &&
+            ["transient", "capacity", "policy"].includes(this.category);
     }
 }
 /**

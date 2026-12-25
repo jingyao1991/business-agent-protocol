@@ -157,6 +157,12 @@ export function keyPolicyViolation(
   kind: SignedDocumentKind,
 ): string | null {
   const signedMs = signedAt ? Date.parse(signedAt) : Number.NaN;
+  // Discovery signer use restriction (TRUST-AND-IDENTITY section 1.1):
+  // use:"discovery" or no use (all uses). A quote/receipt/event-only
+  // key must not mint the discovery document that publishes it.
+  if (kind === "discovery" && key.use !== undefined && key.use !== "discovery") {
+    return `signing key ${key.key_id} has use ${String(key.use)} and must not sign discovery`;
+  }
   if (key.valid_from !== undefined) {
     const fromMs = Date.parse(key.valid_from);
     if (Number.isNaN(fromMs) || Number.isNaN(signedMs) || signedMs < fromMs) {
@@ -164,8 +170,17 @@ export function keyPolicyViolation(
     }
   }
   switch (key.status) {
-    case "active":
+    case "active": {
+      // valid_until bounds even an active key: a document signed after
+      // it is signed by an expired key, whatever status claims.
+      if (key.valid_until !== undefined) {
+        const untilMs = Date.parse(key.valid_until);
+        if (Number.isNaN(untilMs) || Number.isNaN(signedMs) || signedMs > untilMs) {
+          return `signing key ${key.key_id} is active but the ${kind} was signed after its valid_until`;
+        }
+      }
       return null;
+    }
     case "pending":
       return `signing key ${key.key_id} is pending (published but not yet active)`;
     case "retiring":
@@ -216,9 +231,12 @@ export function isKeyUsableForDocument(
 
 /** Exact money equality: same minor units and same currency. */
 export function moneyEqual(a: Money | undefined, b: Money | undefined): boolean {
-  return Boolean(
-    a && b && a.amount_minor === b.amount_minor && a.currency === b.currency,
-  );
+  const closed = (m: Money | undefined) => Boolean(m && typeof m === "object" &&
+    !Array.isArray(m) && Object.keys(m).length === 2 &&
+    Number.isSafeInteger(m.amount_minor) && m.amount_minor >= 0 &&
+    typeof m.currency === "string" && /^[A-Z]{3}$/.test(m.currency));
+  return Boolean(closed(a) && closed(b) &&
+    a!.amount_minor === b!.amount_minor && a!.currency === b!.currency);
 }
 
 function isMoney(value: unknown): value is Money {
@@ -320,6 +338,102 @@ export function quoteTermsViolation(quote: Quote): string | null {
   if (dueTotal > cap.amount_minor) {
     return "quote payment charge split exceeds the amount_cap";
   }
+  // Closed consent-bearing sub-objects + structural terms (cycle 22):
+  // unknown fields in terms/business/hold/data_required/line_items
+  // are unrendered terms, exactly like unknown quote/payment fields.
+  const closedCheck = (obj: unknown, known: string[], label: string): string | null => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      return `quote.${label} is missing or not an object`;
+    }
+    const unknown = unknownFields(obj, new Set(known));
+    return unknown.length
+      ? `quote.${label} carries unknown critical field(s): ${unknown.join(", ")}` : null;
+  };
+  let closedIssue =
+    closedCheck(quote.business, ["domain", "legal_name"], "business") ||
+    closedCheck(quote.terms,
+      ["summary", "cancellation_policy", "cancellation_deadline", "refund_policy", "terms_url"],
+      "terms") ||
+    (quote.hold !== undefined
+      ? closedCheck(quote.hold, ["hold_id", "expires_at"], "hold") : null);
+  if (closedIssue) return closedIssue;
+  if (typeof quote.business?.domain !== "string" ||
+      !/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(quote.business.domain)) {
+    return "quote.business.domain is not a valid business domain";
+  }
+  if (typeof quote.terms?.summary !== "string" || !quote.terms.summary ||
+      typeof quote.terms?.cancellation_policy !== "string" || !quote.terms.cancellation_policy) {
+    return "quote.terms.summary and cancellation_policy are required";
+  }
+  if (quote.terms.terms_url !== undefined &&
+      (typeof quote.terms.terms_url !== "string" || !quote.terms.terms_url.startsWith("https://"))) {
+    return "quote.terms.terms_url must be an https URL";
+  }
+  if (quote.status !== "quoted") {
+    return `quote status ${String(quote.status)} is not "quoted"; refusing to present or approve it`;
+  }
+  if (!Array.isArray(quote.line_items) || quote.line_items.length === 0) {
+    return "quote.line_items must be a non-empty array";
+  }
+  let lineTotal = 0;
+  for (const item of quote.line_items as unknown as Array<Record<string, unknown>>) {
+    closedIssue = closedCheck(item,
+      ["description", "quantity", "unit_amount", "amount"], "line_items[]");
+    if (closedIssue) return closedIssue;
+    if (typeof item.description !== "string" || !item.description ||
+        !Number.isSafeInteger(item.quantity) || (item.quantity as number) < 1 ||
+        unknownFields(item.amount, MONEY_FIELDS).length || !isMoney(item.amount) ||
+        (item.unit_amount !== undefined &&
+          (unknownFields(item.unit_amount, MONEY_FIELDS).length || !isMoney(item.unit_amount)))) {
+      return "quote.line_items[] carries invalid description/quantity/money";
+    }
+    if ((item.amount as Money).currency !== price.currency ||
+        (item.unit_amount !== undefined &&
+          (item.unit_amount as Money).currency !== price.currency)) {
+      return "quote.line_items[] currency does not match the price currency";
+    }
+    lineTotal += (item.amount as Money).amount_minor;
+    if (!Number.isSafeInteger(lineTotal)) return "quote.line_items total is not a safe integer";
+  }
+  if (lineTotal !== price.amount_minor) {
+    return `quote.line_items total ${lineTotal} does not equal the price ${price.amount_minor} ${price.currency}`;
+  }
+  if (!Array.isArray(quote.data_required)) return "quote.data_required must be an array";
+  const dataFields = new Set<string>();
+  for (const entry of quote.data_required as unknown as Array<Record<string, unknown>>) {
+    closedIssue = closedCheck(entry,
+      ["field", "purpose", "required", "retention_days"], "data_required[]");
+    if (closedIssue) return closedIssue;
+    if (typeof entry.field !== "string" ||
+        !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$/.test(entry.field) ||
+        typeof entry.purpose !== "string" || !entry.purpose ||
+        typeof entry.required !== "boolean" ||
+        (entry.retention_days !== undefined && entry.retention_days !== null &&
+          (!Number.isSafeInteger(entry.retention_days) || (entry.retention_days as number) < 0))) {
+      return "quote.data_required[] carries an invalid field/purpose/required/retention_days";
+    }
+    if (dataFields.has(entry.field)) {
+      return `quote.data_required lists ${entry.field} more than once`;
+    }
+    dataFields.add(entry.field);
+  }
+  if (typeof payment.required !== "boolean" ||
+      !Array.isArray(payment.methods) || payment.methods.length === 0 ||
+      payment.methods.some((m) =>
+        !["card_wallet", "card", "bank", "invoice", "escrow", "none"].includes(m as string)) ||
+      new Set(payment.methods).size !== payment.methods.length ||
+      !["on_execute", "on_fulfillment", "deposit_then_balance"].includes(payment.timing as string)) {
+    return "quote.payment required/methods/timing are not recognized values";
+  }
+  if (payment.required && (payment.methods as string[]).includes("none")) {
+    return "quote.payment.required is true but methods includes \"none\"";
+  }
+  if (quote.extensions !== undefined &&
+      (!quote.extensions || typeof quote.extensions !== "object" ||
+       Array.isArray(quote.extensions) ||
+       Object.keys(quote.extensions).some((k) => !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(k)))) {
+    return "quote.extensions must be an object with namespaced keys";
+  }
   if (!["none", "user_approval", "strong_approval"].includes(quote.approval_requirement)) {
     return `quote approval_requirement ${String(quote.approval_requirement)} is not recognized`;
   }
@@ -410,34 +524,71 @@ export function buildGrantRequest(
 
 /**
  * Human-readable money from integer minor units, e.g. {4500,"USD"} ->
- * "USD 45.00". Assumes a 2-decimal currency (true for USD/EUR/GBP…);
- * zero/three-decimal currencies (JPY, KWD) are rendered with the raw
- * minor amount so the SDK never silently misstates a price.
+ * "USD 45.00". ISO 4217 exponents are honoured exactly: zero-decimal
+ * currencies (JPY, KRW, ...) render the raw minor amount and
+ * three-decimal currencies (KWD, BHD, ...) render three fraction
+ * digits -- never a /100 approximation that misstates the price by
+ * 10x/100x on an approval surface (cycle 22).
  */
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF",
+  "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
+]);
+const THREE_DECIMAL_CURRENCIES = new Set([
+  "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND",
+]);
 export function formatMoney(money: Money): string {
-  if (!isMoney(money)) {
+  if (!isMoney(money) || Object.keys(money).length !== 2) {
     const raw = money as { amount_minor?: unknown; currency?: unknown } | null | undefined;
     return `${String(raw?.amount_minor)} ${String(raw?.currency)} (invalid money)`;
   }
-  const zeroDecimal = new Set(["JPY", "KRW", "VND", "CLP", "ISK"]);
-  if (zeroDecimal.has(money.currency)) return `${money.currency} ${money.amount_minor}`;
-  const major = Math.floor(money.amount_minor / 100);
-  const minor = String(money.amount_minor % 100).padStart(2, "0");
+  const exponent = ZERO_DECIMAL_CURRENCIES.has(money.currency) ? 0
+    : THREE_DECIMAL_CURRENCIES.has(money.currency) ? 3 : 2;
+  if (exponent === 0) return `${money.currency} ${money.amount_minor}`;
+  const scale = 10 ** exponent;
+  const major = Math.floor(money.amount_minor / scale);
+  const minor = String(money.amount_minor % scale).padStart(exponent, "0");
   return `${money.currency} ${major}.${minor}`;
+}
+
+/**
+ * Render a business-supplied string on one approval-text line.
+ * Newlines/control characters, bidi overrides, and zero-width
+ * characters are escaped visibly: a terms summary must not be able to
+ * forge a second "Price: USD 0.00" line, reorder the rendered amount,
+ * or hide text from the user (cycle 22, APPROVAL-UX section 1).
+ */
+export function sanitizeApprovalText(value: unknown): string {
+  return String(value ?? "").replace(
+    /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g,
+    (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`,
+  );
 }
 
 /** Everything an approval surface must render, extracted from a quote. */
 export interface ApprovalPreview {
   business: string;
+  /** Identity anchor (APPROVAL-UX section 1: display name + domain). */
+  businessDomain: string;
   capabilityId: string;
   price: string;
   /** Worst case the user can be charged: the canonical cap, formatted. */
   maxCharge: string;
   termsSummary: string;
   cancellationPolicy: string;
+  cancellationDeadline?: string;
+  refundPolicy?: string;
+  termsUrl?: string;
   expiresAt: string;
   approvalRequirement: string;
   dataRequired: string[];
+  /** Exact quote parameters the commitment binds, canonical JSON. */
+  parameters: string;
+  lineItems: string[];
+  paymentTiming: string;
+  paymentMethods: string[];
+  taxesIncluded?: boolean;
+  holdExpiresAt?: string;
   /** The exact hash the user approves; pass it back to approve(). */
   commitmentHash: Hash;
   /** Plain-text rendering for terminals/logs. Never auto-approve from it. */
@@ -446,38 +597,75 @@ export interface ApprovalPreview {
 
 /**
  * Build the approval preview for a (verified) quote: the MCP-inspector
- * lesson applied to consent — one canonical rendering of price, cap,
- * terms, expiry, and data, so every approval surface shows the same
- * deal the signature binds. Pure function; approves nothing.
+ * lesson applied to consent — one canonical rendering of who (name +
+ * domain), what (parameters + line items), price, cap, charge split,
+ * terms, cancellation, expiry, and data, so every approval surface
+ * shows the same deal the signature binds. Business strings are
+ * single-line sanitized. Pure function; approves nothing.
  */
 export function approvalPreview(quote: Quote): ApprovalPreview {
-  const business = quote.business?.legal_name ?? quote.business?.domain ?? "unknown business";
-  const dataRequired = (quote.data_required ?? []).map((d) => d.field);
+  const domain = sanitizeApprovalText(quote.business?.domain ?? "unknown domain");
+  const legalName = quote.business?.legal_name
+    ? sanitizeApprovalText(quote.business.legal_name) : null;
+  const business = legalName ? `${legalName} (${domain})` : domain;
+  const dataRequired = (quote.data_required ?? []).map((d) =>
+    `${sanitizeApprovalText(d.field)}${d.required ? " (required)" : " (optional)"}` +
+    (d.purpose ? `: ${sanitizeApprovalText(d.purpose)}` : ""));
+  const parameters = sanitizeApprovalText(canonicalize(quote.parameters ?? {}));
+  const lineItems = (quote.line_items ?? []).map((item) =>
+    `${sanitizeApprovalText(item.description)} x${item.quantity}: ${formatMoney(item.amount)}`);
+  const due = quote.payment.amount_due_on_execute;
+  const balance = quote.payment.balance_due_on_fulfillment;
   const lines = [
-    `${business} — ${quote.capability_id}`,
-    `Price: ${formatMoney(quote.price)} (max charge ${formatMoney(quote.payment.amount_cap)})`,
-    ...(quote.payment.amount_due_on_execute
-      ? [`Due on execute: ${formatMoney(quote.payment.amount_due_on_execute)}` +
-         (quote.payment.balance_due_on_fulfillment
-           ? `; balance on fulfillment: ${formatMoney(quote.payment.balance_due_on_fulfillment)}` : "")]
+    `${business} — ${sanitizeApprovalText(quote.capability_id)}`,
+    `Parameters: ${parameters}`,
+    ...lineItems.map((item) => `Line item: ${item}`),
+    `Price: ${formatMoney(quote.price)} (max charge ${formatMoney(quote.payment.amount_cap)})` +
+      (quote.taxes_included !== undefined
+        ? `; taxes ${quote.taxes_included ? "included" : "not included"}` : ""),
+    ...(due || balance
+      ? [`Due on execute: ${due ? formatMoney(due) : "not stated"}` +
+         `; balance on fulfillment: ${balance ? formatMoney(balance) : "not stated"}`]
       : []),
-    `Terms: ${quote.terms.summary}`,
-    `Cancellation: ${quote.terms.cancellation_policy}`,
-    `Expires: ${quote.expires_at}`,
-    `Approval required: ${quote.approval_requirement}`,
-    `Data shared: ${dataRequired.length ? dataRequired.join(", ") : "none"}`,
-    `Commitment hash: ${quote.commitment_hash.value}`,
+    `Payment: ${quote.payment.required ? "required" : "not required"}; ` +
+      `timing ${sanitizeApprovalText(quote.payment.timing)}; ` +
+      `methods ${(quote.payment.methods ?? []).map(sanitizeApprovalText).join(", ")}`,
+    `Terms: ${sanitizeApprovalText(quote.terms.summary)}`,
+    `Cancellation: ${sanitizeApprovalText(quote.terms.cancellation_policy)}` +
+      (quote.terms.cancellation_deadline
+        ? ` (deadline ${sanitizeApprovalText(quote.terms.cancellation_deadline)})` : ""),
+    ...(quote.terms.refund_policy
+      ? [`Refund: ${sanitizeApprovalText(quote.terms.refund_policy)}`] : []),
+    ...(quote.terms.terms_url
+      ? [`Terms URL: ${sanitizeApprovalText(quote.terms.terms_url)}`] : []),
+    ...(quote.hold?.expires_at
+      ? [`Hold expires: ${sanitizeApprovalText(quote.hold.expires_at)}`] : []),
+    `Expires: ${sanitizeApprovalText(quote.expires_at)}`,
+    `Approval required: ${sanitizeApprovalText(quote.approval_requirement)}`,
+    `Data shared: ${dataRequired.length ? dataRequired.join("; ") : "none"}`,
+    `Commitment hash: ${sanitizeApprovalText(quote.commitment_hash.value)}`,
   ];
   return {
     business,
+    businessDomain: domain,
     capabilityId: quote.capability_id,
     price: formatMoney(quote.price),
     maxCharge: formatMoney(quote.payment.amount_cap),
     termsSummary: quote.terms.summary,
     cancellationPolicy: quote.terms.cancellation_policy,
+    ...(quote.terms.cancellation_deadline
+      ? { cancellationDeadline: quote.terms.cancellation_deadline } : {}),
+    ...(quote.terms.refund_policy ? { refundPolicy: quote.terms.refund_policy } : {}),
+    ...(quote.terms.terms_url ? { termsUrl: quote.terms.terms_url } : {}),
     expiresAt: quote.expires_at,
     approvalRequirement: quote.approval_requirement,
     dataRequired,
+    parameters,
+    lineItems,
+    paymentTiming: quote.payment.timing,
+    paymentMethods: [...(quote.payment.methods ?? [])],
+    ...(quote.taxes_included !== undefined ? { taxesIncluded: quote.taxes_included } : {}),
+    ...(quote.hold?.expires_at ? { holdExpiresAt: String(quote.hold.expires_at) } : {}),
     commitmentHash: quote.commitment_hash,
     text: lines.join("\n"),
   };
@@ -671,10 +859,15 @@ export class MerchantAgentProtocolClient {
   readonly supportedProtocolVersions: readonly string[];
   private negotiated: string | null = null;
   private discoveryDoc: Discovery | null = null;
+  private discoveryFetchedAt = 0;
   // Approver remembered from approve() so cancel()/dispute() can sign
   // the ownership proof for the same approver: by approval, then by
   // receipt once execute() maps it, plus the most recent approver.
   private readonly approverByApproval = new Map<string, Approver>();
+  // Cycle 22: cap + commitment hash remembered from approve() so
+  // execute() can refuse an over-cap / wrong-deal receipt even when
+  // the caller omits expectedCommitmentHash.
+  private readonly approvalTerms = new Map<string, { cap: Money; commitmentHash: Hash }>();
   private readonly approverByReceipt = new Map<string, Approver>();
   private lastApprover: Approver | null = null;
   // Signed cancel/dispute bodies by action:receipt:key, resent
@@ -689,6 +882,9 @@ export class MerchantAgentProtocolClient {
     this.headers = options.headers ?? {};
     this.fetchFn = options.fetch ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 15000;
+    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) {
+      throw new MerchantAgentProtocolVerificationError("timeoutMs must be a positive finite number");
+    }
     this.supportedProtocolVersions = validateVersionList(
       options.supportedProtocolVersions ?? SUPPORTED_PROTOCOL_VERSIONS,
       "supportedProtocolVersions option",
@@ -743,8 +939,47 @@ export class MerchantAgentProtocolClient {
 
   /** Fetch and verify the signed discovery document. Cached after first call. */
   async discover(force = false): Promise<Discovery> {
-    if (this.discoveryDoc && !force) return this.discoveryDoc;
+    // Cached discovery is trusted for at most one hour
+    // (DISCOVERY-AND-VERIFICATION section 1): a long-lived client must
+    // re-fetch so key revocation/rotation propagates.
+    if (this.discoveryDoc && !force &&
+        Date.now() - this.discoveryFetchedAt < 3600_000) return this.discoveryDoc;
     const doc = (await this.request("GET", `${this.baseUrl}/.well-known/merchant-agent-protocol.json`)) as Discovery;
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+      throw new MerchantAgentProtocolVerificationError("discovery document is not a JSON object");
+    }
+    // Identity anchor (TRUST-AND-IDENTITY section 1.1): the signed
+    // business.domain MUST match the serving host. The signature is
+    // self-signed by keys inside the document, so without this check
+    // any host could present another business's identity. Loopback
+    // development bases are exempt (canonical domain, local host).
+    if (!isLoopbackHost(this.base.hostname)) {
+      let domain = "";
+      try {
+        domain = new URL(`https://${String(doc.business?.domain ?? "")}`).hostname
+          .toLowerCase().replace(/\.$/, "");
+      } catch { /* handled below */ }
+      if (!domain || domain !== this.base.hostname.toLowerCase().replace(/\.$/, "")) {
+        throw new MerchantAgentProtocolVerificationError(
+          `discovery business.domain ${JSON.stringify(doc.business?.domain ?? null)} does not match ` +
+          `the serving host ${this.base.hostname} (merchant-agent-protocol.consent.domain_mismatch); refusing to trust its keys or endpoints`,
+        );
+      }
+    }
+    // Key pinning: a key_id already pinned for this business must not
+    // silently change its public key/algorithm on re-discovery.
+    if (this.discoveryDoc) {
+      const prior = new Map((this.discoveryDoc.signing_keys ?? [])
+        .map((k) => [k.key_id, k]));
+      for (const key of doc.signing_keys ?? []) {
+        const old = prior.get(key.key_id);
+        if (old && (old.public_key !== key.public_key || old.algorithm !== key.algorithm)) {
+          throw new MerchantAgentProtocolVerificationError(
+            `signing key ${key.key_id} changed its public key/algorithm on re-discovery; refusing an unannounced key substitution`,
+          );
+        }
+      }
+    }
     const key = this.keyFor(doc, doc as unknown as Record<string, unknown>, "discovery");
     if (!verifyWithSigningKey(doc as unknown as Record<string, unknown>, key)) {
       throw new MerchantAgentProtocolVerificationError("discovery document signature does not verify");
@@ -776,6 +1011,7 @@ export class MerchantAgentProtocolClient {
     this.resolveEndpoint(doc.endpoints.capabilities);
     this.resolveEndpoint(doc.endpoints.actions);
     this.discoveryDoc = doc;
+    this.discoveryFetchedAt = Date.now();
     return doc;
   }
 
@@ -784,7 +1020,29 @@ export class MerchantAgentProtocolClient {
     const discovery = await this.discover();
     const url = this.resolveEndpoint(discovery.endpoints.capabilities);
     const body = (await this.request("GET", url)) as { capabilities: Capability[] };
-    const caps = body.capabilities ?? [];
+    if (!body || typeof body !== "object" || !Array.isArray(body.capabilities)) {
+      throw new MerchantAgentProtocolVerificationError("capabilities response does not carry a capabilities array");
+    }
+    const caps = body.capabilities;
+    if (caps.some((c) => !c || typeof c !== "object" || Array.isArray(c) ||
+        typeof c.capability_id !== "string")) {
+      throw new MerchantAgentProtocolVerificationError("capabilities response carries a malformed capability entry");
+    }
+    if (new Set(caps.map((c) => c.capability_id)).size !== caps.length) {
+      throw new MerchantAgentProtocolVerificationError("capabilities response lists a capability_id more than once");
+    }
+    const listedCaps = discovery.capabilities ?? [];
+    if (new Set(listedCaps.map((c) => c.capability_id)).size !== listedCaps.length) {
+      throw new MerchantAgentProtocolVerificationError("signed discovery lists a capability_id more than once");
+    }
+    // Served capabilities outside the signed list have unsigned
+    // semantics: never present them as transactable.
+    if (listedCaps.length) {
+      const listedIds = new Set(listedCaps.map((c) => c.capability_id));
+      const extra = caps.find((c) => !listedIds.has(c.capability_id));
+      if (extra) throw new MerchantAgentProtocolVerificationError(
+        `capabilities endpoint serves ${extra.capability_id}, which signed discovery does not list; refusing unsigned capability semantics`);
+    }
     // Cycle 4: the capabilities endpoint is unsigned; signed discovery
     // binds each capability's semantics hash. A served capability whose
     // hash differs (or whose stated hash does not recompute) has different
@@ -833,6 +1091,10 @@ export class MerchantAgentProtocolClient {
       ...signedRequest,
     })) as Quote;
     await this.verifyQuote(quote);
+    if (quote.capability_id !== capabilityId) {
+      throw new MerchantAgentProtocolVerificationError(
+        `quote capability_id ${String(quote.capability_id)} does not match the requested ${capabilityId}`);
+    }
     return quote;
   }
 
@@ -864,9 +1126,65 @@ export class MerchantAgentProtocolClient {
         `the quote payment amount_cap ${cap.amount_minor} ${cap.currency}`,
       );
     }
+    // Consent/approver validation (cycle 22): the SDK signs what the
+    // caller asserts, so it must not sign over-collection, a delegate
+    // claim with no mandate, a downgraded approval method for a
+    // strong-approval quote, or a signer naming another key.
+    const approver = options.approver as Approver | undefined;
+    if (!approver || typeof approver.pseudonymous_id !== "string" ||
+        !approver.pseudonymous_id || typeof approver.platform !== "string" ||
+        !approver.platform || !["user", "delegate"].includes(approver.type)) {
+      throw new MerchantAgentProtocolVerificationError(
+        "approve() requires approver {type, pseudonymous_id, platform}");
+    }
+    const approvalMethod = options.approvalMethod ?? "explicit_confirmation";
+    if (!["explicit_confirmation", "biometric", "passkey", "delegated_mandate"].includes(approvalMethod)) {
+      throw new MerchantAgentProtocolVerificationError(
+        `approvalMethod ${String(approvalMethod)} is not recognized`);
+    }
+    if ((approvalMethod === "delegated_mandate" || approver.type === "delegate") &&
+        !options.mandate) {
+      throw new MerchantAgentProtocolVerificationError(
+        "delegate/delegated_mandate approval requires a mandate; refusing to sign an unbacked delegation");
+    }
+    if (quote.approval_requirement === "strong_approval" &&
+        !["biometric", "passkey"].includes(approvalMethod)) {
+      throw new MerchantAgentProtocolVerificationError(
+        "quote requires strong_approval (biometric/passkey); refusing a silent downgrade to explicit_confirmation");
+    }
+    if (options.signer && options.signer.key_id !== undefined &&
+        options.signer.key_id !== this.agentKey.key_id) {
+      throw new MerchantAgentProtocolVerificationError(
+        "signer.key_id must be this client's agent key; refusing to sign under another key's identity");
+    }
+    if (options.dataFieldsConsented !== undefined) {
+      const declared = new Set((quote.data_required ?? []).map((d) => d.field));
+      declared.add("user.pseudonymous_id");
+      if (!Array.isArray(options.dataFieldsConsented) ||
+          options.dataFieldsConsented.some((f) => typeof f !== "string" || !declared.has(f)) ||
+          new Set(options.dataFieldsConsented).size !== options.dataFieldsConsented.length) {
+        throw new MerchantAgentProtocolVerificationError(
+          "dataFieldsConsented must list each consented field once and only fields the quote declares in data_required; refusing over-collection");
+      }
+    }
     let paymentAuthorization: PaymentAuthorization | undefined;
     if (options.paymentAuthorization) {
       const supplied = options.paymentAuthorization;
+      const PAYMENT_AUTH_FIELDS = new Set([
+        "authorization_id", "method", "provider", "token_reference", "status",
+        "grant_id", "amount_cap", "quote_id", "business", "payer", "purpose",
+        "valid_until", "commitment_hash", "mandate_ref",
+      ]);
+      if (Object.keys(supplied).some((k) => !PAYMENT_AUTH_FIELDS.has(k)) ||
+          typeof supplied.authorization_id !== "string" || !supplied.authorization_id ||
+          typeof supplied.token_reference !== "string" || !supplied.token_reference ||
+          /^[0-9 -]{13,25}$/.test(supplied.token_reference) ||
+          supplied.status !== "authorized" ||
+          !quote.payment.methods.includes(supplied.method) ||
+          (supplied.provider !== undefined && typeof supplied.provider !== "string")) {
+        throw new MerchantAgentProtocolVerificationError(
+          "payment authorization must be an authorized token reference (never a raw credential) by a method the quote offers, with no unknown fields");
+      }
       const purpose = paymentPurposeForQuote(quote);
       const payer = {
         pseudonymous_id: options.approver.pseudonymous_id,
@@ -886,6 +1204,19 @@ export class MerchantAgentProtocolClient {
             `payment authorization ${field} does not match the quote/approver binding; refusing to approve`,
           );
         }
+      }
+      // Cycle 22: never sign a voided/captured authorization, a rail
+      // the quote never offered, a PAN-shaped token, or an
+      // authorization with no id (single-use cannot be enforced).
+      if ((supplied.status !== undefined && supplied.status !== "authorized") ||
+          (supplied.method !== undefined &&
+            !(quote.payment.methods ?? []).includes(supplied.method)) ||
+          typeof supplied.authorization_id !== "string" || !supplied.authorization_id ||
+          typeof supplied.token_reference !== "string" || !supplied.token_reference ||
+          /^[0-9][0-9 -]{11,}[0-9]$/.test(supplied.token_reference)) {
+        throw new MerchantAgentProtocolVerificationError(
+          "payment authorization must claim authorized status, use a quote-offered method, " +
+          "carry an authorization_id, and use an opaque token_reference (never a raw credential)");
       }
       paymentAuthorization = {
         ...supplied,
@@ -920,7 +1251,7 @@ export class MerchantAgentProtocolClient {
             (requiredDataFields.length ? requiredDataFields : ["user.pseudonymous_id"]),
           ...(options.purpose ? { purpose: options.purpose } : {}),
         },
-        approval_method: options.approvalMethod ?? "explicit_confirmation",
+        approval_method: approvalMethod,
         ...(options.signer ? { signer: options.signer } : {}),
         ...(options.mandate ? { mandate: options.mandate } : {}),
         ...(paymentAuthorization ? { payment_authorization: paymentAuthorization } : {}),
@@ -943,6 +1274,8 @@ export class MerchantAgentProtocolClient {
       throw new MerchantAgentProtocolVerificationError("recorded approval does not match the approval that was sent");
     }
     this.approverByApproval.set(approval.approval_id, options.approver);
+    this.approvalTerms.set(approval.approval_id,
+      { cap: { ...cap }, commitmentHash: { ...quote.commitment_hash } });
     this.lastApprover = options.approver;
     return recorded;
   }
@@ -963,7 +1296,19 @@ export class MerchantAgentProtocolClient {
       approval_id: options.approvalId,
       idempotency_key: idempotencyKey,
     }, this.executeHeaders(options.quoteId, options.approvalId, idempotencyKey))) as Receipt;
-    await this.verifyReceipt(receipt, options.expectedCommitmentHash);
+    const terms = this.approvalTerms.get(options.approvalId);
+    await this.verifyReceipt(receipt,
+      options.expectedCommitmentHash ?? terms?.commitmentHash);
+    // Cycle 22: a signed receipt for a different quote/approval, a
+    // non-completed status, or a charge above the approved cap is
+    // not a successful execute, however valid its signature.
+    if (receipt.quote_id !== options.quoteId || receipt.approval_id !== options.approvalId ||
+        receipt.status !== "completed" || !isMoney(receipt.amount_charged) ||
+        (terms && (receipt.amount_charged.currency !== terms.cap.currency ||
+          receipt.amount_charged.amount_minor > terms.cap.amount_minor))) {
+      throw new MerchantAgentProtocolVerificationError(
+        "execute receipt does not match the approved quote/approval/cap or is not completed");
+    }
     const approver = this.approverByApproval.get(options.approvalId);
     if (approver) this.approverByReceipt.set(receipt.receipt_id, approver);
     return receipt;
@@ -978,6 +1323,10 @@ export class MerchantAgentProtocolClient {
       undefined, this.readHeaders("receipt.read", receiptId),
     )) as Receipt;
     await this.verifyReceipt(receipt);
+    if (receipt.receipt_id !== receiptId) {
+      throw new MerchantAgentProtocolVerificationError(
+        "receipt response does not match the requested receipt_id");
+    }
     return receipt;
   }
 
@@ -992,7 +1341,29 @@ export class MerchantAgentProtocolClient {
     const actions = await this.actionsBase();
     const status = (await this.request("GET", `${actions}/status/${encodeURIComponent(receiptId)}`, undefined, this.readHeaders("status.read", receiptId))) as Status;
     const discovery = await this.discover();
+    if (!status || typeof status !== "object" || Array.isArray(status) ||
+        (status.receipt_id !== undefined && status.receipt_id !== receiptId) ||
+        (status.lifecycle_events !== undefined && !Array.isArray(status.lifecycle_events))) {
+      throw new MerchantAgentProtocolVerificationError(
+        "status response is malformed or for a different receipt");
+    }
     for (const event of status.lifecycle_events ?? []) {
+      if (!event || typeof event !== "object" || Array.isArray(event)) {
+        throw new MerchantAgentProtocolVerificationError("lifecycle event is not an object");
+      }
+      const subject = (event as { subject?: { receipt_id?: string; business?: { domain?: string } } }).subject;
+      if ((subject?.receipt_id !== undefined && subject.receipt_id !== receiptId) ||
+          (subject?.business?.domain !== undefined &&
+            subject.business.domain !== discovery.business?.domain)) {
+        throw new MerchantAgentProtocolVerificationError(
+          `lifecycle event ${event.event_type} subject does not match this receipt/business`);
+      }
+      const { signature: _sig, event_hash: eventHash, ...eventUnsigned } =
+        event as unknown as Record<string, unknown>;
+      if (!hashesEqual(eventHash, sha256Hash(eventUnsigned))) {
+        throw new MerchantAgentProtocolVerificationError(
+          `lifecycle event ${event.event_type} event_hash does not recompute`);
+      }
       if (!event.signature) {
         throw new MerchantAgentProtocolVerificationError(
           `lifecycle event ${event.event_type} is unsigned; event signature is required`,
@@ -1027,6 +1398,16 @@ export class MerchantAgentProtocolClient {
     const body = this.receiptActionBody("cancel", receiptId, idempotencyKey, approver, reason);
     const receipt = (await this.request("POST", `${actions}/cancel`, body)) as Receipt;
     await this.verifyReceipt(receipt);
+    // Cycle 22: returning the original (completed) receipt, or any
+    // signed receipt that is not a cancellation naming what it
+    // cancels, must not read as "cancelled/refunded".
+    const cancels = (receipt.outcome?.details as Record<string, unknown> | undefined)
+      ?.cancels_receipt_id;
+    if (receipt.status !== "cancelled" || typeof cancels !== "string" || !cancels ||
+        !isMoney(receipt.amount_charged)) {
+      throw new MerchantAgentProtocolVerificationError(
+        "cancel response is not a signed cancellation receipt");
+    }
     return receipt;
   }
 
@@ -1104,6 +1485,9 @@ export class MerchantAgentProtocolClient {
 
   /** Verify a quote's signature, commitment hash, and expiry. Throws on failure. */
   async verifyQuote(quote: Quote): Promise<void> {
+    if (!quote || typeof quote !== "object" || Array.isArray(quote)) {
+      throw new MerchantAgentProtocolVerificationError("quote is not a JSON object");
+    }
     const discovery = await this.discover();
     const key = this.keyFor(discovery, quote as unknown as Record<string, unknown>, "quote");
     if (!verifyWithSigningKey(quote as unknown as Record<string, unknown>, key)) {
@@ -1112,13 +1496,27 @@ export class MerchantAgentProtocolClient {
     if (!hashesEqual(quote.commitment_hash, commitmentHash(quote as unknown as Record<string, unknown>))) {
       throw new MerchantAgentProtocolVerificationError("quote commitment_hash does not match the quote contents");
     }
-    if (Date.parse(quote.expires_at) < Date.now()) {
-      throw new MerchantAgentProtocolVerificationError(`quote ${quote.quote_id} expired at ${quote.expires_at}`);
+    const issuedMs = Date.parse(quote.issued_at);
+    const expiresMs = Date.parse(quote.expires_at);
+    if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) ||
+        expiresMs <= issuedMs || expiresMs < Date.now()) {
+      throw new MerchantAgentProtocolVerificationError(
+        `quote ${quote.quote_id} has invalid or expired issued_at/expires_at (${quote.issued_at} / ${quote.expires_at})`);
+    }
+    if (quote.business?.domain !== discovery.business?.domain) {
+      throw new MerchantAgentProtocolVerificationError(
+        `quote business.domain ${String(quote.business?.domain)} does not match signed discovery ` +
+        `${String(discovery.business?.domain)}; refusing a payee substitution`);
     }
     const violation = quoteTermsViolation(quote);
     if (violation) throw new MerchantAgentProtocolVerificationError(violation);
     this.checkDocumentVersion(quote as unknown as Record<string, unknown>, "quote");
-    const listed = (discovery.capabilities ?? []).find((c) => c.capability_id === quote.capability_id);
+    const listedCaps = discovery.capabilities ?? [];
+    const listed = listedCaps.find((c) => c.capability_id === quote.capability_id);
+    if (listedCaps.length && !listed) {
+      throw new MerchantAgentProtocolVerificationError(
+        `quote capability ${String(quote.capability_id)} is not in signed discovery; refusing unsigned capability semantics`);
+    }
     if (listed && (!hashesEqual(quote.capability_hash, listed.capability_hash) ||
         quote.capability_version !== listed.version))
       throw new MerchantAgentProtocolVerificationError(
@@ -1163,7 +1561,21 @@ export class MerchantAgentProtocolClient {
   }
 
   private async verifyReceipt(receipt: Receipt, expectedCommitmentHash?: Hash): Promise<void> {
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt) ||
+        typeof receipt.receipt_id !== "string" || !receipt.receipt_id) {
+      throw new MerchantAgentProtocolVerificationError("receipt is not a JSON object with a receipt_id");
+    }
     const discovery = await this.discover();
+    if (receipt.business?.domain !== discovery.business?.domain) {
+      throw new MerchantAgentProtocolVerificationError(
+        `receipt business.domain ${String(receipt.business?.domain)} does not match signed discovery`);
+    }
+    if (receipt.amount_charged !== undefined &&
+        (unknownFields(receipt.amount_charged, MONEY_FIELDS).length ||
+         !isMoney(receipt.amount_charged))) {
+      throw new MerchantAgentProtocolVerificationError(
+        "receipt amount_charged is not valid closed money");
+    }
     this.checkDocumentVersion(receipt as unknown as Record<string, unknown>, "receipt");
     const key = this.keyFor(discovery, receipt as unknown as Record<string, unknown>, "receipt");
     if (!verifyWithSigningKey(receipt as unknown as Record<string, unknown>, key)) {
@@ -1182,6 +1594,9 @@ export class MerchantAgentProtocolClient {
    * applies would otherwise be ambiguous.
    */
   private keyFor(discovery: Discovery, doc: Record<string, unknown>, kind: SignedDocumentKind): SigningKey {
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+      throw new MerchantAgentProtocolVerificationError(`${kind} document is not a JSON object`);
+    }
     const signature = doc.signature as { key_id?: string; signed_at?: string } | undefined;
     const matches = (discovery.signing_keys ?? []).filter((k) => k.key_id === signature?.key_id);
     if (matches.length === 0) {
@@ -1275,8 +1690,14 @@ export class MerchantAgentProtocolClient {
     // discovery fetch itself carries no version header — negotiation
     // reads the signed discovery document first (TRANSPORT-BINDING §3).
     const callerHeaders = Object.fromEntries(
-      Object.entries({ ...this.headers, ...extraHeaders })
-        .filter(([name]) => name.toLowerCase() !== PROTOCOL_VERSION_HEADER.toLowerCase()),
+      Object.entries({ ...this.headers })
+        .filter(([name]) => {
+          const lower = name.toLowerCase();
+          return lower !== PROTOCOL_VERSION_HEADER.toLowerCase() &&
+            lower !== "content-type" &&
+            !lower.startsWith("merchant-agent-protocol-read-") &&
+            !(this.bearerToken && lower === "authorization");
+        }),
     );
     const res = await this.fetchFn(url, {
       method,
@@ -1285,6 +1706,7 @@ export class MerchantAgentProtocolClient {
         "content-type": "application/json",
         ...(this.bearerToken ? { authorization: `Bearer ${this.bearerToken}` } : {}),
         ...callerHeaders,
+        ...extraHeaders,
         ...(this.negotiated ? { [PROTOCOL_VERSION_HEADER]: this.negotiated } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -1304,7 +1726,39 @@ export class MerchantAgentProtocolClient {
         [...this.supportedProtocolVersions],
       );
     }
-    const text = await res.text();
+    // Bounded response body (1 MiB, as the validator): a business must
+    // not be able to exhaust client memory with an unbounded document.
+    const MAX_RESPONSE_BYTES = 1024 * 1024;
+    let text: string;
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          throw new MerchantAgentProtocolVerificationError(
+            `business response from ${url} exceeds ${MAX_RESPONSE_BYTES} bytes; refusing the document`);
+        }
+        chunks.push(value);
+      }
+      try {
+        text = new TextDecoder("utf-8", { fatal: true })
+          .decode(Buffer.concat(chunks.map((c) => Buffer.from(c))));
+      } catch {
+        throw new MerchantAgentProtocolVerificationError(
+          `business response from ${url} is not valid UTF-8; refusing the document`);
+      }
+    } else {
+      text = await res.text();
+      if (text.length > MAX_RESPONSE_BYTES) {
+        throw new MerchantAgentProtocolVerificationError(
+          `business response from ${url} exceeds ${MAX_RESPONSE_BYTES} bytes; refusing the document`);
+      }
+    }
     let json: Record<string, unknown>;
     try {
       // Strict: duplicate keys at any depth reject before any
@@ -1320,6 +1774,10 @@ export class MerchantAgentProtocolClient {
       throw new MerchantAgentProtocolError(res.status, { message: `non-JSON response from ${url}: ${text.slice(0, 200)}` });
     }
     if (!res.ok) throw new MerchantAgentProtocolError(res.status, json);
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      throw new MerchantAgentProtocolVerificationError(
+        `business response from ${url} is not a JSON object; refusing the document`);
+    }
     return json;
   }
 }

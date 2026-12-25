@@ -121,25 +121,39 @@ export interface GrantRequestInput {
     consentMethod?: "explicit_confirmation" | "biometric" | "passkey";
 }
 export declare function buildGrantRequest(input: GrantRequestInput, agentKey: KeyPair): Record<string, unknown>;
-/**
- * Human-readable money from integer minor units, e.g. {4500,"USD"} ->
- * "USD 45.00". Assumes a 2-decimal currency (true for USD/EUR/GBP…);
- * zero/three-decimal currencies (JPY, KWD) are rendered with the raw
- * minor amount so the SDK never silently misstates a price.
- */
 export declare function formatMoney(money: Money): string;
+/**
+ * Render a business-supplied string on one approval-text line.
+ * Newlines/control characters, bidi overrides, and zero-width
+ * characters are escaped visibly: a terms summary must not be able to
+ * forge a second "Price: USD 0.00" line, reorder the rendered amount,
+ * or hide text from the user (cycle 22, APPROVAL-UX section 1).
+ */
+export declare function sanitizeApprovalText(value: unknown): string;
 /** Everything an approval surface must render, extracted from a quote. */
 export interface ApprovalPreview {
     business: string;
+    /** Identity anchor (APPROVAL-UX section 1: display name + domain). */
+    businessDomain: string;
     capabilityId: string;
     price: string;
     /** Worst case the user can be charged: the canonical cap, formatted. */
     maxCharge: string;
     termsSummary: string;
     cancellationPolicy: string;
+    cancellationDeadline?: string;
+    refundPolicy?: string;
+    termsUrl?: string;
     expiresAt: string;
     approvalRequirement: string;
     dataRequired: string[];
+    /** Exact quote parameters the commitment binds, canonical JSON. */
+    parameters: string;
+    lineItems: string[];
+    paymentTiming: string;
+    paymentMethods: string[];
+    taxesIncluded?: boolean;
+    holdExpiresAt?: string;
     /** The exact hash the user approves; pass it back to approve(). */
     commitmentHash: Hash;
     /** Plain-text rendering for terminals/logs. Never auto-approve from it. */
@@ -147,9 +161,11 @@ export interface ApprovalPreview {
 }
 /**
  * Build the approval preview for a (verified) quote: the MCP-inspector
- * lesson applied to consent — one canonical rendering of price, cap,
- * terms, expiry, and data, so every approval surface shows the same
- * deal the signature binds. Pure function; approves nothing.
+ * lesson applied to consent — one canonical rendering of who (name +
+ * domain), what (parameters + line items), price, cap, charge split,
+ * terms, cancellation, expiry, and data, so every approval surface
+ * shows the same deal the signature binds. Business strings are
+ * single-line sanitized. Pure function; approves nothing.
  */
 export declare function approvalPreview(quote: Quote): ApprovalPreview;
 /**
@@ -290,7 +306,9 @@ export declare class MerchantAgentProtocolClient {
     readonly supportedProtocolVersions: readonly string[];
     private negotiated;
     private discoveryDoc;
+    private discoveryFetchedAt;
     private readonly approverByApproval;
+    private readonly approvalTerms;
     private readonly approverByReceipt;
     private lastApprover;
     private readonly receiptActionBodies;

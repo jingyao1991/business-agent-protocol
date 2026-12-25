@@ -66,7 +66,12 @@ def parse_json_strict(text: str) -> Any:
     (``"a"`` collides with ``"\\u0061"``). Returns what
     ``json.loads`` returns for duplicate-free input.
     """
-    json.loads(text)
+    def reject_constant(value):
+        # Python's json accepts NaN/Infinity/-Infinity; JSON (and the
+        # TypeScript SDK) does not. Reject before canonicalization.
+        raise ValueError(f"non-JSON constant {value} is not allowed")
+
+    json.loads(text, parse_constant=reject_constant)
 
     def hook(pairs: list) -> dict:
         obj: dict = {}
@@ -76,7 +81,7 @@ def parse_json_strict(text: str) -> Any:
             obj[key] = value
         return obj
 
-    return json.loads(text, object_pairs_hook=hook)
+    return json.loads(text, object_pairs_hook=hook, parse_constant=reject_constant)
 
 
 def _utf16_sort_key(key: str) -> bytes:
@@ -196,6 +201,8 @@ def hashes_equal(a: Any, b: Any) -> bool:
         and a.get("algorithm") == "sha-256"
         and b.get("algorithm") == "sha-256"
         and isinstance(a.get("value"), str)
+        and len(a["value"]) == 64
+        and all(c in "0123456789abcdef" for c in a["value"])
         and a.get("value") == b.get("value")
     )
 
@@ -234,7 +241,13 @@ def verify_document(
     signature.
     """
     sig = doc.get("signature") if isinstance(doc, Mapping) else None
-    if not isinstance(sig, Mapping):
+    # Closed signature object: extra fields are unsigned mutable terms.
+    if not isinstance(sig, Mapping) or set(sig) - {
+            "algorithm", "key_id", "value", "signed_at"}:
+        return False
+    if not isinstance(sig.get("key_id"), str) or not sig.get("key_id"):
+        return False
+    if "signed_at" in sig and not isinstance(sig.get("signed_at"), str):
         return False
     sig_algorithm = sig.get("algorithm")
     if sig_algorithm not in ("Ed25519", "ES256", "RS256"):

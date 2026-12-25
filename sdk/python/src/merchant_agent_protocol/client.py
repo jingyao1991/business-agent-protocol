@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 from .canonical import DuplicateKeyError, capability_hash, commitment_hash, hashes_equal, parse_json_strict, sha256_hash, sign_document, verify_document, verify_with_signing_key
@@ -44,6 +44,7 @@ __all__ = [
     "quote_terms_violation",
     "format_money",
     "approval_preview",
+    "sanitize_approval_text",
     "simulated_payment_authorization",
     "build_subscription_request",
     "build_grant_request",
@@ -62,15 +63,33 @@ class MerchantAgentProtocolError(Exception):
     def __init__(self, status: int, body: Any):
         self.status = status
         self.body = body
+        # Never let a malformed/spoofed error object steer retry or
+        # consent behaviour (ERROR-REGISTRY section 3, cycle 22):
+        # code/category trusted only as a consistent taxonomy pair,
+        # http_status must match transport, retryable honoured only
+        # for transient/capacity/policy.
+        self.code = "merchant-agent-protocol.transient.unknown"
+        self.category = "transient"
+        self.retryable = False
         if isinstance(body, Mapping):
-            self.code = body.get("code")
-            self.category = body.get("category")
-            message = body.get("message") or json.dumps(body)
+            raw_code = body.get("code")
+            match = re.match(
+                r"^merchant-agent-protocol\.(validation|consent|payment|capacity|policy|transient|business_fault|agent_fault|dispute)\.[a-z_]+$",
+                raw_code) if isinstance(raw_code, str) else None
+            consistent = bool(match and body.get("category") == match.group(1)
+                              and body.get("http_status", status) == status)
+            if consistent:
+                self.code = raw_code
+                self.category = match.group(1)
+                self.retryable = bool(body.get("retryable") is True and
+                                      self.category in ("transient", "capacity", "policy"))
+            message = body.get("message")
+            if not isinstance(message, str) or not message:
+                message = f"Merchant Agent Protocol request failed with HTTP {status}"
+            message = message[:2000]
         else:
-            self.code = None
-            self.category = None
-            message = str(body)
-        super().__init__(f"HTTP {status} {self.code or ''}: {message}".strip())
+            message = str(body)[:2000]
+        super().__init__(f"HTTP {status} {self.code}: {message}".strip())
 
 
 class MerchantAgentProtocolVerificationError(Exception):
@@ -227,12 +246,21 @@ def key_policy_violation(
     key_id = key.get("key_id")
     status = key.get("status")
     live = kind in LIVE_DOCUMENT_KINDS
+    if kind == "discovery" and key.get("use") is not None and key.get("use") != "discovery":
+        return (f"signing key {key_id} has use {key.get('use')!r} "
+                "and must not sign discovery")
     if key.get("valid_from") is not None:
         valid_from = _parse_iso(key.get("valid_from"))
         signed0 = _parse_iso(signed_at)
         if valid_from is None or signed0 is None or signed0 < valid_from:
             return f"signing key {key_id} was not yet valid at the {kind} body timestamp"
     if status == "active":
+        if key.get("valid_until") is not None:
+            valid_until = _parse_iso(key.get("valid_until"))
+            signed = _parse_iso(signed_at)
+            if valid_until is None or signed is None or signed > valid_until:
+                return (f"signing key {key_id} is active but the {kind} "
+                        "was signed after its valid_until")
         return None
     if status == "pending":
         return f"signing key {key_id} is pending (published but not yet active)"
@@ -284,10 +312,15 @@ def is_key_usable_for_document(
     return key_policy_violation(key, signed_at, kind) is None
 
 
+_PAN_SHAPED_RE = re.compile(r"^[0-9][0-9 -]{11,}[0-9]$")
+
+
 def money_equal(a: Any, b: Any) -> bool:
-    """Exact money equality: same minor units and same currency."""
+    """Exact money equality: closed money, same minor units/currency."""
     return (
-        isinstance(a, Mapping) and isinstance(b, Mapping)
+        _is_money(a) and _is_money(b)
+        and set(a) == {"amount_minor", "currency"}
+        and set(b) == {"amount_minor", "currency"}
         and a.get("amount_minor") == b.get("amount_minor")
         and a.get("currency") == b.get("currency")
     )
@@ -391,6 +424,98 @@ def quote_terms_violation(quote: Any) -> Optional[str]:
         due_total += leg["amount_minor"]
     if due_total > cap["amount_minor"]:
         return "quote payment charge split exceeds the amount_cap"
+    # Closed consent-bearing sub-objects + structural terms (cycle 22).
+    def closed(obj, known, label):
+        if not isinstance(obj, Mapping):
+            return f"quote.{label} is missing or not an object"
+        unknown = sorted(set(obj) - set(known))
+        if unknown:
+            return f"quote.{label} carries unknown critical field(s): {', '.join(unknown)}"
+        return None
+
+    issue = (
+        closed(quote.get("business"), ("domain", "legal_name"), "business")
+        or closed(quote.get("terms"),
+                  ("summary", "cancellation_policy", "cancellation_deadline",
+                   "refund_policy", "terms_url"), "terms")
+        or (closed(quote.get("hold"), ("hold_id", "expires_at"), "hold")
+            if quote.get("hold") is not None else None))
+    if issue:
+        return issue
+    domain = (quote.get("business") or {}).get("domain")
+    if not isinstance(domain, str) or not re.match(
+            r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$", domain):
+        return "quote.business.domain is not a valid business domain"
+    terms = quote.get("terms") or {}
+    if not terms.get("summary") or not terms.get("cancellation_policy"):
+        return "quote.terms.summary and cancellation_policy are required"
+    if terms.get("terms_url") is not None and not (
+            isinstance(terms["terms_url"], str)
+            and terms["terms_url"].startswith("https://")):
+        return "quote.terms.terms_url must be an https URL"
+    if quote.get("status") != "quoted":
+        return f"quote status {quote.get('status')!r} is not 'quoted'; refusing to present or approve it"
+    line_items = quote.get("line_items")
+    if not isinstance(line_items, list) or not line_items:
+        return "quote.line_items must be a non-empty array"
+    line_total = 0
+    for item in line_items:
+        issue = closed(item, ("description", "quantity", "unit_amount", "amount"),
+                       "line_items[]")
+        if issue:
+            return issue
+        amount = item.get("amount")
+        unit = item.get("unit_amount")
+        if (not item.get("description")
+                or not isinstance(item.get("quantity"), int)
+                or isinstance(item.get("quantity"), bool)
+                or item["quantity"] < 1
+                or not _is_money(amount) or set(amount) - _MONEY_FIELDS
+                or (unit is not None and (not _is_money(unit) or set(unit) - _MONEY_FIELDS))):
+            return "quote.line_items[] carries invalid description/quantity/money"
+        if amount["currency"] != price["currency"] or (
+                unit is not None and unit["currency"] != price["currency"]):
+            return "quote.line_items[] currency does not match the price currency"
+        line_total += amount["amount_minor"]
+    if line_total != price["amount_minor"]:
+        return (f"quote.line_items total {line_total} does not equal the "
+                f"price {price['amount_minor']} {price['currency']}")
+    data_required = quote.get("data_required")
+    if not isinstance(data_required, list):
+        return "quote.data_required must be an array"
+    seen_fields = set()
+    for entry in data_required:
+        issue = closed(entry, ("field", "purpose", "required", "retention_days"),
+                       "data_required[]")
+        if issue:
+            return issue
+        retention = entry.get("retention_days")
+        if (not isinstance(entry.get("field"), str)
+                or not re.match(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$", entry["field"])
+                or not entry.get("purpose")
+                or not isinstance(entry.get("required"), bool)
+                or (retention is not None and (
+                    not isinstance(retention, int) or isinstance(retention, bool)
+                    or retention < 0))):
+            return "quote.data_required[] carries an invalid field/purpose/required/retention_days"
+        if entry["field"] in seen_fields:
+            return f"quote.data_required lists {entry['field']} more than once"
+        seen_fields.add(entry["field"])
+    methods = payment.get("methods")
+    if (not isinstance(payment.get("required"), bool)
+            or not isinstance(methods, list) or not methods
+            or any(m not in ("card_wallet", "card", "bank", "invoice", "escrow", "none")
+                   for m in methods)
+            or len(set(methods)) != len(methods)
+            or payment.get("timing") not in ("on_execute", "on_fulfillment", "deposit_then_balance")):
+        return "quote.payment required/methods/timing are not recognized values"
+    if payment["required"] and "none" in methods:
+        return 'quote.payment.required is true but methods includes "none"'
+    extensions = quote.get("extensions")
+    if extensions is not None and (
+            not isinstance(extensions, Mapping)
+            or any(not re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$", k) for k in extensions)):
+        return "quote.extensions must be an object with namespaced keys"
     if quote.get("approval_requirement") not in ("none", "user_approval", "strong_approval"):
         return f"quote approval_requirement {quote.get('approval_requirement')!r} is not recognized"
     if quote["approval_requirement"] == "none" and (
@@ -404,51 +529,134 @@ def quote_terms_violation(quote: Any) -> Optional[str]:
     return None
 
 
+_ZERO_DECIMAL_CURRENCIES = {
+    "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF",
+    "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
+}
+_THREE_DECIMAL_CURRENCIES = {"BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"}
+
+
 def format_money(money: Any) -> str:
     """Human-readable money from integer minor units: {4500,'USD'} ->
-    'USD 45.00'. Assumes 2-decimal currencies; zero-decimal currencies
-    (JPY/KRW/...) render the raw minor amount so a price is never
-    silently misstated."""
-    if not _is_money(money):
-        return f"{(money or {}).get('amount_minor')} {(money or {}).get('currency')} (invalid money)"
-    if money["currency"] in ("JPY", "KRW", "VND", "CLP", "ISK"):
-        return f"{money['currency']} {money['amount_minor']}"
-    return f"{money['currency']} {money['amount_minor'] // 100}.{money['amount_minor'] % 100:02d}"
+    'USD 45.00'. ISO 4217 exponents honoured exactly (cycle 22):
+    zero-decimal currencies render the raw minor amount, three-decimal
+    currencies (KWD/BHD/...) three fraction digits -- never a /100
+    approximation that misstates an approval price."""
+    if not _is_money(money) or set(money) != {"amount_minor", "currency"}:
+        raw = money if isinstance(money, Mapping) else {}
+        return f"{raw.get('amount_minor')} {raw.get('currency')} (invalid money)"
+    currency, amount = money["currency"], money["amount_minor"]
+    exponent = (0 if currency in _ZERO_DECIMAL_CURRENCIES
+                else 3 if currency in _THREE_DECIMAL_CURRENCIES else 2)
+    if exponent == 0:
+        return f"{currency} {amount}"
+    scale = 10 ** exponent
+    return f"{currency} {amount // scale}.{amount % scale:0{exponent}d}"
+
+
+def sanitize_approval_text(value: Any) -> str:
+    """Render a business string on one approval-text line: control,
+    bidi-override, and zero-width characters are escaped visibly so a
+    terms summary cannot forge a second price line (cycle 22)."""
+    def escape(match):
+        return "\\u{%x}" % ord(match.group(0))
+    return re.sub(
+        "[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f"
+        "\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]",
+        escape, str(value if value is not None else ""))
 
 
 def approval_preview(quote: Mapping[str, Any]) -> dict:
     """Everything an approval surface must render, from a verified quote:
-    business, price, worst-case cap, terms, cancellation, expiry,
-    approval requirement, data shared, and the exact commitment hash to
-    pass back to approve(). Includes a plain-text rendering. Pure
+    who (name + domain), what (parameters + line items), price,
+    worst-case cap, charge split, terms, cancellation, expiry,
+    approval requirement, data shared, and the exact commitment hash.
+    Business strings are single-line sanitized in ``text``. Pure
     function; approves nothing. Mirrors the TypeScript SDK."""
-    business = (quote.get("business") or {}).get("legal_name") or \
-        (quote.get("business") or {}).get("domain") or "unknown business"
-    data_required = [d.get("field") for d in quote.get("data_required") or []]
+    from .canonical import canonical_json
+    business_doc = quote.get("business") or {}
+    domain = sanitize_approval_text(business_doc.get("domain") or "unknown domain")
+    legal_name = business_doc.get("legal_name")
+    business = (f"{sanitize_approval_text(legal_name)} ({domain})"
+                if legal_name else domain)
+    data_required = [
+        f"{sanitize_approval_text(d.get('field'))}"
+        f"{' (required)' if d.get('required') else ' (optional)'}"
+        + (f": {sanitize_approval_text(d.get('purpose'))}" if d.get("purpose") else "")
+        for d in quote.get("data_required") or []]
+    parameters = sanitize_approval_text(canonical_json(quote.get("parameters") or {}))
+    line_items = [
+        f"{sanitize_approval_text(i.get('description'))} x{i.get('quantity')}: "
+        f"{format_money(i.get('amount'))}"
+        for i in quote.get("line_items") or []]
+    payment = quote["payment"]
+    due = payment.get("amount_due_on_execute")
+    balance = payment.get("balance_due_on_fulfillment")
+    terms = quote["terms"]
     lines = [
-        f"{business} — {quote.get('capability_id')}",
+        f"{business} \u2014 {sanitize_approval_text(quote.get('capability_id'))}",
+        f"Parameters: {parameters}",
+        *[f"Line item: {item}" for item in line_items],
         f"Price: {format_money(quote['price'])} "
-        f"(max charge {format_money(quote['payment']['amount_cap'])})",
-        f"Terms: {quote['terms']['summary']}",
-        f"Cancellation: {quote['terms']['cancellation_policy']}",
-        f"Expires: {quote.get('expires_at')}",
-        f"Approval required: {quote.get('approval_requirement')}",
-        f"Data shared: {', '.join(data_required) if data_required else 'none'}",
-        f"Commitment hash: {quote['commitment_hash']['value']}",
+        f"(max charge {format_money(payment['amount_cap'])})"
+        + (f"; taxes {'included' if quote['taxes_included'] else 'not included'}"
+           if "taxes_included" in quote else ""),
     ]
-    return {
+    if due is not None or balance is not None:
+        lines.append(
+            f"Due on execute: {format_money(due) if due else 'not stated'}; "
+            f"balance on fulfillment: {format_money(balance) if balance else 'not stated'}")
+    lines += [
+        f"Payment: {'required' if payment.get('required') else 'not required'}; "
+        f"timing {sanitize_approval_text(payment.get('timing'))}; methods "
+        f"{', '.join(sanitize_approval_text(m) for m in payment.get('methods') or [])}",
+        f"Terms: {sanitize_approval_text(terms['summary'])}",
+        f"Cancellation: {sanitize_approval_text(terms['cancellation_policy'])}"
+        + (f" (deadline {sanitize_approval_text(terms['cancellation_deadline'])})"
+           if terms.get("cancellation_deadline") else ""),
+    ]
+    if terms.get("refund_policy"):
+        lines.append(f"Refund: {sanitize_approval_text(terms['refund_policy'])}")
+    if terms.get("terms_url"):
+        lines.append(f"Terms URL: {sanitize_approval_text(terms['terms_url'])}")
+    hold = quote.get("hold") or {}
+    if hold.get("expires_at"):
+        lines.append(f"Hold expires: {sanitize_approval_text(hold['expires_at'])}")
+    lines += [
+        f"Expires: {sanitize_approval_text(quote.get('expires_at'))}",
+        f"Approval required: {sanitize_approval_text(quote.get('approval_requirement'))}",
+        f"Data shared: {'; '.join(data_required) if data_required else 'none'}",
+        f"Commitment hash: {sanitize_approval_text(quote['commitment_hash']['value'])}",
+    ]
+    preview = {
         "business": business,
+        "business_domain": domain,
         "capability_id": quote.get("capability_id"),
         "price": format_money(quote["price"]),
-        "max_charge": format_money(quote["payment"]["amount_cap"]),
-        "terms_summary": quote["terms"]["summary"],
-        "cancellation_policy": quote["terms"]["cancellation_policy"],
+        "max_charge": format_money(payment["amount_cap"]),
+        "terms_summary": terms["summary"],
+        "cancellation_policy": terms["cancellation_policy"],
         "expires_at": quote.get("expires_at"),
         "approval_requirement": quote.get("approval_requirement"),
         "data_required": data_required,
+        "parameters": parameters,
+        "line_items": line_items,
+        "payment_timing": payment.get("timing"),
+        "payment_methods": list(payment.get("methods") or []),
         "commitment_hash": quote["commitment_hash"],
         "text": "\n".join(lines),
     }
+    if terms.get("cancellation_deadline"):
+        preview["cancellation_deadline"] = terms["cancellation_deadline"]
+    if terms.get("refund_policy"):
+        preview["refund_policy"] = terms["refund_policy"]
+    if terms.get("terms_url"):
+        preview["terms_url"] = terms["terms_url"]
+    if "taxes_included" in quote:
+        preview["taxes_included"] = quote["taxes_included"]
+    if hold.get("expires_at"):
+        preview["hold_expires_at"] = hold["expires_at"]
+    return preview
 
 
 def simulated_payment_authorization() -> dict:
@@ -615,7 +823,12 @@ class MerchantAgentProtocolClient:
         self.agent_key_id = agent_key_id
         self.pseudonymous_id = pseudonymous_id or f"user_{uuid.uuid4().hex[:8]}"
         self.platform = platform
+        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) \
+                or timeout <= 0 or timeout != timeout or timeout == float("inf"):
+            raise MerchantAgentProtocolVerificationError(
+                "timeout must be a positive finite number")
         self.timeout = timeout
+        self._discovery_fetched_at: Optional[datetime] = None
         self.headers = dict(headers or {})
         #: Versions this client may negotiate, highest first. The
         #: negotiated version is the highest entry also present in the
@@ -647,6 +860,9 @@ class MerchantAgentProtocolClient:
         # sign the ownership proof for the same approver: by approval,
         # then by receipt once execute() maps it, plus most recent.
         self._approver_by_approval: dict[str, dict] = {}
+        # Cycle 22: cap remembered from approve() so execute() can
+        # refuse an over-cap receipt.
+        self._approval_caps: dict[str, dict] = {}
         self._approver_by_receipt: dict[str, dict] = {}
         self._last_approver: Optional[dict] = None
         # Signed cancel/dispute bodies by (action, receipt, key),
@@ -708,9 +924,12 @@ class MerchantAgentProtocolClient:
         # document first (TRANSPORT-BINDING section 3).
         caller_headers = {
             name: value
-            for name, value in {**self.headers, **(extra_headers or {})}.items()
+            for name, value in self.headers.items()
             if name.lower() != PROTOCOL_VERSION_HEADER.lower()
+            and name.lower() != "content-type"
+            and not name.lower().startswith("merchant-agent-protocol-read-")
         }
+        caller_headers.update(extra_headers or {})
         request = urllib.request.Request(
             url,
             method=method,
@@ -740,10 +959,32 @@ class MerchantAgentProtocolClient:
                         [echoed],
                         self.supported_protocol_versions,
                     )
-                # Strict: duplicate keys at any depth reject before
-                # any signature/hash check reads the document
-                # (KNOWN-ISSUES #9); never present it for approval.
-                return parse_json_strict(response.read().decode("utf-8"))
+                # Bounded body (1 MiB, as the validator) + strict:
+                # duplicate keys reject before any signature/hash
+                # check reads the document (KNOWN-ISSUES #9).
+                raw = response.read(1024 * 1024 + 1)
+                if len(raw) > 1024 * 1024:
+                    raise MerchantAgentProtocolVerificationError(
+                        f"business response from {url} exceeds 1048576 bytes; "
+                        "refusing the document")
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise MerchantAgentProtocolVerificationError(
+                        f"business response from {url} is not UTF-8 JSON") from None
+                try:
+                    parsed = parse_json_strict(text)
+                except ValueError as err:
+                    if isinstance(err, DuplicateKeyError):
+                        raise
+                    raise MerchantAgentProtocolError(
+                        response.status,
+                        {"message": f"non-JSON response from {url}: {text[:200]}"}) from None
+                if not isinstance(parsed, dict):
+                    raise MerchantAgentProtocolVerificationError(
+                        f"business response from {url} is not a JSON object; "
+                        "refusing the document")
+                return parsed
         except DuplicateKeyError as err:
             raise MerchantAgentProtocolVerificationError(
                 f"business response from {url} contains duplicate JSON "
@@ -751,7 +992,7 @@ class MerchantAgentProtocolClient:
                 "refusing the document"
             ) from None
         except urllib.error.HTTPError as err:
-            raw = err.read().decode("utf-8", "replace")
+            raw = err.read(1024 * 1024 + 1)[:1024 * 1024].decode("utf-8", "replace")
             try:
                 # An error body with duplicate keys is not a document
                 # whose code/category can be trusted; it falls back
@@ -846,18 +1087,47 @@ class MerchantAgentProtocolClient:
         # the verification policy (archival bounds, fail-closed
         # pending). Only the policy check decides usability, per
         # document kind. Duplicate key_ids are ambiguous -- reject.
+        if not _is_loopback_host(self._base.hostname):
+            raw_domain = (doc.get("business") or {}).get("domain") \
+                if isinstance(doc.get("business"), Mapping) else None
+            try:
+                domain = raw_domain.encode("idna").decode("ascii").lower().rstrip(".") \
+                    if isinstance(raw_domain, str) else ""
+            except (UnicodeError, ValueError):
+                domain = ""
+            if not domain or domain != (self._base.hostname or "").lower().rstrip("."):
+                raise MerchantAgentProtocolVerificationError(
+                    f"discovery business.domain {raw_domain!r} does not match "
+                    f"the serving host {self._base.hostname} "
+                    "(merchant-agent-protocol.consent.domain_mismatch); "
+                    "refusing to trust its keys or endpoints")
         entries: dict[str, dict] = {}
-        for entry in doc.get("signing_keys") or []:
-            if not isinstance(entry, Mapping) or entry.get("algorithm") not in ("Ed25519", "ES256", "RS256"):
+        seen_key_ids = set()
+        signing_keys = doc.get("signing_keys")
+        for entry in signing_keys if isinstance(signing_keys, list) else []:
+            if not isinstance(entry, Mapping):
                 continue
-            key_id, public_key = entry.get("key_id"), entry.get("public_key")
+            key_id = entry.get("key_id")
+            if isinstance(key_id, str) and key_id:
+                if key_id in seen_key_ids:
+                    raise MerchantAgentProtocolVerificationError(
+                        f"discovery document publishes signing key {key_id!r} more than once"
+                    )
+                seen_key_ids.add(key_id)
+            if entry.get("algorithm") not in ("Ed25519", "ES256", "RS256"):
+                continue
+            public_key = entry.get("public_key")
             if not key_id or not public_key:
                 continue
-            if key_id in entries:
-                raise MerchantAgentProtocolVerificationError(
-                    f"discovery document publishes signing key {key_id!r} more than once"
-                )
             entries[key_id] = dict(entry)
+        for key_id, entry in entries.items():
+            prior = self._business_key_entries.get(key_id)
+            if prior is not None and (
+                    prior.get("public_key") != entry.get("public_key")
+                    or prior.get("algorithm") != entry.get("algorithm")):
+                raise MerchantAgentProtocolVerificationError(
+                    f"signing key {key_id} changed its public key/algorithm "
+                    "on re-discovery; refusing an unannounced key substitution")
         self._business_key_entries = entries
         self._business_keys = {k: v["public_key"] for k, v in entries.items()}
         if not any(e.get("status") == "active" for e in entries.values()):
@@ -893,17 +1163,42 @@ class MerchantAgentProtocolClient:
         self._capabilities_url = self._resolve_endpoint(endpoints["capabilities"])
         self._actions_url = self._resolve_endpoint(endpoints["actions"]).rstrip("/")
         self.discovery = doc
+        self._discovery_fetched_at = datetime.now(timezone.utc)
         return doc
 
     def _ensure_discovered(self) -> None:
-        if self.discovery is None:
+        # Cached discovery trusted at most one hour (revocation
+        # propagation bound); then re-fetch and re-verify.
+        if self.discovery is None or self._discovery_fetched_at is None or \
+                datetime.now(timezone.utc) - self._discovery_fetched_at > timedelta(hours=1):
             self.discover()
 
     def capabilities(self) -> list:
         """List the business's typed capabilities."""
         self._ensure_discovered()
         result = self._request("GET", self._capabilities_url)
-        caps = list(result.get("capabilities") or []) if isinstance(result, Mapping) else list(result)
+        caps = result.get("capabilities") if isinstance(result, Mapping) else None
+        if not isinstance(caps, list) or any(
+                not isinstance(c, Mapping) or not isinstance(c.get("capability_id"), str)
+                for c in caps):
+            raise MerchantAgentProtocolVerificationError(
+                "capabilities response does not carry a well-formed capabilities array")
+        if len({c["capability_id"] for c in caps}) != len(caps):
+            raise MerchantAgentProtocolVerificationError(
+                "capabilities response lists a capability_id more than once")
+        listed_all = (self.discovery or {}).get("capabilities") or []
+        if len({c.get("capability_id") for c in listed_all
+                if isinstance(c, Mapping)}) != len(listed_all):
+            raise MerchantAgentProtocolVerificationError(
+                "signed discovery lists a capability_id more than once")
+        if listed_all:
+            listed_ids = {c.get("capability_id") for c in listed_all
+                          if isinstance(c, Mapping)}
+            extra = next((c for c in caps if c["capability_id"] not in listed_ids), None)
+            if extra is not None:
+                raise MerchantAgentProtocolVerificationError(
+                    f"capabilities endpoint serves {extra['capability_id']}, which "
+                    "signed discovery does not list; refusing unsigned semantics")
         # Cycle 4: capabilities endpoint is unsigned; signed discovery binds
         # each capability's semantics hash. Refuse on any mismatch.
         for listed in (self.discovery or {}).get("capabilities") or []:
@@ -948,6 +1243,10 @@ class MerchantAgentProtocolClient:
                                      "signature": signed["signature"]}
         quote = self._request("POST", f"{self._actions_url}/quote", body)
         self._verify_quote(quote)
+        if quote.get("capability_id") != capability_id:
+            raise MerchantAgentProtocolVerificationError(
+                f"quote capability_id {quote.get('capability_id')!r} does not "
+                f"match the requested {capability_id}")
         return quote
 
     def _verify_quote(self, quote: Mapping[str, Any]) -> None:
@@ -958,17 +1257,33 @@ class MerchantAgentProtocolClient:
                 "quote commitment_hash does not recompute from the quote contents"
             )
         self._verify_business_doc(quote, "quote", "quote")
+        issued = _parse_iso(quote.get("issued_at"))
         expires = _parse_iso(quote.get("expires_at"))
-        if expires is None or expires < datetime.now(timezone.utc):
+        if issued is None or expires is None or expires <= issued \
+                or expires < datetime.now(timezone.utc):
             raise MerchantAgentProtocolVerificationError(
-                f"quote {quote.get('quote_id')} expired at {quote.get('expires_at')}"
+                f"quote {quote.get('quote_id')} has invalid or expired "
+                f"issued_at/expires_at ({quote.get('issued_at')} / {quote.get('expires_at')})"
             )
+        discovery_domain = ((self.discovery or {}).get("business") or {}).get("domain")
+        quote_domain = (quote.get("business") or {}).get("domain") \
+            if isinstance(quote.get("business"), Mapping) else None
+        if quote_domain != discovery_domain:
+            raise MerchantAgentProtocolVerificationError(
+                f"quote business.domain {quote_domain!r} does not match signed "
+                f"discovery {discovery_domain!r}; refusing a payee substitution")
         violation = quote_terms_violation(quote)
         if violation is not None:
             raise MerchantAgentProtocolVerificationError(violation)
         self._check_document_version(quote, "quote")
-        listed = next((c for c in (self.discovery or {}).get("capabilities") or []
-                       if c.get("capability_id") == quote.get("capability_id")), None)
+        listed_all = (self.discovery or {}).get("capabilities") or []
+        listed = next((c for c in listed_all
+                       if isinstance(c, Mapping)
+                       and c.get("capability_id") == quote.get("capability_id")), None)
+        if listed_all and listed is None:
+            raise MerchantAgentProtocolVerificationError(
+                f"quote capability {quote.get('capability_id')!r} is not in "
+                "signed discovery; refusing unsigned capability semantics")
         if listed is not None and (
                 not hashes_equal(quote.get("capability_hash"), listed.get("capability_hash"))
                 or quote.get("capability_version") != listed.get("version")):
@@ -1032,6 +1347,31 @@ class MerchantAgentProtocolClient:
             "platform": self.platform,
         }
         scope_doc = dict(scope) if scope else {}
+        if set(scope_doc) - {"max_amount", "data_fields_consented", "purpose"}:
+            raise MerchantAgentProtocolVerificationError(
+                "scope carries unknown fields; refusing to sign unrendered consent terms")
+        if (approver_doc.get("type") not in ("user", "delegate")
+                or not approver_doc.get("pseudonymous_id")
+                or not approver_doc.get("platform")):
+            raise MerchantAgentProtocolVerificationError(
+                "approver must be {type, pseudonymous_id, platform}")
+        if approval_method not in ("explicit_confirmation", "biometric",
+                                   "passkey", "delegated_mandate"):
+            raise MerchantAgentProtocolVerificationError(
+                f"approval_method {approval_method!r} is not recognized")
+        if (approval_method == "delegated_mandate"
+                or approver_doc.get("type") == "delegate") and mandate is None:
+            raise MerchantAgentProtocolVerificationError(
+                "delegate/delegated_mandate approval requires a mandate; "
+                "refusing to sign an unbacked delegation")
+        if quote.get("approval_requirement") == "strong_approval" and \
+                approval_method not in ("biometric", "passkey"):
+            raise MerchantAgentProtocolVerificationError(
+                "quote requires strong_approval (biometric/passkey); "
+                "refusing a silent downgrade")
+        if signer is not None and signer.get("key_id") not in (None, self.agent_key_id):
+            raise MerchantAgentProtocolVerificationError(
+                "signer.key_id must be this client's agent key")
         if "max_amount" in scope_doc and not money_equal(scope_doc["max_amount"], cap):
             raise MerchantAgentProtocolVerificationError(
                 "scope.max_amount must exactly equal the quote payment "
@@ -1056,11 +1396,39 @@ class MerchantAgentProtocolClient:
         else:
             default_consent = required_fields or ["user.pseudonymous_id"]
         scope_doc.setdefault("data_fields_consented", default_consent)
+        declared_fields = {d.get("field") for d in quote.get("data_required") or []
+                           if isinstance(d, Mapping)}
+        declared_fields.add("user.pseudonymous_id")
+        consented = scope_doc["data_fields_consented"]
+        if (not isinstance(consented, list)
+                or any(not isinstance(f, str) or f not in declared_fields
+                       for f in consented)
+                or len(set(consented)) != len(consented)):
+            raise MerchantAgentProtocolVerificationError(
+                "data_fields_consented must list each consented field once "
+                "and only fields the quote declares; refusing over-collection")
         if purpose and "purpose" not in scope_doc:
             scope_doc["purpose"] = purpose
         payment = None
         if payment_authorization is not None:
             payment = dict(payment_authorization)
+            if (set(payment) - {"authorization_id", "method", "provider",
+                                "token_reference", "status", "grant_id",
+                                "amount_cap", "quote_id", "business", "payer",
+                                "purpose", "valid_until", "commitment_hash",
+                                "mandate_ref"}
+                    or not payment.get("authorization_id")
+                    or not isinstance(payment.get("token_reference"), str)
+                    or not payment["token_reference"]
+                    or re.fullmatch(r"[0-9 -]{13,25}", payment["token_reference"])
+                    or payment.get("status", "authorized") != "authorized"
+                    or payment.get("method") not in (quote["payment"].get("methods") or [])
+                    or ("provider" in payment
+                        and not isinstance(payment["provider"], str))):
+                raise MerchantAgentProtocolVerificationError(
+                    "payment authorization must be an authorized token "
+                    "reference (never a raw credential) by a method the "
+                    "quote offers, with no unknown fields")
             if "commitment_hash" in payment and not hashes_equal(
                 payment["commitment_hash"], commitment_hash
             ):
@@ -1086,6 +1454,24 @@ class MerchantAgentProtocolClient:
                     )
                 payment[field] = expected
             payment["commitment_hash"] = dict(commitment_hash)
+            # Cycle 22: never sign a voided/captured authorization, a
+            # rail the quote never offered, a PAN-shaped token, or an
+            # authorization with no id.
+            token = payment.get("token_reference")
+            if (
+                payment.get("status", "authorized") != "authorized"
+                or ("method" in payment
+                    and payment["method"] not in (quote["payment"].get("methods") or []))
+                or not isinstance(payment.get("authorization_id"), str)
+                or not payment["authorization_id"]
+                or not isinstance(token, str) or not token
+                or _PAN_SHAPED_RE.match(token)
+            ):
+                raise MerchantAgentProtocolVerificationError(
+                    "payment authorization must claim authorized status, use a "
+                    "quote-offered method, carry an authorization_id, and use "
+                    "an opaque token_reference (never a raw credential)"
+                )
             payment.setdefault("status", "authorized")
         approval = sign_document(
             {
@@ -1122,6 +1508,7 @@ class MerchantAgentProtocolClient:
         if not verify_document(recorded, self.keypair.public_key_b64url):
             raise MerchantAgentProtocolVerificationError("recorded approval signature does not verify")
         self._approver_by_approval[approval["approval_id"]] = approver_doc
+        self._approval_caps[approval["approval_id"]] = copy.deepcopy(cap)
         self._last_approver = approver_doc
         return dict(recorded)
 
@@ -1149,14 +1536,48 @@ class MerchantAgentProtocolClient:
             extra_headers=self._execute_headers(quote_id, approval_id, key),
         )
         self._verify_receipt(receipt, expected_commitment_hash or self._quote_hashes.get(quote_id))
+        if receipt.get("quote_id") != quote_id:
+            raise MerchantAgentProtocolVerificationError(
+                f"receipt quote_id {receipt.get('quote_id')!r} does not match "
+                f"the executed quote {quote_id}")
+        # Cycle 22: wrong quote/approval, non-completed status, or a
+        # charge above the approved cap is not a successful execute.
+        cap = self._approval_caps.get(approval_id)
+        charged = receipt.get("amount_charged") if isinstance(receipt, Mapping) else None
+        if (
+            not isinstance(receipt, Mapping)
+            or receipt.get("quote_id") != quote_id
+            or receipt.get("approval_id") != approval_id
+            or receipt.get("status") != "completed"
+            or not _is_money(charged)
+            or (cap is not None and (charged["currency"] != cap["currency"]
+                                     or charged["amount_minor"] > cap["amount_minor"]))
+        ):
+            raise MerchantAgentProtocolVerificationError(
+                "execute receipt does not match the approved quote/approval/cap "
+                "or is not completed"
+            )
         approver = self._approver_by_approval.get(approval_id)
         if approver is not None and isinstance(receipt, Mapping):
             self._approver_by_receipt[receipt["receipt_id"]] = approver
         return receipt
 
     def _verify_receipt(self, receipt: Any, expected_hash: Optional[Mapping[str, Any]]) -> None:
-        if not isinstance(receipt, Mapping):
-            raise MerchantAgentProtocolVerificationError("receipt is not a JSON object")
+        if not isinstance(receipt, Mapping) or not receipt.get("receipt_id"):
+            raise MerchantAgentProtocolVerificationError(
+                "receipt is not a JSON object with a receipt_id")
+        discovery_domain = ((self.discovery or {}).get("business") or {}).get("domain")
+        receipt_domain = (receipt.get("business") or {}).get("domain") \
+            if isinstance(receipt.get("business"), Mapping) else None
+        if receipt_domain != discovery_domain:
+            raise MerchantAgentProtocolVerificationError(
+                f"receipt business.domain {receipt_domain!r} does not match "
+                "signed discovery")
+        charged = receipt.get("amount_charged")
+        if charged is not None and (not _is_money(charged)
+                                    or set(charged) - _MONEY_FIELDS):
+            raise MerchantAgentProtocolVerificationError(
+                "receipt amount_charged is not valid closed money")
         self._check_document_version(receipt, "receipt")
         self._verify_business_doc(receipt, "receipt", "receipt")
         if expected_hash is not None and not hashes_equal(
@@ -1218,6 +1639,10 @@ class MerchantAgentProtocolClient:
             "GET", f"{self._actions_url}/receipts/{urllib.parse.quote(receipt_id, safe='')}",
             extra_headers=self._read_headers("receipt.read", receipt_id))
         self._verify_receipt(receipt, None)
+        if not isinstance(receipt, Mapping) or receipt.get("receipt_id") != receipt_id:
+            raise MerchantAgentProtocolVerificationError(
+                "receipt response does not match the requested receipt_id"
+            )
         return receipt
 
     def status(self, receipt_id: str) -> dict:
@@ -1230,8 +1655,33 @@ class MerchantAgentProtocolClient:
         status = self._request(
             "GET", f"{self._actions_url}/status/{urllib.parse.quote(receipt_id, safe='')}",
             extra_headers=self._read_headers("status.read", receipt_id))
+        if not isinstance(status, Mapping) or (
+                status.get("receipt_id") is not None
+                and status.get("receipt_id") != receipt_id) or (
+                status.get("lifecycle_events") is not None
+                and not isinstance(status.get("lifecycle_events"), list)):
+            raise MerchantAgentProtocolVerificationError(
+                "status response is malformed or for a different receipt")
         if isinstance(status, Mapping):
             for event in status.get("lifecycle_events") or []:
+                if isinstance(event, Mapping):
+                    subject = event.get("subject") or {}
+                    if isinstance(subject, Mapping) and (
+                            (subject.get("receipt_id") is not None
+                             and subject.get("receipt_id") != receipt_id)
+                            or ((subject.get("business") or {}).get("domain") is not None
+                                and (subject.get("business") or {}).get("domain")
+                                != ((self.discovery or {}).get("business") or {}).get("domain"))):
+                        raise MerchantAgentProtocolVerificationError(
+                            f"lifecycle event {event.get('event_type')} subject "
+                            "does not match this receipt/business")
+                    unsigned_event = {k: v for k, v in event.items()
+                                      if k not in ("signature", "event_hash")}
+                    if not hashes_equal(event.get("event_hash"),
+                                        sha256_hash(unsigned_event)):
+                        raise MerchantAgentProtocolVerificationError(
+                            f"lifecycle event {event.get('event_type')} "
+                            "event_hash does not recompute")
                 if not isinstance(event, Mapping) or not event.get("signature"):
                     raise MerchantAgentProtocolVerificationError(
                         "lifecycle event "
@@ -1323,6 +1773,23 @@ class MerchantAgentProtocolClient:
             self._receipt_action_body("cancel", receipt_id, idempotency_key, approver, reason),
         )
         self._verify_receipt(cancellation, None)
+        # Cycle 22: the original completed receipt (or any signed
+        # non-cancellation) must not read as cancelled/refunded.
+        details = {}
+        if isinstance(cancellation, Mapping):
+            outcome = cancellation.get("outcome")
+            if isinstance(outcome, Mapping) and isinstance(outcome.get("details"), Mapping):
+                details = outcome["details"]
+        if (
+            not isinstance(cancellation, Mapping)
+            or cancellation.get("status") != "cancelled"
+            or not isinstance(details.get("cancels_receipt_id"), str)
+            or not details["cancels_receipt_id"]
+            or not _is_money(cancellation.get("amount_charged"))
+        ):
+            raise MerchantAgentProtocolVerificationError(
+                "cancel response is not a signed cancellation receipt"
+            )
         return cancellation
 
     def dispute(

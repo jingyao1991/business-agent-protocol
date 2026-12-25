@@ -47,6 +47,16 @@ const deepEqual = (a, b) => {
   try { return canonical(a) === canonical(b); } catch { return false; }
 };
 const PAYMENT_PURPOSES = new Set(["full_payment", "deposit", "hold", "no_show_fee", "subscription"]);
+const PAYMENT_METHODS = new Set(["card_wallet", "card", "bank", "invoice", "escrow"]);
+const clone = (v) => (v === undefined ? undefined : structuredClone(v));
+// Cycle 22: an idempotency key names ONE money payload
+// (authorization + amount [+ hash]); optional metadata a replay may
+// omit (receipt_id, reason) is not part of the fingerprint. Replaying
+// the key with a different authorization/amount/hash is a binding
+// mismatch, never a silent return of the first operation's record
+// (the caller would believe the second charge/refund settled).
+const idempotencyKeyIssue = (k) =>
+  typeof k !== "string" || !k || k.length > 256 || /[\s\u0000-\u001f\u007f]/.test(k);
 const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const PAN_SHAPED = /^[0-9][0-9 -]{11,}[0-9]$/;
 
@@ -75,7 +85,7 @@ export class MockPaymentProvider {
       payment_record_id: randomUUID(), type,
       authorization_id: auth.authorization_id,
       commitment_hash: auth.commitment_hash,
-      amount, rail_reference: `mock_${randomUUID()}`,
+      amount: clone(amount), rail_reference: `mock_${randomUUID()}`,
       status: "settled", created_at: this.now().toISOString(), ...extra,
     });
     this.records.set(rec.payment_record_id, rec);
@@ -86,6 +96,10 @@ export class MockPaymentProvider {
   authorize({ authorization_id = `auth_${randomUUID()}`, quote_id, business, payer,
               commitment_hash, amount_cap, token_reference, method = "card_wallet",
               provider = "mock", valid_until, purpose = "full_payment" }) {
+    if (typeof authorization_id !== "string" || !authorization_id || authorization_id.length > 256)
+      throw new PaymentError("binding_mismatch", "authorization_id must be a non-empty string (max 256 chars).");
+    if (!PAYMENT_METHODS.has(method) || typeof provider !== "string" || !provider || provider.length > 128)
+      throw new PaymentError("binding_mismatch", "method must be card_wallet|card|bank|invoice|escrow and provider a non-empty string.");
     if (this.authorizations.has(authorization_id))
       throw new PaymentError("authorization_reused", "Authorization id already exists; one authorization = one commitment.");
     if (!hashesEqual(commitment_hash, commitment_hash) || !/^[a-f0-9]{64}$/.test(commitment_hash?.value ?? ""))
@@ -122,24 +136,36 @@ export class MockPaymentProvider {
       throw new PaymentError("binding_mismatch", "valid_until must be a date-time when present.");
     if (validUntilMs <= this.now().getTime())
       throw new PaymentError("authorization_expired", "valid_until is already past.");
-    const auth = { authorization_id, quote_id, business, payer, commitment_hash, amount_cap,
+    // Clone every binding object: the stored cap/hash/payee must not
+    // move when the caller later mutates the objects it passed in or
+    // the objects this call returns (cap bypass by aliasing).
+    const auth = { authorization_id, quote_id, business: clone(business), payer: clone(payer),
+      commitment_hash: clone(commitment_hash), amount_cap: clone(amount_cap),
       token_reference, method, provider, purpose, status: "authorized",
       valid_until: new Date(validUntilMs).toISOString(),
       captured_minor: 0, refunded_minor: 0, capture_record_id: null };
     this.authorizations.set(authorization_id, auth);
     return { authorization_id,
       ...(quote_id !== undefined ? { quote_id } : {}),
-      ...(business !== undefined ? { business } : {}),
-      ...(payer !== undefined ? { payer } : {}),
+      ...(business !== undefined ? { business: clone(business) } : {}),
+      ...(payer !== undefined ? { payer: clone(payer) } : {}),
       purpose, valid_until: auth.valid_until,
-      method, provider, token_reference, amount_cap, commitment_hash, status: "authorized" };
+      method, provider, token_reference,
+      amount_cap: clone(amount_cap), commitment_hash: clone(commitment_hash), status: "authorized" };
   }
 
   // §2: capture <= cap, same hash, before expiry, single-use, idempotent.
   capture(authorization_id, { amount, commitment_hash, idempotency_key, receipt_id } = {}) {
-    if (!idempotency_key) throw new PaymentError("binding_mismatch", "capture requires an idempotency_key.");
+    if (idempotencyKeyIssue(idempotency_key))
+      throw new PaymentError("binding_mismatch", "capture requires a string idempotency_key (max 256 chars, no whitespace/control).");
+    const fingerprint = sha256Hex({ op: "capture", authorization_id, amount, commitment_hash });
     const prior = this.byIdempotency.get(`capture:${idempotency_key}`);
-    if (prior) return this.records.get(prior); // replay: original record, no double charge
+    if (prior) {
+      if (prior.fingerprint !== fingerprint)
+        throw new PaymentError("binding_mismatch",
+          "idempotency_key was already used for a different capture payload; refusing to replay another operation's record.");
+      return clone(this.records.get(prior.id)); // replay: original record, no double charge
+    }
     const auth = this.authorizations.get(authorization_id);
     if (!auth) throw new PaymentError("authorization_reused", "Unknown authorization.");
     if (auth.status !== "authorized")
@@ -156,18 +182,20 @@ export class MockPaymentProvider {
     auth.captured_minor = amount.amount_minor;
     const rec = this.#record("capture", auth, amount, { receipt_id, idempotency_key });
     auth.capture_record_id = rec.payment_record_id;
-    this.byIdempotency.set(`capture:${idempotency_key}`, rec.payment_record_id);
-    return rec;
+    this.byIdempotency.set(`capture:${idempotency_key}`, { id: rec.payment_record_id, fingerprint });
+    return clone(rec);
   }
 
   void(authorization_id, { commitment_hash } = {}) {
     const auth = this.authorizations.get(authorization_id);
     if (!auth || auth.status !== "authorized")
       throw new PaymentError("authorization_reused", "Only an unused authorization can be voided.");
-    if (commitment_hash && !hashesEqual(commitment_hash, auth.commitment_hash))
-      throw new PaymentError("binding_mismatch", "Void commitment_hash mismatch.");
+    // The authorization id alone is not a capability: voiding (which
+    // kills the funding for a commitment) requires the bound hash.
+    if (!hashesEqual(commitment_hash, auth.commitment_hash))
+      throw new PaymentError("binding_mismatch", "Void requires the authorization's commitment_hash.");
     auth.status = "voided";
-    return this.#record("void", auth, { amount_minor: 0, currency: auth.amount_cap.currency });
+    return clone(this.#record("void", auth, { amount_minor: 0, currency: auth.amount_cap.currency }));
   }
 
   // §5.1 refund state machine:
@@ -175,9 +203,20 @@ export class MockPaymentProvider {
   // Partial refunds accumulate; cumulative refunds never exceed capture.
   refund(authorization_id, { amount, reason = "cancellation", idempotency_key,
                              auto_approved = false, decision = "approve" } = {}) {
-    if (!idempotency_key) throw new PaymentError("binding_mismatch", "refund requires an idempotency_key.");
+    if (idempotencyKeyIssue(idempotency_key))
+      throw new PaymentError("binding_mismatch", "refund requires a string idempotency_key (max 256 chars, no whitespace/control).");
+    if (!["approve", "deny", "fail"].includes(decision) || typeof auto_approved !== "boolean" ||
+        typeof reason !== "string" || !reason || reason.length > 128)
+      throw new PaymentError("binding_mismatch",
+        "refund decision must be approve|deny|fail, auto_approved a boolean, reason a non-empty string.");
+    const fingerprint = sha256Hex({ op: "refund", authorization_id, amount });
     const prior = this.byIdempotency.get(`refund:${idempotency_key}`);
-    if (prior) return this.refunds.get(prior);
+    if (prior) {
+      if (prior.fingerprint !== fingerprint)
+        throw new PaymentError("binding_mismatch",
+          "idempotency_key was already used for a different refund payload; refusing to replay another operation's refund.");
+      return clone(this.refunds.get(prior.id));
+    }
     const auth = this.authorizations.get(authorization_id);
     if (!auth || auth.status !== "captured")
       throw new PaymentError("refund_denied", "No captured payment to refund for this authorization.");
@@ -186,9 +225,9 @@ export class MockPaymentProvider {
     if (auth.refunded_minor + amount.amount_minor > auth.captured_minor)
       throw new PaymentError("refund_denied",
         `Cumulative refunds would exceed captured ${auth.captured_minor} (already refunded ${auth.refunded_minor}).`);
-    const entry = { refund_id: randomUUID(), authorization_id, amount, reason,
+    const entry = { refund_id: randomUUID(), authorization_id, amount: clone(amount), reason,
       state: "requested", history: [{ state: "requested", at: this.now().toISOString() }],
-      commitment_hash: auth.commitment_hash, record: null };
+      commitment_hash: clone(auth.commitment_hash), record: null };
     const move = (state) => { entry.state = state; entry.history.push({ state, at: this.now().toISOString() }); };
     if (decision === "deny") {
       move("denied"); entry.denial_reason = "outside_refund_policy";
@@ -203,12 +242,12 @@ export class MockPaymentProvider {
       }
     }
     this.refunds.set(entry.refund_id, entry);
-    this.byIdempotency.set(`refund:${idempotency_key}`, entry.refund_id);
-    return entry;
+    this.byIdempotency.set(`refund:${idempotency_key}`, { id: entry.refund_id, fingerprint });
+    return clone(entry);
   }
 
   recordsFor(authorization_id) {
-    return [...this.records.values()].filter((r) => r.authorization_id === authorization_id);
+    return clone([...this.records.values()].filter((r) => r.authorization_id === authorization_id));
   }
 }
 
@@ -242,7 +281,60 @@ export function buildEvidenceBundle({ dispute_id = randomUUID(), reason = "charg
     receipt.amount_charged.currency === payAuth.amount_cap.currency &&
     receipt.amount_charged.amount_minor <= payAuth.amount_cap.amount_minor);
   check("signatures_present", [quote, approval, receipt].every((d) => d?.signature?.value && d?.signature?.key_id));
-  check("no_raw_credentials", !PAN_SHAPED.test(payAuth?.token_reference ?? ""));
+  check("no_raw_credentials", typeof payAuth?.token_reference === "string" &&
+    payAuth.token_reference.length > 0 && !PAN_SHAPED.test(payAuth.token_reference));
+  // Cycle 22: the chain must name ONE deal end to end — a receipt for a
+  // different approval/business/capability, an authorization naming a
+  // different quote/payee/payer/purpose, an over-claim, or payment
+  // records from another authorization (or refunding more than was
+  // captured) must not assemble into "verified" evidence.
+  check("receipt_approval_matches", receipt?.approval_id === approval?.approval_id);
+  check("business_and_capability_match",
+    approval?.business?.domain === quote?.business?.domain &&
+    receipt?.business?.domain === quote?.business?.domain &&
+    approval?.capability_id === quote?.capability_id &&
+    receipt?.capability_id === quote?.capability_id);
+  const expectedPurpose = quote?.payment?.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+  check("payment_authorization_binding_fields",
+    (payAuth?.quote_id === undefined || payAuth.quote_id === quote?.quote_id) &&
+    (payAuth?.business === undefined || payAuth.business?.domain === quote?.business?.domain) &&
+    (payAuth?.payer === undefined ||
+      payAuth.payer?.pseudonymous_id === approval?.approver?.pseudonymous_id) &&
+    payAuth?.purpose === expectedPurpose &&
+    (payAuth?.status === undefined || payAuth.status === "authorized") &&
+    Number.isFinite(Date.parse(payAuth?.valid_until ?? "")) &&
+    Date.parse(payAuth.valid_until) <= Date.parse(approval?.expires_at ?? "") &&
+    Date.parse(payAuth.valid_until) <= Date.parse(quote?.expires_at ?? ""));
+  const claim = claim_amount ?? receipt?.amount_charged;
+  check("claim_within_charged", isMoney(claim) && isMoney(receipt?.amount_charged) &&
+    claim.currency === receipt.amount_charged.currency &&
+    claim.amount_minor <= receipt.amount_charged.amount_minor);
+  check("dispute_fields_valid",
+    ["not_as_quoted", "not_fulfilled", "charged_incorrectly", "cancellation_refused",
+     "data_misuse", "unauthorized", "other"].includes(reason) &&
+    ["user", "business", "payment_provider"].includes(opened_by) &&
+    ["refund", "partial_refund", "re_fulfillment", "correction", "explanation"]
+      .includes(requested_resolution) &&
+    (description === undefined || (typeof description === "string" && description.length > 0)));
+  const records = Array.isArray(payment_records) ? payment_records : null;
+  const recordIds = records?.map((r) => r?.payment_record_id);
+  const sumType = (types) => records?.filter((r) => types.includes(r?.type))
+    .reduce((n, r) => n + (isMoney(r?.amount) ? r.amount.amount_minor : 0), 0);
+  check("payment_records_bound", records !== null &&
+    new Set(recordIds).size === recordIds.length &&
+    records.every((r) => isPlainObject(r) &&
+      typeof r.payment_record_id === "string" && r.payment_record_id &&
+      r.authorization_id === payAuth?.authorization_id &&
+      hashesEqual(r.commitment_hash, quote?.commitment_hash) &&
+      ["hold", "capture", "charge", "refund", "release", "void"].includes(r.type) &&
+      isMoney(r.amount) && r.amount.currency === payAuth?.amount_cap?.currency &&
+      (r.type !== "void" && r.type !== "release" || r.amount.amount_minor === 0) &&
+      r.signature?.value && r.signature?.key_id) &&
+    sumType(["capture", "charge"]) <= (payAuth?.amount_cap?.amount_minor ?? -1) &&
+    // Refunds in evidence never exceed captures in evidence (when a
+    // capture record is present to bound them).
+    (!records.some((r) => r.type === "capture" || r.type === "charge") ||
+      sumType(["refund"]) <= sumType(["capture", "charge"])));
   const valid = checks.every((c) => c.ok);
   if (!valid) {
     const err = new PaymentError("evidence_incomplete", "Evidence hash chain is broken; bundle not assembled.", false, "dispute");
@@ -273,7 +365,9 @@ export function buildEvidenceBundle({ dispute_id = randomUUID(), reason = "charg
 // Verify a signed payment record against the provider's published key.
 export function verifyRecord(record, publicKeyB64Url) {
   const { signature, ...unsigned } = record ?? {};
-  if (!signature?.value) return false;
+  if (!signature?.value || signature.algorithm !== "Ed25519" ||
+      typeof signature.key_id !== "string" || !signature.key_id ||
+      !Number.isFinite(Date.parse(signature.signed_at ?? ""))) return false;
   try {
     const key = { kty: "OKP", crv: "Ed25519", x: publicKeyB64Url };
     return verify(null, Buffer.from(canonical(unsigned), "utf8"),

@@ -259,6 +259,9 @@ function normalizeSlot(slot: string): string {
   return at < 0 ? slot : slotKey(slot.slice(0, at), slot.slice(at + 1));
 }
 const cancellations = new Map<string, Doc>(); // receipt_id -> cancellation receipt
+// Cycle 22: one open dispute per receipt, idempotent by key (in-memory;
+// a restart forgets it — see KNOWN-ISSUES residual via coordinator).
+const disputes = new Map<string, { idempotency_key: string; bundle: Doc }>();
 const eventsByReceipt = new Map<string, Doc[]>(); // receipt_id -> lifecycle events
 const eventsByQuote = new Map<string, Doc[]>(); // quote_id -> quote.expired events
 const eventsBySubscription = new Map<string, Doc[]>(); // subscription_id -> subscription.cancelled
@@ -2787,7 +2790,10 @@ function receiptOwnershipIssue(body: Record<string, unknown>, receipt: Doc, acti
   const nonceKey = [requester.pseudonymous_id, requester.platform,
     agentKey.public_key, body.nonce].map(String).join("|");
   const seen = receiptRequestNonces.get(nonceKey);
-  const replay = action === "cancel" && alreadyCancelled && seen?.action === "cancel" &&
+  // Cycle 22: exact signed replay is idempotent for cancel AND
+  // dispute (same action + receipt, already resolved) — the SDK
+  // resends the cached signed body byte-identically on retry.
+  const replay = alreadyCancelled && seen?.action === action &&
     seen.receipt_id === String(receipt.receipt_id);
   if (seen && !replay) {
     return { issue: problem(409, "consent", "nonce_replay",
@@ -2963,7 +2969,15 @@ function validateApproval(body: Record<string, unknown>, quote: Doc): ApprovalPr
     }
     // status is a claim only: it must claim "authorized"; the business
     // records authoritative state (voided/captured) itself.
-    if (!PAYMENT_METHODS.has(String(payment.method)) || payment.status !== "authorized" ||
+    // Cycle 22: purpose and rail are bound to THIS quote — a hold /
+    // no_show_fee / subscription authorization, or a method the quote
+    // never offered (invoice/escrow/bank), must not fund a capture.
+    const quotePayment = quote.payment as Record<string, unknown> | undefined;
+    const expectedPurpose = quotePayment?.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+    const offeredMethods = Array.isArray(quotePayment?.methods) ? quotePayment.methods : [];
+    if (!PAYMENT_METHODS.has(String(payment.method)) ||
+        (paymentRequired && !offeredMethods.includes(payment.method)) ||
+        payment.status !== "authorized" ||
         typeof payment.authorization_id !== "string" || !payment.authorization_id ||
         !hashesEqual(payment.commitment_hash, quote.commitment_hash)) {
       return problem(402, "payment", "payment_authorization_invalid",
@@ -2977,11 +2991,11 @@ function validateApproval(body: Record<string, unknown>, quote: Doc): ApprovalPr
         "payment_authorization.amount_cap must exactly equal the quote payment amount_cap (amount and currency).");
     }
     const validUntil = Date.parse(String(payment.valid_until ?? ""));
-    if (!PAYMENT_PURPOSES.has(String(payment.purpose)) ||
+    if (!PAYMENT_PURPOSES.has(String(payment.purpose)) || payment.purpose !== expectedPurpose ||
         Number.isNaN(validUntil) || validUntil <= now ||
         validUntil > expiresAt || validUntil > Date.parse(String(quote.expires_at))) {
       return problem(402, "payment", "payment_authorization_invalid",
-        "payment_authorization.purpose must be full_payment|deposit|hold|no_show_fee|subscription and valid_until must be in the future, no later than the approval and quote expiries.");
+        `payment_authorization.purpose must be ${expectedPurpose} for this quote and valid_until must be in the future, no later than the approval and quote expiries.`);
     }
     if (payment.quote_id !== undefined && payment.quote_id !== quote.quote_id) {
       return problem(402, "payment", "payment_authorization_invalid",
@@ -5405,9 +5419,13 @@ async function handleExecute(req: IncomingMessage, res: ServerResponse): Promise
     return fail(res, 403, "consent", "cap_mismatch",
       "scope.max_amount must exactly equal the quote payment amount_cap (amount and currency).");
   }
+  const quotePayment = quote.payment as Record<string, unknown> | undefined;
+  const expectedPurpose = quotePayment?.timing === "deposit_then_balance" ? "deposit" : "full_payment";
+  const offeredMethods = Array.isArray(quotePayment?.methods) ? quotePayment.methods : [];
   if (!hashesEqual(payment.commitment_hash, quote.commitment_hash) ||
       payment.status !== "authorized" ||
-      !PAYMENT_PURPOSES.has(String(payment.purpose)) ||
+      !PAYMENT_PURPOSES.has(String(payment.purpose)) || payment.purpose !== expectedPurpose ||
+      (quotePayment?.required === true && !offeredMethods.includes(payment.method)) ||
       !(Date.parse(String(payment.valid_until ?? "")) > Date.now()) ||
       Date.parse(String(payment.valid_until ?? "")) > Date.parse(String(approval.expires_at)) ||
       Date.parse(String(payment.valid_until ?? "")) > Date.parse(String(quote.expires_at))) {
@@ -5522,6 +5540,16 @@ async function handleCancel(req: IncomingMessage, res: ServerResponse): Promise<
   const details = ((receipt.outcome as Record<string, unknown>)?.details ?? {}) as Record<string, unknown>;
   const slot = slotKey(details.service_id, details.starts_at);
   const executedAt = new Date();
+  // Cycle 22: honour the declared cancellation policy (free until
+  // 2 hours before start, then 50% fee) instead of always refunding
+  // in full. Unparseable starts_at falls back to a full refund.
+  const chargedMoney = receipt.amount_charged as Money;
+  const startsMs = Date.parse(String(details.starts_at ?? ""));
+  const lateCancel = Number.isFinite(startsMs) && executedAt.getTime() > startsMs - 2 * 3600_000;
+  const feeMinor = lateCancel ? Math.round(chargedMoney.amount_minor / 2) : 0;
+  const refund = { amount_minor: chargedMoney.amount_minor - feeMinor,
+    currency: chargedMoney.currency };
+  const fee = { amount_minor: feeMinor, currency: chargedMoney.currency };
   const cancelApproval = approvals.get(String(receipt.approval_id));
   const cancelPayment = isPlainObject(cancelApproval?.payment_authorization)
     ? cancelApproval.payment_authorization : undefined;
@@ -5542,8 +5570,10 @@ async function handleCancel(req: IncomingMessage, res: ServerResponse): Promise<
       executed_at: executedAt.toISOString(),
       idempotency_key: String(body.idempotency_key ?? `cancel_${String(receipt.receipt_id)}`),
       outcome: {
-        summary: "Appointment cancelled; full refund to the original payment method.",
-        details: { cancels_receipt_id: receipt.receipt_id, refund: receipt.amount_charged },
+        summary: lateCancel
+          ? "Appointment cancelled inside 2 hours of start; 50% fee kept, remainder refunded to the original payment method."
+          : "Appointment cancelled; full refund to the original payment method.",
+        details: { cancels_receipt_id: receipt.receipt_id, refund, fee_charged: fee },
       },
       amount_charged: { amount_minor: 0, currency: (receipt.amount_charged as Money).currency },
       references: (receipt.references ?? {}) as Record<string, unknown>,
@@ -5560,14 +5590,14 @@ async function handleCancel(req: IncomingMessage, res: ServerResponse): Promise<
   const event = buildEvent(
     "cancellation.completed",
     { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
-    { cancellation_receipt_id: cancellation.receipt_id, status: "cancelled", refund: receipt.amount_charged },
+    { cancellation_receipt_id: cancellation.receipt_id, status: "cancelled", refund, fee_charged: fee },
     priorEvents,
     eventSequence,
   );
   const refundEvent = buildEvent(
     "refund.issued",
     { quote_id: receipt.quote_id, receipt_id: receipt.receipt_id },
-    { refund: receipt.amount_charged },
+    { refund },
     [...priorEvents, event],
     eventSequence + 1,
   );
@@ -5603,9 +5633,12 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
     return fail(res, 400, "validation", "invalid_idempotency_key", "idempotency_key must be 8-128 printable ASCII characters, no spaces.");
   }
   const receipt = receipts.get(String(body.receipt_id));
+  const disputeKey = String(body.idempotency_key ?? `dispute_${String(body.receipt_id)}`);
+  const existingDispute = receipt ? disputes.get(String(receipt.receipt_id)) : undefined;
   // Cycle 20: ownership proof before existence disclosure (dummy receipt).
   const ownership = receiptOwnershipIssue(body,
-    receipt ?? { receipt_id: String(body.receipt_id), approval_id: "\0none" }, "dispute");
+    receipt ?? { receipt_id: String(body.receipt_id), approval_id: "\0none" }, "dispute",
+    !!existingDispute && existingDispute.idempotency_key === disputeKey);
   if (ownership.issue) {
     return fail(res, ownership.issue.status, ownership.issue.category, ownership.issue.code, ownership.issue.message);
   }
@@ -5617,11 +5650,24 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
     receiptRequestNonces.set(ownership.nonceKey,
       { action: "dispute", receipt_id: String(receipt.receipt_id) });
   }
+  if (existingDispute) {
+    if (existingDispute.idempotency_key === disputeKey) return send(res, 200, existingDispute.bundle);
+    return fail(res, 409, "validation", "dispute_already_open",
+      "A dispute is already open for this receipt; a second dispute (new idempotency_key) is refused.");
+  }
   const reason = DISPUTE_REASONS.has(String(body.reason)) ? String(body.reason) : "other";
   const discovery = discoveryDoc();
+  // Claim is net of any refund already issued: disputing a fully
+  // refunded receipt must not re-claim the captured amount.
+  const charged = receipt.amount_charged as Money;
+  const cancelDoc = cancellations.get(String(receipt.receipt_id));
+  const refundedMinor = ((cancelDoc?.outcome as Record<string, unknown>)?.details as
+    Record<string, unknown> | undefined)?.refund as Money | undefined;
+  const claimAmount = { amount_minor: Math.max(0,
+    charged.amount_minor - (refundedMinor?.amount_minor ?? 0)), currency: charged.currency };
   // Evidence bundle (schemas/dispute-evidence.schema.json): discovery version
   // relied on, plus the full signed quote, approval, receipt, and events.
-  send(res, 201, {
+  const bundle = {
     dispute_id: randomUUID(),
     status: "opened",
     opened_at: new Date().toISOString(),
@@ -5629,7 +5675,7 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
     reason,
     description: String(body.description ?? "Dispute opened via the reference implementation."),
     receipt_id: receipt.receipt_id,
-    claim_amount: receipt.amount_charged,
+    claim_amount: claimAmount,
     requested_resolution: "refund",
     evidence: {
       discovery: {
@@ -5646,7 +5692,9 @@ async function handleDispute(req: IncomingMessage, res: ServerResponse): Promise
       lifecycle_events: eventsByReceipt.get(String(receipt.receipt_id)) ?? [],
       payment_references: [String(((receipt.references ?? {}) as Record<string, unknown>).payment_reference ?? "")].filter(Boolean),
     },
-  });
+  } as Doc;
+  disputes.set(String(receipt.receipt_id), { idempotency_key: disputeKey, bundle });
+  send(res, 201, bundle);
 }
 
 async function handleSupport(req: IncomingMessage, res: ServerResponse): Promise<void> {

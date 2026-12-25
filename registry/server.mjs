@@ -1170,18 +1170,108 @@ export function createRegistry(options = {}) {
     };
   }
 
+  // Backoff gate shared by reverify and by submit against an
+  // already-listed domain (cycle 22): inside the backoff window an
+  // unauthenticated caller neither re-runs the validator nor counts
+  // toward suspension, whichever endpoint it chooses (cycle 20).
+  function reverifyBackoffGate(domain, existing) {
+    const backoffUntil = Date.parse(existing.reverification?.backoff_until ?? "");
+    if (!Number.isFinite(backoffUntil) || now() >= backoffUntil) return null;
+    return { httpStatus: 429, body: { error: "reverify_backoff",
+      detail: "transient reverify failure recorded; retry after backoff (listing unchanged, not suspended)",
+      domain, status: statusOf(existing),
+      retry_after_seconds: Math.ceil((backoffUntil - now()) / 1000),
+      backoff_until: existing.reverification.backoff_until,
+      grace_until: existing.reverification.grace_until ?? null } };
+  }
+
+  // Failure transition for a verification of an already-listed domain,
+  // shared by reverify and submit (cycle 22: submit previously left a
+  // materially-failing listing verified with its badge standing, and
+  // ignored the transient backoff entirely). Transient failures mark
+  // degraded inside grace and suspend only past it; material failures
+  // suspend immediately. Returns { listing } or { commitError }.
+  function applyVerificationFailure(domain, existing, result) {
+    const atMs = now();
+    if (TRANSIENT_REVERIFY_ERRORS.includes(result.error)) {
+      const prior = existing.reverification ?? null;
+      const firstMs = Date.parse(prior?.first_transient_failure_at ?? "");
+      const graceUntilMs = (Number.isFinite(firstMs) ? firstMs : atMs) + reverifyTransientGraceMs;
+      if (atMs < graceUntilMs) {
+        // Grace: degraded, still verified (badge stands until its
+        // own expiry; expiry is NOT extended), backoff doubles.
+        const failures = (prior?.consecutive_transient_failures ?? 0) + 1;
+        const backoffMs = Math.min(
+          reverifyBackoffBaseMs * 2 ** (failures - 1), MAX_REVERIFY_BACKOFF_MS);
+        const degraded = { ...existing,
+          reverification: {
+            consecutive_transient_failures: failures,
+            first_transient_failure_at: prior?.first_transient_failure_at ?? iso(atMs),
+            last_transient_failure_at: iso(atMs),
+            last_error: result.error,
+            grace_until: iso(graceUntilMs),
+            backoff_until: iso(atMs + backoffMs),
+          },
+          history: [...existing.history,
+            { event: "reverify_transient_failure", at: iso(atMs),
+              reason: result.error, consecutive: failures }].slice(-MAX_HISTORY_ENTRIES) };
+        const commitError = commitListing(domain, degraded);
+        return commitError ? { commitError } : { listing: degraded };
+      }
+      // Persisted past grace across backoff-spaced attempts: now
+      // it is a material, sustained failure — suspend.
+      const suspendedListing = { ...existing,
+        suspended: { at: iso(atMs), reason: result.error,
+          detail: clip(`${result.detail} (transient failure persisted past ` +
+            `${Math.round(reverifyTransientGraceMs / 1000)}s grace; ` +
+            `${(prior?.consecutive_transient_failures ?? 0) + 1} consecutive failures)`) },
+        history: [...existing.history,
+          { event: "suspended", at: iso(atMs), reason: result.error }].slice(-MAX_HISTORY_ENTRIES) };
+      const commitError = commitListing(domain, suspendedListing);
+      return commitError ? { commitError } : { listing: suspendedListing };
+    }
+    // Material failure on re-test: suspend immediately, badge withdrawn,
+    // public incident note in history (DISCOVERY-AND-VERIFICATION §8).
+    const suspendedListing = { ...existing,
+      suspended: { at: iso(atMs), reason: result.error, detail: clip(result.detail) },
+      history: [...existing.history,
+        { event: "suspended", at: iso(atMs), reason: result.error }].slice(-MAX_HISTORY_ENTRIES) };
+    const commitError = commitListing(domain, suspendedListing);
+    return commitError ? { commitError } : { listing: suspendedListing };
+  }
+
   async function submit(domain, baseUrl, ip) {
     const { base, error } = resolveBase(domain, baseUrl);
     if (error) return { httpStatus: 400, body: { error: "invalid_base_url", detail: error } };
+    const existing = listings.get(domain);
+    // A submit against the listed base is a re-verification in
+    // everything but name (in production base is always
+    // https://<domain>): it honours the same backoff gate and, on
+    // failure, the same degraded/suspend transitions as reverify
+    // (cycle 22). A different base (local-dev migration) neither
+    // gates on nor mutates the existing listing on failure — a
+    // caller-chosen dead local endpoint must not suspend a listing
+    // it never proved anything about.
+    const sameBase = existing && base === existing.base_url;
+    if (sameBase) {
+      const backoff = reverifyBackoffGate(domain, existing);
+      if (backoff) return backoff;
+    }
     const gate = beginVerification(ip, domain);
     if (!gate.release) return gate; // 429 rate-limited / busy; nothing verified
     try {
       const result = await verifyBusiness(domain, base);
       if (result.error) {
+        if (sameBase) {
+          const { listing, commitError } =
+            applyVerificationFailure(domain, existing, result);
+          if (commitError) return commitError;
+          return { httpStatus: 422, body: { error: result.error,
+            detail: clip(result.detail), domain, status: statusOf(listing) } };
+        }
         // Verified-only: unverifiable businesses are rejected, not listed.
         return { httpStatus: 422, body: { error: result.error, detail: clip(result.detail), domain } };
       }
-      const existing = listings.get(domain);
       const listing = {
         ...result.listing,
         first_listed_at: existing?.first_listed_at ?? result.listing.verified_at,
@@ -1199,18 +1289,9 @@ export function createRegistry(options = {}) {
   async function reverify(domain, ip) {
     const existing = listings.get(domain);
     if (!existing) return { httpStatus: 404, body: { error: "not_listed", domain, ...seedHint(domain) } };
-    // Backoff before any budget/validator spend: inside the backoff
-    // window an unauthenticated reverify neither re-runs the validator
-    // nor counts toward suspension (cycle 20).
-    const backoffUntil = Date.parse(existing.reverification?.backoff_until ?? "");
-    if (Number.isFinite(backoffUntil) && now() < backoffUntil) {
-      return { httpStatus: 429, body: { error: "reverify_backoff",
-        detail: "transient reverify failure recorded; retry after backoff (listing unchanged, not suspended)",
-        domain, status: statusOf(existing),
-        retry_after_seconds: Math.ceil((backoffUntil - now()) / 1000),
-        backoff_until: existing.reverification.backoff_until,
-        grace_until: existing.reverification.grace_until ?? null } };
-    }
+    // Backoff before any budget/validator spend (cycle 20).
+    const backoff = reverifyBackoffGate(domain, existing);
+    if (backoff) return backoff;
     // Same rate limit + concurrency cap as submit: reverify spawns the
     // validator against a third party, so an unauthenticated caller must
     // not be able to drive it in a loop (registry/business DoS, forced
@@ -1220,55 +1301,10 @@ export function createRegistry(options = {}) {
     try {
       const result = await verifyBusiness(domain, existing.base_url);
       if (result.error) {
-        const atMs = now();
-        if (TRANSIENT_REVERIFY_ERRORS.includes(result.error)) {
-          const prior = existing.reverification ?? null;
-          const firstMs = Date.parse(prior?.first_transient_failure_at ?? "");
-          const graceUntilMs = (Number.isFinite(firstMs) ? firstMs : atMs) + reverifyTransientGraceMs;
-          if (atMs < graceUntilMs) {
-            // Grace: degraded, still verified (badge stands until its
-            // own expiry; expiry is NOT extended), backoff doubles.
-            const failures = (prior?.consecutive_transient_failures ?? 0) + 1;
-            const backoffMs = Math.min(
-              reverifyBackoffBaseMs * 2 ** (failures - 1), MAX_REVERIFY_BACKOFF_MS);
-            const degraded = { ...existing,
-              reverification: {
-                consecutive_transient_failures: failures,
-                first_transient_failure_at: prior?.first_transient_failure_at ?? iso(atMs),
-                last_transient_failure_at: iso(atMs),
-                last_error: result.error,
-                grace_until: iso(graceUntilMs),
-                backoff_until: iso(atMs + backoffMs),
-              },
-              history: [...existing.history,
-                { event: "reverify_transient_failure", at: iso(atMs),
-                  reason: result.error, consecutive: failures }].slice(-MAX_HISTORY_ENTRIES) };
-            const commitError = commitListing(domain, degraded);
-            if (commitError) return commitError;
-            return { httpStatus: 200, body: publicListing(degraded) };
-          }
-          // Persisted past grace across backoff-spaced attempts: now
-          // it is a material, sustained failure — suspend.
-          const suspendedListing = { ...existing,
-            suspended: { at: iso(atMs), reason: result.error,
-              detail: clip(`${result.detail} (transient failure persisted past ` +
-                `${Math.round(reverifyTransientGraceMs / 1000)}s grace; ` +
-                `${(prior?.consecutive_transient_failures ?? 0) + 1} consecutive failures)`) },
-            history: [...existing.history,
-              { event: "suspended", at: iso(atMs), reason: result.error }].slice(-MAX_HISTORY_ENTRIES) };
-          const commitError = commitListing(domain, suspendedListing);
-          if (commitError) return commitError;
-          return { httpStatus: 200, body: publicListing(suspendedListing) };
-        }
-        // Material failure on re-test: suspend immediately, badge withdrawn,
-        // public incident note in history (DISCOVERY-AND-VERIFICATION §8).
-        const suspendedListing = { ...existing,
-          suspended: { at: iso(now()), reason: result.error, detail: clip(result.detail) },
-          history: [...existing.history,
-            { event: "suspended", at: iso(now()), reason: result.error }].slice(-MAX_HISTORY_ENTRIES) };
-        const commitError = commitListing(domain, suspendedListing);
+        const { listing, commitError } =
+          applyVerificationFailure(domain, existing, result);
         if (commitError) return commitError;
-        return { httpStatus: 200, body: publicListing(suspendedListing) };
+        return { httpStatus: 200, body: publicListing(listing) };
       }
       const listing = {
         ...result.listing,

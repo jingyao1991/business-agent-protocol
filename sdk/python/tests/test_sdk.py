@@ -546,7 +546,7 @@ def test_quote_terms():
             "expires_at": "2026-06-01T00:15:00.000Z",
             "parameters": {"payment_plan": "full"},
             "price": {"amount_minor": 4500, "currency": "USD"},
-            "line_items": [],
+            "line_items": [{"description": "Item", "quantity": 1, "amount": {"amount_minor": 4500, "currency": "USD"}}],
             "commitment_hash": {"algorithm": "sha-256", "value": "0" * 64},
             "terms": {"summary": "s", "cancellation_policy": "c"},
             "data_required": [],
@@ -570,6 +570,8 @@ def test_quote_terms():
           quote_terms_violation(quote_like(
               approval_requirement="none",
               price={"amount_minor": 0, "currency": "USD"},
+              line_items=[{"description": "Free", "quantity": 1,
+                           "amount": {"amount_minor": 0, "currency": "USD"}}],
               payment={"required": False, "methods": ["none"],
                        "amount_cap": {"amount_minor": 0, "currency": "USD"},
                        "timing": "on_execute"})) is None)
