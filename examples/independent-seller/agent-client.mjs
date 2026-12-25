@@ -40,9 +40,16 @@ function canonical(value) {
   }
   throw new Error("value is not canonicalizable JSON");
 }
-function verifyDoc(doc, publicKeyB64) {
+// Purpose-bound verification (cycle 23): select the published key by
+// signature.key_id and require its `use` (absent = all) to permit the
+// document class -- a discovery-only key must not sign quotes/receipts.
+function verifyDoc(doc, signingKeys, purpose) {
   const { signature, ...unsigned } = doc;
-  const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKeyB64 }, format: "jwk" });
+  const matches = (signingKeys ?? []).filter((k) => k.key_id === signature?.key_id);
+  if (matches.length !== 1) return false;
+  const key = matches[0];
+  if (key.use !== undefined && key.use !== purpose) return false;
+  const pub = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.public_key }, format: "jwk" });
   return verify(null, Buffer.from(canonical(unsigned), "utf8"), pub, Buffer.from(signature.value, "base64url"));
 }
 function commitmentHash(quote) {
@@ -70,8 +77,8 @@ function assert(cond, message) {
 async function main() {
   console.log(`1. Discover the seller (no connector, no marketplace listing)`);
   const discovery = await call("GET", "/.well-known/merchant-agent-protocol.json");
-  const businessKey = discovery.signing_keys.find((k) => k.status === "active").public_key;
-  assert(verifyDoc(discovery, businessKey), `signed discovery verifies — ${discovery.business.display_name} (${discovery.business.domain}), conformance ${discovery.conformance_level}`);
+  const businessKeys = discovery.signing_keys;
+  assert(verifyDoc(discovery, businessKeys, "discovery"), `signed discovery verifies — ${discovery.business.display_name} (${discovery.business.domain}), conformance ${discovery.conformance_level}`);
   const actionsPath = new URL(discovery.endpoints.actions).pathname.replace(/\/$/, "");
   const capabilitiesPath = new URL(discovery.endpoints.capabilities).pathname;
 
@@ -93,7 +100,7 @@ async function main() {
     capability_id: "product.order",
     parameters: { items: [{ sku: product.sku, quantity: 1 }], shipping_region: "CA", shipping_method: "standard", payment_plan: "full" },
   });
-  assert(verifyDoc(quote, businessKey), "quote signature verifies");
+  assert(verifyDoc(quote, businessKeys, "quote"), "quote signature verifies");
   assert(quote.commitment_hash.value === commitmentHash(quote), "commitment_hash recomputes from the quote");
   for (const li of quote.line_items) console.log(`  ${li.quantity} × ${li.description}: ${fmt(li.amount)}`);
   console.log(`  total ${fmt(quote.price)}, held until ${quote.expires_at}`);
@@ -163,7 +170,7 @@ async function main() {
     idempotency_key: `exec_${randomUUID()}`,
     shipping_address: { recipient_name: "Demo Buyer", line1: "1 Example St", city: "San Francisco", region: "CA", postal_code: "94110" },
   });
-  assert(verifyDoc(receipt, businessKey), `signed receipt: order ${receipt.references.business_reference}, charged ${fmt(receipt.amount_charged)}`);
+  assert(verifyDoc(receipt, businessKeys, "receipt"), `signed receipt: order ${receipt.references.business_reference}, charged ${fmt(receipt.amount_charged)}`);
 
   console.log("7. Follow up by receipt");
   const status = await call("GET", `${actionsPath}/status/${receipt.receipt_id}`);

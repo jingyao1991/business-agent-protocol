@@ -266,7 +266,7 @@ function keyFromPrivate(keyId, privateKey, meta = {}) {
   const publicKey = createPublicKey(privateKey);
   return { key_id: keyId, privateKey, public_key: publicKey.export({ format: "jwk" }).x,
     status: meta.status ?? "active", valid_from: meta.valid_from, valid_until: meta.valid_until,
-    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason };
+    revoked_at: meta.revoked_at, revocation_reason: meta.revocation_reason, use: meta.use };
 }
 function parsePrivateKey(material, label) {
   const text = String(material).replace(/\\n/g, "\n").trim();
@@ -310,11 +310,21 @@ function loadKeySet() {
       }
       return { key_id: e.key_id, privateKey: null, public_key: e.public_key, status: e.status ?? "retired",
         valid_from: e.valid_from, valid_until: e.valid_until,
-        revoked_at: e.revoked_at, revocation_reason: e.revocation_reason };
+        revoked_at: e.revoked_at, revocation_reason: e.revocation_reason, use: e.use };
     });
+    for (const k of keys) {
+      if (k.use !== undefined && !["discovery", "quote", "receipt", "event", "grant"].includes(k.use)) {
+        throw new Error(`appointments: key ${k.key_id} has unknown use ${JSON.stringify(k.use)}`);
+      }
+    }
     const actives = keys.filter((k) => k.status === "active");
     if (actives.length !== 1 || !actives[0].privateKey) {
       throw new Error("appointments: exactly one active key with private material required");
+    }
+    // Single-signer server (cycle 23): refuse a purpose-restricted
+    // active key rather than publishing it widened to all uses.
+    if (actives[0].use !== undefined) {
+      throw new Error(`appointments: active key ${actives[0].key_id} is restricted to use:${actives[0].use} but this server signs every document class with its single active key; remove use (all purposes) or deploy split signers`);
     }
     return { keys, active: actives[0] };
   }
@@ -326,7 +336,7 @@ function loadKeySet() {
 const keySet = loadKeySet();
 const key = keySet.active;
 const publicSigningKeys = () => keySet.keys.map((k) => ({
-  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, use: "discovery", status: k.status,
+  key_id: k.key_id, algorithm: "Ed25519", public_key: k.public_key, ...(k.use ? { use: k.use } : {}), status: k.status,
   ...(k.valid_from ? { valid_from: k.valid_from } : {}),
   ...(k.valid_until ? { valid_until: k.valid_until } : {}),
   ...(k.revoked_at ? { revoked_at: k.revoked_at } : {}),

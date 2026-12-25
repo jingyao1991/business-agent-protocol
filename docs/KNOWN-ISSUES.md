@@ -190,6 +190,15 @@ C = live money / real users, D = 1.0.
   Gates unchanged: zero adopters, simulated payments, SDKs
   unpublished, nobody contacted.
 
+- **2026-12-25 — Cycle 23: dispute durability, key-use split,
+  adversarial** (issues #7/#13/#14 narrowed, not closed): dispute
+  persistence, subscription audience, per-purpose key use, loopback
+  hardening, event-chain verification — see
+  `docs/reviews/cycle-23.md`. Residuals: legacy unbound subscription
+  bodies, voided-id growth, multi-signer deployment. Gates unchanged:
+  zero adopters, simulated payments, SDKs unpublished, nobody
+  contacted.
+
 ## What "resolved" means here
 
 An issue leaves this list only with dated evidence (test, drill,

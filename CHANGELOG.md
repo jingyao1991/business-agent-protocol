@@ -5,6 +5,18 @@ wire-tightening changes are recorded here per
 spec/MUST-IGNORE-AND-VERSIONING.md; no tagged release exists yet
 (tagging remains a maintainer decision, KNOWN-ISSUES #20).
 
+## Unreleased — cycle 23 (2026-12-25)
+
+### Changed (tightening)
+- Dispute state persisted across restart (reference/seller/gateway);
+  signed subscription `audience` binding refuses cross-business replay
+  (absent = legacy unbound). `cycle23-disputes.mjs` 67/67.
+- Signing-key `use` enforced per purpose class everywhere; loopback
+  domain exemption exact-host + signed test environment only.
+  `cycle23-keys.mjs` 31/31.
+- Registry badge/signer policy, voided-id + grant spent-cap retention,
+  event-chain/binding verification. `cycle23-adversarial.mjs` 25/25.
+
 ## Unreleased — cycle 22 (2026-12-24)
 
 ### Changed (tightening)

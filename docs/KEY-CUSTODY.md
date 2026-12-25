@@ -59,6 +59,15 @@ destroyed immediately after revocation is published.
   with `public_key` as base64url raw key bytes (Ed25519: the 32 raw
   bytes). No PEM, no JWK document, and obviously no private material in
   the discovery document.
+- `use` is a signing-purpose restriction (cycle 23): absent means the
+  key may sign every class (discovery, quote, receipt, event, grant);
+  present (`"discovery" | "quote" | "receipt" | "event" | "grant"`)
+  means only that class verifies. A single key signing everything
+  MUST be published with no `use` — never label it `use: "discovery"`.
+  Split keys per class only with a deployment that actually signs
+  each class with its own key; the in-repo single-signer servers
+  refuse a purpose-restricted active key at startup rather than
+  widening it.
 
 ## Where the private key lives
 

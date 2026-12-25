@@ -63,12 +63,16 @@ const commitmentHash = (quote) => {
   return sha256(rest);
 };
 const hashesEqual = (a, b) => Boolean(a && b && a.algorithm === "sha-256" && b.algorithm === "sha-256" && a.value === b.value);
-function verifyDoc(doc, publicKeyB64Url) {
+function verifyDoc(doc, signingKeys, purpose) {
   const sig = doc?.signature;
   if (!sig || sig.algorithm !== "Ed25519" || typeof sig.value !== "string") return false;
+  // Purpose-bound (cycle 23): key_id-selected key, `use` must permit class.
+  const matches = (signingKeys ?? []).filter((k) => k.key_id === sig.key_id);
+  if (matches.length !== 1) return false;
+  if (matches[0].use !== undefined && matches[0].use !== purpose) return false;
   const { signature, ...unsigned } = doc;
   try {
-    const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: publicKeyB64Url }, format: "jwk" });
+    const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: matches[0].public_key }, format: "jwk" });
     return verify(null, Buffer.from(canonical(unsigned), "utf8"), key, Buffer.from(sig.value, "base64url"));
   } catch {
     return false;
@@ -136,8 +140,7 @@ async function main() {
   const business = discovery.business ?? {};
   const signingKeys = (discovery.signing_keys ?? []).filter((k) => k.status !== "revoked");
   assert(signingKeys.length > 0, "discovery publishes signing keys");
-  const sellerKey = signingKeys[0].public_key;
-  assert(verifyDoc(discovery, sellerKey), `discovery signature verifies — this really is ${business.display_name ?? business.legal_name ?? business.domain}`);
+  assert(verifyDoc(discovery, signingKeys, "discovery"), `discovery signature verifies — this really is ${business.display_name ?? business.legal_name ?? business.domain}`);
   detail(`Seller: ${business.display_name ?? business.legal_name} (${business.domain}), Merchant Agent Protocol ${discovery.merchant_agent_protocol_version}, conformance ${discovery.conformance_level ?? "undeclared"}`);
   const endpoints = discovery.endpoints ?? {};
   const capabilitiesPath = new URL(endpoints.capabilities ?? `${base}/merchant-agent-protocol/capabilities`).pathname;
@@ -195,7 +198,7 @@ async function main() {
     : { ...(exampleInput ?? {}) };
   say("MUSE → SELLER AGENT", `Requesting a binding quote for ${product ? product.name : JSON.stringify(parameters)}`);
   const quote = await call("POST", `${actionsPath}/quote`, { capability_id: orderCap.capability_id, parameters });
-  assert(verifyDoc(quote, sellerKey), "quote signature verifies (seller is bound by these terms)");
+  assert(verifyDoc(quote, signingKeys, "quote"), "quote signature verifies (seller is bound by these terms)");
   assert(hashesEqual(quote.commitment_hash, commitmentHash(quote)), "commitment_hash recomputes from the quote");
   const price = quote.price;
   assert(price.amount_minor <= budgetMinor, `total ${money(price)} is within the $${(budgetMinor / 100).toFixed(0)} budget`);
@@ -266,7 +269,7 @@ async function main() {
   say("MUSE → SELLER AGENT", "Executing the approved order (idempotency key protects against double-charging on retry)…");
   const executeBody = { quote_id: quote.quote_id, approval_id: approval.approval_id, idempotency_key: `exec_${randomUUID()}` };
   const receipt = await call("POST", `${actionsPath}/execute`, executeBody);
-  assert(verifyDoc(receipt, sellerKey), "signed receipt verifies");
+  assert(verifyDoc(receipt, signingKeys, "receipt"), "signed receipt verifies");
   assert(hashesEqual(receipt.commitment_hash, quote.commitment_hash), "receipt matches the approved commitment hash");
   const replay = await call("POST", `${actionsPath}/execute`, executeBody);
   assert(replay.receipt_id === receipt.receipt_id, "idempotent replay returns the same receipt — no double order");

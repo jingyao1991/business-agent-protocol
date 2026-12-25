@@ -105,10 +105,12 @@ if (!Number.isFinite(SESSION_TTL_MS) || SESSION_TTL_MS <= 0) {
   process.exit(1);
 }
 
-/** Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1. */
+/** Exact loopback hosts only (cycle 23): localhost, 127.0.0.1, ::1.
+ * *.localhost / other 127.0.0.0/8 spellings are not loopback for the
+ * DNS-rebinding Origin/Host guard or the no-token bind warning. */
 function isLoopbackHost(hostname) {
-  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "");
-  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
 }
 
 function isAuthorized(req) {

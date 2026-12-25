@@ -235,7 +235,9 @@ function negotiateProtocolVersion(discovery) {
 /** Loopback hostnames: localhost (+ subdomains), 127.0.0.0/8, ::1. */
 function isLoopbackHost(hostname) {
   const host = String(hostname ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
+  // Exact loopback only (cycle 23): *.localhost and 127.0.0.0/8
+  // spellings get no http/domain-binding exemption.
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
 }
 
 function requireBaseUrl() {
@@ -400,7 +402,10 @@ function verifyBusinessDoc(doc, signingKeys, { archival = false, use } = {}) {
     .filter((k) => k && typeof k === "object" && k.key_id === sig.key_id);
   if (matches.length !== 1) return false;
   const key = matches[0];
-  if (use === "discovery" && key.use !== undefined && key.use !== "discovery") return false;
+  // Key-use split (cycle 23): published `use` restricts to that
+  // document class; absent = all. Unspecified purpose + restricted
+  // key fails closed (verifyDocument enforces the same).
+  if (key.use !== undefined && key.use !== use) return false;
   if (key.status === "active" && key.valid_until !== undefined) {
     const bodyTs = ["updated_at", "issued_at", "executed_at", "occurred_at", "approved_at"]
       .map((f) => doc?.[f]).find((v) => typeof v === "string");
@@ -409,7 +414,7 @@ function verifyBusinessDoc(doc, signingKeys, { archival = false, use } = {}) {
       return false;
     }
   }
-  return verifyDocument(doc, signingKeys, { archival });
+  return verifyDocument(doc, signingKeys, { archival, use });
 }
 function commitmentHashOf(quote) {
   const { signature: _sig, commitment_hash: _hash, ...unsigned } = quote;
@@ -589,7 +594,7 @@ function verifyQuoteDoc22(quote, discovery, capabilityId) {
   if (capabilityId !== undefined && quote.capability_id !== capabilityId) {
     return `quote capability_id ${String(quote.capability_id)} does not match the requested ${capabilityId}`;
   }
-  if (!verifyBusinessDoc(quote, discovery?.signing_keys)) {
+  if (!verifyBusinessDoc(quote, discovery?.signing_keys, { use: "quote" })) {
     return "quote signature does not verify against the business signing keys";
   }
   let recomputed = null;
@@ -629,7 +634,7 @@ function verifyReceiptDoc22(receipt, discovery, { quote } = {}) {
   if (!isObj22(receipt) || typeof receipt.receipt_id !== "string" || !receipt.receipt_id) {
     return "receipt is not an object with a receipt_id";
   }
-  if (!verifyBusinessDoc(receipt, discovery?.signing_keys, { archival: true })) {
+  if (!verifyBusinessDoc(receipt, discovery?.signing_keys, { archival: true, use: "receipt" })) {
     return "receipt signature does not verify against the business signing keys";
   }
   if (receipt.business?.domain !== discovery?.business?.domain) {
@@ -700,7 +705,10 @@ function validateApprovalInputs22({ quote, approver, scope, approvalMethod, paym
   }
 }
 function assertDiscoveryDomain22(discovery, base) {
-  if (isLoopbackHost(base.hostname)) return;
+  // Loopback exemption (cycle 23): exact loopback host AND signed
+  // environment:"test" only. Production/absent/invalid environment
+  // claiming another domain from loopback is refused, not exempted.
+  if (isLoopbackHost(base.hostname) && discovery?.environment === "test") return;
   let domain = "";
   try {
     domain = new URL(`https://${String(discovery?.business?.domain ?? "")}`)
@@ -1226,7 +1234,7 @@ const TOOLS = [
           const { signature: _sig, event_hash: eventHash, ...unsigned } = event ?? {};
           const subject = event?.subject;
           return Boolean(event?.signature) &&
-            verifyBusinessDoc(event, discovery.signing_keys, { archival: true }) &&
+            verifyBusinessDoc(event, discovery.signing_keys, { archival: true, use: "event" }) &&
             hashesEqualClosed(eventHash,
               { algorithm: "sha-256",
                 value: createHash("sha256").update(canonical(unsigned), "utf8").digest("hex") }) &&

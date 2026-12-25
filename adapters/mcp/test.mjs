@@ -307,6 +307,7 @@ async function securityChecks() {
       const doc = {
         merchant_agent_protocol_version: "0.1",
         protocol_versions: ["0.1"],
+        environment: "test",
         business: { legal_name: "Containment Test LLC", display_name: "Containment Test", domain: "shop.example" },
         signing_keys: [{ key_id: "biz-1", algorithm: "Ed25519", public_key: publicKeyB64Url, status: "active" }],
         endpoints: { capabilities: `${evilOrigin}/merchant-agent-protocol/capabilities`, actions: `${evilOrigin}/merchant-agent-protocol/actions` },

@@ -79,12 +79,11 @@ const USAGE = "usage: node validate.mjs <base-url> [--require L1|L2|L3|L4] [--js
 // --- test-mode probe gate (pure; exported for conformance/validate.test.mjs)
 const normalizeHost = (h) => String(h ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
 function isLoopbackHost(hostname) {
+  // Exact loopback only (cycle 23): localhost, 127.0.0.1, ::1.
+  // *.localhost / other 127.0.0.0/8 spellings (URL-normalized or not)
+  // get no probe-gate or domain-binding exemption.
   const h = normalizeHost(hostname);
-  if (h === "localhost" || h.endsWith(".localhost")) return true;
-  if (h === "::1") return true;
-  // 127.0.0.0/8. The URL parser has already normalized obfuscated IPv4
-  // forms (0x7f000001, 2130706433, 0177.0.0.1, 127.1) to dotted quad.
-  return isIP(h) === 4 && h.split(".")[0] === "127";
+  return h === "localhost" || h === "127.0.0.1" || h === "::1";
 }
 /**
  * Decide whether mutating probes may run. Returns
@@ -100,10 +99,13 @@ function probeGate({ baseUrl, discovery, discoverySignatureValid, allowProductio
   const declared = discovery?.environment;
   const environment = declared === "test" || declared === "production" ? declared : null;
   const override = host && allowProductionProbes.map(normalizeHost).includes(host) ? host : null;
-  if (host && isLoopbackHost(host)) {
+  if (host && isLoopbackHost(host) && environment !== "production") {
     return { allowed: true, host, environment, override,
-      reason: "loopback endpoint (local development); mutating probes (incl. quote) allowed" };
+      reason: "exact loopback endpoint (local development); mutating probes (incl. quote) allowed" };
   }
+  // Cycle 23: a discovery declaring environment:"production" gets no
+  // loopback exemption -- mutating probes need the operator override
+  // naming the exact host, loopback or not.
   // "test" is trusted only over HTTPS with a valid signature: the
   // signing key travels inside the document, so over plain HTTP a
   // network attacker could substitute a self-signed discovery declaring
@@ -367,14 +369,59 @@ function keyUsableFor(key, doc, kind) {
     default: return false; // pending or unknown: never
   }
 }
-function verifyBusinessDoc(signingKeys, doc, kind) {
+// Key-use split (cycle 23): `purpose` is the document class
+// (discovery|quote|receipt|event|grant); a key published with a
+// different/unknown `use` never verifies it. Absent use = all.
+// `archival` separately controls retiring/retired/revoked policy
+// (evidence quotes verify archival under purpose "quote").
+function verifyBusinessDoc(signingKeys, doc, purpose, archival = false) {
   const matches = (signingKeys ?? []).filter((k) => k?.key_id === doc?.signature?.key_id);
   if (matches.length !== 1) return false; // unpublished or ambiguous key_id
   const key = matches[0];
-  if (kind === "discovery" &&
-      key.use !== undefined && key.use !== "discovery") return false;
-  return keyUsableFor(key, doc, kind === "discovery" ? "live" : kind) &&
+  if (!["discovery", "quote", "receipt", "event", "grant"].includes(purpose)) return false;
+  if (key.use !== undefined && key.use !== purpose) return false;
+  return keyUsableFor(key, doc, archival ? "archival" : "live") &&
     verifyDoc(doc, key);
+}
+// Lifecycle-event chain integrity for one receipt subject (cycle 23):
+// every event names this receipt + business, event_hash recomputes
+// over the envelope minus signature/event_hash, event_ids are unique
+// UUIDs, sequences strictly increase, and each previous_event_hash
+// links to the prior event's event_hash. Signature verification alone
+// (the pre-cycle-23 check) passes a list with dropped, reordered, or
+// duplicated events, since each envelope is individually signed.
+// Returns an issue string, or null when the chain is intact. The first
+// event's previous_event_hash is not required to be null (retention
+// may have trimmed earlier subject events).
+function eventChainIssue(events, receiptId, businessDomain) {
+  if (!Array.isArray(events) || !events.length) return "no lifecycle events";
+  const seen = new Set();
+  let priorHash = null;
+  let priorSequence = -1;
+  for (const e of events) {
+    if (!e || typeof e !== "object" || Array.isArray(e)) return "event is not an object";
+    if (!UUID.test(e.event_id ?? "") || seen.has(e.event_id)) return "duplicate/malformed event_id";
+    seen.add(e.event_id);
+    if (e.subject?.receipt_id !== receiptId ||
+        e.subject?.business?.domain !== businessDomain) {
+      return `event ${e.event_type} subject is not this receipt/business`;
+    }
+    if (!Number.isSafeInteger(e.sequence) || e.sequence <= priorSequence) {
+      return `event ${e.event_type} sequence does not strictly increase`;
+    }
+    priorSequence = e.sequence;
+    const { signature, event_hash, ...unsigned } = e;
+    let recomputed = null;
+    try { recomputed = { algorithm: "sha-256", value: sha256Hex(unsigned) }; } catch { /* below */ }
+    if (!hashesEqual(event_hash, recomputed)) {
+      return `event ${e.event_type} event_hash does not recompute`;
+    }
+    if (priorHash && !hashesEqual(e.previous_event_hash, priorHash)) {
+      return `event ${e.event_type} previous_event_hash does not link to the prior event`;
+    }
+    priorHash = event_hash;
+  }
+  return null;
 }
 function signDoc(doc, keyId, privateKey) {
   const { signature, ...unsigned } = doc;
@@ -795,6 +842,7 @@ async function main() {
   const signingKeys = d.signing_keys ?? [];
   const activeKey = signingKeys.find(
     (k) => k.status === "active" && k.key_id &&
+      (k.use === undefined || k.use === "discovery") &&
       ["Ed25519", "ES256", "RS256"].includes(k.algorithm) && k.public_key) ?? {};
   check("L1", "business identity with top-level signing_keys incl. an active key (Ed25519/ES256/RS256; key_id/algorithm/public_key/status)",
     Boolean(d.business?.legal_name && d.business?.domain && activeKey.key_id));
@@ -930,7 +978,7 @@ async function main() {
       quote.price ? `${quote.price.amount_minor} ${quote.price.currency}, expires ${quote.expires_at}` : "");
     check("L2", "commitment_hash = {sha-256, SHA-256 of canonical quote minus signature/commitment_hash}",
       hashesEqual(quote.commitment_hash, commitmentHash(quote)));
-    check("L2", "quote signature verifies against a published, active key", verifyBusinessDoc(signingKeys, quote, "live"));
+    check("L2", "quote signature verifies against a published, active key", verifyBusinessDoc(signingKeys, quote, "quote"));
   }
 
   // Approval bound to the exact commitment hash (agent-signed, schema-shaped).
@@ -1064,9 +1112,17 @@ async function main() {
     check("L3", "execute succeeds with approval + payment authorization",
       execRes.ok && UUID.test(receipt.receipt_id ?? "") && receipt.status === "completed",
       receipt.references?.confirmation_code ?? "");
-    check("L3", "receipt signature verifies (archival key policy)", verifyBusinessDoc(signingKeys, receipt, "archival"));
+    check("L3", "receipt signature verifies (archival key policy)", verifyBusinessDoc(signingKeys, receipt, "receipt", true));
     check("L3", "receipt amount_charged, commitment_hash, dispute window match the quote",
       receipt.amount_charged?.amount_minor === quote.price?.amount_minor &&
+      receipt.amount_charged?.currency === quote.price?.currency &&
+      // Cycle 23: the receipt must name this quote/approval/capability/
+      // business/idempotency key, not merely carry a matching hash.
+      receipt.quote_id === quote.quote_id &&
+      receipt.approval_id === approval.approval_id &&
+      receipt.capability_id === cap.capability_id &&
+      receipt.business?.domain === d.business?.domain &&
+      receipt.idempotency_key === executeBody.idempotency_key &&
       hashesEqual(receipt.commitment_hash, quote.commitment_hash) &&
       Boolean(receipt.dispute?.window_ends_at && receipt.dispute?.route_url));
     const replay = actionsPath ? await call("POST", `${actionsPath}/execute`, executeBody, executeHeaders()) : { json: null };
@@ -1075,7 +1131,8 @@ async function main() {
     const fetched = actionsPath && receipt.receipt_id
       ? await call("GET", `${actionsPath}/receipts/${receipt.receipt_id}`, undefined, readHeaders("receipt.read", receipt.receipt_id)) : { json: null };
     check("L3", "receipt retrievable by id and signature verifies",
-      fetched.ok && verifyBusinessDoc(signingKeys, fetched.json ?? {}, "archival"));
+      fetched.ok && fetched.json?.receipt_id === receipt.receipt_id &&
+      verifyBusinessDoc(signingKeys, fetched.json ?? {}, "receipt", true));
   }
   // Error-taxonomy probe is a quote POST (nonexistent capability). It
   // should not hold anything, but it is still a quote request against
@@ -1158,7 +1215,7 @@ async function main() {
       const unsignedTtl = quoteHoldTtlSeconds(unsignedRes.json ?? {}, unsignedStartedAtMs);
       check("L4", "unsigned hold tier honoured within declared unsigned TTL (or unsigned rejected when signed required)",
         unsignedRes.ok && UUID.test(unsignedRes.json?.quote_id ?? "") &&
-        verifyBusinessDoc(signingKeys, unsignedRes.json ?? {}, "live") &&
+        verifyBusinessDoc(signingKeys, unsignedRes.json ?? {}, "quote") &&
         unsignedTtl !== null && unsignedTtl.seconds > 0 &&
         unsignedTtl.seconds <= abuse.policy.unsigned_hold_ttl_seconds + (unsignedTtl.exact ? 2 : 15),
         `unsigned=${unsignedRes.status}, ttl=${unsignedTtl ? Math.round(unsignedTtl.seconds) : "?"}s<=${abuse.policy.unsigned_hold_ttl_seconds}s`);
@@ -1177,10 +1234,12 @@ async function main() {
     const status = actionsPath && receipt.receipt_id
       ? await call("GET", `${actionsPath}/status/${receipt.receipt_id}`, undefined, readHeaders("status.read", receipt.receipt_id)) : { json: null };
     const events = status.json?.lifecycle_events ?? [];
+    const statusChainIssue = eventChainIssue(events, receipt.receipt_id, d.business?.domain);
     check("L4", "status follow-up by receipt id with signed lifecycle events",
       status.ok && typeof status.json?.status === "string" && events.length > 0 &&
-      events.every((e) => UUID.test(e.event_id ?? "") && e.event_hash?.algorithm === "sha-256" && verifyBusinessDoc(signingKeys, e, "archival")),
-      `${status.json?.status ?? ""}, ${events.length} events`);
+      !statusChainIssue &&
+      events.every((e) => verifyBusinessDoc(signingKeys, e, "event", true)),
+      `${status.json?.status ?? ""}, ${events.length} events${statusChainIssue ? `, chain: ${statusChainIssue}` : ""}`);
     // Event replay (section 8): subject-scoped, after_sequence exclusive. Servers
     // with MERCHANT_AGENT_PROTOCOL_EVENTS_TOKEN set require bearer + events.read; the validator
     // runs against the default (receipt-capability) mode.
@@ -1190,8 +1249,9 @@ async function main() {
     const replayEvents = eventReplay.json?.events ?? [];
     check("L4", "event replay returns signed sequenced envelopes with gap/dedup reporting",
       eventReplay.ok && replayEvents.length === events.length &&
+      !eventChainIssue(replayEvents, receipt.receipt_id, d.business?.domain) &&
       replayEvents.every((e, i) => e.event_id === events[i].event_id &&
-        e.sequence === events[i].sequence && verifyBusinessDoc(signingKeys, e, "archival")) &&
+        e.sequence === events[i].sequence && verifyBusinessDoc(signingKeys, e, "event", true)) &&
       eventReplay.json?.gap?.detected === false &&
       eventReplay.json?.dedup?.key === "event_id" &&
       typeof eventReplay.json?.retention?.event_retention_days === "number",
@@ -1204,13 +1264,25 @@ async function main() {
     const evidence = dispute.json?.evidence ?? {};
     check("L4", "dispute returns evidence bundle (discovery hash + signed quote/approval/receipt)",
       dispute.ok && dispute.json?.status === "opened" && Boolean(evidence.discovery?.document_hash) &&
-      hashesEqual(evidence.quote?.commitment_hash, quote.commitment_hash) && verifyBusinessDoc(signingKeys, evidence.quote ?? {}, "archival") &&
+      hashesEqual(evidence.quote?.commitment_hash, quote.commitment_hash) && verifyBusinessDoc(signingKeys, evidence.quote ?? {}, "quote", true) &&
+      evidence.quote?.quote_id === quote.quote_id &&
       hashesEqual(evidence.approval?.commitment_hash, quote.commitment_hash) &&
-      evidence.receipt?.receipt_id === receipt.receipt_id && verifyBusinessDoc(signingKeys, evidence.receipt ?? {}, "archival"));
+      // Cycle 23: evidence approval must be the validator's own signed
+      // approval for this quote, not any hash-matching document.
+      evidence.approval?.approval_id === approval.approval_id &&
+      evidence.approval?.quote_id === quote.quote_id &&
+      verifyDoc(evidence.approval ?? {}, { key_id: "validator-1", algorithm: "Ed25519", public_key: agentPublicKey }) &&
+      evidence.receipt?.receipt_id === receipt.receipt_id && verifyBusinessDoc(signingKeys, evidence.receipt ?? {}, "receipt", true));
     const cancelBody = receiptAction("cancel", receipt.receipt_id, `validator_cancel_${randomUUID()}`);
     const cancel = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
     check("L4", "cancel issues signed cancellation receipt",
-      cancel.ok && cancel.json?.status === "cancelled" && verifyBusinessDoc(signingKeys, cancel.json ?? {}, "archival"));
+      cancel.ok && cancel.json?.status === "cancelled" &&
+      // Cycle 23: bound to the receipt being cancelled (either the
+      // cancellation names it in outcome.details, or it is that
+      // receipt transitioned to cancelled).
+      (cancel.json?.outcome?.details?.cancels_receipt_id === receipt.receipt_id ||
+        cancel.json?.receipt_id === receipt.receipt_id) &&
+      verifyBusinessDoc(signingKeys, cancel.json ?? {}, "receipt", true));
     const cancelReplay = actionsPath ? await call("POST", `${actionsPath}/cancel`, cancelBody) : { json: null };
     check("L4", "cancel is idempotent", cancelReplay.ok && cancelReplay.json?.receipt_id === cancel.json?.receipt_id);
     const statusAfter = actionsPath && receipt.receipt_id
@@ -1304,3 +1376,4 @@ export { canonical as validatorCanonical, parseJsonStrict as validatorParseJsonS
 export { probeGate as validatorProbeGate, parseArgs as validatorParseArgs, isLoopbackHost as validatorIsLoopbackHost };
 export { createGuardedCaller as validatorGuardedCaller, isPublicIp as validatorIsPublicIp };
 export { assessAbusePolicy as validatorAssessAbusePolicy };
+export { eventChainIssue as validatorEventChainIssue };

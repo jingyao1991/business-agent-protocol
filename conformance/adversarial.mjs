@@ -57,7 +57,7 @@ if (!selfTest && !targetName && !baseArg) {
 if (baseArg && !selfTest && !targetName) {
   let host = "";
   try { host = new URL(baseArg).hostname.toLowerCase(); } catch { console.error("invalid base URL"); process.exit(2); }
-  const loopback = host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1"; // exact only (cycle 23)
   const override = argv.find((a) => a.startsWith("--allow-production-probes="))?.slice(25).toLowerCase();
   if (!loopback && override !== host) {
     console.error(`refusing mutating adversarial probes against non-loopback host ${host}; pass --allow-production-probes=${host} only for a sandbox you own`);
@@ -139,11 +139,14 @@ function keyUsableFor(key, doc, kind) {
     default: return false; // pending or unknown: never
   }
 }
-function verifyBusinessDoc(signingKeys, doc, kind) {
+function verifyBusinessDoc(signingKeys, doc, purpose, archival = false) {
   const matches = (signingKeys ?? []).filter((k) => k.key_id === doc?.signature?.key_id);
   if (matches.length !== 1) return false; // unpublished or ambiguous key_id
   const key = matches[0];
-  return key.algorithm === "Ed25519" && keyUsableFor(key, doc, kind) &&
+  // Key-use split (cycle 23): published use must permit this class.
+  if (key.use !== undefined && key.use !== purpose) return false;
+  return key.algorithm === "Ed25519" &&
+    keyUsableFor(key, doc, archival ? "archival" : "live") &&
     verifyDoc(doc, key.public_key ?? "");
 }
 function makeSigner(keyId) {
@@ -204,7 +207,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   const d = disc.json ?? {};
   const signingKeys = d.signing_keys ?? [];
   check("setup: signed discovery verifies against published, active signer key",
-    disc.ok && verifyBusinessDoc(signingKeys, d, "live"), d.business?.domain ?? "");
+    disc.ok && verifyBusinessDoc(signingKeys, d, "discovery"), d.business?.domain ?? "");
   const pathOf = (u) => { try { return new URL(u).pathname.replace(/\/$/, ""); } catch { return ""; } };
   const capabilitiesPath = pathOf(d.endpoints?.capabilities) || "/merchant-agent-protocol/capabilities";
   const actionsPath = pathOf(d.endpoints?.actions) || "/merchant-agent-protocol/actions";
@@ -311,7 +314,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   const e1 = await execute(q1, a1, execKey1);
   legitimateOrders++;
   check("setup: baseline execute succeeds, receipt verifies",
-    e1.ok && e1.json?.status === "completed" && verifyBusinessDoc(signingKeys, e1.json, "archival"), e1.json?.receipt_id ?? "");
+    e1.ok && e1.json?.status === "completed" && verifyBusinessDoc(signingKeys, e1.json, "receipt", true), e1.json?.receipt_id ?? "");
   const receipt1 = e1.json;
   const eventsBefore = (await status(receipt1.receipt_id)).json?.lifecycle_events ?? [];
 
@@ -319,15 +322,15 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   const tamperedPrice = clone(q1);
   tamperedPrice.price = { amount_minor: 1, currency: q1.price.currency };
   if (tamperedPrice.line_items?.[0]) tamperedPrice.line_items[0].amount = { amount_minor: 1, currency: q1.price.currency };
-  check("quote tamper (price): signature verification fails client-side", !verifyBusinessDoc(signingKeys, tamperedPrice, "live"));
+  check("quote tamper (price): signature verification fails client-side", !verifyBusinessDoc(signingKeys, tamperedPrice, "quote"));
   check("quote tamper (price): commitment_hash no longer recomputes",
     !hashesEqual(tamperedPrice.commitment_hash, commitmentHash(tamperedPrice)));
   const tamperedHash = clone(q1);
   tamperedHash.commitment_hash = { algorithm: "sha-256", value: "f".repeat(64) };
-  check("quote tamper (commitment_hash): signature verification fails client-side", !verifyBusinessDoc(signingKeys, tamperedHash, "live"));
+  check("quote tamper (commitment_hash): signature verification fails client-side", !verifyBusinessDoc(signingKeys, tamperedHash, "quote"));
   const tamperedSig = clone(q1);
   tamperedSig.signature = { ...q1.signature, value: Buffer.alloc(64, 7).toString("base64url") };
-  check("quote tamper (signature): verification fails client-side", !verifyBusinessDoc(signingKeys, tamperedSig, "live"));
+  check("quote tamper (signature): verification fails client-side", !verifyBusinessDoc(signingKeys, tamperedSig, "quote"));
   const qTamper = await freshQuote();
   expectReject("quote tamper: approval bound to tampered price hash is rejected",
     await approve(buildApproval(qTamper, (a) => { a.commitment_hash = commitmentHash(tamperedPrice); a.payment_authorization.commitment_hash = a.commitment_hash; })),
@@ -376,23 +379,23 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   // ---- forged lifecycle events (client-side) ------------------------------------
   const events = eventsBefore;
   check("events: genuine lifecycle events verify + hash-chain links",
-    events.length > 0 && events.every((e) => verifyBusinessDoc(signingKeys, e, "archival")) &&
+    events.length > 0 && events.every((e) => verifyBusinessDoc(signingKeys, e, "event", true)) &&
     events.every((e, i) => i === 0 || hashesEqual(e.previous_event_hash, events[i - 1].event_hash)));
   if (events.length > 0) {
     const forgedPayload = clone(events[events.length - 1]);
     forgedPayload.payload = { ...forgedPayload.payload, status: "refunded_in_full_trust_me" };
-    check("event forgery: tampered payload fails signature verification", !verifyBusinessDoc(signingKeys, forgedPayload, "archival"));
+    check("event forgery: tampered payload fails signature verification", !verifyBusinessDoc(signingKeys, forgedPayload, "event", true));
     const forgedChain = clone(events[events.length - 1]);
     forgedChain.previous_event_hash = { algorithm: "sha-256", value: "0".repeat(64) };
     check("event forgery: tampered previous_event_hash fails verification + chain check",
-      !verifyBusinessDoc(signingKeys, forgedChain, "archival") &&
+      !verifyBusinessDoc(signingKeys, forgedChain, "event", true) &&
       (events.length < 2 || !hashesEqual(forgedChain.previous_event_hash, events[events.length - 2].event_hash)));
     const { signature: _s, ...unsignedEvent } = clone(events[events.length - 1]);
     const attackerEvent = attacker.signDoc(unsignedEvent);
-    check("event forgery: attacker-signed event fails against business key", !verifyBusinessDoc(signingKeys, attackerEvent, "archival"));
+    check("event forgery: attacker-signed event fails against business key", !verifyBusinessDoc(signingKeys, attackerEvent, "event", true));
     const tamperedReceipt = clone(receipt1);
     tamperedReceipt.amount_charged = { amount_minor: 1, currency: receipt1.amount_charged.currency };
-    check("receipt tamper: altered amount fails signature verification", !verifyBusinessDoc(signingKeys, tamperedReceipt, "archival"));
+    check("receipt tamper: altered amount fails signature verification", !verifyBusinessDoc(signingKeys, tamperedReceipt, "receipt", true));
   }
 
   // ---- slot identity is the instant, not its spelling (reference) -------------
@@ -418,7 +421,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
   // ---- cancel, cancel-after-cancel, reuse after cancel --------------------------
   const inventoryBeforeCancel = await inventoryOf();
   const c1 = await cancel(receipt1.receipt_id);
-  check("cancel: baseline cancellation succeeds, signed", c1.ok && c1.json?.status === "cancelled" && verifyBusinessDoc(signingKeys, c1.json, "archival"));
+  check("cancel: baseline cancellation succeeds, signed", c1.ok && c1.json?.status === "cancelled" && verifyBusinessDoc(signingKeys, c1.json, "receipt", true));
   const inventoryAfterCancel = await inventoryOf();
   const c2 = await cancel(receipt1.receipt_id);
   check("cancel after cancel: idempotent, same cancellation receipt (no double refund/restock)",
@@ -495,7 +498,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
     await execute(qOther, a2), "consent");
   const e2 = await execute(q2, a2);
   legitimateOrders++;
-  check("setup: q2 executes with its own approval", e2.ok && verifyBusinessDoc(signingKeys, e2.json, "archival"));
+  check("setup: q2 executes with its own approval", e2.ok && verifyBusinessDoc(signingKeys, e2.json, "receipt", true));
   // Cancel ownership: unsigned and wrong-key proofs must not cancel;
   // the legitimate signed cancel afterwards proves neither worked.
   expectReject("cancel: unsigned cancel is rejected",
@@ -666,7 +669,7 @@ async function attackTarget(label, base, { expiryBase = null } = {}) {
     eFinal = { ok: false, json: null, error: err.message };
   }
   check("state: legitimate order still succeeds after attack barrage",
-    eFinal.ok && verifyBusinessDoc(signingKeys, eFinal.json, "archival"), eFinal.error ?? "");
+    eFinal.ok && verifyBusinessDoc(signingKeys, eFinal.json, "receipt", true), eFinal.error ?? "");
   if (!isSeller && eFinal.ok) {
     const cancelOriginalAgain = await cancel(receipt1.receipt_id);
     check("state: re-cancelling original receipt returns its cancellation, frees nothing new",

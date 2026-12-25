@@ -575,6 +575,7 @@ async function main() {
           const unsigned = {
             merchant_agent_protocol_version: "0.1",
             protocol_versions: ["0.1"],
+            environment: "test",
             business: { domain, display_name: `${algorithm} Biz`, legal_name: `${algorithm} Biz LLC` },
             endpoints: { capabilities: `${stubBase}/merchant-agent-protocol/capabilities`,
                          actions: `${stubBase}/merchant-agent-protocol/actions` },

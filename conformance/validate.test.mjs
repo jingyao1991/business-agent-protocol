@@ -38,11 +38,13 @@ console.log("Probe gate (unit)");
 const gate = (baseUrl, environment, sig = true, allow = []) =>
   validatorProbeGate({ baseUrl, discovery: environment === undefined ? {} : { environment },
     discoverySignatureValid: sig, allowProductionProbes: allow });
-check("loopback 127.0.0.1 allowed regardless of declaration",
-  gate("http://127.0.0.1:8787", "production").allowed);
-check("loopback 127.0.0.0/8 allowed", gate("http://127.5.0.9:8787", undefined).allowed);
-check("localhost + *.localhost allowed",
-  gate("http://localhost:8787", undefined).allowed && gate("http://dev.localhost:8787", undefined).allowed);
+check("exact loopback production-declared refused without override (cycle 23)",
+  !gate("http://127.0.0.1:8787", "production").allowed &&
+  gate("http://127.0.0.1:8787", "production", true, ["127.0.0.1"]).allowed &&
+  gate("http://127.0.0.1:8787", "test").allowed);
+check("non-exact 127.0.0.0/8 refused (cycle 23)", !gate("http://127.5.0.9:8787", undefined).allowed);
+check("localhost allowed, *.localhost refused (cycle 23)",
+  gate("http://localhost:8787", undefined).allowed && !gate("http://dev.localhost:8787", undefined).allowed);
 check("IPv6 loopback allowed", gate("http://[::1]:8787", undefined).allowed);
 check("obfuscated IPv4 loopback normalized by URL parser, allowed",
   gate("http://0x7f000001:8787", undefined).allowed && validatorIsLoopbackHost("127.0.0.1"));
@@ -391,9 +393,9 @@ async function e2e() {
     const port = await listen(server, "127.0.0.1");
     try {
       const { report } = await runValidator([`http://127.0.0.1:${port}`, "--require", "L1", "--json"]);
-      check("loopback production-declared endpoint still gets mutating probes incl. quote (local dev)",
-        hits.approve > 0 && hits.quote > 0 && report?.mutating_probes === "ran" &&
-        report?.quote_probes === "ran" && report?.ssrf_guard === "loopback");
+      check("loopback production-declared endpoint gets NO mutating probes (cycle 23)",
+        hits.approve === 0 && hits.quote === 0 && report?.mutating_probes === "refused" &&
+        report?.quote_probes === "refused" && report?.ssrf_guard === "loopback");
     } finally { await close(server); }
   }
   const badRequire = await runValidator(["http://127.0.0.1:1", "--require", "L9"]);
